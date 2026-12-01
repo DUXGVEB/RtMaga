@@ -2,7 +2,7 @@
 //! detail chapter lists, and embedded chapter media extraction.
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use async_trait::async_trait;
 use regex::Regex;
@@ -13,8 +13,8 @@ use url::Url;
 use crate::error::ScrapeError;
 use crate::http::HttpClient;
 use crate::model::{
-    CatalogEntry, CatalogPage, Chapter, ChapterRef, Manga, NavLink, PageImage, PaginationInfo,
-    Resolved, SiteId,
+    CatalogEntry, CatalogPage, Chapter, ChapterAccessState, ChapterRef, Manga, NavLink, PageImage,
+    PaginationInfo, Resolved, SiteId,
 };
 use crate::parse::chapters::extract_chapter_number;
 use crate::parse::dom::{abs_url, clean_text, effective_base_url};
@@ -108,8 +108,17 @@ fn derive_parent_manga_url(chapter_url: &Url) -> Option<Url> {
     None
 }
 
-fn sel(css: &str) -> Selector {
-    Selector::parse(css).expect("valid moetruyen static css selector")
+fn cached_sel(css: &'static str) -> &'static Selector {
+    use dashmap::DashMap;
+    static CACHE: LazyLock<DashMap<&'static str, &'static Selector>> = LazyLock::new(DashMap::new);
+    if let Some(hit) = CACHE.get(css) {
+        return *hit;
+    }
+    let parsed: &'static Selector = Box::leak(Box::new(
+        Selector::parse(css).expect("valid moetruyen static css selector"),
+    ));
+    CACHE.insert(css, parsed);
+    parsed
 }
 
 /// Splits a `MoeTruyen` image URL carrying `#media-fallback=<encoded>` into `(primary, fallback)`.
@@ -181,7 +190,7 @@ pub fn parse_catalog_html(
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
 
-    for a in doc.select(&sel("a[href*='/manga/']")) {
+    for a in doc.select(cached_sel("a[href*='/manga/']")) {
         let Some(href) = a.value().attr("href") else {
             continue;
         };
@@ -201,8 +210,8 @@ pub fn parse_catalog_html(
 
         let card = find_card_ancestor(a);
         let cover = a
-            .select(&sel("img"))
-            .chain(card.select(&sel("img")))
+            .select(cached_sel("img"))
+            .chain(card.select(cached_sel("img")))
             .find_map(|img| {
                 let raw = img
                     .value()
@@ -215,7 +224,9 @@ pub fn parse_catalog_html(
             continue;
         };
         let latest_chapter = card
-            .select(&sel("a[href*='/chapters/'], .chapter, .latest-chapter"))
+            .select(cached_sel(
+                "a[href*='/chapters/'], .chapter, .latest-chapter",
+            ))
             .find_map(|el| {
                 let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
                 if txt.is_empty() { None } else { Some(txt) }
@@ -296,11 +307,11 @@ fn extract_card_title(anchor: ElementRef<'_>, card: ElementRef<'_>) -> Option<St
     for candidate in [
         anchor.value().attr("title").map(clean_text),
         anchor.value().attr("aria-label").map(clean_text),
-        card.select(&sel("h2, h3, h4, .title, .manga-title, .card-title"))
+        card.select(cached_sel("h2, h3, h4, .title, .manga-title, .card-title"))
             .next()
             .map(|el| clean_text(&el.text().collect::<Vec<_>>().join(" "))),
         anchor
-            .select(&sel("img[alt]"))
+            .select(cached_sel("img[alt]"))
             .next()
             .and_then(|img| img.value().attr("alt").map(clean_text)),
         Some(clean_text(&anchor.text().collect::<Vec<_>>().join(" "))),
@@ -350,7 +361,7 @@ fn extract_moetruyen_pagination(doc: &Html, base: &Url, page_url: &Url) -> Pagin
     let mut prev_url = None;
     let mut next_url = None;
 
-    for a in doc.select(&sel("a[href*='page=']")) {
+    for a in doc.select(cached_sel("a[href*='page=']")) {
         let Some(href) = a.value().attr("href") else {
             continue;
         };
@@ -401,7 +412,7 @@ pub fn parse_detail_html(html: &str, page_url: &Url) -> Result<(Manga, u32), Scr
     canon_url.set_fragment(None);
 
     let title = doc
-        .select(&sel(
+        .select(cached_sel(
             ".manga-detail-hero h1, .detail-info h1, .manga-detail-breadcrumb span:last-child, meta[property='og:title'], main h1, h1",
         ))
         .find_map(|el| {
@@ -423,7 +434,7 @@ pub fn parse_detail_html(html: &str, page_url: &Url) -> Result<(Manga, u32), Scr
         })?;
 
     let cover = doc
-        .select(&sel(
+        .select(cached_sel(
             ".detail-cover img, .cover--detail img, .manga-cover, meta[property='og:image']",
         ))
         .find_map(|el| {
@@ -471,6 +482,8 @@ pub fn parse_detail_html(html: &str, page_url: &Url) -> Result<(Manga, u32), Scr
         language: Some("vi".to_owned()),
         available_languages: vec!["vi".to_owned()],
         chapter_count: count,
+        age_rating: None,
+        scanlation_group: None,
     };
 
     Ok((manga, max_chap_page))
@@ -481,13 +494,13 @@ fn extract_moetruyen_detail_meta(
 ) -> (Vec<String>, Vec<String>, Vec<String>, Option<String>) {
     let mut authors = Vec::new();
     let mut alt_titles = Vec::new();
-    for p in doc.select(&sel(
+    for p in doc.select(cached_sel(
         ".detail-info p, .manga-detail-hero p, .manga-detail-meta",
     )) {
         let full_txt = clean_text(&p.text().collect::<Vec<_>>().join(" "));
         let lower = full_txt.to_ascii_lowercase();
         if lower.contains("tác giả") {
-            for a in p.select(&sel("a")) {
+            for a in p.select(cached_sel("a")) {
                 let name = clean_text(&a.text().collect::<Vec<_>>().join(" "));
                 if !name.is_empty() && !authors.contains(&name) {
                     authors.push(name);
@@ -495,7 +508,7 @@ fn extract_moetruyen_detail_meta(
             }
         } else if lower.contains("tên khác") {
             let val = p
-                .select(&sel(".manga-detail-meta-value"))
+                .select(cached_sel(".manga-detail-meta-value"))
                 .next()
                 .map_or_else(
                     || {
@@ -515,7 +528,7 @@ fn extract_moetruyen_detail_meta(
     }
 
     let mut genres = Vec::new();
-    for a in doc.select(&sel(
+    for a in doc.select(cached_sel(
         ".detail-info a[href*='genre'], .detail-info a[href*='tag'], .manga-detail-tags a",
     )) {
         let g = clean_text(&a.text().collect::<Vec<_>>().join(" "));
@@ -525,7 +538,7 @@ fn extract_moetruyen_detail_meta(
     }
 
     let description = doc
-        .select(&sel(
+        .select(cached_sel(
             ".manga-detail-description, .detail-description, meta[property='og:description']",
         ))
         .find_map(|el| {
@@ -549,7 +562,7 @@ fn extract_moetruyen_chapters(doc: &Html, base: &Url) -> Vec<ChapterRef> {
     let mut chapters = Vec::new();
     let mut seen = HashSet::new();
 
-    for a in doc.select(&sel("a[href*='/chapters/']")) {
+    for a in doc.select(cached_sel("a[href*='/chapters/']")) {
         let Some(href) = a.value().attr("href") else {
             continue;
         };
@@ -570,7 +583,7 @@ fn extract_moetruyen_chapters(doc: &Html, base: &Url) -> Vec<ChapterRef> {
             .attr("data-chapter-number")
             .and_then(|s| s.trim().parse::<f32>().ok());
         let label = a
-            .select(&sel(".chapter-num"))
+            .select(cached_sel(".chapter-num"))
             .next()
             .map(|el| clean_text(&el.text().collect::<Vec<_>>().join(" ")))
             .filter(|s| !s.is_empty())
@@ -598,6 +611,9 @@ fn extract_moetruyen_chapters(doc: &Html, base: &Url) -> Vec<ChapterRef> {
             published_at: None,
             language: Some("vi".to_owned()),
             source_id,
+            access_state: ChapterAccessState::Free,
+            scanlation_group: None,
+            wait_free_at: None,
         });
     }
 
@@ -606,7 +622,7 @@ fn extract_moetruyen_chapters(doc: &Html, base: &Url) -> Vec<ChapterRef> {
 
 fn extract_max_chapter_page(doc: &Html, base: &Url) -> u32 {
     let mut max_p = 1_u32;
-    for a in doc.select(&sel("a[href*='chapterPage=']")) {
+    for a in doc.select(cached_sel("a[href*='chapterPage=']")) {
         if let Some(href) = a.value().attr("href")
             && let Some(resolved) = abs_url(base, href)
             && let Some(p) = resolved
@@ -668,7 +684,9 @@ pub fn parse_chapter_html(html: &str, page_url: &Url) -> Result<Chapter, ScrapeE
     // Fallback to DOM <img> elements if a chapter uses server-rendered image tags.
     if images.is_empty() {
         let mut seen = HashSet::new();
-        for img in doc.select(&sel(".reader-shell img, .chapter-images img, main img")) {
+        for img in doc.select(cached_sel(
+            ".reader-shell img, .chapter-images img, main img",
+        )) {
             let raw = img
                 .value()
                 .attr("data-src")
@@ -678,11 +696,11 @@ pub fn parse_chapter_html(html: &str, page_url: &Url) -> Result<Chapter, ScrapeE
                 && !primary.path().ends_with("taint.png")
                 && seen.insert(primary.as_str().to_owned())
             {
-                images.push(PageImage {
-                    url: primary,
-                    fallbacks: fallback.into_iter().collect(),
-                    referer: page_url.clone(),
-                });
+                images.push(PageImage::simple(
+                    primary,
+                    fallback.into_iter().collect(),
+                    page_url.clone(),
+                ));
             }
         }
     }
@@ -706,7 +724,7 @@ pub fn parse_chapter_html(html: &str, page_url: &Url) -> Result<Chapter, ScrapeE
     }
 
     let name = doc
-        .select(&sel("h1, title"))
+        .select(cached_sel("h1, title"))
         .find_map(|el| {
             let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
             if txt.is_empty() || txt.contains("${") {
@@ -822,11 +840,7 @@ fn extract_embedded_media_images(html: &str, page_url: &Url) -> (Vec<PageImage>,
             fallbacks.push(fb);
         }
 
-        images.push(PageImage {
-            url: primary,
-            fallbacks,
-            referer: page_url.clone(),
-        });
+        images.push(PageImage::simple(primary, fallbacks, page_url.clone()));
     }
     (images, false)
 }
@@ -907,27 +921,52 @@ impl MoeTruyenSource {
                 .map(|c| c.url.as_str().trim_end_matches('/').to_owned())
                 .collect();
 
-            for p in 2..=max_page {
-                // Polite inter-page delay avoids tripping per-IP HTTP 429 rate limits on large manga.
-                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                let mut page_url = manga.url.clone();
-                page_url
-                    .query_pairs_mut()
-                    .append_pair("chapterPage", &p.to_string());
-                let Ok(extra) = http.fetch_html(&page_url).await else {
-                    break;
-                };
-                let extra_doc = Html::parse_document(&extra.html);
-                let extra_base = effective_base_url(&extra_doc, &extra.final_url);
-                let extra_chapters = extract_moetruyen_chapters(&extra_doc, &extra_base);
-                if extra_chapters.is_empty() {
-                    break;
+            // Fetch paginated chapter pages in small concurrent batches of 3 with brief
+            // inter-batch stagger to stay polite while cutting multi-page latency ~3x.
+            let pages: Vec<u32> = (2..=max_page).collect();
+            for (batch_idx, chunk) in pages.chunks(3).enumerate() {
+                if batch_idx > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 }
-                for ch in extra_chapters {
-                    let key = ch.url.as_str().trim_end_matches('/').to_owned();
-                    if seen.insert(key) {
-                        manga.chapters.push(ch);
+                let mut set = tokio::task::JoinSet::new();
+                for &p in chunk {
+                    let mut page_url = manga.url.clone();
+                    page_url
+                        .query_pairs_mut()
+                        .append_pair("chapterPage", &p.to_string());
+                    let http_clone = http.clone();
+                    set.spawn(async move {
+                        let extra = http_clone.fetch_html(&page_url).await?;
+                        let extra_doc = Html::parse_document(&extra.html);
+                        let extra_base = effective_base_url(&extra_doc, &extra.final_url);
+                        Ok::<Vec<ChapterRef>, ScrapeError>(extract_moetruyen_chapters(
+                            &extra_doc,
+                            &extra_base,
+                        ))
+                    });
+                }
+
+                let mut any_chapters = false;
+                let mut hit_rate_limit = false;
+                while let Some(joined) = set.join_next().await {
+                    match joined {
+                        Ok(Ok(extra_chapters)) if !extra_chapters.is_empty() => {
+                            any_chapters = true;
+                            for ch in extra_chapters {
+                                let key = ch.url.as_str().trim_end_matches('/').to_owned();
+                                if seen.insert(key) {
+                                    manga.chapters.push(ch);
+                                }
+                            }
+                        }
+                        Ok(Err(ScrapeError::RateLimited { .. })) => {
+                            hit_rate_limit = true;
+                        }
+                        _ => {}
                     }
+                }
+                if !any_chapters || hit_rate_limit {
+                    break;
                 }
             }
         }
@@ -992,6 +1031,9 @@ impl Source for MoeTruyenSource {
                     published_at: None,
                     language: Some("vi".to_owned()),
                     source_id: None,
+                    access_state: ChapterAccessState::Free,
+                    scanlation_group: None,
+                    wait_free_at: None,
                 };
 
                 if let Some(parent_url) = ch.manga_url.as_ref()

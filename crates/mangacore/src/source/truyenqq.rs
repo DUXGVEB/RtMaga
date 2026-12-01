@@ -2,7 +2,7 @@
 //! (`truyenqq*.com`) catalog, category, search, manga detail, and chapter pages.
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use async_trait::async_trait;
 use regex::Regex;
@@ -12,8 +12,8 @@ use url::Url;
 use crate::error::ScrapeError;
 use crate::http::HttpClient;
 use crate::model::{
-    CatalogEntry, CatalogPage, Chapter, ChapterRef, Manga, NavLink, PageImage, PaginationInfo,
-    Resolved, SiteId,
+    CatalogEntry, CatalogPage, Chapter, ChapterAccessState, ChapterRef, Manga, NavLink, PageImage,
+    PaginationInfo, Resolved, SiteId,
 };
 use crate::parse::chapters::extract_chapter_number;
 use crate::parse::dom::{abs_url, clean_text, effective_base_url};
@@ -162,8 +162,17 @@ fn derive_parent_manga_url(chapter_url: &Url) -> Option<Url> {
     Some(parent)
 }
 
-fn sel(css: &str) -> Selector {
-    Selector::parse(css).expect("valid truyenqq static css selector")
+fn cached_sel(css: &'static str) -> &'static Selector {
+    use dashmap::DashMap;
+    static CACHE: LazyLock<DashMap<&'static str, &'static Selector>> = LazyLock::new(DashMap::new);
+    if let Some(hit) = CACHE.get(css) {
+        return *hit;
+    }
+    let parsed: &'static Selector = Box::leak(Box::new(
+        Selector::parse(css).expect("valid truyenqq static css selector"),
+    ));
+    CACHE.insert(css, parsed);
+    parsed
 }
 
 fn pick_img_src(el: ElementRef<'_>, base: &Url) -> Option<Url> {
@@ -212,7 +221,7 @@ pub fn parse_catalog_html(
     let mut seen_urls = HashSet::new();
 
     // 1. Desktop card grid: `.list_grid li`
-    for card in doc.select(&sel("ul.list_grid > li, .list_grid li")) {
+    for card in doc.select(cached_sel("ul.list_grid > li, .list_grid li")) {
         if let Some(entry) = parse_desktop_card(card, &base) {
             let key = entry.url.as_str().trim_end_matches('/').to_owned();
             if seen_urls.insert(key) {
@@ -223,7 +232,7 @@ pub fn parse_catalog_html(
 
     // 2. Mobile AMP card blocks: `div.item`
     if entries.is_empty() {
-        for card in doc.select(&sel("div.item")) {
+        for card in doc.select(cached_sel("div.item")) {
             if let Some(entry) = parse_amp_card(card, &base) {
                 let key = entry.url.as_str().trim_end_matches('/').to_owned();
                 if seen_urls.insert(key) {
@@ -257,7 +266,7 @@ pub fn parse_catalog_html(
     }
 
     let title = doc
-        .select(&sel("h1, .text_list_update, title"))
+        .select(cached_sel("h1, .text_list_update, title"))
         .find_map(|el| {
             let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
             if txt.is_empty() { None } else { Some(txt) }
@@ -293,7 +302,9 @@ pub fn parse_catalog_html(
 
 fn parse_desktop_card(card: ElementRef<'_>, base: &Url) -> Option<CatalogEntry> {
     let title_link = card
-        .select(&sel(".book_name a[href], h3 a[href], .book_avatar a[href]"))
+        .select(cached_sel(
+            ".book_name a[href], h3 a[href], .book_avatar a[href]",
+        ))
         .find_map(|a| {
             let href = a.value().attr("href")?;
             let resolved = canonical_desktop_url(&abs_url(base, href)?);
@@ -313,10 +324,10 @@ fn parse_desktop_card(card: ElementRef<'_>, base: &Url) -> Option<CatalogEntry> 
         })?;
 
     let cover = card
-        .select(&sel(".book_avatar img, img"))
+        .select(cached_sel(".book_avatar img, img"))
         .find_map(|img| pick_img_src(img, base));
     let title = title_link.1.or_else(|| {
-        card.select(&sel("img[alt]")).find_map(|img| {
+        card.select(cached_sel("img[alt]")).find_map(|img| {
             img.value()
                 .attr("alt")
                 .map(clean_text)
@@ -325,19 +336,19 @@ fn parse_desktop_card(card: ElementRef<'_>, base: &Url) -> Option<CatalogEntry> 
     })?;
 
     let latest_chapter = card
-        .select(&sel(".last_chapter a, .chapter-info a"))
+        .select(cached_sel(".last_chapter a, .chapter-info a"))
         .find_map(|el| {
             let t = clean_text(&el.text().collect::<Vec<_>>().join(" "));
             if t.is_empty() { None } else { Some(t) }
         });
     let updated_at = card
-        .select(&sel(".time-ago, .chapter-info span.time"))
+        .select(cached_sel(".time-ago, .chapter-info span.time"))
         .find_map(|el| {
             let t = clean_text(&el.text().collect::<Vec<_>>().join(" "));
             if t.is_empty() { None } else { Some(t) }
         });
     let genres: Vec<String> = card
-        .select(&sel(
+        .select(cached_sel(
             ".more-info .list-tags a, .more-info .list-tags p, .list01 a",
         ))
         .filter_map(|el| {
@@ -354,7 +365,7 @@ fn parse_desktop_card(card: ElementRef<'_>, base: &Url) -> Option<CatalogEntry> 
             }
             acc
         });
-    let status = card.select(&sel(".more-info .info p")).find_map(|p| {
+    let status = card.select(cached_sel(".more-info .info p")).find_map(|p| {
         let txt = clean_text(&p.text().collect::<Vec<_>>().join(" "));
         let low = txt.to_lowercase();
         if low.contains("tình trạng") {
@@ -400,14 +411,14 @@ fn non_neg_f32_to_u32(val: f32) -> Option<u32> {
 }
 
 fn parse_amp_card(card: ElementRef<'_>, base: &Url) -> Option<CatalogEntry> {
-    let link_el = card.select(&sel("h3 a[href], a[href]")).find(|a| {
+    let link_el = card.select(cached_sel("h3 a[href], a[href]")).find(|a| {
         a.value()
             .attr("href")
             .and_then(|h| abs_url(base, h))
             .is_some_and(|u| is_valid_truyenqq_manga_link(&canonical_desktop_url(&u)))
     })?;
     let url = canonical_desktop_url(&abs_url(base, link_el.value().attr("href")?)?);
-    let img_el = card.select(&sel("amp-img, img")).next();
+    let img_el = card.select(cached_sel("amp-img, img")).next();
     let cover = img_el.and_then(|el| pick_img_src(el, base));
 
     let title = link_el
@@ -426,7 +437,7 @@ fn parse_amp_card(card: ElementRef<'_>, base: &Url) -> Option<CatalogEntry> {
                 .filter(|s| !s.is_empty())
         })?;
 
-    let latest_chapter = card.select(&sel("a[href]")).find_map(|a| {
+    let latest_chapter = card.select(cached_sel("a[href]")).find_map(|a| {
         let href = a.value().attr("href")?;
         if is_chapter_slug(href) {
             let txt = clean_text(&a.text().collect::<Vec<_>>().join(" "));
@@ -457,7 +468,7 @@ fn parse_amp_card(card: ElementRef<'_>, base: &Url) -> Option<CatalogEntry> {
 
 fn parse_json_ld_item_list(doc: &Html, base: &Url) -> Vec<CatalogEntry> {
     let mut entries = Vec::new();
-    for script in doc.select(&sel("script[type='application/ld+json']")) {
+    for script in doc.select(cached_sel("script[type='application/ld+json']")) {
         let text = script.text().collect::<Vec<_>>().join("");
         let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
@@ -567,7 +578,7 @@ fn extract_truyenqq_categories(doc: &Html, base: &Url) -> Vec<NavLink> {
         }
     }
 
-    for a in doc.select(&sel("a[href*='/the-loai/']")) {
+    for a in doc.select(cached_sel("a[href*='/the-loai/']")) {
         let Some(href) = a.value().attr("href") else {
             continue;
         };
@@ -620,7 +631,7 @@ fn extract_truyenqq_pagination(
     let mut next_url = None;
     let mut template = template_from_numbered_url(page_url);
 
-    for a in doc.select(&sel(
+    for a in doc.select(cached_sel(
         ".page_redirect a[href], .pagination a[href], a[href*='/trang-'], a[href*='page=']",
     )) {
         let Some(href) = a.value().attr("href") else {
@@ -692,7 +703,7 @@ pub fn parse_detail_html(html: &str, page_url: &Url) -> Result<Manga, ScrapeErro
     let canon_url = canonical_desktop_url(page_url);
 
     let title = doc
-        .select(&sel(".book_other h1, h1[itemprop='name'], h1"))
+        .select(cached_sel(".book_other h1, h1[itemprop='name'], h1"))
         .find_map(|el| {
             let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
             if txt.is_empty() { None } else { Some(txt) }
@@ -703,7 +714,7 @@ pub fn parse_detail_html(html: &str, page_url: &Url) -> Result<Manga, ScrapeErro
         })?;
 
     let cover = doc
-        .select(&sel(".book_avatar img, meta[property='og:image']"))
+        .select(cached_sel(".book_avatar img, meta[property='og:image']"))
         .find_map(|el| {
             if el.value().name() == "meta" {
                 el.value().attr("content").and_then(|c| abs_url(&base, c))
@@ -714,7 +725,7 @@ pub fn parse_detail_html(html: &str, page_url: &Url) -> Result<Manga, ScrapeErro
 
     let (alt_titles, authors, status, chapter_count) = extract_truyenqq_meta_rows(&doc);
     let genres: Vec<String> = doc
-        .select(&sel(".list01 a, .book_other .list01 li a"))
+        .select(cached_sel(".list01 a, .book_other .list01 li a"))
         .filter_map(|a| {
             let g = clean_text(&a.text().collect::<Vec<_>>().join(" "));
             if g.is_empty() { None } else { Some(g) }
@@ -727,7 +738,7 @@ pub fn parse_detail_html(html: &str, page_url: &Url) -> Result<Manga, ScrapeErro
         });
 
     let description = doc
-        .select(&sel(
+        .select(cached_sel(
             ".story-detail-info.detail-content, .story-detail-info",
         ))
         .find_map(|el| {
@@ -764,6 +775,8 @@ pub fn parse_detail_html(html: &str, page_url: &Url) -> Result<Manga, ScrapeErro
         language: Some("vi".to_owned()),
         available_languages: vec!["vi".to_owned()],
         chapter_count: effective_count,
+        age_rating: None,
+        scanlation_group: None,
     })
 }
 
@@ -775,15 +788,15 @@ fn extract_truyenqq_meta_rows(
     let mut status = None;
     let mut chapter_count = None;
 
-    for li in doc.select(&sel(".list-info li")) {
+    for li in doc.select(cached_sel(".list-info li")) {
         let cls = li.value().attr("class").unwrap_or("");
         let label = li
-            .select(&sel("p.name"))
+            .select(cached_sel("p.name"))
             .next()
             .map(|el| clean_text(&el.text().collect::<Vec<_>>().join(" ")).to_ascii_lowercase())
             .unwrap_or_default();
         let val_el = li
-            .select(&sel("p.col-xs-9, p.col-xs-10, h2.other-name"))
+            .select(cached_sel("p.col-xs-9, p.col-xs-10, h2.other-name"))
             .next();
         let val_text = val_el
             .map(|el| clean_text(&el.text().collect::<Vec<_>>().join(" ")))
@@ -800,7 +813,7 @@ fn extract_truyenqq_meta_rows(
                 }
             }
         } else if cls.contains("author") || label.contains("tác giả") {
-            for a in li.select(&sel("a")) {
+            for a in li.select(cached_sel("a")) {
                 let name = clean_text(&a.text().collect::<Vec<_>>().join(" "));
                 if !name.is_empty() && !authors.contains(&name) {
                     authors.push(name);
@@ -823,8 +836,8 @@ fn extract_truyenqq_chapters(doc: &Html, base: &Url) -> Vec<ChapterRef> {
     let mut chapters = Vec::new();
     let mut seen = HashSet::new();
 
-    for row in doc.select(&sel(".works-chapter-list .works-chapter-item")) {
-        let Some(a) = row.select(&sel(".name-chap a[href], a[href]")).next() else {
+    for row in doc.select(cached_sel(".works-chapter-list .works-chapter-item")) {
+        let Some(a) = row.select(cached_sel(".name-chap a[href], a[href]")).next() else {
             continue;
         };
         let Some(href) = a.value().attr("href") else {
@@ -838,7 +851,7 @@ fn extract_truyenqq_chapters(doc: &Html, base: &Url) -> Vec<ChapterRef> {
         }
         let name = clean_text(&a.text().collect::<Vec<_>>().join(" "));
         let number = extract_chapter_number(&name).or_else(|| extract_chapter_number(url.path()));
-        let published_at = row.select(&sel(".time-chap")).next().and_then(|el| {
+        let published_at = row.select(cached_sel(".time-chap")).next().and_then(|el| {
             let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
             if txt.is_empty() { None } else { Some(txt) }
         });
@@ -854,6 +867,9 @@ fn extract_truyenqq_chapters(doc: &Html, base: &Url) -> Vec<ChapterRef> {
             published_at,
             language: Some("vi".to_owned()),
             source_id: None,
+            access_state: ChapterAccessState::Free,
+            scanlation_group: None,
+            wait_free_at: None,
         });
     }
 
@@ -875,7 +891,7 @@ pub fn parse_chapter_html(html: &str, page_url: &Url) -> Result<Chapter, ScrapeE
     let mut images = Vec::new();
     let mut seen = HashSet::new();
 
-    for img in doc.select(&sel(
+    for img in doc.select(cached_sel(
         ".chapter_content .page-chapter img, .page-chapter img",
     )) {
         let Some(primary) = pick_img_src(img, &base) else {
@@ -894,11 +910,7 @@ pub fn parse_chapter_html(html: &str, page_url: &Url) -> Result<Chapter, ScrapeE
                 fallbacks.push(fb);
             }
         }
-        images.push(PageImage {
-            url: primary,
-            fallbacks,
-            referer: canon_url.clone(),
-        });
+        images.push(PageImage::simple(primary, fallbacks, canon_url.clone()));
     }
 
     if images.is_empty() {
@@ -906,7 +918,7 @@ pub fn parse_chapter_html(html: &str, page_url: &Url) -> Result<Chapter, ScrapeE
     }
 
     let name = doc
-        .select(&sel("h1.detail-title, .detail-title, h1"))
+        .select(cached_sel("h1.detail-title, .detail-title, h1"))
         .find_map(|el| {
             let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
             if txt.is_empty() { None } else { Some(txt) }
@@ -914,11 +926,15 @@ pub fn parse_chapter_html(html: &str, page_url: &Url) -> Result<Chapter, ScrapeE
         .unwrap_or_else(|| "Chapter".to_owned());
 
     let prev = doc
-        .select(&sel("a.prev[href], a.control-button.link-prev-chap[href]"))
+        .select(cached_sel(
+            "a.prev[href], a.control-button.link-prev-chap[href]",
+        ))
         .find_map(|a| abs_url(&base, a.value().attr("href")?))
         .map(|u| canonical_desktop_url(&u));
     let next = doc
-        .select(&sel("a.next[href], a.control-button.link-next-chap[href]"))
+        .select(cached_sel(
+            "a.next[href], a.control-button.link-next-chap[href]",
+        ))
         .find_map(|a| abs_url(&base, a.value().attr("href")?))
         .map(|u| canonical_desktop_url(&u));
     let manga_url = derive_parent_manga_url(&canon_url);
@@ -991,6 +1007,9 @@ impl Source for TruyenQQSource {
                     published_at: None,
                     language: Some("vi".to_owned()),
                     source_id: None,
+                    access_state: ChapterAccessState::Free,
+                    scanlation_group: None,
+                    wait_free_at: None,
                 };
 
                 if let Some(parent_url) = ch.manga_url.as_ref()
@@ -1063,9 +1082,10 @@ pub fn truyenqq_filter_schema(
     let mut seen_ids = HashSet::new();
 
     if let (Some(d), Some(b)) = (doc, base) {
-        let data_genre_sel = sel("[data-id][class*='genre'], .genre-item[data-id], span[data-id]");
-        let link_sel = sel("a[href]");
-        for el in d.select(&data_genre_sel) {
+        let data_genre_sel =
+            cached_sel("[data-id][class*='genre'], .genre-item[data-id], span[data-id]");
+        let link_sel = cached_sel("a[href]");
+        for el in d.select(data_genre_sel) {
             if let Some(id) = el.value().attr("data-id").map(str::trim)
                 && !id.is_empty()
                 && id.bytes().all(|c| c.is_ascii_digit())
@@ -1080,7 +1100,7 @@ pub fn truyenqq_filter_schema(
                 }
             }
         }
-        for a in d.select(&link_sel) {
+        for a in d.select(link_sel) {
             let Some(href) = a.value().attr("href") else {
                 continue;
             };

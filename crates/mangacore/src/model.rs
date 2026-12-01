@@ -1,5 +1,6 @@
 //! Domain models shared across adapters, parsers, and the desktop backend.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,56 @@ impl fmt::Display for SiteId {
             Self::Known(id) => f.write_str(id),
             Self::Generic(host) => f.write_str(host),
         }
+    }
+}
+
+/// Indicates whether a chapter can be read freely, unlocks on a wait-for-free schedule,
+/// or requires a paid unlock or subscription on the upstream publisher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ChapterAccessState {
+    /// Freely readable without a timer, ticket, or payment.
+    #[default]
+    Free,
+    /// Temporarily gated behind a wait-for-free countdown or free daily ticket.
+    WaitFree,
+    /// Locked behind a paywall, coin purchase, rental, or subscription.
+    Locked,
+}
+
+impl ChapterAccessState {
+    /// Returns the canonical snake-case string representation stored in SQLite and JSON.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::WaitFree => "wait_free",
+            Self::Locked => "locked",
+        }
+    }
+
+    /// Parses a stored or external string into a [`ChapterAccessState`], defaulting to
+    /// [`Self::Free`] for unknown or empty values to preserve backward compatibility.
+    #[must_use]
+    pub fn from_storage_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "wait_free" | "wait-free" | "waitfree" => Self::WaitFree,
+            "locked" | "paid" | "paywall" | "vip" => Self::Locked,
+            _ => Self::Free,
+        }
+    }
+
+    /// Returns `true` when this chapter is gated behind a paywall or wait-for-free lock.
+    #[must_use]
+    pub const fn is_restricted(self) -> bool {
+        matches!(self, Self::WaitFree | Self::Locked)
+    }
+}
+
+impl fmt::Display for ChapterAccessState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -103,6 +154,12 @@ pub struct Manga {
     /// Total reported chapter count when known.
     #[serde(default)]
     pub chapter_count: Option<u32>,
+    /// Content age rating reported by the source (e.g. `"safe"`, `"suggestive"`, `"18+"`).
+    #[serde(default)]
+    pub age_rating: Option<String>,
+    /// Primary scanlation group or publisher/imprint credited for the series when reported.
+    #[serde(default)]
+    pub scanlation_group: Option<String>,
 }
 
 impl Manga {
@@ -136,6 +193,8 @@ impl Manga {
             language: None,
             available_languages: Vec::new(),
             chapter_count: count,
+            age_rating: None,
+            scanlation_group: None,
         }
     }
 }
@@ -161,6 +220,15 @@ pub struct ChapterRef {
     /// Optional source-specific chapter identifier (e.g. an upstream chapter UUID or ID).
     #[serde(default)]
     pub source_id: Option<String>,
+    /// Whether this chapter is freely readable, wait-for-free, or paywall-locked.
+    #[serde(default)]
+    pub access_state: ChapterAccessState,
+    /// Optional scanlation group or publisher label credited for this chapter.
+    #[serde(default)]
+    pub scanlation_group: Option<String>,
+    /// Optional timestamp or human-readable hint indicating when a `wait_free` chapter unlocks.
+    #[serde(default)]
+    pub wait_free_at: Option<String>,
 }
 
 impl ChapterRef {
@@ -175,11 +243,58 @@ impl ChapterRef {
             published_at: None,
             language: None,
             source_id: None,
+            access_state: ChapterAccessState::Free,
+            scanlation_group: None,
+            wait_free_at: None,
         }
     }
 }
 
-/// A single image page within a chapter, including fallback mirrors and required `Referer`.
+/// Metadata-driven image descrambling instructions attached to a [`PageImage`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DescrambleSpec {
+    /// Block-matrix transpose grid used by `GigaViewer` / Hatena web viewers, leaving right and
+    /// bottom remainder strips outside `cols * cell_w` / `rows * cell_h` intact.
+    GigaViewerGrid {
+        /// Number of tile columns in the scrambled grid (typically `4`).
+        cols: u32,
+        /// Number of tile rows in the scrambled grid (typically `4`).
+        rows: u32,
+        /// Grid divisor used for block sizing (typically `4`).
+        divide_num: u32,
+        /// Pixel alignment multiple per block (typically `8` to match JPEG MCUs).
+        multiple: u32,
+    },
+    /// Tile-permutation grid used by `Comici+`, `Magapoke`, `pixiv Comic`, and `MangaZ`.
+    ///
+    /// `order[dst_idx] = src_idx` maps each row-major destination tile index (`0..cols*rows`) to
+    /// its source tile index in the scrambled image. When `tile_width` or `tile_height` is `None`
+    /// or `Some(0)`, dimensions default to `image_width / cols` and `image_height / rows`.
+    TilePermutation {
+        /// Number of tile columns.
+        cols: u32,
+        /// Number of tile rows.
+        rows: u32,
+        /// Row-major destination-to-source tile permutation of length `cols * rows`.
+        order: Vec<usize>,
+        /// Optional explicit tile width in pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tile_width: Option<u32>,
+        /// Optional explicit tile height in pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tile_height: Option<u32>,
+    },
+    /// Repeating byte-level XOR mask used by `KadoComi`, `MANGA Plus`, and `Niconico Seiga`.
+    XorMask {
+        /// Hexadecimal key string (even number of ASCII hex digits, optional `0x` prefix).
+        key_hex: String,
+    },
+}
+
+/// A single image page within a chapter, including fallback mirrors, required `Referer`, optional
+/// metadata-driven descrambling instructions, and optional extra HTTP headers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageImage {
     /// Primary image URL.
@@ -188,6 +303,26 @@ pub struct PageImage {
     pub fallbacks: Vec<Url>,
     /// `Referer` header value required by hotlink-protected CDNs.
     pub referer: Url,
+    /// Optional metadata-driven tile or XOR descrambling specification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descramble: Option<DescrambleSpec>,
+    /// Optional extra HTTP request headers required by the image host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl PageImage {
+    /// Constructs a plain [`PageImage`] with no descrambling instructions or extra headers.
+    #[must_use]
+    pub fn simple(url: Url, fallbacks: Vec<Url>, referer: Url) -> Self {
+        Self {
+            url,
+            fallbacks,
+            referer,
+            descramble: None,
+            headers: BTreeMap::new(),
+        }
+    }
 }
 
 /// Fully resolved reading chapter with ordered page images and neighbor navigation.
@@ -319,5 +454,221 @@ impl Resolved {
             Self::Manga(manga) | Self::Chapter { manga, .. } => Some(manga.as_ref()),
             Self::Catalog(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChapterAccessState, ChapterRef, Manga, SiteId};
+    use url::Url;
+
+    #[test]
+    fn chapter_access_state_defaults_and_serializes_snake_case() {
+        assert_eq!(
+            ChapterAccessState::default(),
+            ChapterAccessState::Free,
+            "ChapterAccessState default must be Free"
+        );
+        assert_eq!(
+            serde_json::to_string(&ChapterAccessState::Free).expect("serialize Free"),
+            "\"free\"",
+            "Free must serialize as snake_case"
+        );
+        assert_eq!(
+            serde_json::to_string(&ChapterAccessState::WaitFree).expect("serialize WaitFree"),
+            "\"wait_free\"",
+            "WaitFree must serialize as snake_case"
+        );
+        assert_eq!(
+            serde_json::to_string(&ChapterAccessState::Locked).expect("serialize Locked"),
+            "\"locked\"",
+            "Locked must serialize as snake_case"
+        );
+
+        let parsed_wait: ChapterAccessState =
+            serde_json::from_str("\"wait_free\"").expect("deserialize wait_free");
+        let parsed_locked: ChapterAccessState =
+            serde_json::from_str("\"locked\"").expect("deserialize locked");
+        assert_eq!(
+            parsed_wait,
+            ChapterAccessState::WaitFree,
+            "wait_free should round-trip"
+        );
+        assert_eq!(
+            parsed_locked,
+            ChapterAccessState::Locked,
+            "locked should round-trip"
+        );
+        assert!(
+            !ChapterAccessState::Free.is_restricted(),
+            "Free should not be restricted"
+        );
+        assert!(
+            ChapterAccessState::WaitFree.is_restricted(),
+            "WaitFree should be restricted"
+        );
+        assert!(
+            ChapterAccessState::Locked.is_restricted(),
+            "Locked should be restricted"
+        );
+    }
+
+    #[test]
+    fn chapter_access_state_storage_parsing_is_backward_compatible() {
+        assert_eq!(
+            ChapterAccessState::from_storage_str("free"),
+            ChapterAccessState::Free,
+            "free maps to Free"
+        );
+        assert_eq!(
+            ChapterAccessState::from_storage_str("WAIT_FREE"),
+            ChapterAccessState::WaitFree,
+            "WAIT_FREE maps to WaitFree"
+        );
+        assert_eq!(
+            ChapterAccessState::from_storage_str("wait-free"),
+            ChapterAccessState::WaitFree,
+            "wait-free alias maps to WaitFree"
+        );
+        assert_eq!(
+            ChapterAccessState::from_storage_str("locked"),
+            ChapterAccessState::Locked,
+            "locked maps to Locked"
+        );
+        assert_eq!(
+            ChapterAccessState::from_storage_str(""),
+            ChapterAccessState::Free,
+            "empty value falls back to Free"
+        );
+        assert_eq!(
+            ChapterAccessState::from_storage_str("unknown_future_mode"),
+            ChapterAccessState::Free,
+            "unknown value falls back to Free"
+        );
+    }
+
+    #[test]
+    fn chapter_ref_and_manga_deserialize_with_default_access_and_metadata() {
+        let legacy_chapter_json = r#"{
+            "url": "https://example.com/ch-1",
+            "name": "Chapter 1",
+            "number": 1.0
+        }"#;
+        let chapter: ChapterRef =
+            serde_json::from_str(legacy_chapter_json).expect("deserialize legacy ChapterRef");
+        assert_eq!(
+            chapter.access_state,
+            ChapterAccessState::Free,
+            "missing access_state must default to Free"
+        );
+        assert_eq!(
+            chapter.scanlation_group, None,
+            "missing scanlation_group must default to None"
+        );
+        assert_eq!(
+            chapter.wait_free_at, None,
+            "missing wait_free_at must default to None"
+        );
+
+        let full_chapter_json = r#"{
+            "url": "https://example.com/ch-2",
+            "name": "Chapter 2",
+            "number": 2.0,
+            "access_state": "wait_free",
+            "scanlation_group": "Example Scans",
+            "wait_free_at": "2026-12-02T00:00:00Z"
+        }"#;
+        let full_chapter: ChapterRef =
+            serde_json::from_str(full_chapter_json).expect("deserialize full ChapterRef");
+        assert_eq!(
+            full_chapter.access_state,
+            ChapterAccessState::WaitFree,
+            "wait_free should deserialize on ChapterRef"
+        );
+        assert_eq!(
+            full_chapter.scanlation_group.as_deref(),
+            Some("Example Scans"),
+            "scanlation_group should deserialize on ChapterRef"
+        );
+        assert_eq!(
+            full_chapter.wait_free_at.as_deref(),
+            Some("2026-12-02T00:00:00Z"),
+            "wait_free_at should deserialize on ChapterRef"
+        );
+
+        let minimal = Manga::minimal(
+            Url::parse("https://example.com/series/1").expect("valid test url"),
+            SiteId::generic("example.com"),
+            "Demo".to_owned(),
+            None,
+            vec![chapter],
+        );
+        assert_eq!(
+            minimal.age_rating, None,
+            "Manga::minimal age_rating must default to None"
+        );
+        assert_eq!(
+            minimal.scanlation_group, None,
+            "Manga::minimal scanlation_group must default to None"
+        );
+
+        let legacy_manga_json = r#"{
+            "url": "https://example.com/series/1",
+            "site": { "kind": "generic", "value": "example.com" },
+            "title": "Demo",
+            "cover": null,
+            "chapters": []
+        }"#;
+        let legacy_manga: Manga =
+            serde_json::from_str(legacy_manga_json).expect("deserialize legacy Manga");
+        assert_eq!(
+            legacy_manga.age_rating, None,
+            "missing Manga.age_rating must default to None"
+        );
+        assert_eq!(
+            legacy_manga.scanlation_group, None,
+            "missing Manga.scanlation_group must default to None"
+        );
+    }
+
+    #[test]
+    fn page_image_and_descramble_spec_are_backward_compatible() {
+        use super::{DescrambleSpec, PageImage};
+
+        let legacy_page_json = r#"{
+            "url": "https://cdn.example.com/pages/1.jpg",
+            "fallbacks": [],
+            "referer": "https://example.com/episode/900001"
+        }"#;
+        let legacy: PageImage =
+            serde_json::from_str(legacy_page_json).expect("legacy PageImage must deserialize");
+        assert_eq!(
+            legacy.descramble, None,
+            "missing descramble field must default to None"
+        );
+        assert!(
+            legacy.headers.is_empty(),
+            "missing headers field must default to empty map"
+        );
+
+        let mut modern = PageImage::simple(
+            Url::parse("https://cdn.example.com/pages/2.jpg").expect("valid synthetic url"),
+            Vec::new(),
+            Url::parse("https://example.com/episode/900001").expect("valid synthetic referer"),
+        );
+        modern.descramble = Some(DescrambleSpec::GigaViewerGrid {
+            cols: 4,
+            rows: 4,
+            divide_num: 4,
+            multiple: 8,
+        });
+        modern
+            .headers
+            .insert("X-Requested-With".to_owned(), "synthetic-client".to_owned());
+
+        let encoded = serde_json::to_string(&modern).expect("modern PageImage serializes");
+        let decoded: PageImage =
+            serde_json::from_str(&encoded).expect("modern PageImage deserializes");
+        assert_eq!(decoded, modern, "modern PageImage must round-trip cleanly");
     }
 }

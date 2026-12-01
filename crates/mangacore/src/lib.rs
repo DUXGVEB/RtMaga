@@ -10,6 +10,7 @@
 #![warn(missing_docs)]
 
 pub mod cms;
+pub mod descramble;
 pub mod detect;
 pub mod diagnostics;
 pub mod doh;
@@ -25,10 +26,16 @@ pub mod resolver;
 pub mod source;
 pub mod throttle;
 
+pub use source::upgrade_original_cover_url;
+
 pub use cms::{
     CmsKind, SiteDetectionOutcome, SiteReachability, browse_or_filter_cms, browse_or_search_cms,
     detect_cms_from_html, detect_site_structure, fetch_madara_chapters_ajax,
     match_builtin_adapter_id, normalize_source_root,
+};
+pub use descramble::{
+    DescrambledImage, decode_hex_key, descramble_image, invert_permutation,
+    parse_comici_tile_order, scramble_image_for_spec, seeded_tile_order,
 };
 pub use diagnostics::{
     BrowserFallbackAvailability, ErrorCodeDescriptor, ExtractionStrategyKind, FailureCategoryGroup,
@@ -42,15 +49,16 @@ pub use doh::{
 pub use error::{ClassifiedFailureDetail, ScrapeError};
 pub use http::{
     DomainProxyRule, DomainRuleAction, FetchedBytes, FetchedPage, HttpClient, HttpPolicy,
-    ProxyConfig, ProxyEndpoint, ProxyProtocol, ProxyTestResult, normalize_url,
+    ImageFetchOptions, ImageValidationMode, ProxyConfig, ProxyEndpoint, ProxyProtocol,
+    ProxyTestResult, RequestPriority, normalize_url,
 };
 pub use link_matcher::{
     UserQueryKind, classify_user_input, resolve_exact_from_source, rewrite_domain_override,
     within_edit_ratio,
 };
 pub use model::{
-    CatalogEntry, CatalogPage, Chapter, ChapterRef, Manga, NavLink, PageImage, PaginationInfo,
-    Resolved, SiteId,
+    CatalogEntry, CatalogPage, Chapter, ChapterAccessState, ChapterRef, DescrambleSpec, Manga,
+    NavLink, PageImage, PaginationInfo, Resolved, SiteId,
 };
 pub use parse::filters::{
     CatalogFilterQuery, FilterAxis, FilterAxisKind, FilterOptionItem, FilterTagOption,
@@ -66,11 +74,12 @@ pub use recognize::{
     PreFetchClassification, RecognitionDiagnostic, RecognitionStatus, UrlKind,
     classify_normalized_url, classify_url_pre_fetch, diagnostic_from_error,
 };
-pub use registry::{HeadlessPolicy, Registry};
+pub use registry::{HeadlessPolicy, Registry, ResolveFullOutput};
 pub use resolver::{
     CandidateOrigin, DetectedImageFormat, ImageHeaderInfo, ImageValidationError, RawImageCandidate,
     ResolvedImageCollection, inspect_image_bytes,
 };
 pub use source::Source;
 pub use source::default_filter_schema_for_adapter;
+pub use source::jp::{JpPortalEngine, JpPortalInfo, jp_portal_catalog};
 pub use throttle::{BandwidthLimiter, MAX_SPEED_LIMIT_KBPS};

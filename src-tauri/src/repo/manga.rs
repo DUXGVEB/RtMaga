@@ -45,6 +45,8 @@ pub(crate) struct MangaRow {
     pub(crate) status: Option<String>,
     pub(crate) language: Option<String>,
     pub(crate) available_languages_json: Option<String>,
+    pub(crate) age_rating: Option<String>,
+    pub(crate) scanlation_group: Option<String>,
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "populated by SQLx FromRow and verified in tests")
@@ -75,6 +77,9 @@ pub(crate) struct ChapterRow {
     pub(crate) published_at: Option<String>,
     pub(crate) language: Option<String>,
     pub(crate) source_id: Option<String>,
+    pub(crate) access_state: String,
+    pub(crate) scanlation_group: Option<String>,
+    pub(crate) wait_free_at: Option<String>,
 }
 
 fn json_vec_opt(items: &[String]) -> Option<String> {
@@ -93,6 +98,47 @@ fn json_vec_opt(items: &[String]) -> Option<String> {
         None
     } else {
         serde_json::to_string(&compact).ok()
+    }
+}
+
+fn trimmed_opt(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+struct PreparedMangaMeta<'a> {
+    site: String,
+    cover: Option<&'a str>,
+    latest_url: Option<&'a str>,
+    latest_name: Option<&'a str>,
+    alt_titles_json: Option<String>,
+    authors_json: Option<String>,
+    artists_json: Option<String>,
+    genres_json: Option<String>,
+    tags_json: Option<String>,
+    avail_langs_json: Option<String>,
+    description: Option<&'a str>,
+    age_rating: Option<&'a str>,
+    scanlation_group: Option<&'a str>,
+}
+
+impl<'a> PreparedMangaMeta<'a> {
+    fn from_manga(manga: &'a Manga) -> Self {
+        let latest = manga.chapters.last();
+        Self {
+            site: manga.site.as_storage_key(),
+            cover: manga.cover.as_ref().map(url::Url::as_str),
+            latest_url: latest.map(|c| c.url.as_str()),
+            latest_name: latest.map(|c| c.name.as_str()),
+            alt_titles_json: json_vec_opt(&manga.alt_titles),
+            authors_json: json_vec_opt(&manga.authors),
+            artists_json: json_vec_opt(&manga.artists),
+            genres_json: json_vec_opt(&manga.genres),
+            tags_json: json_vec_opt(&manga.tags),
+            avail_langs_json: json_vec_opt(&manga.available_languages),
+            description: trimmed_opt(manga.description.as_deref()),
+            age_rating: trimmed_opt(manga.age_rating.as_deref()),
+            scanlation_group: trimmed_opt(manga.scanlation_group.as_deref()),
+        }
     }
 }
 
@@ -167,22 +213,7 @@ impl Database {
         canonical: &str,
         now: i64,
     ) -> Result<i64, AppError> {
-        let latest = manga.chapters.last();
-        let latest_url = latest.map(|c| c.url.as_str());
-        let latest_name = latest.map(|c| c.name.as_str());
-        let site = manga.site.as_storage_key();
-        let cover = manga.cover.as_ref().map(url::Url::as_str);
-        let alt_titles_json = json_vec_opt(&manga.alt_titles);
-        let authors_json = json_vec_opt(&manga.authors);
-        let artists_json = json_vec_opt(&manga.artists);
-        let genres_json = json_vec_opt(&manga.genres);
-        let tags_json = json_vec_opt(&manga.tags);
-        let avail_langs_json = json_vec_opt(&manga.available_languages);
-        let description = manga
-            .description
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let meta = PreparedMangaMeta::from_manga(manga);
 
         if let Some(id) = existing_id {
             if is_single_chapter_fallback {
@@ -191,12 +222,16 @@ impl Database {
                      SET cover_url = COALESCE(?, cover_url),
                          source_id = COALESCE(?, source_id),
                          canonical_url = COALESCE(?, canonical_url),
+                         age_rating = COALESCE(?, age_rating),
+                         scanlation_group = COALESCE(?, scanlation_group),
                          updated_at = ?
                      WHERE id = ?",
                 )
-                .bind(cover)
+                .bind(meta.cover)
                 .bind(manga.source_id.as_deref())
                 .bind(canonical)
+                .bind(meta.age_rating)
+                .bind(meta.scanlation_group)
                 .bind(now)
                 .bind(id)
                 .execute(&mut **tx)
@@ -213,48 +248,64 @@ impl Database {
                      tags_json = COALESCE(?, tags_json), status = COALESCE(?, status),
                      language = COALESCE(?, language),
                      available_languages_json = COALESCE(?, available_languages_json),
+                     age_rating = COALESCE(?, age_rating),
+                     scanlation_group = COALESCE(?, scanlation_group),
                      created_at = COALESCE(created_at, ?), updated_at = ?
                      WHERE id = ?",
                 )
-                .bind(&site).bind(&manga.title).bind(cover).bind(latest_url).bind(latest_name)
-                .bind(manga.source_id.as_deref()).bind(canonical).bind(alt_titles_json.as_deref())
-                .bind(manga.original_title.as_deref()).bind(authors_json.as_deref())
-                .bind(artists_json.as_deref()).bind(description)
-                .bind(genres_json.as_deref()).bind(tags_json.as_deref())
-                .bind(manga.status.as_deref()).bind(manga.language.as_deref())
-                .bind(avail_langs_json.as_deref()).bind(now).bind(now).bind(id)
+                .bind(&meta.site).bind(&manga.title).bind(meta.cover).bind(meta.latest_url)
+                .bind(meta.latest_name).bind(manga.source_id.as_deref()).bind(canonical)
+                .bind(meta.alt_titles_json.as_deref()).bind(manga.original_title.as_deref())
+                .bind(meta.authors_json.as_deref()).bind(meta.artists_json.as_deref())
+                .bind(meta.description).bind(meta.genres_json.as_deref())
+                .bind(meta.tags_json.as_deref()).bind(manga.status.as_deref())
+                .bind(manga.language.as_deref()).bind(meta.avail_langs_json.as_deref())
+                .bind(meta.age_rating).bind(meta.scanlation_group)
+                .bind(now).bind(now).bind(id)
                 .execute(&mut **tx)
                 .await?;
             }
             return Ok(id);
         }
 
+        Self::insert_manga_row(tx, manga, &meta, canonical, now).await
+    }
+
+    async fn insert_manga_row(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        manga: &Manga,
+        meta: &PreparedMangaMeta<'_>,
+        canonical: &str,
+        now: i64,
+    ) -> Result<i64, AppError> {
         let res = sqlx::query(
             "INSERT INTO manga
                 (url, site, title, cover_url, latest_chapter_url, latest_chapter_name, has_new,
                  source_id, canonical_url, alt_titles_json, original_title, authors_json,
                  artists_json, description, genres_json, tags_json, status, language,
-                 available_languages_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 available_languages_json, age_rating, scanlation_group, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(manga.url.as_str())
-        .bind(&site)
+        .bind(&meta.site)
         .bind(&manga.title)
-        .bind(cover)
-        .bind(latest_url)
-        .bind(latest_name)
+        .bind(meta.cover)
+        .bind(meta.latest_url)
+        .bind(meta.latest_name)
         .bind(manga.source_id.as_deref())
         .bind(canonical)
-        .bind(alt_titles_json.as_deref())
+        .bind(meta.alt_titles_json.as_deref())
         .bind(manga.original_title.as_deref())
-        .bind(authors_json.as_deref())
-        .bind(artists_json.as_deref())
-        .bind(description)
-        .bind(genres_json.as_deref())
-        .bind(tags_json.as_deref())
+        .bind(meta.authors_json.as_deref())
+        .bind(meta.artists_json.as_deref())
+        .bind(meta.description)
+        .bind(meta.genres_json.as_deref())
+        .bind(meta.tags_json.as_deref())
         .bind(manga.status.as_deref())
         .bind(manga.language.as_deref())
-        .bind(avail_langs_json.as_deref())
+        .bind(meta.avail_langs_json.as_deref())
+        .bind(meta.age_rating)
+        .bind(meta.scanlation_group)
         .bind(now)
         .bind(now)
         .execute(&mut **tx)
@@ -322,10 +373,21 @@ impl Database {
                     .any(|(u,)| u.trim_end_matches('/') == norm);
                 if !already {
                     let next_idx = i64::try_from(stored_urls.len()).unwrap_or(i64::MAX);
+                    let scan_group = ch
+                        .scanlation_group
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let wait_free_at = ch
+                        .wait_free_at
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     sqlx::query(
                         "INSERT INTO chapter
-                            (manga_id, url, name, number, idx, read, volume, published_at, language, source_id)
-                         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                            (manga_id, url, name, number, idx, read, volume, published_at, language,
+                             source_id, access_state, scanlation_group, wait_free_at)
+                         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
                          ON CONFLICT(manga_id, url) DO NOTHING",
                     )
                     .bind(manga_id)
@@ -337,6 +399,9 @@ impl Database {
                     .bind(ch.published_at.as_deref())
                     .bind(ch.language.as_deref())
                     .bind(ch.source_id.as_deref())
+                    .bind(ch.access_state.as_str())
+                    .bind(scan_group)
+                    .bind(wait_free_at)
                     .execute(&mut **tx)
                     .await?;
                 }
@@ -369,7 +434,7 @@ impl Database {
             }
         }
 
-        // Batch-upsert chapters in chunks of 100 rows (900 SQLite bind variables per statement)
+        // Batch-upsert chapters in chunks of 70 rows (910 SQLite bind variables per statement)
         // so 1,000+ chapter manga persist in milliseconds while preserving `chapter.read`.
         let indexed: Vec<(i64, &ChapterRef)> = manga
             .chapters
@@ -378,12 +443,23 @@ impl Database {
             .map(|(i, ch)| (i64::try_from(i).unwrap_or(i64::MAX), ch))
             .collect();
 
-        for chunk in indexed.chunks(100) {
+        for chunk in indexed.chunks(70) {
             let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
                 "INSERT INTO chapter \
-                 (manga_id, url, name, number, idx, read, volume, published_at, language, source_id) ",
+                 (manga_id, url, name, number, idx, read, volume, published_at, language, \
+                  source_id, access_state, scanlation_group, wait_free_at) ",
             );
             qb.push_values(chunk, |mut b, (idx, ch)| {
+                let scan_group = ch
+                    .scanlation_group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let wait_free_at = ch
+                    .wait_free_at
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 b.push_bind(manga_id)
                     .push_bind(ch.url.as_str())
                     .push_bind(&ch.name)
@@ -393,7 +469,10 @@ impl Database {
                     .push_bind(ch.volume.as_deref())
                     .push_bind(ch.published_at.as_deref())
                     .push_bind(ch.language.as_deref())
-                    .push_bind(ch.source_id.as_deref());
+                    .push_bind(ch.source_id.as_deref())
+                    .push_bind(ch.access_state.as_str())
+                    .push_bind(scan_group)
+                    .push_bind(wait_free_at);
             });
             qb.push(
                 " ON CONFLICT(manga_id, url) DO UPDATE SET \
@@ -403,7 +482,13 @@ impl Database {
                     volume = COALESCE(excluded.volume, chapter.volume), \
                     published_at = COALESCE(excluded.published_at, chapter.published_at), \
                     language = COALESCE(excluded.language, chapter.language), \
-                    source_id = COALESCE(excluded.source_id, chapter.source_id)",
+                    source_id = COALESCE(excluded.source_id, chapter.source_id), \
+                    access_state = excluded.access_state, \
+                    scanlation_group = COALESCE(excluded.scanlation_group, chapter.scanlation_group), \
+                    wait_free_at = CASE \
+                        WHEN excluded.access_state = 'free' THEN NULL \
+                        ELSE COALESCE(excluded.wait_free_at, chapter.wait_free_at) \
+                    END",
             );
             qb.build().execute(&mut **tx).await?;
         }
@@ -698,6 +783,29 @@ impl Database {
         Ok(row.map(|(id,)| id))
     }
 
+    /// Looks up an existing local manga's `(id, updated_at)` by exact or canonical URL
+    /// (ignoring trailing slash differences) for instant local-first opening from Browse/Search.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on SQLite failure.
+    pub(crate) async fn find_manga_id_and_updated_by_url(
+        &self,
+        url: &str,
+    ) -> Result<Option<(i64, i64)>, AppError> {
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT id, updated_at FROM manga
+             WHERE RTRIM(url, '/') = RTRIM(?, '/')
+                OR RTRIM(COALESCE(canonical_url, ''), '/') = RTRIM(?, '/')
+             LIMIT 1",
+        )
+        .bind(url)
+        .bind(url)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(row)
+    }
+
     /// Inserts or updates a local comic chapter index row in `local_comic_chapter`.
     ///
     /// # Errors
@@ -952,5 +1060,122 @@ impl Database {
         .await?;
 
         Ok(stale_ids.into_iter().map(|(id,)| id).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mangacore::{ChapterAccessState, ChapterRef, Manga, SiteId};
+    use url::Url;
+
+    use crate::repo::Database;
+
+    #[tokio::test]
+    async fn persists_chapter_access_states_and_series_metadata() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+
+        let mut ch1 = ChapterRef::simple(
+            Url::parse("https://example.com/series/access/ch-1").expect("valid url"),
+            "Chapter 1".to_owned(),
+            Some(1.0),
+        );
+        ch1.scanlation_group = Some("Free Scans".to_owned());
+
+        let mut ch2 = ChapterRef::simple(
+            Url::parse("https://example.com/series/access/ch-2").expect("valid url"),
+            "Chapter 2".to_owned(),
+            Some(2.0),
+        );
+        ch2.access_state = ChapterAccessState::WaitFree;
+        ch2.wait_free_at = Some("2026-12-03T12:00:00Z".to_owned());
+        ch2.scanlation_group = Some("Official JP".to_owned());
+
+        let mut ch3 = ChapterRef::simple(
+            Url::parse("https://example.com/series/access/ch-3").expect("valid url"),
+            "Chapter 3".to_owned(),
+            Some(3.0),
+        );
+        ch3.access_state = ChapterAccessState::Locked;
+
+        let mut manga = Manga::minimal(
+            Url::parse("https://example.com/series/access").expect("valid url"),
+            SiteId::generic("example.com"),
+            "Access Test Series".to_owned(),
+            None,
+            vec![ch1, ch2, ch3],
+        );
+        manga.age_rating = Some("15+".to_owned());
+        manga.scanlation_group = Some("Official Publisher".to_owned());
+
+        let manga_id = db.upsert_manga(&manga).await.expect("upsert manga");
+        let row = db
+            .get_manga_by_id(manga_id)
+            .await
+            .expect("query manga")
+            .expect("manga exists");
+        assert_eq!(
+            row.age_rating.as_deref(),
+            Some("15+"),
+            "manga.age_rating must persist"
+        );
+        assert_eq!(
+            row.scanlation_group.as_deref(),
+            Some("Official Publisher"),
+            "manga.scanlation_group must persist"
+        );
+
+        let chapters = db.list_chapters(manga_id).await.expect("list chapters");
+        assert_eq!(chapters.len(), 3, "all three chapters must persist");
+        assert_eq!(
+            ChapterAccessState::from_storage_str(&chapters[0].access_state),
+            ChapterAccessState::Free,
+            "chapter 1 must remain free"
+        );
+        assert_eq!(
+            chapters[0].scanlation_group.as_deref(),
+            Some("Free Scans"),
+            "chapter 1 scanlation_group must persist"
+        );
+        assert_eq!(
+            ChapterAccessState::from_storage_str(&chapters[1].access_state),
+            ChapterAccessState::WaitFree,
+            "chapter 2 must be wait_free"
+        );
+        assert_eq!(
+            chapters[1].wait_free_at.as_deref(),
+            Some("2026-12-03T12:00:00Z"),
+            "chapter 2 wait_free_at must persist"
+        );
+        assert_eq!(
+            ChapterAccessState::from_storage_str(&chapters[2].access_state),
+            ChapterAccessState::Locked,
+            "chapter 3 must be locked"
+        );
+
+        // Unlock chapter 2 to Free on refresh and verify wait_free_at clears while scanlation_group stays.
+        manga.chapters[1].access_state = ChapterAccessState::Free;
+        manga.chapters[1].wait_free_at = None;
+        db.upsert_manga(&manga)
+            .await
+            .expect("re-upsert unlocked chapter");
+
+        let refreshed = db
+            .list_chapters(manga_id)
+            .await
+            .expect("list refreshed chapters");
+        assert_eq!(
+            ChapterAccessState::from_storage_str(&refreshed[1].access_state),
+            ChapterAccessState::Free,
+            "chapter 2 must transition to free"
+        );
+        assert_eq!(
+            refreshed[1].wait_free_at, None,
+            "wait_free_at must clear once chapter becomes free"
+        );
+        assert_eq!(
+            refreshed[1].scanlation_group.as_deref(),
+            Some("Official JP"),
+            "chapter 2 scanlation_group must remain preserved"
+        );
     }
 }

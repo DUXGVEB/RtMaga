@@ -351,25 +351,32 @@
     const coverEl = triggerEl?.querySelector<HTMLElement>("[data-hero-cover-src]") ?? null;
     openingEntryUrl = entry.url;
     try {
-      const res = await api.resolveUrl(entry.url);
-      if (res.kind === "catalog" && res.catalog) {
-        router.goBrowse(res.catalog.url, res.catalog, false, res.catalog.sourceId ?? undefined);
-      } else if (res.manga) {
-        if (res.startAt) {
-          router.goReader(res.manga.id, res.startAt.url);
-        } else {
-          libraryCache.setMangaDetail(res.manga);
-          heroTransitionStore.captureFromElement(
-            coverEl,
-            res.manga.coverToken ?? entry.coverToken,
-            res.manga.id
-          );
-          router.goManga(res.manga.id);
+      const localHit = await api.lookupMangaByUrl(entry.url).catch(() => null);
+      if (localHit) {
+        libraryCache.setMangaDetail(localHit.manga);
+        if (localHit.isStale) {
+          libraryCache.markNeedsBackgroundRefresh(localHit.manga.id);
         }
+        heroTransitionStore.captureFromElement(
+          coverEl,
+          localHit.manga.coverToken ?? entry.coverToken,
+          localHit.manga.id
+        );
+        router.goManga(localHit.manga.id);
+        return;
       }
-    } catch (err) {
-      const f = formatAppError(err, settingsStore.value.language);
-      toasts.push(f.detail || f.title, "error", 3600);
+
+      const tempId = libraryCache.registerPendingManga({
+        url: entry.url,
+        title: entry.title,
+        coverToken: entry.coverToken,
+        site: catalog?.siteName || catalog?.site || "",
+        genres: entry.genres,
+        status: entry.status,
+        latestChapter: entry.latestChapter,
+      });
+      heroTransitionStore.captureFromElement(coverEl, entry.coverToken, tempId);
+      router.goManga(tempId);
     } finally {
       openingEntryUrl = null;
     }

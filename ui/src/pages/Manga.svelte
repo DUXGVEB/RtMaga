@@ -16,7 +16,10 @@
     Play,
     RefreshCw,
     Search,
+    Share2,
     Trash2,
+    X,
+    ZoomIn,
   } from "lucide-svelte";
   import { onMount } from "svelte";
   import { api, formatAppError, imgProxyUrl } from "../lib/api";
@@ -26,8 +29,20 @@
     isTachibkCatalogSite,
   } from "../lib/comicFormats";
   import CbzDropZone from "../lib/components/CbzDropZone.svelte";
+  import ChapterAccessBadge from "../lib/components/ChapterAccessBadge.svelte";
+  import ChapterLockState from "../lib/components/ChapterLockState.svelte";
+  import FlexShareModal from "../lib/components/FlexShareModal.svelte";
   import LatticeLoader from "../lib/components/LatticeLoader.svelte";
   import SourceDiagnosticCard from "../lib/components/SourceDiagnosticCard.svelte";
+  import {
+    inferScanlationGroup,
+    resolveFlexCardStrings,
+    type FlexCardDictionary,
+  } from "../lib/flexCard";
+  import {
+    computeUnderlyingDetailsState,
+    type RectLike,
+  } from "../lib/flexCardMotion";
   import {
     adaptiveOverlay,
     backdropFade,
@@ -45,11 +60,62 @@
   import { router } from "../lib/stores/router.svelte";
   import { settingsStore } from "../lib/stores/settings.svelte";
   import { toasts } from "../lib/stores/toast.svelte";
-  import type { FormattedAppError, MangaView } from "../lib/types";
+  import type {
+    ChapterAccessState,
+    ChapterRefView,
+    FormattedAppError,
+    MangaView,
+  } from "../lib/types";
 
   let { id }: { id: number } = $props();
 
   function buildInstantPreview(targetId: number): MangaView | null {
+    if (targetId < 0) {
+      const resolvedId = libraryCache.getResolvedPendingId(targetId);
+      if (resolvedId !== null) {
+        return buildInstantPreview(resolvedId);
+      }
+      const pending = libraryCache.getPendingManga(targetId);
+      const flightToken =
+        heroTransitionStore.active?.mangaId === targetId
+          ? heroTransitionStore.active.coverToken
+          : null;
+      if (!pending && !flightToken) return null;
+      return {
+        id: targetId,
+        url: pending?.url ?? "",
+        site: pending?.site ?? "",
+        title: pending?.title ?? "",
+        coverToken: pending?.coverToken ?? flightToken,
+        hasNew: false,
+        bookmarked: false,
+        hidden: false,
+        unreadCount: 0,
+        isCompleted: false,
+        readerModeOverride: null,
+        readerSettings: null,
+        detectedWebtoon: false,
+        detectedLayout: null,
+        latestChapterName: pending?.latestChapter ?? null,
+        sourceId: null,
+        canonicalUrl: null,
+        altTitles: [],
+        originalTitle: null,
+        authors: [],
+        artists: [],
+        description: null,
+        genres: pending?.genres ?? [],
+        tags: [],
+        status: pending?.status ?? null,
+        language: null,
+        availableLanguages: [],
+        ageRating: null,
+        scanlationGroup: null,
+        chapters: [],
+        progress: null,
+      };
+    }
+
     const cachedDetail = libraryCache.getMangaDetail(targetId);
     if (cachedDetail) return cachedDetail;
     const preview = libraryCache.getMangaPreview(targetId);
@@ -86,6 +152,8 @@
       status: null,
       language: null,
       availableLanguages: [],
+      ageRating: null,
+      scanlationGroup: null,
       chapters: [],
       progress: null,
     };
@@ -100,6 +168,17 @@
   let hiding = $state(false);
   let deleting = $state(false);
   let showDeleteModal = $state(false);
+  let lockedModalChapter = $state<ChapterRefView | null>(null);
+  let coverLightboxOpen = $state(false);
+  let flexShareMounted = $state(false);
+  let flexShareOpen = $state(false);
+  let flexShareAnchorRect = $state<RectLike | null>(null);
+  let flexShareAnchorRadius = $state(12);
+  let detailsShellEl = $state<HTMLDivElement | null>(null);
+  let detailsScrimEl = $state<HTMLDivElement | null>(null);
+  let mangaCoverEl = $state<HTMLDivElement | null>(null);
+  let coverFullLoaded = $state(false);
+  let coverFullFailed = $state(false);
   let errorState = $state<FormattedAppError | null>(null);
   let refreshErrorState = $state<FormattedAppError | null>(null);
   let coverError = $state(false);
@@ -107,12 +186,17 @@
   let jumpInput = $state("");
   let newestFirst = $state(true);
   let selectedChapterLang = $state<string>("auto");
+  let selectedAccessFilter = $state<"all" | ChapterAccessState>("all");
   let descExpanded = $state(false);
   let tagsExpanded = $state(false);
   let titleMenuOpen = $state(false);
   let navigatingTag = $state<string | null>(null);
   let loadSeq = 0;
   const deleteModalGuard = createOverlayGuard(200);
+  const lockModalGuard = createOverlayGuard(180);
+  const coverLightboxGuard = createOverlayGuard(180);
+  const activeMangaId = $derived(manga && manga.id > 0 ? manga.id : id);
+  const isPendingManga = $derived(activeMangaId <= 0);
   const coverHiddenByHero = $derived(heroTransitionStore.isTargetHidden(id));
   const oneHandedMode = $derived(
     deviceEnv.isMobile ? settingsStore.value.accessibility.oneHandedMode : "default"
@@ -169,6 +253,18 @@
 
   onMount(() => {
     const unregisterBack = router.registerBackInterceptor(() => {
+      if (flexShareOpen) {
+        closeFlexShare();
+        return true;
+      }
+      if (coverLightboxOpen) {
+        coverLightboxOpen = false;
+        return true;
+      }
+      if (lockedModalChapter) {
+        lockedModalChapter = null;
+        return true;
+      }
       if (titleMenuOpen) {
         titleMenuOpen = false;
         return true;
@@ -187,8 +283,22 @@
       titleMenuOpen = false;
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && titleMenuOpen) {
-        titleMenuOpen = false;
+      if (e.key === "Escape") {
+        if (flexShareOpen) {
+          closeFlexShare();
+          return;
+        }
+        if (coverLightboxOpen) {
+          coverLightboxOpen = false;
+          return;
+        }
+        if (lockedModalChapter) {
+          lockedModalChapter = null;
+          return;
+        }
+        if (titleMenuOpen) {
+          titleMenuOpen = false;
+        }
       }
     };
     document.addEventListener("pointerdown", onDocPointerDown);
@@ -197,6 +307,7 @@
       unregisterBack();
       document.removeEventListener("pointerdown", onDocPointerDown);
       window.removeEventListener("keydown", onKeyDown);
+      handleFlexMorphProgress(0);
     };
   });
 
@@ -227,8 +338,22 @@
     return /^https?:\/\//i.test(raw) ? raw : null;
   });
 
+  function openCoverLightbox() {
+    if (!manga?.coverToken || coverError || !coverLightboxGuard.canAct()) return;
+    coverLightboxGuard.lock();
+    coverFullLoaded = false;
+    coverFullFailed = false;
+    coverLightboxOpen = true;
+  }
+
+  function closeCoverLightbox() {
+    if (!coverLightboxGuard.canAct()) return;
+    coverLightboxGuard.lock();
+    coverLightboxOpen = false;
+  }
+
   function openDeleteModal() {
-    if (!deleteModalGuard.canAct()) return;
+    if (isPendingManga || !deleteModalGuard.canAct()) return;
     deleteModalGuard.lock();
     showDeleteModal = true;
   }
@@ -239,7 +364,99 @@
     showDeleteModal = false;
   }
 
+  function captureFlexAnchor(e?: MouseEvent): { rect: RectLike | null; radius: number } {
+    const pickRect = (el: HTMLElement | null): { rect: RectLike; radius: number } | null => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      const parsedRadius = Number.parseFloat(getComputedStyle(el).borderTopLeftRadius);
+      return {
+        rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+        radius: Number.isFinite(parsedRadius) && parsedRadius >= 0 ? parsedRadius : 12,
+      };
+    };
+
+    // Prefer visible cover artwork as the shared-element FLIP origin; fall back to Share button.
+    const coverHit = pickRect(mangaCoverEl);
+    if (
+      coverHit &&
+      typeof window !== "undefined" &&
+      coverHit.rect.top + coverHit.rect.height > 0 &&
+      coverHit.rect.top < window.innerHeight
+    ) {
+      return coverHit;
+    }
+
+    const triggerHit = pickRect(e?.currentTarget instanceof HTMLElement ? e.currentTarget : null);
+    if (triggerHit) return triggerHit;
+
+    return { rect: coverHit?.rect ?? null, radius: coverHit?.radius ?? 12 };
+  }
+
+  function handleFlexMorphProgress(progress: number) {
+    const state = computeUnderlyingDetailsState(progress);
+    if (detailsShellEl) {
+      if (state.active) {
+        detailsShellEl.style.willChange = "transform";
+        detailsShellEl.style.transform = state.transformCss;
+        detailsShellEl.style.borderRadius = `${state.borderRadiusPx.toFixed(2)}px`;
+      } else {
+        detailsShellEl.style.transform = "";
+        detailsShellEl.style.borderRadius = "";
+        detailsShellEl.style.willChange = "";
+      }
+    }
+    if (detailsScrimEl) {
+      if (state.active) {
+        detailsScrimEl.style.willChange = "opacity";
+        detailsScrimEl.style.opacity = state.scrimOpacity.toFixed(4);
+      } else {
+        detailsScrimEl.style.opacity = "0";
+        detailsScrimEl.style.willChange = "";
+      }
+    }
+  }
+
+  function openFlexShare(e?: MouseEvent) {
+    if (!manga) return;
+    titleMenuOpen = false;
+    if (flexShareMounted) {
+      // Mid-flight interruption: reverse closing spring seamlessly back to open (1)
+      flexShareOpen = true;
+      return;
+    }
+    const anchor = captureFlexAnchor(e);
+    flexShareAnchorRect = anchor.rect;
+    flexShareAnchorRadius = anchor.radius;
+    flexShareMounted = true;
+    flexShareOpen = true;
+  }
+
+  function closeFlexShare() {
+    if (!flexShareMounted) return;
+    flexShareOpen = false;
+  }
+
+  function finishCloseFlexShare() {
+    if (flexShareOpen) return;
+    flexShareMounted = false;
+    flexShareAnchorRect = null;
+    handleFlexMorphProgress(0);
+  }
+
   const t = $derived(settingsStore.t);
+  const ft = $derived(
+    resolveFlexCardStrings(
+      settingsStore.t as Partial<FlexCardDictionary>,
+      settingsStore.value.language
+    )
+  );
+  const chaptersReadCount = $derived(
+    manga ? manga.chapters.filter((c) => c.read).length : 0
+  );
+  const resolvedScanlationGroup = $derived(
+    manga ? inferScanlationGroup(manga.scanlationGroup, manga.chapters) : null
+  );
 
   const combinedTags = $derived(() => {
     if (!manga) return [] as { label: string; isGenre: boolean }[];
@@ -264,10 +481,27 @@
     return out;
   });
 
-  async function load(targetId: number) {
-    const seq = ++loadSeq;
-    const cachedDetail = libraryCache.getMangaDetail(targetId);
-    const seed = buildInstantPreview(targetId);
+  async function refreshSilent(targetId: number, seq: number) {
+    if (targetId <= 0 || refreshing) return;
+    refreshing = true;
+    try {
+      const updated = await api.refreshManga(targetId);
+      if (seq !== loadSeq) return;
+      manga = updated;
+      libraryCache.setMangaDetail(updated);
+      coverError = false;
+    } catch {
+      // Silent background SWR refresh never spams error banners/toasts when offline.
+    } finally {
+      if (seq === loadSeq) {
+        refreshing = false;
+      }
+    }
+  }
+
+  async function loadRealManga(realId: number, seq: number) {
+    const cachedDetail = libraryCache.getMangaDetail(realId);
+    const seed = buildInstantPreview(realId);
     if (seed) {
       manga = seed;
       loading = false;
@@ -277,17 +511,16 @@
       loading = true;
       chaptersHydrating = false;
     }
-    errorState = null;
-    refreshErrorState = null;
-    coverError = false;
-    showDeleteModal = false;
-    descExpanded = false;
-    tagsExpanded = false;
     try {
-      const loaded = await api.getManga(targetId);
+      const loaded = await api.getManga(realId);
       if (seq !== loadSeq) return;
       manga = loaded;
       libraryCache.setMangaDetail(loaded);
+      loading = false;
+      chaptersHydrating = false;
+      if (libraryCache.consumeNeedsBackgroundRefresh(realId)) {
+        void refreshSilent(realId, seq);
+      }
     } catch (err) {
       if (seq !== loadSeq) return;
       if (!manga) {
@@ -303,9 +536,93 @@
     }
   }
 
+  async function load(targetId: number) {
+    const seq = ++loadSeq;
+    errorState = null;
+    refreshErrorState = null;
+    coverError = false;
+    showDeleteModal = false;
+    lockedModalChapter = null;
+    selectedAccessFilter = "all";
+    coverLightboxOpen = false;
+    flexShareOpen = false;
+    flexShareMounted = false;
+    flexShareAnchorRect = null;
+    handleFlexMorphProgress(0);
+    coverFullLoaded = false;
+    coverFullFailed = false;
+    descExpanded = false;
+    tagsExpanded = false;
+
+    if (targetId < 0) {
+      const alreadyResolved = libraryCache.getResolvedPendingId(targetId);
+      if (alreadyResolved !== null) {
+        await loadRealManga(alreadyResolved, seq);
+        return;
+      }
+
+      const pending = libraryCache.getPendingManga(targetId);
+      if (!pending) {
+        router.goHome();
+        return;
+      }
+
+      const seed = buildInstantPreview(targetId);
+      if (seed) {
+        manga = seed;
+        loading = false;
+        chaptersHydrating = true;
+      } else {
+        manga = null;
+        loading = true;
+        chaptersHydrating = false;
+      }
+
+      try {
+        const res = await api.resolveUrl(pending.url);
+        if (seq !== loadSeq) return;
+        if (res.kind === "catalog" && res.catalog) {
+          router.goBrowse(res.catalog.url, res.catalog, true, res.catalog.sourceId ?? undefined);
+          return;
+        }
+        if (res.manga) {
+          libraryCache.setMangaDetail(res.manga);
+          libraryCache.bindPendingResolvedId(targetId, res.manga.id);
+          if (res.startAt) {
+            router.goReader(res.manga.id, res.startAt.url);
+            return;
+          }
+          manga = res.manga;
+          coverError = false;
+        } else {
+          refreshErrorState = formatAppError(
+            new Error("Manga details could not be loaded."),
+            settingsStore.value.language
+          );
+        }
+      } catch (err) {
+        if (seq !== loadSeq) return;
+        const formatted = formatAppError(err, settingsStore.value.language);
+        if (manga) {
+          refreshErrorState = formatted;
+        } else {
+          errorState = formatted;
+        }
+      } finally {
+        if (seq === loadSeq) {
+          loading = false;
+          chaptersHydrating = false;
+        }
+      }
+      return;
+    }
+
+    await loadRealManga(targetId, seq);
+  }
+
   async function refresh() {
-    if (refreshing) return;
-    const targetId = id;
+    if (refreshing || activeMangaId <= 0) return;
+    const targetId = activeMangaId;
     const seq = ++loadSeq;
     refreshing = true;
     refreshErrorState = null;
@@ -335,7 +652,7 @@
       await api.openManualVerification(targetUrl);
       toasts.push(t.toastVerifyDone, "success");
       refreshErrorState = null;
-      if (manga) {
+      if (manga && !isPendingManga) {
         await refresh();
       } else {
         await load(id);
@@ -359,7 +676,7 @@
       if (outcome.cookiesSynced) {
         toasts.push(t.toastLoginSynced, "success");
         refreshErrorState = null;
-        if (manga) {
+        if (manga && !isPendingManga) {
           await refresh();
         } else {
           await load(id);
@@ -411,27 +728,141 @@
     return "all";
   });
 
-  const filteredChapters = $derived(() => {
-    if (!manga) return [];
+  function chapterAccessOf(chapter: ChapterRefView): ChapterAccessState {
+    return chapter.accessState ?? "free";
+  }
+
+  const langFilteredChapters = $derived(() => {
+    if (!manga) return [] as ChapterRefView[];
     const lang = activeChapterLang();
-    const langFiltered =
-      lang === "all"
-        ? manga.chapters
-        : manga.chapters.filter((c) => (c.language ?? "").toLowerCase() === lang);
+    return lang === "all"
+      ? manga.chapters
+      : manga.chapters.filter((c) => (c.language ?? "").toLowerCase() === lang);
+  });
+
+  const accessCounts = $derived(() => {
+    const list = langFilteredChapters();
+    let free = 0;
+    let waitFree = 0;
+    let locked = 0;
+    for (const c of list) {
+      const state = chapterAccessOf(c);
+      if (state === "locked") locked += 1;
+      else if (state === "wait_free") waitFree += 1;
+      else free += 1;
+    }
+    return {
+      all: list.length,
+      free,
+      wait_free: waitFree,
+      locked,
+      hasNonFree: waitFree > 0 || locked > 0,
+    };
+  });
+
+  const filteredChapters = $derived(() => {
+    const langFiltered = langFilteredChapters();
+    const accessFiltered =
+      selectedAccessFilter === "all"
+        ? langFiltered
+        : langFiltered.filter((c) => chapterAccessOf(c) === selectedAccessFilter);
     const q = query.trim().toLowerCase();
     const list = q
-      ? langFiltered.filter(
+      ? accessFiltered.filter(
           (c) =>
             c.name.toLowerCase().includes(q) ||
             (c.number !== null && String(c.number).includes(q)) ||
-            (c.volume !== null && c.volume.toLowerCase().includes(q))
+            (c.volume !== null && c.volume.toLowerCase().includes(q)) ||
+            (c.scanlationGroup !== null && c.scanlationGroup.toLowerCase().includes(q))
         )
-      : langFiltered;
+      : accessFiltered;
     return newestFirst ? [...list].reverse() : list;
   });
 
   function normUrl(u: string): string {
     return u.endsWith("/") ? u.slice(0, -1) : u;
+  }
+
+  function findFreeNeighbors(target: ChapterRefView): {
+    prevFree: ChapterRefView | null;
+    nextFree: ChapterRefView | null;
+  } {
+    if (!manga) return { prevFree: null, nextFree: null };
+    const chapters = manga.chapters;
+    const normTarget = normUrl(target.url);
+    const pos = chapters.findIndex((c) => normUrl(c.url) === normTarget);
+    if (pos < 0) return { prevFree: null, nextFree: null };
+
+    let prevFree: ChapterRefView | null = null;
+    for (let i = pos - 1; i >= 0; i -= 1) {
+      const cand = chapters[i];
+      if (
+        cand &&
+        !isMetadataOnlyChapterUrl(cand.url) &&
+        chapterAccessOf(cand) === "free"
+      ) {
+        prevFree = cand;
+        break;
+      }
+    }
+
+    let nextFree: ChapterRefView | null = null;
+    for (let i = pos + 1; i < chapters.length; i += 1) {
+      const cand = chapters[i];
+      if (
+        cand &&
+        !isMetadataOnlyChapterUrl(cand.url) &&
+        chapterAccessOf(cand) === "free"
+      ) {
+        nextFree = cand;
+        break;
+      }
+    }
+
+    return { prevFree, nextFree };
+  }
+
+  function openLockModal(chapter: ChapterRefView) {
+    if (!lockModalGuard.canAct()) return;
+    lockModalGuard.lock();
+    lockedModalChapter = chapter;
+  }
+
+  function closeLockModal() {
+    if (!lockModalGuard.canAct()) return;
+    lockModalGuard.lock();
+    lockedModalChapter = null;
+  }
+
+  function openChapter(chapter: ChapterRefView) {
+    if (!manga) return;
+    if (isMetadataOnlyChapterUrl(chapter.url)) {
+      toasts.push(t.tachibkCatalogChapterNoFilesToast, "info", 3200);
+      return;
+    }
+    if (chapterAccessOf(chapter) === "locked") {
+      openLockModal(chapter);
+      return;
+    }
+    const isCurrent =
+      manga.progress !== null && normUrl(manga.progress.chapterUrl) === normUrl(chapter.url);
+    router.goReader(
+      manga.id,
+      chapter.url,
+      isCurrent ? manga.progress?.scrollRatio ?? 0 : 0,
+      isCurrent ? manga.progress?.pageIndex ?? 0 : 0
+    );
+  }
+
+  function navigateToChapterUrl(targetUrl: string) {
+    if (!manga) return;
+    lockedModalChapter = null;
+    const match = manga.chapters.find((c) => normUrl(c.url) === normUrl(targetUrl));
+    if (match) {
+      openChapter(match);
+      return;
+    }
+    router.goReader(manga.id, targetUrl, 0, 0);
   }
 
   function startPrimary() {
@@ -441,6 +872,13 @@
         toasts.push(t.tachibkCatalogChapterNoFilesToast, "info", 3200);
         return;
       }
+      const matchedProgress = manga.chapters.find(
+        (c) => normUrl(c.url) === normUrl(manga!.progress!.chapterUrl)
+      );
+      if (matchedProgress && chapterAccessOf(matchedProgress) === "locked") {
+        openLockModal(matchedProgress);
+        return;
+      }
       router.goReader(
         manga.id,
         manga.progress.chapterUrl,
@@ -448,12 +886,15 @@
         manga.progress.pageIndex
       );
     } else {
-      const firstReadable = manga.chapters.find((c) => !isMetadataOnlyChapterUrl(c.url));
+      const firstReadable =
+        manga.chapters.find(
+          (c) => !isMetadataOnlyChapterUrl(c.url) && chapterAccessOf(c) === "free"
+        ) ?? manga.chapters.find((c) => !isMetadataOnlyChapterUrl(c.url));
       if (!firstReadable) {
         toasts.push(t.tachibkCatalogChapterNoFilesToast, "info", 3200);
         return;
       }
-      router.goReader(manga.id, firstReadable.url, 0, 0);
+      openChapter(firstReadable);
     }
   }
 
@@ -476,25 +917,15 @@
       return;
     }
     jumpInput = "";
-    if (isMetadataOnlyChapterUrl(target.url)) {
-      toasts.push(t.tachibkCatalogChapterNoFilesToast, "info", 3200);
-      return;
-    }
-    const isCurrent =
-      manga.progress !== null && normUrl(manga.progress.chapterUrl) === normUrl(target.url);
-    router.goReader(
-      manga.id,
-      target.url,
-      isCurrent ? manga.progress?.scrollRatio ?? 0 : 0,
-      isCurrent ? manga.progress?.pageIndex ?? 0 : 0
-    );
+    openChapter(target);
   }
 
   async function toggleBookmark() {
-    if (!manga) return;
+    if (!manga || manga.id <= 0) return;
     try {
       const next = await api.toggleBookmark(manga.id);
       manga = { ...manga, bookmarked: next };
+      libraryCache.setMangaDetail(manga);
       toasts.push(next ? t.toastBookmarkAdded : t.toastBookmarkRemoved, "success", 1800);
     } catch {
       toasts.push(t.toastHistoryUpdateFailed, "error");
@@ -502,7 +933,7 @@
   }
 
   async function hideManga() {
-    if (!manga || hiding) return;
+    if (!manga || manga.id <= 0 || hiding) return;
     hiding = true;
     try {
       if (manga.hidden) {
@@ -527,7 +958,7 @@
   }
 
   async function confirmDeleteManga() {
-    if (!manga || deleting) return;
+    if (!manga || manga.id <= 0 || deleting) return;
     deleting = true;
     try {
       await api.deleteMangaPermanently(manga.id);
@@ -545,7 +976,12 @@
   }
 </script>
 
-<div class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-5 py-6 sm:px-8 sm:py-8">
+<div
+  bind:this={detailsShellEl}
+  data-manga-details-shell
+  class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-5 py-6 sm:px-8 sm:py-8"
+  style="transform-origin: center top;"
+>
   <!-- Single-row fixed-height top bar: prevents 1-row->2-row vertical shift during Hero cover flight
        and aligns the Back button with the active One-Handed thumb side (left or right). -->
   <div
@@ -583,10 +1019,10 @@
             type="button"
             use:pressable
             onclick={refresh}
-            disabled={refreshing}
+            disabled={refreshing || isPendingManga}
             title={refreshing ? t.refreshing : t.refreshChapters}
             aria-label={refreshing ? t.refreshing : t.refreshChapters}
-            class="btn-3d btn-3d-surface inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium sm:px-3"
+            class="btn-3d btn-3d-surface inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 sm:px-3"
           >
             <RefreshCw size={14} class={refreshing ? "animate-spin" : ""} />
             <span class="hidden sm:inline">{refreshing ? t.refreshing : t.refreshChapters}</span>
@@ -596,7 +1032,7 @@
           type="button"
           use:pressable
           onclick={hideManga}
-          disabled={hiding}
+          disabled={hiding || isPendingManga}
           title={manga.hidden ? t.unhideMangaBtn : t.hideMangaBtn}
           aria-label={manga.hidden ? t.unhideMangaBtn : t.hideMangaBtn}
           class="btn-3d btn-3d-surface inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 sm:px-3"
@@ -614,9 +1050,10 @@
           type="button"
           use:pressable
           onclick={openDeleteModal}
+          disabled={isPendingManga}
           title={t.deleteMangaBtn}
           aria-label={t.deleteMangaBtn}
-          class="btn-3d btn-3d-surface inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium sm:px-3"
+          class="btn-3d btn-3d-surface inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 sm:px-3"
           style="color: var(--danger);"
         >
           <Trash2 size={14} />
@@ -673,7 +1110,7 @@
             fallbackUrl={manga.url}
             {verifying}
             {loggingIn}
-            onRetry={() => void refresh()}
+            onRetry={() => (isPendingManga ? void load(id) : void refresh())}
             onVerify={(u) => void handleManualVerify(u)}
             onLogin={(u) => void handleBrowserLogin(u)}
             onOpenExternal={(u) => void handleOpenExternal(u)}
@@ -696,22 +1133,37 @@
       <!-- Mobile compact top strip (cover + primary headline side-by-side); stacks as left column on sm+ -->
       <div class="relative z-10 flex items-start gap-4 sm:block sm:shrink-0">
         <div
+          bind:this={mangaCoverEl}
           data-hero-cover-target="manga-{id}"
-          class="aspect-[3/4] w-28 shrink-0 overflow-hidden rounded-xl border shadow-md sm:h-60 sm:w-44"
+          class="group relative aspect-[3/4] w-28 shrink-0 overflow-hidden rounded-xl border shadow-md sm:h-60 sm:w-44"
           style="background-color: var(--surface-subtle); border-color: var(--border); opacity: {coverHiddenByHero
             ? 0
             : 1};"
         >
           {#if manga.coverToken && !coverError}
-            <img
-              src={imgProxyUrl(manga.coverToken)}
-              alt={manga.title}
-              decoding="sync"
-              onerror={() => {
-                coverError = true;
-              }}
-              class="h-full w-full object-cover"
-            />
+            <button
+              type="button"
+              onclick={openCoverLightbox}
+              title={t.viewOriginalCover}
+              aria-label={t.viewOriginalCover}
+              class="relative block h-full w-full cursor-zoom-in overflow-hidden text-left focus:outline-none"
+            >
+              <img
+                src={imgProxyUrl(manga.coverToken)}
+                alt={manga.title}
+                decoding="sync"
+                onerror={() => {
+                  coverError = true;
+                }}
+                class="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
+              />
+              <span
+                class="pointer-events-none absolute right-1.5 bottom-1.5 inline-flex h-6 w-6 items-center justify-center rounded-lg bg-black/55 text-white opacity-0 backdrop-blur-sm transition-opacity duration-150 group-hover:opacity-100"
+                aria-hidden="true"
+              >
+                <ZoomIn size={13} />
+              </span>
+            </button>
           {:else}
             <div class="flex h-full w-full items-center justify-center" style="color: var(--text-muted);">
               <BookOpen size={34} strokeWidth={1.5} />
@@ -947,6 +1399,20 @@
                 {t.mangaStatusLabel}: {manga.status}
               </span>
             {/if}
+            {#if manga.ageRating}
+              <span
+                class="inline-flex rounded-md px-2 py-0.5 text-[11px] font-semibold uppercase"
+                style="background-color: var(--surface-subtle); color: var(--text-muted);"
+              >
+                {t.mangaAgeRatingLabel}: {manga.ageRating}
+              </span>
+            {/if}
+            {#if manga.scanlationGroup}
+              <span>
+                <strong style="color: var(--text);">{t.mangaScanlationGroupLabel}:</strong>
+                {manga.scanlationGroup}
+              </span>
+            {/if}
           </div>
 
           {#if manga.description}
@@ -1067,7 +1533,8 @@
               type="button"
               use:pressable
               onclick={toggleBookmark}
-              class="btn-3d btn-3d-surface inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2.5 text-sm font-medium sm:min-h-[42px] sm:flex-initial"
+              disabled={isPendingManga}
+              class="btn-3d btn-3d-surface inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2.5 text-sm font-medium disabled:opacity-45 sm:min-h-[42px] sm:flex-initial"
               style="border-color: {manga.bookmarked
                 ? 'var(--accent)'
                 : 'var(--border-strong)'}; background-color: {manga.bookmarked
@@ -1084,18 +1551,33 @@
               <span>{manga.bookmarked ? t.bookmarkedLabel : t.bookmarkAdd}</span>
             </button>
 
+            <button
+              type="button"
+              use:pressable
+              onclick={openFlexShare}
+              title={ft.flexCardModalTitle}
+              aria-label={ft.flexCardShareBtn}
+              class="btn-3d btn-3d-surface inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2.5 text-sm font-medium sm:min-h-[42px] sm:flex-initial"
+            >
+              <Share2 size={15} />
+              <span>{ft.flexCardShareBtn}</span>
+            </button>
+
             {#if manga.progress && manga.chapters.length > 0 && !isTachibkCatalogSite(manga.site)}
               <button
                 type="button"
                 use:pressable
                 onclick={() => {
                   if (!manga) return;
-                  const firstReadable = manga.chapters.find((c) => !isMetadataOnlyChapterUrl(c.url));
+                  const firstReadable =
+                    manga.chapters.find(
+                      (c) => !isMetadataOnlyChapterUrl(c.url) && chapterAccessOf(c) === "free"
+                    ) ?? manga.chapters.find((c) => !isMetadataOnlyChapterUrl(c.url));
                   if (!firstReadable) {
                     toasts.push(t.tachibkCatalogChapterNoFilesToast, "info", 3200);
                     return;
                   }
-                  router.goReader(manga.id, firstReadable.url, 0, 0);
+                  openChapter(firstReadable);
                 }}
                 class="btn-3d btn-3d-surface min-h-[44px] flex-1 rounded-xl px-4 py-2.5 text-sm font-medium sm:min-h-[42px] sm:flex-initial"
               >
@@ -1212,6 +1694,91 @@
         </div>
       {/if}
 
+      {#if accessCounts().hasNonFree || selectedAccessFilter !== "all"}
+        {@const counts = accessCounts()}
+        <div
+          class="flex flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label={t.chapterAccessFilterLabel}
+        >
+          <span class="text-xs font-medium" style="color: var(--text-muted);">
+            {t.chapterAccessFilterLabel}:
+          </span>
+          <button
+            type="button"
+            use:pressable
+            aria-pressed={selectedAccessFilter === "all"}
+            onclick={() => {
+              selectedAccessFilter = "all";
+            }}
+            class="pill-3d rounded-lg border px-2.5 py-1 text-xs font-medium"
+            style="border-color: {selectedAccessFilter === 'all'
+              ? 'var(--accent)'
+              : 'var(--border)'}; background-color: {selectedAccessFilter === 'all'
+              ? 'var(--accent-soft)'
+              : 'var(--surface)'}; color: {selectedAccessFilter === 'all'
+              ? 'var(--accent)'
+              : 'var(--text)'};"
+          >
+            {t.chapterAccessAll} ({counts.all})
+          </button>
+          <button
+            type="button"
+            use:pressable
+            aria-pressed={selectedAccessFilter === "free"}
+            onclick={() => {
+              selectedAccessFilter = "free";
+            }}
+            class="pill-3d rounded-lg border px-2.5 py-1 text-xs font-medium"
+            style="border-color: {selectedAccessFilter === 'free'
+              ? 'rgba(16, 185, 129, 0.5)'
+              : 'var(--border)'}; background-color: {selectedAccessFilter === 'free'
+              ? 'rgba(16, 185, 129, 0.14)'
+              : 'var(--surface)'}; color: {selectedAccessFilter === 'free'
+              ? '#10b981'
+              : 'var(--text)'};"
+          >
+            {t.chapterAccessFree} ({counts.free})
+          </button>
+          <button
+            type="button"
+            use:pressable
+            aria-pressed={selectedAccessFilter === "wait_free"}
+            onclick={() => {
+              selectedAccessFilter = "wait_free";
+            }}
+            class="pill-3d rounded-lg border px-2.5 py-1 text-xs font-medium"
+            style="border-color: {selectedAccessFilter === 'wait_free'
+              ? 'rgba(245, 158, 11, 0.5)'
+              : 'var(--border)'}; background-color: {selectedAccessFilter === 'wait_free'
+              ? 'rgba(245, 158, 11, 0.14)'
+              : 'var(--surface)'}; color: {selectedAccessFilter === 'wait_free'
+              ? '#d97706'
+              : 'var(--text)'};"
+          >
+            {t.chapterAccessWaitFree} ({counts.wait_free})
+          </button>
+          <button
+            type="button"
+            use:pressable
+            aria-pressed={selectedAccessFilter === "locked"}
+            onclick={() => {
+              selectedAccessFilter = "locked";
+            }}
+            class="pill-3d rounded-lg border px-2.5 py-1 text-xs font-medium"
+            style="border-color: {selectedAccessFilter === 'locked'
+              ? 'rgba(239, 68, 68, 0.45)'
+              : 'var(--border)'}; background-color: {selectedAccessFilter === 'locked'
+              ? 'rgba(239, 68, 68, 0.13)'
+              : 'var(--surface)'}; color: {selectedAccessFilter === 'locked'
+              ? 'var(--danger)'
+              : 'var(--text)'};"
+          >
+            {t.chapterAccessLocked} ({counts.locked})
+          </button>
+        </div>
+      {/if}
+
       <div
         class="max-h-[55dvh] overflow-y-auto overscroll-contain rounded-2xl border p-3"
         style="background-color: var(--surface); border-color: var(--border);"
@@ -1225,8 +1792,27 @@
               ></div>
             {/each}
           </div>
+        {:else if filteredChapters().length === 0 && manga.chapters.length > 0}
+          <div class="flex flex-col items-center justify-center gap-2 py-8 text-center">
+            <p class="text-xs font-medium" style="color: var(--text-muted);">
+              {t.chapterAccessFilterEmpty}
+            </p>
+            {#if selectedAccessFilter !== "all" || query.trim().length > 0}
+              <button
+                type="button"
+                use:pressable
+                onclick={() => {
+                  selectedAccessFilter = "all";
+                  query = "";
+                }}
+                class="btn-3d btn-3d-surface rounded-xl px-3 py-1.5 text-xs font-semibold"
+              >
+                {t.chapterAccessResetFilter}
+              </button>
+            {/if}
+          </div>
         {:else}
-        {#key `${newestFirst}:${activeChapterLang()}`}
+        {#key `${newestFirst}:${activeChapterLang()}:${selectedAccessFilter}`}
           <div
             in:viewReveal|local={{ duration: 130, y: 3 }}
             class="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3"
@@ -1235,30 +1821,30 @@
               {@const isCurrent =
                 manga.progress !== null &&
                 normUrl(manga.progress.chapterUrl) === normUrl(chapter.url)}
-              {@const isMetaStub = isMetadataOnlyChapterUrl(chapter.url)}
+              {@const accessState = chapterAccessOf(chapter)}
+              {@const isLocked = accessState === "locked"}
+              {@const isWaitFree = accessState === "wait_free"}
               <button
                 type="button"
-                onclick={() => {
-                  if (!manga) return;
-                  if (isMetaStub) {
-                    toasts.push(t.tachibkCatalogChapterNoFilesToast, "info", 3200);
-                    return;
-                  }
-                  router.goReader(
-                    manga.id,
-                    chapter.url,
-                    isCurrent ? manga.progress?.scrollRatio : 0,
-                    isCurrent ? manga.progress?.pageIndex : 0
-                  );
-                }}
-                class="gpu-press flex min-h-[42px] items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-sm hover:opacity-95"
+                onclick={() => openChapter(chapter)}
+                class="gpu-press flex min-h-[42px] items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-sm hover:opacity-95"
                 style="background-color: {isCurrent
                   ? 'var(--accent-soft)'
-                  : 'var(--surface-subtle)'}; color: {isCurrent
+                  : 'var(--surface-subtle)'}; border-color: {isCurrent
+                  ? 'color-mix(in srgb, var(--accent) 40%, transparent)'
+                  : isLocked
+                    ? 'rgba(239, 68, 68, 0.25)'
+                    : isWaitFree
+                      ? 'rgba(245, 158, 11, 0.3)'
+                      : 'transparent'}; color: {isCurrent
                   ? 'var(--accent)'
-                  : chapter.read
+                  : chapter.read || isLocked
                     ? 'var(--text-muted)'
-                    : 'var(--text)'}; opacity: {chapter.read && !isCurrent ? 0.56 : 1};"
+                    : 'var(--text)'}; opacity: {chapter.read && !isCurrent
+                  ? 0.56
+                  : isLocked && !isCurrent
+                    ? 0.86
+                    : 1};"
               >
                 <div class="min-w-0 flex-1">
                   <div class="flex items-center gap-1.5">
@@ -1272,18 +1858,27 @@
                     {/if}
                     <span class="truncate font-medium">{chapter.name}</span>
                   </div>
-                  {#if chapter.publishedAt || (chapter.language && chapterLanguages().length > 1)}
+                  {#if chapter.publishedAt || chapter.scanlationGroup || (chapter.language && chapterLanguages().length > 1)}
                     <div class="mt-0.5 flex items-center gap-1.5 text-[10px]" style="color: var(--text-muted);">
                       {#if chapter.language && chapterLanguages().length > 1}
                         <span class="uppercase font-semibold">[{chapter.language}]</span>
                       {/if}
                       {#if chapter.publishedAt}
-                        <span>{chapter.publishedAt}</span>
+                        <span class="shrink-0">{chapter.publishedAt}</span>
+                      {/if}
+                      {#if chapter.scanlationGroup}
+                        <span class="truncate">· {chapter.scanlationGroup}</span>
                       {/if}
                     </div>
                   {/if}
                 </div>
-                <div class="flex shrink-0 items-center gap-1">
+                <div class="flex shrink-0 items-center gap-1.5">
+                  <ChapterAccessBadge
+                    {accessState}
+                    waitFreeAt={chapter.waitFreeAt}
+                    showFree={selectedAccessFilter === "free"}
+                    compact
+                  />
                   {#if chapter.sourceId === "tachibk:bookmarked"}
                     <Bookmark size={12} fill="currentColor" style="color: var(--accent);" />
                   {/if}
@@ -1301,6 +1896,57 @@
     </div>
   {/if}
 </div>
+
+<!-- Locked Chapter State Modal (Bottom Sheet on Compact Mobile, Centered Dialog on sm+) -->
+{#if lockedModalChapter && manga}
+  {@const neighbors = findFreeNeighbors(lockedModalChapter)}
+  <div
+    class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
+    style="padding-top: max(1rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
+    role="dialog"
+    aria-modal="true"
+    aria-label={t.chapterLockLockedTitle}
+  >
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      transition:backdropFade|local
+      onclick={closeLockModal}
+      class="modal-backdrop fixed inset-0"
+    ></div>
+    <div
+      transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact" }}
+      class="modal-cq relative z-10 flex max-h-[calc(100dvh-1.5rem-var(--safe-top))] w-full max-w-lg flex-col overflow-y-auto overscroll-contain rounded-t-3xl p-4 sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-2xl sm:p-0"
+      style="padding-bottom: max(1rem, var(--safe-bottom));"
+    >
+      <div class="relative">
+        <button
+          type="button"
+          use:pressable
+          onclick={closeLockModal}
+          aria-label={t.cancel}
+          class="absolute top-3 right-3 z-20 inline-flex h-8 w-8 items-center justify-center rounded-lg border"
+          style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text-muted);"
+        >
+          <X size={15} />
+        </button>
+        <ChapterLockState
+          accessState={chapterAccessOf(lockedModalChapter)}
+          chapterName={lockedModalChapter.name}
+          chapterUrl={lockedModalChapter.url}
+          waitFreeAt={lockedModalChapter.waitFreeAt}
+          prevFreeUrl={neighbors.prevFree?.url ?? null}
+          prevFreeLabel={neighbors.prevFree?.name ?? null}
+          nextFreeUrl={neighbors.nextFree?.url ?? null}
+          nextFreeLabel={neighbors.nextFree?.name ?? null}
+          onNavigateChapter={navigateToChapterUrl}
+          onOpenExternal={(u) => void handleOpenExternal(u)}
+          onBack={closeLockModal}
+        />
+      </div>
+    </div>
+  </div>
+{/if}
 
 <!-- Permanent Delete Confirmation Modal (Bottom Sheet on Compact Mobile, Centered Dialog on sm+) -->
 {#if showDeleteModal && manga}
@@ -1365,4 +2011,101 @@
       </div>
     </div>
   </div>
+{/if}
+
+<!-- Full-Resolution Original Cover Lightbox (loads ?full=1 on demand without replacing disk thumbnail) -->
+{#if coverLightboxOpen && manga?.coverToken}
+  <div
+    class="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-8"
+    style="padding-top: max(1rem, var(--safe-top)); padding-bottom: max(1rem, var(--safe-bottom)); padding-left: max(1rem, var(--safe-left)); padding-right: max(1rem, var(--safe-right));"
+    role="dialog"
+    aria-modal="true"
+    aria-label={t.viewOriginalCover}
+  >
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      transition:backdropFade|local
+      onclick={closeCoverLightbox}
+      class="fixed inset-0 bg-black/88 backdrop-blur-sm"
+    ></div>
+
+    <button
+      type="button"
+      use:pressable
+      onclick={closeCoverLightbox}
+      aria-label={t.cancel}
+      class="fixed top-4 right-4 z-20 inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/15 bg-black/65 text-white backdrop-blur-md transition-colors hover:bg-black/85"
+      style="top: max(1rem, var(--safe-top)); right: max(1rem, var(--safe-right));"
+    >
+      <X size={18} />
+    </button>
+
+    <div
+      transition:viewReveal|local={{ duration: 160, y: 6 }}
+      class="relative z-10 flex max-h-[88dvh] max-w-[92vw] items-center justify-center"
+    >
+      <img
+        src={imgProxyUrl(manga.coverToken)}
+        alt={manga.title}
+        class="max-h-[88dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl transition-opacity duration-200 {coverFullLoaded && !coverFullFailed
+          ? 'opacity-0'
+          : 'opacity-100'}"
+      />
+      {#if !coverFullFailed}
+        <img
+          src={imgProxyUrl(manga.coverToken, false, { full: true })}
+          alt={manga.title}
+          onload={() => {
+            coverFullLoaded = true;
+          }}
+          onerror={() => {
+            coverFullFailed = true;
+          }}
+          class="absolute inset-0 m-auto max-h-[88dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl transition-opacity duration-200 {coverFullLoaded
+            ? 'opacity-100'
+            : 'opacity-0'}"
+        />
+      {/if}
+      {#if !coverFullLoaded && !coverFullFailed}
+        <div
+          class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/70 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-md"
+        >
+          <LatticeLoader size="xs" tone="inherit" inline />
+          <span>{t.loadingOriginalCover}</span>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<!-- Synchronized Underlying View Dim Scrim (driven by Flex Share spring progress 0 -> 0.48) -->
+{#if flexShareMounted}
+  <div
+    bind:this={detailsScrimEl}
+    aria-hidden="true"
+    data-flex-details-scrim
+    class="pointer-events-none fixed inset-0 z-40 bg-black"
+    style="opacity: 0;"
+  ></div>
+{/if}
+
+<!-- Manga Flex Share Card Composer Modal (iOS-style spring FLIP morph + mid-flight interruption) -->
+{#if flexShareMounted && manga}
+  <FlexShareModal
+    open={flexShareOpen}
+    title={manga.title}
+    coverToken={manga.coverToken}
+    tags={combinedTags().map((item) => item.label)}
+    totalChapters={manga.chapters.length}
+    chaptersRead={chaptersReadCount}
+    scanlationGroup={resolvedScanlationGroup}
+    status={manga.status}
+    ageRating={manga.ageRating}
+    anchorRect={flexShareAnchorRect}
+    anchorRadius={flexShareAnchorRadius}
+    onMorphProgress={handleFlexMorphProgress}
+    onClose={closeFlexShare}
+    onClosed={finishCloseFlexShare}
+  />
 {/if}

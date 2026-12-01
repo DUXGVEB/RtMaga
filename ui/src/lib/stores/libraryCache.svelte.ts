@@ -10,6 +10,18 @@ import type {
 
 const MAX_META_CACHE_ENTRIES = 320;
 const MAX_MANGA_DETAIL_CACHE = 24;
+const MAX_PENDING_SEEDS = 32;
+
+export interface PendingMangaSeed {
+  tempId: number;
+  url: string;
+  title: string;
+  coverToken: string | null;
+  site: string;
+  genres: string[];
+  status: string | null;
+  latestChapter: string | null;
+}
 
 export interface MangaPreviewSeed {
   id: number;
@@ -39,6 +51,55 @@ class LibraryCacheStore {
   mangaPreviewById = $state<Record<number, MangaPreviewSeed>>({});
   mangaDetailById = $state<Record<number, MangaView>>({});
   private mangaDetailOrder: number[] = [];
+  private nextPendingId = -1;
+  private pendingMangaById = new Map<number, PendingMangaSeed>();
+  private resolvedPendingIds = new Map<number, number>();
+  private bgRefreshNeededIds = new Set<number>();
+
+  registerPendingManga(seed: Omit<PendingMangaSeed, "tempId">): number {
+    for (const existing of this.pendingMangaById.values()) {
+      if (existing.url === seed.url) {
+        const resolved = this.resolvedPendingIds.get(existing.tempId);
+        if (resolved !== undefined) return resolved;
+        this.pendingMangaById.set(existing.tempId, { ...seed, tempId: existing.tempId });
+        return existing.tempId;
+      }
+    }
+    const tempId = this.nextPendingId--;
+    this.pendingMangaById.set(tempId, { ...seed, tempId });
+    if (this.pendingMangaById.size > MAX_PENDING_SEEDS) {
+      const oldestKey = this.pendingMangaById.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.pendingMangaById.delete(oldestKey);
+        this.resolvedPendingIds.delete(oldestKey);
+      }
+    }
+    return tempId;
+  }
+
+  getPendingManga(tempId: number): PendingMangaSeed | null {
+    return this.pendingMangaById.get(tempId) ?? null;
+  }
+
+  bindPendingResolvedId(tempId: number, realId: number) {
+    if (tempId < 0 && realId > 0) {
+      this.resolvedPendingIds.set(tempId, realId);
+    }
+  }
+
+  getResolvedPendingId(tempId: number): number | null {
+    return this.resolvedPendingIds.get(tempId) ?? null;
+  }
+
+  markNeedsBackgroundRefresh(id: number) {
+    if (id > 0) {
+      this.bgRefreshNeededIds.add(id);
+    }
+  }
+
+  consumeNeedsBackgroundRefresh(id: number): boolean {
+    return this.bgRefreshNeededIds.delete(id);
+  }
 
   setHistory(items: HistoryItemView[]) {
     this.history = items;

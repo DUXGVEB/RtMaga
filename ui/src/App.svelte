@@ -8,6 +8,8 @@
     Download,
     ExternalLink,
     Home as HomeIcon,
+    Maximize,
+    Minimize,
     Moon,
     RefreshCw,
     Settings as SettingsIcon,
@@ -23,16 +25,24 @@
   import NotificationDrawer from "./lib/components/NotificationDrawer.svelte";
   import RandomMangaModal from "./lib/components/RandomMangaModal.svelte";
   import RtMagaLogo from "./lib/components/RtMagaLogo.svelte";
+  import RtMagaWordmark from "./lib/components/RtMagaWordmark.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
   import UpdatePromptModal from "./lib/components/UpdatePromptModal.svelte";
-  import { backdropFade, badgePop, popoverPop, tabSlide, viewReveal } from "./lib/motion";
+  import {
+    backdropFade,
+    badgePop,
+    popoverPop,
+    prefersReducedMotion,
+    tabSlide,
+  } from "./lib/motion";
   import { aiTranslateStore } from "./lib/stores/aiTranslate.svelte";
   import { appReleaseStore } from "./lib/stores/appRelease.svelte";
   import { deviceEnv } from "./lib/stores/deviceEnv.svelte";
   import { heroTransitionStore } from "./lib/stores/heroTransition.svelte";
   import { notificationsStore } from "./lib/stores/notifications.svelte";
   import { randomMangaStore } from "./lib/stores/randomManga.svelte";
+  import { readingNotificationStore } from "./lib/stores/readingNotification.svelte";
   import { router } from "./lib/stores/router.svelte";
   import { settingsStore } from "./lib/stores/settings.svelte";
   import { updatesStore } from "./lib/stores/updates.svelte";
@@ -58,6 +68,23 @@
     void updatesStore.init();
     void notificationsStore.init();
     void appReleaseStore.init();
+
+    const stopReadingNotifDeepLinks = readingNotificationStore.init((action) => {
+      const current = router.current;
+      const alreadyViewingSameChapter =
+        current.name === "reader" &&
+        current.mangaId === action.mangaId &&
+        current.chapterUrl.replace(/\/$/, "") === action.chapterUrl.replace(/\/$/, "");
+      if (alreadyViewingSameChapter && action.actionKind !== "next_chapter") {
+        return;
+      }
+      router.goReader(
+        action.mangaId,
+        action.chapterUrl,
+        action.scrollRatio,
+        action.pageIndex
+      );
+    });
 
     let lastLogAt = 0;
     const forwardClientError = (category: string, message: string, detail?: string) => {
@@ -109,6 +136,7 @@
     window.addEventListener("unhandledrejection", onUnhandledRejection);
     window.addEventListener("keydown", onGlobalKeydown);
     return () => {
+      stopReadingNotifDeepLinks();
       window.removeEventListener("error", onWindowError);
       window.removeEventListener("unhandledrejection", onUnhandledRejection);
       window.removeEventListener("keydown", onGlobalKeydown);
@@ -154,7 +182,7 @@
     const pulse = router.scrollTopPulse;
     if (pulse <= 0) return;
     if (mainEl && !isReader) {
-      mainEl.scrollTo({ top: 0, behavior: "smooth" });
+      mainEl.scrollTo({ top: 0, behavior: prefersReducedMotion() ? "auto" : "smooth" });
     }
   });
 
@@ -167,7 +195,7 @@
   }
 
   function scrollMainToTop() {
-    mainEl?.scrollTo({ top: 0, behavior: "smooth" });
+    mainEl?.scrollTo({ top: 0, behavior: prefersReducedMotion() ? "auto" : "smooth" });
   }
 </script>
 
@@ -177,55 +205,76 @@
   {/if}
 
   <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-    <!-- Mobile Top App Bar: frosted Sumi Studio header with One-Handed thumb bias -->
+    <!-- Mobile & Narrow Desktop Top App Bar (< 768px): frosted Sumi Studio header with One-Handed thumb bias -->
     {#if !isReader}
       <header
-        class="glass-chrome z-20 flex shrink-0 items-center justify-between border-b md:hidden {oneHandedMode === 'left'
+        class="compact-top-bar glass-chrome z-20 flex shrink-0 items-center justify-between gap-1 border-b md:hidden {oneHandedMode === 'left'
           ? 'flex-row-reverse'
           : ''}"
-        style="padding-top: calc(0.45rem + var(--safe-top)); padding-bottom: 0.45rem; padding-left: max(0.75rem, var(--safe-left)); padding-right: max(0.75rem, var(--safe-right)); border-color: var(--border);"
+        style="padding-top: calc(0.45rem + var(--safe-top)); padding-bottom: 0.45rem; padding-left: max(0.65rem, var(--safe-left)); padding-right: max(0.65rem, var(--safe-right)); border-color: var(--border);"
       >
         <button
           type="button"
           onclick={() => router.goHome()}
-          class="gpu-press flex min-h-[44px] items-center gap-2.5 rounded-xl px-1.5 text-left"
+          class="gpu-press flex min-h-[40px] min-w-0 shrink items-center overflow-hidden rounded-xl px-1 text-left"
         >
-          <RtMagaLogo size={28} />
-          <div class="leading-tight">
-            <div class="text-sm font-bold tracking-tight">RtMaga</div>
+          <RtMagaLogo size={26} class="relative z-10 shrink-0" />
+          <div class="min-w-0 truncate leading-tight">
+            <RtMagaWordmark />
           </div>
         </button>
 
-        <div class="flex items-center gap-0.5 {oneHandedMode === 'left' ? 'flex-row-reverse' : ''}">
+        <div class="flex shrink-0 items-center gap-0.5 {oneHandedMode === 'left' ? 'flex-row-reverse' : ''}">
           <button
             type="button"
             onclick={() => randomMangaStore.open(router.current.name === "bookmarks" ? "bookmarks" : "all")}
-            class="gpu-press flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl"
+            class="compact-header-btn touch-target gpu-press flex items-center justify-center rounded-xl"
             style="color: {randomMangaStore.isOpen ? 'var(--accent)' : 'var(--text-muted)'}; background-color: {randomMangaStore.isOpen
               ? 'var(--accent-soft)'
               : 'transparent'};"
             title={t.randomMangaTrigger}
             aria-label={t.randomMangaTrigger}
           >
-            <Dices size={19} />
+            <Dices size={18} />
           </button>
 
           <button
             type="button"
             onclick={() => updatesStore.checkNow()}
             disabled={checkingAny}
-            class="gpu-press flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl disabled:opacity-55"
+            class="compact-header-btn touch-target gpu-press flex items-center justify-center rounded-xl disabled:opacity-55"
             style="color: var(--text-muted);"
             title={t.checkUpdatesTooltip}
             aria-label={t.checkUpdates}
           >
-            <RefreshCw size={18} class={checkingAny ? "animate-spin" : ""} />
+            <RefreshCw size={17} class={checkingAny ? "animate-spin" : ""} />
           </button>
+
+          {#if !deviceEnv.isAndroid}
+            <button
+              type="button"
+              onclick={() => void deviceEnv.toggleDesktopFullscreen()}
+              class="compact-header-btn gpu-press flex items-center justify-center rounded-xl"
+              style="color: var(--text-muted);"
+              title={deviceEnv.desktopFullscreen ? t.appFullscreenExit : t.appFullscreenEnter}
+              aria-label={deviceEnv.desktopFullscreen ? t.appFullscreenExit : t.appFullscreenEnter}
+            >
+              {#key deviceEnv.desktopFullscreen}
+                <span in:badgePop|local={{ duration: 140, start: 0.72 }} class="inline-flex">
+                  {#if deviceEnv.desktopFullscreen}
+                    <Minimize size={16} />
+                  {:else}
+                    <Maximize size={16} />
+                  {/if}
+                </span>
+              {/key}
+            </button>
+          {/if}
 
           <button
             type="button"
             onclick={toggleThemeMobile}
-            class="gpu-press flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl"
+            class="compact-header-btn touch-target gpu-press flex items-center justify-center rounded-xl"
             style="color: var(--text-muted);"
             title={isDark ? t.lightMode : t.darkMode}
             aria-label={isDark ? t.lightMode : t.darkMode}
@@ -233,9 +282,9 @@
             {#key isDark}
               <span in:badgePop|local={{ duration: 140, start: 0.72 }} class="inline-flex">
                 {#if isDark}
-                  <Sun size={18} />
+                  <Sun size={17} />
                 {:else}
-                  <Moon size={18} />
+                  <Moon size={17} />
                 {/if}
               </span>
             {/key}
@@ -244,18 +293,18 @@
           <button
             type="button"
             onclick={() => notificationsStore.toggleDrawer()}
-            class="gpu-press relative flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl"
+            class="compact-header-btn touch-target gpu-press relative flex items-center justify-center rounded-xl"
             style="color: {notificationsStore.drawerOpen ? 'var(--accent)' : 'var(--text)'}; background-color: {notificationsStore.drawerOpen
               ? 'var(--accent-soft)'
               : 'transparent'};"
             title={t.notifCenterTitle}
             aria-label={t.notifCenterTitle}
           >
-            <Bell size={19} />
+            <Bell size={18} />
             {#if notificationsStore.unreadCount > 0}
               <span
                 transition:badgePop|local
-                class="absolute top-1.5 right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold"
+                class="absolute top-1 right-1 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold"
                 style="background-color: var(--accent); color: var(--accent-fg);"
               >
                 {notificationsStore.unreadCount > 99 ? "99+" : notificationsStore.unreadCount}
@@ -377,18 +426,18 @@
       hasBottomNav={deviceEnv.layoutTier === "compact"}
     />
 
-    <!-- Compact Portrait Bottom Navigation (< 768px): ergonomic >=44x44px thumb targets -->
+    <!-- Compact Portrait & Narrow Desktop Bottom Navigation (< 768px): ergonomic >=44px targets, zero overflow at 340px -->
     <nav
       aria-label={t.navOrderSection}
-      class="glass-chrome fixed right-0 bottom-0 left-0 z-20 flex items-center border-t pt-1.5 md:hidden {oneHandedMode === 'left'
+      class="glass-chrome fixed right-0 bottom-0 left-0 z-20 flex items-center overflow-hidden border-t pt-1.5 md:hidden {oneHandedMode === 'left'
         ? 'justify-start'
         : oneHandedMode === 'right'
           ? 'justify-end'
           : 'justify-center'}"
-      style="padding-bottom: max(0.45rem, var(--safe-bottom)); padding-left: max(0.45rem, var(--safe-left)); padding-right: max(0.45rem, var(--safe-right)); border-color: var(--border);"
+      style="padding-bottom: max(0.45rem, var(--safe-bottom)); padding-left: max(0.35rem, var(--safe-left)); padding-right: max(0.35rem, var(--safe-right)); border-color: var(--border);"
     >
       <div
-        class="flex items-center transition-[width] duration-200 {oneHandedMode === 'default'
+        class="flex min-w-0 items-center transition-[width] duration-200 {oneHandedMode === 'default'
           ? 'w-full justify-around'
           : 'w-[78%] max-w-[330px] justify-between gap-0.5'}"
       >
@@ -398,95 +447,95 @@
           <button
             type="button"
             onclick={() => router.goHome()}
-            class="gpu-press relative flex min-h-[46px] min-w-[46px] flex-1 flex-col items-center justify-center gap-0.5 rounded-2xl px-1.5 py-1 text-[11px] font-medium"
+            class="gpu-press relative flex min-h-[46px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl px-1 py-1 text-[11px] font-medium"
             style="color: {active ? 'var(--accent)' : 'var(--text-muted)'};"
             aria-current={active ? "page" : undefined}
           >
             <span
-              class="nav-pill-bg relative flex h-7 w-12 items-center justify-center rounded-full"
+              class="nav-pill-bg relative flex h-7 w-10 items-center justify-center rounded-full sm:w-12"
               style="background-color: {active ? 'var(--accent-soft)' : 'transparent'}; transform: scale({active ? 1 : 0.94});"
             >
               <HomeIcon size={19} strokeWidth={active ? 2.25 : 1.85} />
               {#if updatesStore.newCount > 0}
                 <span
                   transition:badgePop|local
-                  class="absolute -top-0.5 right-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 text-[9px] font-bold"
+                  class="absolute -top-0.5 right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 text-[9px] font-bold"
                   style="background-color: var(--accent); color: var(--accent-fg);"
                 >
                   {updatesStore.newCount > 9 ? "9+" : updatesStore.newCount}
                 </span>
               {/if}
             </span>
-            <span class="truncate leading-tight {active ? 'font-semibold' : ''}">{t.navHome}</span>
+            <span class="w-full max-w-full truncate text-center leading-tight {active ? 'font-semibold' : ''}">{t.navHome}</span>
           </button>
         {:else if dest === "sources"}
           {@const active = router.current.name === "sources" || router.current.name === "browse"}
           <button
             type="button"
             onclick={() => router.goSources()}
-            class="gpu-press flex min-h-[46px] min-w-[46px] flex-1 flex-col items-center justify-center gap-0.5 rounded-2xl px-1.5 py-1 text-[11px] font-medium"
+            class="gpu-press flex min-h-[46px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl px-1 py-1 text-[11px] font-medium"
             style="color: {active ? 'var(--accent)' : 'var(--text-muted)'};"
             aria-current={active ? "page" : undefined}
           >
             <span
-              class="nav-pill-bg flex h-7 w-12 items-center justify-center rounded-full"
+              class="nav-pill-bg flex h-7 w-10 items-center justify-center rounded-full sm:w-12"
               style="background-color: {active ? 'var(--accent-soft)' : 'transparent'}; transform: scale({active ? 1 : 0.94});"
             >
               <Compass size={19} strokeWidth={active ? 2.25 : 1.85} />
             </span>
-            <span class="truncate leading-tight {active ? 'font-semibold' : ''}">{t.navSources}</span>
+            <span class="w-full max-w-full truncate text-center leading-tight {active ? 'font-semibold' : ''}">{t.navSources}</span>
           </button>
         {:else if dest === "bookmarks"}
           {@const active = router.current.name === "bookmarks"}
           <button
             type="button"
             onclick={() => router.goBookmarks()}
-            class="gpu-press flex min-h-[46px] min-w-[46px] flex-1 flex-col items-center justify-center gap-0.5 rounded-2xl px-1.5 py-1 text-[11px] font-medium"
+            class="gpu-press flex min-h-[46px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl px-1 py-1 text-[11px] font-medium"
             style="color: {active ? 'var(--accent)' : 'var(--text-muted)'};"
             aria-current={active ? "page" : undefined}
           >
             <span
-              class="nav-pill-bg flex h-7 w-12 items-center justify-center rounded-full"
+              class="nav-pill-bg flex h-7 w-10 items-center justify-center rounded-full sm:w-12"
               style="background-color: {active ? 'var(--accent-soft)' : 'transparent'}; transform: scale({active ? 1 : 0.94});"
             >
               <Bookmark size={19} strokeWidth={active ? 2.25 : 1.85} />
             </span>
-            <span class="truncate leading-tight {active ? 'font-semibold' : ''}">{t.navBookmarks}</span>
+            <span class="w-full max-w-full truncate text-center leading-tight {active ? 'font-semibold' : ''}">{t.navBookmarks}</span>
           </button>
         {:else if dest === "history"}
           {@const active = router.current.name === "history"}
           <button
             type="button"
             onclick={() => void router.goHistoryOrResume()}
-            class="gpu-press flex min-h-[46px] min-w-[46px] flex-1 flex-col items-center justify-center gap-0.5 rounded-2xl px-1.5 py-1 text-[11px] font-medium"
+            class="gpu-press flex min-h-[46px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl px-1 py-1 text-[11px] font-medium"
             style="color: {active ? 'var(--accent)' : 'var(--text-muted)'};"
             aria-current={active ? "page" : undefined}
             title={t.historyResumeHint}
           >
             <span
-              class="nav-pill-bg flex h-7 w-12 items-center justify-center rounded-full"
+              class="nav-pill-bg flex h-7 w-10 items-center justify-center rounded-full sm:w-12"
               style="background-color: {active ? 'var(--accent-soft)' : 'transparent'}; transform: scale({active ? 1 : 0.94});"
             >
               <Clock size={19} strokeWidth={active ? 2.25 : 1.85} />
             </span>
-            <span class="truncate leading-tight {active ? 'font-semibold' : ''}">{t.navHistory}</span>
+            <span class="w-full max-w-full truncate text-center leading-tight {active ? 'font-semibold' : ''}">{t.navHistory}</span>
           </button>
         {:else}
           {@const active = router.current.name === "settings"}
           <button
             type="button"
             onclick={() => router.goSettings()}
-            class="gpu-press flex min-h-[46px] min-w-[46px] flex-1 flex-col items-center justify-center gap-0.5 rounded-2xl px-1.5 py-1 text-[11px] font-medium"
+            class="gpu-press flex min-h-[46px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl px-1 py-1 text-[11px] font-medium"
             style="color: {active ? 'var(--accent)' : 'var(--text-muted)'};"
             aria-current={active ? "page" : undefined}
           >
             <span
-              class="nav-pill-bg flex h-7 w-12 items-center justify-center rounded-full"
+              class="nav-pill-bg flex h-7 w-10 items-center justify-center rounded-full sm:w-12"
               style="background-color: {active ? 'var(--accent-soft)' : 'transparent'}; transform: scale({active ? 1 : 0.94});"
             >
               <SettingsIcon size={19} strokeWidth={active ? 2.25 : 1.85} />
             </span>
-            <span class="truncate leading-tight {active ? 'font-semibold' : ''}">{t.navSettings}</span>
+            <span class="w-full max-w-full truncate text-center leading-tight {active ? 'font-semibold' : ''}">{t.navSettings}</span>
           </button>
         {/if}
       {/each}

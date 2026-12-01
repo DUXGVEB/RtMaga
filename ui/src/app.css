@@ -350,6 +350,12 @@ input[type="radio"] {
   box-shadow: var(--btn-3d-shadow-subtle);
 }
 
+@media (hover: hover) and (pointer: fine) {
+  .btn-3d-subtle:hover:not(:disabled) {
+    box-shadow: var(--btn-3d-shadow-surface);
+  }
+}
+
 .btn-3d-subtle:active:not(:disabled),
 .btn-3d-subtle[data-pressed="true"]:not(:disabled) {
   box-shadow: var(--btn-3d-shadow-subtle-active);
@@ -360,6 +366,12 @@ input[type="radio"] {
   color: #ffffff;
   border: 1px solid color-mix(in srgb, var(--danger) 70%, #000);
   box-shadow: var(--btn-3d-shadow-danger);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn-3d-danger:hover:not(:disabled) {
+    opacity: 0.94;
+  }
 }
 
 .btn-3d-danger:active:not(:disabled),
@@ -555,6 +567,30 @@ input[type="radio"] {
   animation: rtmaga-img-reveal var(--dur-base) var(--ease-out) both;
 }
 
+/* Subtle app-launch wordmark emergence from behind the RtMaga logo (GPU-only, zero layout shift). */
+@keyframes rtmaga-brand-emerge {
+  0% {
+    opacity: 0;
+    transform: translate3d(calc(-100% - 0.625rem), 0, 0);
+  }
+  28% {
+    opacity: 0.45;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.brand-wordmark-mask {
+  overflow: hidden;
+  padding-left: 0.625rem;
+}
+
+.brand-wordmark-launch {
+  animation: rtmaga-brand-emerge 420ms cubic-bezier(0.22, 1, 0.36, 1) 90ms both;
+}
+
 /* Smooth GPU rotation helpers for expandable chevrons and sort arrows. */
 .chevron-rot {
   transition: transform var(--dur-fast) var(--ease-out);
@@ -622,6 +658,57 @@ input[type="radio"] {
   }
 }
 
+/* Narrow desktop & compact portrait header/toolbar sizing down to 340px width. */
+.compact-header-btn {
+  min-width: 40px;
+  min-height: 40px;
+}
+
+@media (max-width: 400px) {
+  .compact-top-bar {
+    gap: 0.25rem;
+  }
+
+  .compact-header-btn {
+    min-width: 34px;
+    min-height: 34px;
+  }
+
+  .reader-top-bar {
+    gap: 0.35rem;
+    padding-left: max(0.45rem, var(--safe-left)) !important;
+    padding-right: max(0.45rem, var(--safe-right)) !important;
+  }
+
+  .reader-top-btn {
+    min-width: 34px;
+    min-height: 34px;
+    padding-left: 0.45rem;
+    padding-right: 0.45rem;
+  }
+
+  .reader-bottom-bar {
+    gap: 0.4rem;
+    padding-left: max(0.5rem, var(--safe-left)) !important;
+    padding-right: max(0.5rem, var(--safe-right)) !important;
+  }
+}
+
+@media (max-width: 400px) and (pointer: coarse) {
+  .compact-header-btn.touch-target,
+  .reader-top-btn.touch-target {
+    min-width: 40px;
+    min-height: 40px;
+  }
+}
+
+/* GPU-only transition timing for Reader top/bottom chrome bars (PC + Mobile parity). */
+.reader-chrome-transition {
+  transition:
+    opacity var(--dur-base) var(--ease-out),
+    transform var(--dur-base) var(--ease-out);
+}
+
 /* Strict accessibility: eliminate non-essential motion when user prefers reduced motion. */
 @media (prefers-reduced-motion: reduce) {
   *,
@@ -636,6 +723,7 @@ input[type="radio"] {
   .stagger-item,
   .hero-emerge,
   .img-reveal,
+  .brand-wordmark-launch,
   .qr-scan-beam {
     animation: none !important;
     opacity: 1 !important;
@@ -648,6 +736,9 @@ input[type="radio"] {
   .pill-3d:hover,
   .pill-3d:active,
   .pill-3d[data-pressed="true"],
+  .card-press:hover,
+  .card-press:active,
+  .card-press[data-pressed="true"],
   .gpu-press:active,
   .gpu-press[data-pressed="true"] {
     transform: none !important;

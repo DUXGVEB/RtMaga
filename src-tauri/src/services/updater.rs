@@ -1,22 +1,31 @@
 //! Background periodic checker for new chapters on manga in reading history.
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use mangacore::{HeadlessPolicy, RequestPriority};
 use rand::Rng;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
+use url::Url;
 
 use crate::error::AppError;
+use crate::repo::manga::MangaRow;
 use crate::repo::now_unix_secs;
 use crate::settings::Language;
 use crate::state::AppState;
 
 /// Minimum interval (seconds) between automatic re-checks of the same manga.
 const MIN_RECHECK_COOLDOWN_SECS: i64 = 3600;
+
+/// Maximum distinct remote hosts checked concurrently during a background update sweep.
+const MAX_CONCURRENT_UPDATE_HOSTS: usize = 3;
 
 /// Controls whether a check skips recently checked manga or forces checking all history items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,14 +100,16 @@ impl Drop for RunGuard<'_> {
     }
 }
 
-/// Checks every manga in reading history sequentially with polite jitter between requests.
+/// Checks eligible bookmarked and reading-history manga across up to 3 distinct hosts
+/// concurrently (polite jitter between consecutive requests to the same host), strictly at
+/// [`RequestPriority::Background`] and with headless browser rendering disabled.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Db`] if reading history cannot be queried.
 pub(crate) async fn run_update_check(
     app: &AppHandle,
-    state: &AppState,
+    state: &Arc<AppState>,
     scope: CheckScope,
 ) -> Result<UpdateSummary, AppError> {
     if state
@@ -115,11 +126,10 @@ pub(crate) async fn run_update_check(
     let _guard = RunGuard(&state.update_check_running);
 
     let settings = state.current_settings().await;
-    let policy = settings.headless_policy();
     let now = now_unix_secs();
 
     let candidates = state.db.list_targets_for_updates().await?;
-    let targets: Vec<_> = candidates
+    let targets: Vec<MangaRow> = candidates
         .into_iter()
         .filter(|m| {
             scope == CheckScope::ManualNow
@@ -129,26 +139,111 @@ pub(crate) async fn run_update_check(
         .collect();
 
     let total = targets.len();
-    let mut found = Vec::new();
-    let mut created_notifications = 0usize;
+    if total == 0 {
+        let _ = app.emit("updates://progress", UpdateProgress { done: 0, total: 0 });
+        return Ok(UpdateSummary {
+            checked: 0,
+            found: Vec::new(),
+        });
+    }
 
-    for (idx, manga_row) in targets.into_iter().enumerate() {
+    let _ = app.emit("updates://progress", UpdateProgress { done: 0, total });
+
+    // Partition targets by host while preserving bookmark-first priority within each host bucket.
+    let mut host_order: Vec<String> = Vec::new();
+    let mut by_host: HashMap<String, Vec<MangaRow>> = HashMap::new();
+    for row in targets {
+        let host = Url::parse(&row.url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_ascii_lowercase()))
+            .unwrap_or_else(|| row.site.clone());
+        if !by_host.contains_key(&host) {
+            host_order.push(host.clone());
+        }
+        by_host.entry(host).or_default().push(row);
+    }
+
+    let host_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UPDATE_HOSTS));
+    let done_counter = Arc::new(AtomicUsize::new(0));
+    let mut set = JoinSet::new();
+
+    for host in host_order {
+        let Some(bucket) = by_host.remove(&host) else {
+            continue;
+        };
+        let sem = Arc::clone(&host_sem);
+        let state_ref = Arc::clone(state);
+        let app_clone = app.clone();
+        let done_ref = Arc::clone(&done_counter);
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire().await else {
+                return (Vec::new(), 0_usize);
+            };
+            check_host_bucket(&app_clone, &state_ref, bucket, &done_ref, total).await
+        });
+    }
+
+    let mut found = Vec::new();
+    let mut created_notifications = 0_usize;
+    while let Some(res) = set.join_next().await {
+        if let Ok((host_found, host_notifs)) = res {
+            found.extend(host_found);
+            created_notifications += host_notifs;
+        }
+    }
+
+    let _ = app.emit("updates://progress", UpdateProgress { done: total, total });
+
+    if created_notifications > 0 {
+        let _ = app.emit("notifications://updated", created_notifications);
+    }
+
+    if !found.is_empty() {
+        let _ = app.emit("updates://found", &found);
+
+        if settings.updates.notify_windows {
+            send_os_notification(app, &found, settings.language);
+        }
+    }
+
+    Ok(UpdateSummary {
+        checked: total,
+        found,
+    })
+}
+
+async fn check_host_bucket(
+    app: &AppHandle,
+    state: &AppState,
+    bucket: Vec<MangaRow>,
+    done_counter: &AtomicUsize,
+    total: usize,
+) -> (Vec<FoundUpdate>, usize) {
+    let mut found = Vec::new();
+    let mut created_notifications = 0_usize;
+
+    for (idx, manga_row) in bucket.into_iter().enumerate() {
         if idx > 0 {
-            let jitter_ms = rand::thread_rng().gen_range(1500_u64..=3500_u64);
+            let jitter_ms = rand::thread_rng().gen_range(600_u64..=1200_u64);
             tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
         }
 
-        let _ = app.emit("updates://progress", UpdateProgress { done: idx, total });
-
-        match state.registry.resolve(&manga_row.url, policy).await {
+        // Background updater NEVER launches headless Chromium and always yields to foreground traffic.
+        match state
+            .registry
+            .resolve_with_priority(
+                &manga_row.url,
+                HeadlessPolicy::Disabled,
+                RequestPriority::Background,
+            )
+            .await
+        {
             Ok(resolved) => {
-                let Some(resolved_manga) = resolved.as_manga() else {
-                    continue;
-                };
-                if let Ok(discovered) = state
-                    .db
-                    .record_update_check(manga_row.id, resolved_manga)
-                    .await
+                if let Some(resolved_manga) = resolved.as_manga()
+                    && let Ok(discovered) = state
+                        .db
+                        .record_update_check(manga_row.id, resolved_manga)
+                        .await
                     && !discovered.is_empty()
                 {
                     let notif = state
@@ -183,26 +278,12 @@ pub(crate) async fn run_update_check(
                 warn!(url = %manga_row.url, %err, "failed to check manga for updates");
             }
         }
+
+        let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = app.emit("updates://progress", UpdateProgress { done, total });
     }
 
-    let _ = app.emit("updates://progress", UpdateProgress { done: total, total });
-
-    if created_notifications > 0 {
-        let _ = app.emit("notifications://updated", created_notifications);
-    }
-
-    if !found.is_empty() {
-        let _ = app.emit("updates://found", &found);
-
-        if settings.updates.notify_windows {
-            send_os_notification(app, &found, settings.language);
-        }
-    }
-
-    Ok(UpdateSummary {
-        checked: total,
-        found,
-    })
+    (found, created_notifications)
 }
 
 fn send_os_notification(app: &AppHandle, found: &[FoundUpdate], language: Language) {

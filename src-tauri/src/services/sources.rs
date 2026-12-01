@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mangacore::{
-    CatalogFilterQuery, CatalogPage, CmsKind, HttpClient, Manga, Resolved, SiteFilterSchema,
-    browse_or_filter_cms, browse_or_search_cms, default_filter_schema_for_adapter,
-    detect_site_structure, match_builtin_adapter_id, merge_filter_schemas, normalize_source_root,
-    normalize_url, parse::meta::detect_adult_signals,
+    CatalogFilterQuery, CatalogPage, CmsKind, HttpClient, JpPortalEngine, Manga, RequestPriority,
+    Resolved, SiteFilterSchema, browse_or_filter_cms, browse_or_search_cms,
+    default_filter_schema_for_adapter, detect_site_structure, jp_portal_catalog,
+    match_builtin_adapter_id, merge_filter_schemas, normalize_source_root, normalize_url,
+    parse::meta::detect_adult_signals,
 };
 use serde::Serialize;
+use tauri::ipc::Channel;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use url::Url;
@@ -64,6 +66,23 @@ pub(crate) struct SourceSearchGroupView {
 pub(crate) struct MultiSourceSearchResponse {
     pub query: String,
     pub groups: Vec<SourceSearchGroupView>,
+}
+
+/// Incremental streaming event emitted per source during multi-source keyword search.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+#[non_exhaustive]
+pub(crate) enum SourceSearchStreamEvent {
+    /// Emitted once immediately before spawning per-source search tasks.
+    Started { query: String, total: usize },
+    /// Emitted as soon as an individual source finishes (or times out/errors).
+    Group {
+        group: SourceSearchGroupView,
+        done: usize,
+        total: usize,
+    },
+    /// Emitted once all sources have completed.
+    Finished { query: String, total: usize },
 }
 
 /// Detached runtime dependencies for zero-latency background source recording.
@@ -341,6 +360,8 @@ pub(crate) fn spawn_next_catalog_page_prefetch(
     let empty_sig = serde_json::to_string(&CatalogFilterQuery::default()).unwrap_or_default();
     let expected_page = mangacore::extract_page_number_from_url(&next_url).unwrap_or(2);
     let url_key = format!("url:{}|p:{expected_page}|f:{empty_sig}", next_url.as_str());
+    let src_expected_key =
+        source_id.map(|sid| format!("src:{sid}|p:{expected_page}|f:{empty_sig}"));
 
     tokio::spawn(async move {
         // Yield briefly so the active page's IPC response and visible `<img>` requests go first.
@@ -348,10 +369,15 @@ pub(crate) fn spawn_next_catalog_page_prefetch(
         if state.catalogs.get(&url_key).await.is_some() {
             return;
         }
+        if let Some(ref sk) = src_expected_key
+            && state.catalogs.get(sk).await.is_some()
+        {
+            return;
+        }
         let policy = state.current_settings().await.headless_policy();
-        if let Ok((Resolved::Catalog(cat), _)) = state
+        if let Ok(Resolved::Catalog(cat)) = state
             .registry
-            .resolve_with_diagnostics(next_url.as_str(), policy)
+            .resolve_with_priority(next_url.as_str(), policy, RequestPriority::Prefetch)
             .await
         {
             let host = cat.url.host_str().unwrap_or("").to_owned();
@@ -371,7 +397,17 @@ pub(crate) fn spawn_next_catalog_page_prefetch(
             let view = map_catalog_view(merged_cat, source_id, &state.proxy_key);
             state.catalogs.insert(actual_key, view.clone()).await;
             if actual_key_differs(&url_key, &view.url, actual_page, &empty_sig) {
-                state.catalogs.insert(url_key, view).await;
+                state.catalogs.insert(url_key, view.clone()).await;
+            }
+            // Populate `src:{sid}|p:{page}|f:...` keys too so `browse_saved_source` hits RAM cache!
+            if let Some(sid) = source_id {
+                let src_actual_key = format!("src:{sid}|p:{actual_page}|f:{empty_sig}");
+                state.catalogs.insert(src_actual_key, view.clone()).await;
+                if actual_page != expected_page
+                    && let Some(sk) = src_expected_key
+                {
+                    state.catalogs.insert(sk, view).await;
+                }
             }
         }
     });
@@ -382,7 +418,26 @@ fn actual_key_differs(orig_key: &str, final_url: &str, page: u32, sig: &str) -> 
     orig_key != candidate
 }
 
-/// Searches in parallel (capped at 4 concurrent requests, 12s timeout each) across all enabled
+const MULTI_SEARCH_CONCURRENCY: usize = 6;
+const MULTI_SEARCH_SOURCE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Searches in parallel (capped at 6 concurrent requests, 8s timeout each) across all enabled
+/// saved sources inside the requested visibility bucket, streaming each source's results as soon
+/// as it finishes via `on_event`.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidUrl`] if `query` is empty or [`AppError::Db`] on SQLite failure.
+pub(crate) async fn search_across_sources_stream(
+    state: &Arc<AppState>,
+    query: &str,
+    filter: VisibilityFilter,
+    on_event: Channel<SourceSearchStreamEvent>,
+) -> Result<MultiSourceSearchResponse, AppError> {
+    search_across_sources_inner(state, query, filter, Some(on_event)).await
+}
+
+/// Searches in parallel (capped at 6 concurrent requests, 8s timeout each) across all enabled
 /// saved sources inside the requested visibility bucket.
 ///
 /// # Errors
@@ -392,6 +447,15 @@ pub(crate) async fn search_across_sources(
     state: &Arc<AppState>,
     query: &str,
     filter: VisibilityFilter,
+) -> Result<MultiSourceSearchResponse, AppError> {
+    search_across_sources_inner(state, query, filter, None).await
+}
+
+async fn search_across_sources_inner(
+    state: &Arc<AppState>,
+    query: &str,
+    filter: VisibilityFilter,
+    on_event: Option<Channel<SourceSearchStreamEvent>>,
 ) -> Result<MultiSourceSearchResponse, AppError> {
     let clean_q = query.trim();
     if clean_q.is_empty() {
@@ -408,14 +472,28 @@ pub(crate) async fn search_across_sources(
         .filter(|s| s.is_enabled != 0)
         .collect();
 
+    let total = sources.len();
+    if let Some(ref ch) = on_event {
+        let _ = ch.send(SourceSearchStreamEvent::Started {
+            query: clean_q.to_owned(),
+            total,
+        });
+    }
+
     if sources.is_empty() {
+        if let Some(ref ch) = on_event {
+            let _ = ch.send(SourceSearchStreamEvent::Finished {
+                query: clean_q.to_owned(),
+                total: 0,
+            });
+        }
         return Ok(MultiSourceSearchResponse {
             query: clean_q.to_owned(),
             groups: Vec::new(),
         });
     }
 
-    let sem = Arc::new(Semaphore::new(4));
+    let sem = Arc::new(Semaphore::new(MULTI_SEARCH_CONCURRENCY));
     let mut set = JoinSet::new();
 
     for (idx, row) in sources.into_iter().enumerate() {
@@ -438,10 +516,19 @@ pub(crate) async fn search_across_sources(
         });
     }
 
-    let mut ordered: Vec<(usize, SourceSearchGroupView)> = Vec::new();
+    let mut ordered: Vec<(usize, SourceSearchGroupView)> = Vec::with_capacity(total);
+    let mut done = 0_usize;
     while let Some(res) = set.join_next().await {
-        if let Ok(item) = res {
-            ordered.push(item);
+        if let Ok((idx, group)) = res {
+            done += 1;
+            if let Some(ref ch) = on_event {
+                let _ = ch.send(SourceSearchStreamEvent::Group {
+                    group: group.clone(),
+                    done,
+                    total,
+                });
+            }
+            ordered.push((idx, group));
         }
     }
     ordered.sort_by(|a, b| {
@@ -449,6 +536,13 @@ pub(crate) async fn search_across_sources(
         let b_has = !b.1.entries.is_empty();
         b_has.cmp(&a_has).then_with(|| a.0.cmp(&b.0))
     });
+
+    if let Some(ref ch) = on_event {
+        let _ = ch.send(SourceSearchStreamEvent::Finished {
+            query: clean_q.to_owned(),
+            total,
+        });
+    }
 
     Ok(MultiSourceSearchResponse {
         query: clean_q.to_owned(),
@@ -481,7 +575,7 @@ async fn search_single_source(
         1,
     );
 
-    match tokio::time::timeout(Duration::from_secs(12), fut).await {
+    match tokio::time::timeout(MULTI_SEARCH_SOURCE_TIMEOUT, fut).await {
         Ok(Ok(cat)) => {
             let mapped = map_catalog_view(cat, Some(source_id), &state.proxy_key);
             SourceSearchGroupView {
@@ -498,7 +592,7 @@ async fn search_single_source(
         Err(_) => SourceSearchGroupView {
             source: view,
             entries: Vec::new(),
-            error: Some("timeout (12s)".to_owned()),
+            error: Some("timeout (8s)".to_owned()),
         },
     }
 }
@@ -561,7 +655,30 @@ async fn auto_record_source_task(deps: AutoRecordDeps, rec: AutoSourceRecord) {
     let Ok(root) = normalize_source_root(rec.url.as_str()) else {
         return;
     };
-    let outcome = detect_site_structure(&deps.http, root.as_str()).await.ok();
+
+    // Short-circuit for already-known sources so opening manga/catalogs never fires redundant
+    // homepage HTML + favicon network probes on every resolve.
+    if let Ok(Some(existing)) = deps
+        .db
+        .find_matching_saved_source(None, root.host_str())
+        .await
+        && existing.icon_url.is_some()
+        && existing.filter_schema_json.is_some()
+    {
+        if let Some(ref sc) = rec.initial_schema {
+            if let Some(h) = root.host_str() {
+                let _ = deps.db.merge_host_filter_schema(h, sc).await;
+            }
+            let _ = deps
+                .db
+                .merge_saved_source_filter_schema(existing.id, sc)
+                .await;
+        }
+        return;
+    }
+
+    let bg_http = deps.http.with_default_priority(RequestPriority::Background);
+    let outcome = detect_site_structure(&bg_http, root.as_str()).await.ok();
 
     let (
         kind,
@@ -603,14 +720,8 @@ async fn auto_record_source_task(deps: AutoRecordDeps, rec: AutoSourceRecord) {
         let _ = deps.db.merge_host_filter_schema(h, sc).await;
     }
 
-    let chosen_icon = resolve_and_cache_icon(
-        &deps.http,
-        &deps.images,
-        &icon_candidates,
-        &root,
-        deps.max_mb,
-    )
-    .await;
+    let chosen_icon =
+        resolve_and_cache_icon(&bg_http, &deps.images, &icon_candidates, &root, deps.max_mb).await;
     let source_key = build_source_key(kind, parser_ref.as_deref(), &root);
     let final_name = if detected_name.trim().is_empty() {
         rec.site_label.as_str()
@@ -748,10 +859,89 @@ fn infer_site_label(url: &Url, hint: &str) -> String {
     hint.to_owned()
 }
 
+/// Read-only descriptor for a built-in official Japanese free manga portal (generic root URL only).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read-only catalog helper exposed for built-in JP portal introspection and unit tests"
+    )
+)]
+pub(crate) struct BuiltinJpPortalView {
+    pub id: String,
+    pub name: String,
+    pub native_name: String,
+    pub base_url: String,
+    pub engine_group: String,
+    pub language: String,
+    pub search_template: Option<String>,
+}
+
+/// Returns the read-only catalog of all 26 built-in official Japanese free manga portals using
+/// generic root domain URLs only (zero hardcoded works or series IDs).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read-only catalog helper exposed for built-in JP portal introspection and unit tests"
+    )
+)]
+pub(crate) fn list_builtin_jp_portals() -> Vec<BuiltinJpPortalView> {
+    jp_portal_catalog()
+        .iter()
+        .map(|portal| BuiltinJpPortalView {
+            id: portal.id.to_owned(),
+            name: portal.name.to_owned(),
+            native_name: portal.native_name.to_owned(),
+            base_url: portal.base_url.to_owned(),
+            engine_group: match portal.engine {
+                JpPortalEngine::GigaViewer => "web_magazine".to_owned(),
+                JpPortalEngine::Comici => "comic_portal".to_owned(),
+                _ => "official_portal".to_owned(),
+            },
+            language: portal.language.to_owned(),
+            search_template: portal.search_template.map(str::to_owned),
+        })
+        .collect()
+}
+
 fn default_kind_from_hint(_hint: &str, url: &Url) -> CmsKind {
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     if match_builtin_adapter_id(&host).is_some() {
         return CmsKind::BuiltInAdapter;
     }
     CmsKind::UniversalHeuristic
+}
+
+#[cfg(test)]
+mod tests {
+    use url::Url;
+
+    use super::list_builtin_jp_portals;
+
+    #[test]
+    fn builtin_jp_portals_catalog_exposes_26_generic_root_domains() {
+        let portals = list_builtin_jp_portals();
+        assert_eq!(
+            portals.len(),
+            26,
+            "must expose all 26 official Japanese portals"
+        );
+        for portal in portals {
+            let parsed = Url::parse(&portal.base_url).expect("valid generic portal URL");
+            assert!(
+                parsed.path() == "/" || parsed.path() == "/manga/official",
+                "portal {} must expose only a generic root domain URL (got {})",
+                portal.id,
+                portal.base_url
+            );
+            assert_eq!(
+                portal.language, "ja",
+                "portal {} language must be 'ja'",
+                portal.id
+            );
+        }
+    }
 }

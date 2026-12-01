@@ -202,11 +202,7 @@ fn build_pages_from_gallery_value(
             && let Some(u) = abs_url(base, direct_str)
             && !is_ignored_image_url(&u)
         {
-            out.push(PageImage {
-                url: u,
-                fallbacks: Vec::new(),
-                referer: page_url.clone(),
-            });
+            out.push(PageImage::simple(u, Vec::new(), page_url.clone()));
             continue;
         }
 
@@ -227,11 +223,7 @@ fn build_pages_from_gallery_value(
                         fallbacks.push(fb);
                     }
                 }
-                out.push(PageImage {
-                    url: primary,
-                    fallbacks,
-                    referer: page_url.clone(),
-                });
+                out.push(PageImage::simple(primary, fallbacks, page_url.clone()));
             }
         } else if !media_id.is_empty() {
             // Try origin relative `/galleries/<media_id>/<n>.<ext>` if no separate CDN prefix exists.
@@ -239,11 +231,7 @@ fn build_pages_from_gallery_value(
             if let Ok(primary) =
                 Url::parse(&format!("{origin}/galleries/{media_id}/{page_num}.{ext}"))
             {
-                out.push(PageImage {
-                    url: primary,
-                    fallbacks: Vec::new(),
-                    referer: page_url.clone(),
-                });
+                out.push(PageImage::simple(primary, Vec::new(), page_url.clone()));
             }
         }
     }
@@ -344,11 +332,11 @@ fn extract_from_thumbnail_grid(doc: &Html, page_url: &Url, base: &Url) -> Option
             merged_fallbacks.push(thumb_url);
         }
 
-        pages.push(PageImage {
-            url: primary,
-            fallbacks: merged_fallbacks,
-            referer: page_url.clone(),
-        });
+        pages.push(PageImage::simple(
+            primary,
+            merged_fallbacks,
+            page_url.clone(),
+        ));
     }
 
     if pages.len() < 3 {

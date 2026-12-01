@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use mangacore::{Chapter, ChapterRef, Manga, PageImage, SiteId};
+use mangacore::{Chapter, ChapterAccessState, ChapterRef, Manga, PageImage, SiteId};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
@@ -672,6 +672,9 @@ async fn persist_series_group(
                 published_at: r.published_at,
                 language: r.language,
                 source_id: r.source_id,
+                access_state: ChapterAccessState::from_storage_str(&r.access_state),
+                scanlation_group: r.scanlation_group,
+                wait_free_at: r.wait_free_at,
             })
         })
         .collect();
@@ -773,6 +776,9 @@ async fn persist_series_group(
                 published_at: None,
                 language: parsed.language.clone(),
                 source_id: Some(parsed.file_sha_short.clone()),
+                access_state: ChapterAccessState::Free,
+                scanlation_group: None,
+                wait_free_at: None,
             });
         }
 
@@ -962,11 +968,7 @@ pub(crate) async fn load_local_chapter(
                 "https://comic.local/page/{manga_id}/{idx}?ch={encoded_ch}"
             ))
             .expect("valid local comic page url");
-            PageImage {
-                url: page_url,
-                fallbacks: Vec::new(),
-                referer: chapter_url.clone(),
-            }
+            PageImage::simple(page_url, Vec::new(), chapter_url.clone())
         })
         .collect();
 

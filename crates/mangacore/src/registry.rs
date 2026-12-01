@@ -4,11 +4,11 @@
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use scraper::Html;
+use scraper::{Html, Selector};
 use tracing::{debug, error, warn};
 use url::Url;
 
@@ -24,7 +24,7 @@ use crate::extract::{
     HtmlMinimumPolicy, extract_chapter_html_adaptive, extract_structured_chapter,
     is_unsupported_api_payload,
 };
-use crate::http::{FetchedPage, HttpClient};
+use crate::http::{FetchedPage, HttpClient, RequestPriority};
 use crate::model::{Chapter, ChapterRef, Manga, Resolved, SiteId};
 use crate::parse::chapters::extract_chapter_number;
 use crate::parse::classify::{PageKind, classify_page};
@@ -37,6 +37,21 @@ use crate::source::generic::GenericSource;
 #[cfg(feature = "headless")]
 use crate::source::headless::{HeadlessBrowser, InteractiveSessionMode};
 use crate::source::{Source, default_adapters};
+
+static NEXT_DATA_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("script#__NEXT_DATA__").expect("static selector is valid"));
+
+/// Complete output from [`Registry::resolve_with_diagnostics_full`], optionally carrying an
+/// already-parsed [`Chapter`] when a direct chapter URL was resolved to avoid double fetching.
+#[derive(Debug, Clone)]
+pub struct ResolveFullOutput {
+    /// Resolved manga, chapter pointer, or catalog page.
+    pub resolved: Resolved,
+    /// Structured recognition & extraction diagnostic report.
+    pub diagnostic: RecognitionDiagnostic,
+    /// Pre-parsed chapter payload extracted during resolution, if available.
+    pub parsed_chapter: Option<Chapter>,
+}
 
 /// Controls whether the registry may launch a headless browser when static extraction fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,6 +129,12 @@ impl Registry {
         &self.http
     }
 
+    /// Returns the matching built-in [`Source::id`] for `url`, or `None` if generic fallback applies.
+    #[must_use]
+    pub fn matching_adapter_id(&self, url: &Url) -> Option<&'static str> {
+        self.find_adapter(url).map(Source::id)
+    }
+
     /// Resolves any user-pasted homepage, catalog, search, series, or chapter link and returns
     /// both the [`Resolved`] entity and a structured [`RecognitionDiagnostic`] (carrying the full
     /// [`SourceDiagnosticReport`]).
@@ -127,6 +148,23 @@ impl Registry {
         raw_url: &str,
         headless_policy: HeadlessPolicy,
     ) -> Result<(Resolved, RecognitionDiagnostic), Box<(ScrapeError, RecognitionDiagnostic)>> {
+        self.resolve_with_diagnostics_full(raw_url, headless_policy, RequestPriority::Foreground)
+            .await
+            .map(|out| (out.resolved, out.diagnostic))
+    }
+
+    /// Resolves any user-pasted link with an explicit [`RequestPriority`], also returning any
+    /// already-parsed [`Chapter`] so callers can populate their chapter cache without a second fetch.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Box<(ScrapeError, RecognitionDiagnostic)>` on failure.
+    pub async fn resolve_with_diagnostics_full(
+        &self,
+        raw_url: &str,
+        headless_policy: HeadlessPolicy,
+        priority: RequestPriority,
+    ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
         let pre = match classify_url_pre_fetch(raw_url) {
             Ok(p) => p,
             Err(diag) => {
@@ -140,6 +178,7 @@ impl Registry {
             return Err(image_url_rejected(raw_url, &pre));
         }
 
+        let scoped_http = self.http.with_default_priority(priority);
         let mut report =
             SourceDiagnosticReport::start(raw_url.trim(), pre.url_kind, Some(pre.website.clone()));
         report.final_url = Some(redact_url_for_diagnostics(url.as_str()));
@@ -155,14 +194,18 @@ impl Registry {
             report.adapter_version = Some(meta.version.to_owned());
             debug!(adapter = adapter.id(), kind = ?pre.url_kind, %url, "trying Strategy D adapter");
 
-            match run_isolated_adapter_resolve(adapter, &self.http, &url, &mut report).await {
+            match run_isolated_adapter_resolve(adapter, &scoped_http, &url, &mut report).await {
                 Ok(resolved) => {
                     report.extraction_confidence = 0.95;
                     report.selected_strategy = Some(ExtractionStrategyKind::SiteAdapter);
                     report.failed_stage = Some("completed".to_owned());
                     let diag =
                         build_success_diagnostic(raw_url, &resolved, &pre, adapter.id(), report);
-                    return Ok((resolved, diag));
+                    return Ok(ResolveFullOutput {
+                        resolved,
+                        diagnostic: diag,
+                        parsed_chapter: None,
+                    });
                 }
                 Err(AdapterOutcome::Terminal(err)) => {
                     return Err(finalize_resolve_failure(
@@ -185,6 +228,7 @@ impl Registry {
         }
 
         self.resolve_fallback_pipeline(
+            &scoped_http,
             raw_url,
             &url,
             &pre,
@@ -202,6 +246,7 @@ impl Registry {
     )]
     async fn resolve_fallback_pipeline(
         &self,
+        http: &HttpClient,
         raw_url: &str,
         url: &Url,
         pre: &PreFetchClassification,
@@ -209,9 +254,9 @@ impl Registry {
         tried_adapter_id: Option<&'static str>,
         prior_status: PriorAdapterStatus,
         mut report: SourceDiagnosticReport,
-    ) -> Result<(Resolved, RecognitionDiagnostic), Box<(ScrapeError, RecognitionDiagnostic)>> {
+    ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
         let fetch_start = Instant::now();
-        let page = match self.http.fetch_html(url).await {
+        let page = match http.fetch_html(url).await {
             Ok(p) => p,
             Err(err) => {
                 report.http_status = status_from_scrape_error(&err);
@@ -228,11 +273,23 @@ impl Registry {
         };
         record_fetched_page_meta(&page, &mut report);
 
-        if let Some(res) = self
-            .try_redirected_adapter_resolve(raw_url, url, pre, &page, tried_adapter_id, &mut report)
+        if let Some((resolved, diag)) = self
+            .try_redirected_adapter_resolve(
+                http,
+                raw_url,
+                url,
+                pre,
+                &page,
+                tried_adapter_id,
+                &mut report,
+            )
             .await
         {
-            return Ok(res);
+            return Ok(ResolveFullOutput {
+                resolved,
+                diagnostic: diag,
+                parsed_chapter: None,
+            });
         }
 
         if is_unsupported_api_payload(page.content_type.as_deref(), &page.html) {
@@ -248,8 +305,17 @@ impl Registry {
             ));
         }
 
-        let analysis = inspect_fetched_page(url, &page, &self.http);
-        apply_analysis_to_report(&analysis, &mut report);
+        let (analysis, sync_outcome) = {
+            let doc = Html::parse_document(&page.html);
+            let analysis = inspect_fetched_page_doc(url, &page, &doc, http);
+            apply_analysis_to_report(&analysis, &mut report);
+            let outcome = if analysis.access_gate.is_some() {
+                None
+            } else {
+                resolve_from_fetched_document_sync(&page, &doc, &analysis, &mut report, fetch_start)
+            };
+            (analysis, outcome)
+        };
 
         if let Some(gate) = analysis.access_gate {
             let err =
@@ -264,14 +330,17 @@ impl Registry {
             ));
         }
 
-        if let Some((resolved, strategy)) =
-            resolve_from_fetched_document(&self.http, &page, &analysis, &mut report, fetch_start)
-                .await
-        {
+        if let Some(outcome) = sync_outcome {
+            let (resolved, strategy, parsed_chapter) =
+                finish_sync_resolve(http, outcome, &mut report).await;
             report.selected_strategy = Some(strategy);
             report.extraction_confidence = 0.88;
             let diag = build_success_diagnostic(raw_url, &resolved, pre, "generic", report);
-            return Ok((resolved, diag));
+            return Ok(ResolveFullOutput {
+                resolved,
+                diagnostic: diag,
+                parsed_chapter,
+            });
         }
 
         if let Some(early_err) = check_static_terminal_outcome(
@@ -287,6 +356,7 @@ impl Registry {
         }
 
         self.try_browser_resolve_fallback(
+            http,
             raw_url,
             url,
             &page.final_url,
@@ -298,8 +368,13 @@ impl Registry {
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "checks redirected host against built-in site adapters with scoped HTTP client"
+    )]
     async fn try_redirected_adapter_resolve(
         &self,
+        http: &HttpClient,
         raw_url: &str,
         orig_url: &Url,
         pre: &PreFetchClassification,
@@ -318,7 +393,7 @@ impl Registry {
         report.adapter_name = Some(meta.name.to_owned());
         report.adapter_version = Some(meta.version.to_owned());
         let resolved =
-            run_isolated_adapter_resolve(redirected_adapter, &self.http, &page.final_url, report)
+            run_isolated_adapter_resolve(redirected_adapter, http, &page.final_url, report)
                 .await
                 .ok()?;
         report.extraction_confidence = 0.94;
@@ -339,6 +414,7 @@ impl Registry {
     )]
     async fn try_browser_resolve_fallback(
         &self,
+        http: &HttpClient,
         raw_url: &str,
         submitted_url: &Url,
         target_url: &Url,
@@ -346,9 +422,9 @@ impl Registry {
         prior_analysis: &PageAnalysis,
         prior_status: PriorAdapterStatus,
         mut report: SourceDiagnosticReport,
-    ) -> Result<(Resolved, RecognitionDiagnostic), Box<(ScrapeError, RecognitionDiagnostic)>> {
+    ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
         let t0 = Instant::now();
-        let strategy_kind = if self.http.has_session_cookies_for(target_url) {
+        let strategy_kind = if http.has_session_cookies_for(target_url) {
             ExtractionStrategyKind::AuthenticatedBrowser
         } else {
             ExtractionStrategyKind::BrowserRendering
@@ -372,8 +448,17 @@ impl Registry {
         };
 
         record_fetched_page_meta(&rendered, &mut report);
-        let analysis = inspect_fetched_page(submitted_url, &rendered, &self.http);
-        apply_analysis_to_report(&analysis, &mut report);
+        let (analysis, sync_outcome) = {
+            let doc = Html::parse_document(&rendered.html);
+            let analysis = inspect_fetched_page_doc(submitted_url, &rendered, &doc, http);
+            apply_analysis_to_report(&analysis, &mut report);
+            let outcome = if analysis.access_gate.is_some() {
+                None
+            } else {
+                resolve_from_fetched_document_sync(&rendered, &doc, &analysis, &mut report, t0)
+            };
+            (analysis, outcome)
+        };
 
         if let Some(gate) = analysis.access_gate {
             let err = access_gate_error(
@@ -392,14 +477,18 @@ impl Registry {
             ));
         }
 
-        if let Some((resolved, _)) =
-            resolve_from_fetched_document(&self.http, &rendered, &analysis, &mut report, t0).await
-        {
+        if let Some(outcome) = sync_outcome {
+            let (resolved, _, parsed_chapter) =
+                finish_sync_resolve(http, outcome, &mut report).await;
             report.selected_strategy = Some(strategy_kind);
             report.extraction_confidence = 0.85;
             let diag =
                 build_success_diagnostic(raw_url, &resolved, pre, "generic_headless", report);
-            return Ok((resolved, diag));
+            return Ok(ResolveFullOutput {
+                resolved,
+                diagnostic: diag,
+                parsed_chapter,
+            });
         }
 
         let code = classify_unresolved_code(&analysis, prior_status);
@@ -508,9 +597,25 @@ impl Registry {
         raw_url: &str,
         headless_policy: HeadlessPolicy,
     ) -> Result<Resolved, ScrapeError> {
-        self.resolve_with_diagnostics(raw_url, headless_policy)
+        self.resolve_with_priority(raw_url, headless_policy, RequestPriority::Foreground)
             .await
-            .map(|(resolved, _)| resolved)
+    }
+
+    /// Resolves a link at an explicit [`RequestPriority`] (e.g. `Background` for update checks or
+    /// `Prefetch` for next catalog pages) so non-visible work yields to foreground requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError`] on validation, transport, API, access, or parsing failure.
+    pub async fn resolve_with_priority(
+        &self,
+        raw_url: &str,
+        headless_policy: HeadlessPolicy,
+        priority: RequestPriority,
+    ) -> Result<Resolved, ScrapeError> {
+        self.resolve_with_diagnostics_full(raw_url, headless_policy, priority)
+            .await
+            .map(|out| out.resolved)
             .map_err(|boxed| boxed.0)
     }
 
@@ -525,6 +630,27 @@ impl Registry {
         url: &Url,
         headless_policy: HeadlessPolicy,
     ) -> Result<(Chapter, SourceDiagnosticReport), Box<(ScrapeError, SourceDiagnosticReport)>> {
+        self.chapter_with_diagnostics_and_priority(
+            url,
+            headless_policy,
+            RequestPriority::Foreground,
+        )
+        .await
+    }
+
+    /// Fetches ordered images and neighbor navigation for a specific chapter URL using an explicit
+    /// [`RequestPriority`] (e.g. `Prefetch` when preloading the next chapter).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Box<(ScrapeError, SourceDiagnosticReport)>` on failure.
+    pub async fn chapter_with_diagnostics_and_priority(
+        &self,
+        url: &Url,
+        headless_policy: HeadlessPolicy,
+        priority: RequestPriority,
+    ) -> Result<(Chapter, SourceDiagnosticReport), Box<(ScrapeError, SourceDiagnosticReport)>> {
+        let scoped_http = self.http.with_default_priority(priority);
         let host = url.host_str().unwrap_or("unknown").to_owned();
         let bare_domain = host.trim_start_matches("www.").to_ascii_lowercase();
         let mut report =
@@ -542,7 +668,7 @@ impl Registry {
             report.adapter_version = Some(meta.version.to_owned());
             debug!(adapter = adapter.id(), %url, "fetching chapter via Strategy D adapter");
 
-            match run_isolated_adapter_chapter(adapter, &self.http, url, &mut report).await {
+            match run_isolated_adapter_chapter(adapter, &scoped_http, url, &mut report).await {
                 Ok(ch) => {
                     report.image_candidates_count = ch.images.len();
                     report.validated_images_count = ch.images.len();
@@ -570,19 +696,27 @@ impl Registry {
             }
         }
 
-        self.chapter_fallback_pipeline(url, headless_policy, tried_adapter_id, prior_status, report)
-            .await
+        self.chapter_fallback_pipeline(
+            &scoped_http,
+            url,
+            headless_policy,
+            tried_adapter_id,
+            prior_status,
+            report,
+        )
+        .await
     }
 
     async fn chapter_fallback_pipeline(
         &self,
+        http: &HttpClient,
         url: &Url,
         headless_policy: HeadlessPolicy,
         tried_adapter_id: Option<&'static str>,
         prior_status: PriorAdapterStatus,
         mut report: SourceDiagnosticReport,
     ) -> Result<(Chapter, SourceDiagnosticReport), Box<(ScrapeError, SourceDiagnosticReport)>> {
-        let page = match self.http.fetch_html(url).await {
+        let page = match http.fetch_html(url).await {
             Ok(p) => p,
             Err(err) => {
                 report.http_status = status_from_scrape_error(&err);
@@ -604,13 +738,9 @@ impl Registry {
             let meta = redirected_adapter.metadata();
             report.adapter_name = Some(meta.name.to_owned());
             report.adapter_version = Some(meta.version.to_owned());
-            if let Ok(ch) = run_isolated_adapter_chapter(
-                redirected_adapter,
-                &self.http,
-                &page.final_url,
-                &mut report,
-            )
-            .await
+            if let Ok(ch) =
+                run_isolated_adapter_chapter(redirected_adapter, http, &page.final_url, &mut report)
+                    .await
             {
                 report.image_candidates_count = ch.images.len();
                 report.validated_images_count = ch.images.len();
@@ -631,8 +761,17 @@ impl Registry {
             return Err(Box::new((err, report)));
         }
 
-        let analysis = inspect_fetched_page(url, &page, &self.http);
-        apply_analysis_to_report(&analysis, &mut report);
+        let (analysis, extracted_chapter) = {
+            let doc = Html::parse_document(&page.html);
+            let analysis = inspect_fetched_page_doc(url, &page, &doc, http);
+            apply_analysis_to_report(&analysis, &mut report);
+            let extracted = if analysis.access_gate.is_some() {
+                None
+            } else {
+                extract_chapter_from_doc(&page, &doc, &analysis, &mut report)
+            };
+            (analysis, extracted)
+        };
 
         if let Some(gate) = analysis.access_gate {
             let err =
@@ -645,8 +784,7 @@ impl Registry {
             return Err(Box::new((err, report)));
         }
 
-        if let Some((chapter, strategy)) = extract_chapter_from_page(&page, &analysis, &mut report)
-        {
+        if let Some((chapter, strategy)) = extracted_chapter {
             report.selected_strategy = Some(strategy);
             report.extraction_confidence = 0.90;
             return Ok((chapter, report));
@@ -746,7 +884,8 @@ impl Registry {
         };
 
         record_fetched_page_meta(&rendered, &mut report);
-        let analysis = inspect_fetched_page(submitted_url, &rendered, &self.http);
+        let doc = Html::parse_document(&rendered.html);
+        let analysis = inspect_fetched_page_doc(submitted_url, &rendered, &doc, &self.http);
         apply_analysis_to_report(&analysis, &mut report);
 
         if let Some(gate) = analysis.access_gate {
@@ -764,7 +903,9 @@ impl Registry {
             return Err(Box::new((err, report)));
         }
 
-        if let Some((chapter, _)) = extract_chapter_from_page(&rendered, &analysis, &mut report) {
+        if let Some((chapter, _)) =
+            extract_chapter_from_doc(&rendered, &doc, &analysis, &mut report)
+        {
             report.selected_strategy = Some(strategy_kind);
             report.extraction_confidence = 0.87;
             return Ok((chapter, report));
@@ -1016,8 +1157,12 @@ async fn run_isolated_adapter_chapter(
     }
 }
 
-fn inspect_fetched_page(submitted: &Url, page: &FetchedPage, http: &HttpClient) -> PageAnalysis {
-    let doc = Html::parse_document(&page.html);
+fn inspect_fetched_page_doc(
+    submitted: &Url,
+    page: &FetchedPage,
+    doc: &Html,
+    http: &HttpClient,
+) -> PageAnalysis {
     let session = if http.has_session_cookies_for(&page.final_url) {
         SessionPresence::WithCookies
     } else {
@@ -1029,7 +1174,7 @@ fn inspect_fetched_page(submitted: &Url, page: &FetchedPage, http: &HttpClient) 
         status: page.status,
         content_type: page.content_type.as_deref(),
         html: &page.html,
-        doc: &doc,
+        doc,
         session,
     })
 }
@@ -1116,13 +1261,25 @@ fn check_static_terminal_outcome(
     None
 }
 
-async fn resolve_from_fetched_document(
-    http: &HttpClient,
+enum SyncResolveOutcome {
+    Resolved {
+        resolved: Resolved,
+        strategy: ExtractionStrategyKind,
+    },
+    Chapter {
+        chapter: Chapter,
+        host: String,
+        strategy: ExtractionStrategyKind,
+    },
+}
+
+fn resolve_from_fetched_document_sync(
     page: &FetchedPage,
+    doc: &Html,
     analysis: &PageAnalysis,
     report: &mut SourceDiagnosticReport,
     timer: Instant,
-) -> Option<(Resolved, ExtractionStrategyKind)> {
+) -> Option<SyncResolveOutcome> {
     let host = page
         .final_url
         .host_str()
@@ -1149,20 +1306,18 @@ async fn resolve_from_fetched_document(
             GenericSource::parse_catalog_html(&page.html, &page.final_url, cat_kind)
     {
         record_catalog_trace(report, "catalog_html", catalog.entries.len(), timer);
-        return Some((
-            Resolved::Catalog(Box::new(catalog)),
-            ExtractionStrategyKind::NativeHtml,
-        ));
+        return Some(SyncResolveOutcome::Resolved {
+            resolved: Resolved::Catalog(Box::new(catalog)),
+            strategy: ExtractionStrategyKind::NativeHtml,
+        });
     }
+
+    let has_next_data = doc.select(&NEXT_DATA_SEL).next().is_some();
 
     if analysis.page_kind == UrlKind::MangaDetail
         && let Ok(manga) = GenericSource::parse_manga_html(&page.html, &page.final_url)
     {
-        let used_structured = Html::parse_document(&page.html)
-            .select(&scraper::Selector::parse("script#__NEXT_DATA__").expect("valid selector"))
-            .next()
-            .is_some();
-        let strategy = if used_structured {
+        let strategy = if has_next_data {
             ExtractionStrategyKind::StructuredDataAndApi
         } else {
             ExtractionStrategyKind::NativeHtml
@@ -1174,20 +1329,22 @@ async fn resolve_from_fetched_document(
             manga.chapters.len(),
             timer,
         );
-        return Some((Resolved::Manga(Box::new(manga)), strategy));
+        return Some(SyncResolveOutcome::Resolved {
+            resolved: Resolved::Manga(Box::new(manga)),
+            strategy,
+        });
     }
 
-    if let Some((chapter, strategy)) = extract_chapter_from_page(page, analysis, report) {
-        let resolved = resolve_chapter_with_parent(http, chapter, &host, report).await;
-        return Some((resolved, strategy));
+    if let Some((chapter, strategy)) = extract_chapter_from_doc(page, doc, analysis, report) {
+        return Some(SyncResolveOutcome::Chapter {
+            chapter,
+            host,
+            strategy,
+        });
     }
 
     if let Ok(manga) = GenericSource::parse_manga_html(&page.html, &page.final_url) {
-        let used_structured = Html::parse_document(&page.html)
-            .select(&scraper::Selector::parse("script#__NEXT_DATA__").expect("valid selector"))
-            .next()
-            .is_some()
-            && matches!(analysis.page_kind, UrlKind::MangaDetail);
+        let used_structured = has_next_data && matches!(analysis.page_kind, UrlKind::MangaDetail);
         let strategy = if used_structured {
             ExtractionStrategyKind::StructuredDataAndApi
         } else {
@@ -1200,22 +1357,44 @@ async fn resolve_from_fetched_document(
             manga.chapters.len(),
             timer,
         );
-        return Some((Resolved::Manga(Box::new(manga)), strategy));
+        return Some(SyncResolveOutcome::Resolved {
+            resolved: Resolved::Manga(Box::new(manga)),
+            strategy,
+        });
     }
 
-    let kind = classify_page(&Html::parse_document(&page.html), &page.final_url);
+    let kind = classify_page(doc, &page.final_url);
     if kind == PageKind::Unknown
         && let Ok(catalog) =
             GenericSource::parse_catalog_html(&page.html, &page.final_url, UrlKind::CatalogPage)
     {
         record_catalog_trace(report, "catalog_fallback", catalog.entries.len(), timer);
-        return Some((
-            Resolved::Catalog(Box::new(catalog)),
-            ExtractionStrategyKind::NativeHtml,
-        ));
+        return Some(SyncResolveOutcome::Resolved {
+            resolved: Resolved::Catalog(Box::new(catalog)),
+            strategy: ExtractionStrategyKind::NativeHtml,
+        });
     }
 
     None
+}
+
+async fn finish_sync_resolve(
+    http: &HttpClient,
+    outcome: SyncResolveOutcome,
+    report: &mut SourceDiagnosticReport,
+) -> (Resolved, ExtractionStrategyKind, Option<Chapter>) {
+    match outcome {
+        SyncResolveOutcome::Resolved { resolved, strategy } => (resolved, strategy, None),
+        SyncResolveOutcome::Chapter {
+            chapter,
+            host,
+            strategy,
+        } => {
+            let cached_chapter = chapter.clone();
+            let resolved = resolve_chapter_with_parent(http, chapter, &host, report).await;
+            (resolved, strategy, Some(cached_chapter))
+        }
+    }
 }
 
 async fn resolve_chapter_with_parent(
@@ -1303,16 +1482,16 @@ fn record_catalog_trace_with_strategy(
     });
 }
 
-fn extract_chapter_from_page(
+fn extract_chapter_from_doc(
     page: &FetchedPage,
+    doc: &Html,
     analysis: &PageAnalysis,
     report: &mut SourceDiagnosticReport,
 ) -> Option<(Chapter, ExtractionStrategyKind)> {
-    let doc = Html::parse_document(&page.html);
-    let base = effective_base_url(&doc, &page.final_url);
+    let base = effective_base_url(doc, &page.final_url);
 
     let t_c = Instant::now();
-    if let Some(structured) = extract_structured_chapter(&doc, &page.html, &page.final_url, &base) {
+    if let Some(structured) = extract_structured_chapter(doc, &page.html, &page.final_url, &base) {
         let validated = structured.chapter.images.len();
         report.image_candidates_count =
             report.image_candidates_count.max(structured.raw_candidates);
@@ -1345,7 +1524,7 @@ fn extract_chapter_from_page(
     } else {
         HtmlMinimumPolicy::StandardThree
     };
-    let html_out = extract_chapter_html_adaptive(&doc, &page.final_url, &base, policy);
+    let html_out = extract_chapter_html_adaptive(doc, &page.final_url, &base, policy);
     report.image_candidates_count = report.image_candidates_count.max(html_out.raw_candidates);
     if html_out.blob_urls_seen > 0 {
         report

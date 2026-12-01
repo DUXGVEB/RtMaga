@@ -133,11 +133,7 @@ fn extract_from_dom(doc: &Html, page_url: &Url, base: &Url) -> Vec<PageImage> {
     best_images
         .into_iter()
         .filter(|c| seen.insert(c.primary.as_str().to_owned()))
-        .map(|c| PageImage {
-            url: c.primary,
-            fallbacks: c.fallbacks,
-            referer: page_url.clone(),
-        })
+        .map(|c| PageImage::simple(c.primary, c.fallbacks, page_url.clone()))
         .collect()
 }
 
@@ -217,10 +213,6 @@ fn extract_from_scripts(doc: &Html, page_url: &Url, base: &Url) -> Vec<PageImage
     best_group
         .into_iter()
         .filter(|u| seen.insert(u.as_str().to_owned()))
-        .map(|url| PageImage {
-            url,
-            fallbacks: Vec::new(),
-            referer: page_url.clone(),
-        })
+        .map(|url| PageImage::simple(url, Vec::new(), page_url.clone()))
         .collect()
 }

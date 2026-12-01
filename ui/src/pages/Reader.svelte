@@ -27,8 +27,16 @@
     ZoomOut,
   } from "lucide-svelte";
   import { flushSync, tick, untrack } from "svelte";
-  import { api, formatAppError, imgProxyUrl } from "../lib/api";
+  import {
+    api,
+    formatAppError,
+    imgProxyUrl,
+    isChapterAccessLocked,
+    isPaywallAppError,
+  } from "../lib/api";
   import BubbleMagnifierCard from "../lib/components/BubbleMagnifierCard.svelte";
+  import ChapterAccessBadge from "../lib/components/ChapterAccessBadge.svelte";
+  import ChapterLockState from "../lib/components/ChapterLockState.svelte";
   import FloatingControls from "../lib/components/FloatingControls.svelte";
   import LatticeLoader from "../lib/components/LatticeLoader.svelte";
   import PageImage from "../lib/components/PageImage.svelte";
@@ -36,37 +44,56 @@
   import SourceDiagnosticCard from "../lib/components/SourceDiagnosticCard.svelte";
   import SquishSwitch from "../lib/components/SquishSwitch.svelte";
   import {
+    adaptiveReaderPanel,
     backdropFade,
     badgePop,
     collapseReveal,
     createOverlayGuard,
     drawerSlide,
     popoverPop,
+    prefersReducedMotion,
     viewReveal,
   } from "../lib/motion";
   import {
+    captureIntraPageFocalRatio,
     clampZoomPan,
+    computeAnchoredHorizontalGroupIndex,
+    computeAnchoredVerticalScrollTop,
     computeAnchoredZoom,
     computeFocusedZoom,
     computeHorizontalTrackMetrics,
     computeNavStepCooldownMs,
     computePageLoadMode,
+    computeResponsiveVerticalMarginPx,
     computeSeamlessTrackTranslateX,
     computeVerticalSpeedMultiplier,
+    createRafReadWriteBatcher,
     detectWebtoonFromDimensions,
-    focusBrightness,
     partitionPages,
     resolveHorizontalTapAction,
     type PageDimensionSample,
     type RectBox,
   } from "../lib/readerLayout";
+  import {
+    computeHorizontalDynamicDim,
+    computeHorizontalSpringOmega,
+    computeScrollDecayLambda,
+    computeVerticalDynamicDim,
+    createHorizontalSpringTrack,
+    createVerticalSmoothScroller,
+    normalizeWheelDelta,
+    resolveHorizontalKeyStep,
+    resolveHorizontalWheelProgress,
+  } from "../lib/smoothReaderScroll";
   import { aiTranslateStore } from "../lib/stores/aiTranslate.svelte";
   import { deviceEnv } from "../lib/stores/deviceEnv.svelte";
   import { libraryCache } from "../lib/stores/libraryCache.svelte";
+  import { readingNotificationStore } from "../lib/stores/readingNotification.svelte";
   import { router } from "../lib/stores/router.svelte";
   import { settingsStore } from "../lib/stores/settings.svelte";
   import { toasts } from "../lib/stores/toast.svelte";
   import type {
+    ChapterAccessState,
     ChapterView,
     FloatingEdge,
     FloatingScreenKey,
@@ -214,7 +241,7 @@
   } | null = null;
   let verticalZoomCommitTimer: number | null = null;
 
-  // Isolated Horizontal RTL center-focus peek track & snap state.
+  // Isolated Horizontal RTL/LTR center-focus peek track & rAF spring state.
   let activeGroupIdx = $state(0);
   let horizontalAtEnd = $state(false);
   let horizontalVpWidth = $state(typeof window !== "undefined" ? window.innerWidth : 1280);
@@ -222,10 +249,21 @@
   let horizontalDragging = $state(false);
   let horizontalDragOffsetPx = $state(0);
   let suppressTrackTransition = $state(false);
+  let horizontalVisualX = $state(0);
+  let horizontalSpringActive = $state(false);
   let seamlessTrackEl = $state<HTMLDivElement | null>(null);
   let seamlessActiveLeft = $state<number | null>(null);
   let seamlessActiveWidth = $state(0);
+  let seamlessSlideMetrics = $state<Record<number, { center: number; width: number }>>({});
+  let verticalChapterTransitionKey = $state(0);
   let horizontalDragDidMove = false;
+  const pageDimOpacityCache = new WeakMap<HTMLElement, number>();
+  const pageDimScrimCache = new WeakMap<HTMLElement, HTMLElement>();
+  const frameBatcher = createRafReadWriteBatcher();
+  let trackTransitionRestoreRaf: number | null = null;
+  let zoomTransitionRestoreRaf: number | null = null;
+  let initialScrollVerifyRaf: number | null = null;
+  let appendAdjustRaf: number | null = null;
   let pinchPointers = new Map<number, { x: number; y: number }>();
   let pinchSource: "none" | "touch" | "pointer" = "none";
   let pinchStartDist = 0;
@@ -252,11 +290,23 @@
   let pendingMangaSettings: { id: number; settings: ReaderSettings } | null = null;
   let idleDimTimer: number | null = null;
   let toolbarAutoHideTimer: number | null = null;
+  // Rigid resize-session page/scroll position anchor (locks viewed page across live resize).
+  interface ResizeAnchorSnapshot {
+    chapterUrl: string;
+    pageIdx: number;
+    intraPageRatio: number;
+    viewportAnchorFraction: number;
+    atVeryTop: boolean;
+    horizontalAtEnd: boolean;
+  }
+  const RESIZE_SETTLE_MS = 180;
+  let resizeAnchorActive = $state(false);
+  let lastStableAnchor: ResizeAnchorSnapshot | null = null;
+  let lockedResizeAnchor: ResizeAnchorSnapshot | null = null;
+  let resizeSettleTimer: number | null = null;
+
   let singleTapTimer: number | null = null;
-  let orientationRestoreTimer: number | null = null;
   let zoomFocusSettleTimer: number | null = null;
-  let verticalAnimRaf: number | null = null;
-  let verticalAnimTargetTop = 0;
   let lastTapAt = 0;
   let lastTapX = 0;
   let lastTapY = 0;
@@ -291,7 +341,6 @@
     pageIndex: number;
   } | null = null;
   let restoreTimer: number | null = null;
-  let focusRaf: number | null = null;
   let markedReadSet = new Set<string>();
   let dimensionSamples = new Map<number, PageDimensionSample>();
   let webtoonDecidedForChapter = false;
@@ -433,6 +482,9 @@
   const effectiveNoGap = $derived(isAutoWebtoonActive || vCfg.noGapMode);
 
   const effectiveVerticalGapPx = $derived(effectiveNoGap ? 0 : vCfg.pageGapPx);
+  const effectiveVerticalMarginPx = $derived(
+    computeResponsiveVerticalMarginPx(behavior.verticalMarginPx, deviceEnv.viewportWidth)
+  );
 
   const isHorizontal = $derived(effectiveOrientation === "horizontal");
   const effectiveHorizontalDirection = $derived<HorizontalDirection>(hCfg.direction);
@@ -441,6 +493,101 @@
   const activeChapter = $derived(
     strip.find((c) => normUrl(c.url) === normUrl(activeUrl)) ?? strip[strip.length - 1] ?? null
   );
+  const activeChapterRef = $derived(
+    manga?.chapters.find((c) => normUrl(c.url) === normUrl(activeUrl || chapterUrl)) ?? null
+  );
+  const lockedChapterInfo = $derived.by<{
+    accessState: ChapterAccessState;
+    chapterName: string;
+    chapterUrl: string;
+    waitFreeAt: string | null;
+    lockReason: string | null;
+    prevFreeUrl: string | null;
+    nextFreeUrl: string | null;
+    prevFreeLabel: string | null;
+    nextFreeLabel: string | null;
+  } | null>(() => {
+    const findNeighborFree = (targetUrl: string) => {
+      if (!manga || manga.chapters.length === 0) {
+        return {
+          prevFreeUrl: null,
+          nextFreeUrl: null,
+          prevFreeLabel: null,
+          nextFreeLabel: null,
+        };
+      }
+      const idx = manga.chapters.findIndex((c) => normUrl(c.url) === normUrl(targetUrl));
+      if (idx < 0) {
+        const anyFree = manga.chapters.find((c) => (c.accessState ?? "free") === "free");
+        return {
+          prevFreeUrl: null,
+          nextFreeUrl: anyFree?.url ?? null,
+          prevFreeLabel: null,
+          nextFreeLabel: anyFree?.name ?? null,
+        };
+      }
+      let prevFree: (typeof manga.chapters)[number] | null = null;
+      for (let i = idx - 1; i >= 0; i -= 1) {
+        if ((manga.chapters[i].accessState ?? "free") === "free") {
+          prevFree = manga.chapters[i];
+          break;
+        }
+      }
+      let nextFree: (typeof manga.chapters)[number] | null = null;
+      for (let i = idx + 1; i < manga.chapters.length; i += 1) {
+        if ((manga.chapters[i].accessState ?? "free") === "free") {
+          nextFree = manga.chapters[i];
+          break;
+        }
+      }
+      return {
+        prevFreeUrl: prevFree?.url ?? null,
+        nextFreeUrl: nextFree?.url ?? null,
+        prevFreeLabel: prevFree?.name ?? null,
+        nextFreeLabel: nextFree?.name ?? null,
+      };
+    };
+
+    const lookupLabel = (u: string | null) =>
+      u && manga ? (manga.chapters.find((c) => normUrl(c.url) === normUrl(u))?.name ?? null) : null;
+
+    if (activeChapter && isChapterAccessLocked(activeChapter)) {
+      const fallback = findNeighborFree(activeChapter.url);
+      const prevFreeUrl = activeChapter.prevFree ?? fallback.prevFreeUrl;
+      const nextFreeUrl = activeChapter.nextFree ?? fallback.nextFreeUrl;
+      return {
+        accessState: activeChapter.accessState,
+        chapterName: activeChapter.name || activeChapterRef?.name || "",
+        chapterUrl: activeChapter.url,
+        waitFreeAt: activeChapter.waitFreeAt ?? activeChapterRef?.waitFreeAt ?? null,
+        lockReason: activeChapter.lockReason ?? null,
+        prevFreeUrl,
+        nextFreeUrl,
+        prevFreeLabel: lookupLabel(prevFreeUrl) ?? fallback.prevFreeLabel,
+        nextFreeLabel: lookupLabel(nextFreeUrl) ?? fallback.nextFreeLabel,
+      };
+    }
+
+    if (errorState && isPaywallAppError(errorState)) {
+      const target = errorState.externalUrl || chapterUrl;
+      const fallback = findNeighborFree(target);
+      const inferredState: ChapterAccessState =
+        activeChapterRef?.accessState === "wait_free" ? "wait_free" : "locked";
+      return {
+        accessState: inferredState,
+        chapterName: activeChapterRef?.name ?? "",
+        chapterUrl: target,
+        waitFreeAt: activeChapterRef?.waitFreeAt ?? null,
+        lockReason: errorState.detail || errorState.title || null,
+        prevFreeUrl: fallback.prevFreeUrl,
+        nextFreeUrl: fallback.nextFreeUrl,
+        prevFreeLabel: fallback.prevFreeLabel,
+        nextFreeLabel: fallback.nextFreeLabel,
+      };
+    }
+
+    return null;
+  });
 
   const lastChapter = $derived(strip[strip.length - 1] ?? null);
   const totalPages = $derived(activeChapter?.images.length ?? 0);
@@ -473,34 +620,155 @@
   );
   const horizontalDirSign = $derived(isRtl ? 1 : -1);
   const isHorizontalSeamless = $derived(isHorizontal && hCfg.noGapMode);
-  const horizontalTrackTranslateX = $derived(
-    horizontalDirSign * activeHorizontalSlideIdx * horizontalTrackMetrics.stride +
-      horizontalDragOffsetPx
+  const horizontalRestTargetX = $derived(
+    !isHorizontal
+      ? 0
+      : isHorizontalSeamless
+        ? seamlessActiveLeft !== null
+          ? computeSeamlessTrackTranslateX(
+              horizontalVpWidth,
+              seamlessActiveLeft,
+              seamlessActiveWidth,
+              0
+            )
+          : 0
+        : horizontalDirSign * activeHorizontalSlideIdx * horizontalTrackMetrics.stride
   );
   const horizontalTrackStyle = $derived(
-    `transform: translate3d(${horizontalTrackTranslateX}px, 0, 0); transition: ${
-      horizontalDragging || suppressTrackTransition
-        ? "none"
-        : "transform 320ms cubic-bezier(0.22, 1, 0.36, 1)"
-    }; will-change: transform;`
-  );
-  const seamlessTrackTranslateX = $derived(
-    seamlessActiveLeft !== null
-      ? computeSeamlessTrackTranslateX(
-          horizontalVpWidth,
-          seamlessActiveLeft,
-          seamlessActiveWidth,
-          horizontalDragOffsetPx
-        )
-      : horizontalDragOffsetPx
+    `transform: translate3d(${horizontalVisualX.toFixed(2)}px, 0, 0);${
+      horizontalDragging || horizontalSpringActive ? " will-change: transform;" : ""
+    }`
   );
   const seamlessTrackStyle = $derived(
-    `transform: translate3d(${seamlessTrackTranslateX}px, 0, 0); transition: ${
-      horizontalDragging || suppressTrackTransition
-        ? "none"
-        : "transform 320ms cubic-bezier(0.22, 1, 0.36, 1)"
-    }; will-change: transform;`
+    `transform: translate3d(${horizontalVisualX.toFixed(2)}px, 0, 0);${
+      horizontalDragging || horizontalSpringActive ? " will-change: transform;" : ""
+    }`
   );
+  const horizontalSlideDimTransitionCss = $derived(
+    horizontalDragging || horizontalSpringActive || resizeAnchorActive || suppressTrackTransition
+      ? "none"
+      : "opacity 160ms cubic-bezier(0.2, 0, 0, 1)"
+  );
+
+  function computeHorizontalSlideOpacity(slideIdx: number, seamless: boolean): number {
+    if (!hCfg.dimUnfocused || hCfg.dimLevel <= 0) return 1;
+    if (seamless) {
+      const meta = seamlessSlideMetrics[slideIdx];
+      if (meta && meta.width > 0) {
+        const offsetFromCenter = meta.center + horizontalVisualX - horizontalVpWidth / 2;
+        return computeHorizontalDynamicDim({
+          offsetFromCenterPx: offsetFromCenter,
+          stridePx: Math.max(220, meta.width),
+          dimEnabled: hCfg.dimUnfocused,
+          dimLevel: hCfg.dimLevel,
+        }).brightness;
+      }
+      const fallbackOffset = (slideIdx - activeHorizontalSlideIdx) * Math.max(240, horizontalVpWidth * 0.72);
+      return computeHorizontalDynamicDim({
+        offsetFromCenterPx: fallbackOffset,
+        stridePx: Math.max(240, horizontalVpWidth * 0.72),
+        dimEnabled: hCfg.dimUnfocused,
+        dimLevel: hCfg.dimLevel,
+      }).brightness;
+    }
+    const stride = horizontalTrackMetrics.stride;
+    const slideOffsetFromCenter = (isRtl ? -slideIdx * stride : slideIdx * stride) + horizontalVisualX;
+    return computeHorizontalDynamicDim({
+      offsetFromCenterPx: slideOffsetFromCenter,
+      stridePx: stride,
+      dimEnabled: hCfg.dimUnfocused,
+      dimLevel: hCfg.dimLevel,
+    }).brightness;
+  }
+
+  const verticalScroller = createVerticalSmoothScroller({
+    getPosition: () => scrollEl?.scrollTop ?? 0,
+    getBounds: () => ({
+      min: 0,
+      max: scrollEl ? Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight) : 0,
+    }),
+    applyPosition: (pos) => {
+      if (scrollEl) {
+        scrollEl.scrollTop = pos;
+        if (!resizeAnchorActive && !loadingInitial && Date.now() >= zoomTransitionLockUntil) {
+          scheduleScrollFrame();
+        }
+      }
+    },
+    isReducedMotion: () => prefersReducedMotion(),
+    isBlocked: () =>
+      isHorizontal ||
+      resizeAnchorActive ||
+      loadingInitial ||
+      zoomPinching ||
+      zoomPanning ||
+      Boolean(pendingVerticalZoomCommit),
+    onSettled: () => {
+      scheduleScrollFrame();
+    },
+  });
+
+  const horizontalTrackSpring = createHorizontalSpringTrack({
+    onFrame: (pos, active) => {
+      horizontalVisualX = pos;
+      horizontalSpringActive = active;
+    },
+    isReducedMotion: () => prefersReducedMotion(),
+    isBlocked: () => !isHorizontal || resizeAnchorActive || loadingInitial,
+  });
+
+  let prevHSlideIdx = -1;
+  let prevHChapUrl = "";
+  let prevHModeSig = "";
+  $effect(() => {
+    if (!isHorizontal || !activeChapter) {
+      horizontalTrackSpring.cancel();
+      horizontalSpringActive = false;
+      prevHSlideIdx = -1;
+      prevHChapUrl = "";
+      prevHModeSig = "";
+      return;
+    }
+
+    const chapUrl = activeChapter.url;
+    const slideIdx = activeHorizontalSlideIdx;
+    const modeSig = `${isHorizontalSeamless}|${effectiveHorizontalDirection}|${effectivePagesPerGroup}|${horizontalVpWidth}|${horizontalVpHeight}`;
+    const targetX = horizontalRestTargetX;
+    const dragging = horizontalDragging;
+    const dragOffset = horizontalDragOffsetPx;
+    const blocked = resizeAnchorActive || suppressTrackTransition;
+    const speed = behavior.navigationSpeed;
+
+    if (dragging) {
+      horizontalTrackSpring.snapTo(targetX + dragOffset);
+      prevHSlideIdx = slideIdx;
+      prevHChapUrl = chapUrl;
+      prevHModeSig = modeSig;
+      return;
+    }
+
+    const chapterChanged = prevHChapUrl !== chapUrl;
+    const modeOrViewportChanged = prevHModeSig !== modeSig;
+    const slideDelta = prevHSlideIdx >= 0 ? Math.abs(slideIdx - prevHSlideIdx) : 99;
+    prevHSlideIdx = slideIdx;
+    prevHChapUrl = chapUrl;
+    prevHModeSig = modeSig;
+
+    const shouldSnap =
+      blocked ||
+      chapterChanged ||
+      modeOrViewportChanged ||
+      slideDelta > 2 ||
+      prefersReducedMotion();
+
+    if (shouldSnap) {
+      horizontalTrackSpring.snapTo(targetX);
+    } else {
+      horizontalTrackSpring.animateTo(targetX, {
+        omega: computeHorizontalSpringOmega(speed),
+      });
+    }
+  });
   const visibleHorizontalSlides = $derived.by(() => {
     if (!isHorizontal || isHorizontalSeamless || !activeChapter) return [];
     const endIdx = horizontalEndSlideIdx;
@@ -530,40 +798,113 @@
     return slides;
   });
 
+  interface SeamlessTrackSnapshot {
+    metrics: Record<number, { center: number; width: number }>;
+    activeLeft: number | null;
+    activeWidth: number;
+  }
+
+  function scheduleTrackTransitionRestore() {
+    if (trackTransitionRestoreRaf !== null) {
+      window.cancelAnimationFrame(trackTransitionRestoreRaf);
+    }
+    trackTransitionRestoreRaf = window.requestAnimationFrame(() => {
+      trackTransitionRestoreRaf = null;
+      if (!resizeAnchorActive) {
+        suppressTrackTransition = false;
+      }
+    });
+  }
+
+  function scheduleZoomTransitionRestore() {
+    if (zoomTransitionRestoreRaf !== null) {
+      window.cancelAnimationFrame(zoomTransitionRestoreRaf);
+    }
+    zoomTransitionRestoreRaf = window.requestAnimationFrame(() => {
+      zoomTransitionRestoreRaf = null;
+      zoomSuppressTransition = false;
+    });
+  }
+
+  // Single batched READ pass across seamless track children (zero duplicate offset reads).
+  function readSeamlessTrackMetrics(targetSlideIdx: number): SeamlessTrackSnapshot | null {
+    if (!seamlessTrackEl) return null;
+    const metrics: Record<number, { center: number; width: number }> = {};
+    let activeLeft: number | null = null;
+    let activeWidth = 0;
+    const children = seamlessTrackEl.querySelectorAll<HTMLElement>("[data-hslide-idx]");
+    for (const child of children) {
+      const idx = Number(child.dataset.hslideIdx);
+      if (!Number.isFinite(idx)) continue;
+      const w = child.offsetWidth;
+      const left = child.offsetLeft;
+      if (w > 0) {
+        metrics[idx] = { center: left + w / 2, width: w };
+      }
+      if (idx === targetSlideIdx) {
+        activeLeft = left;
+        activeWidth = w;
+      }
+    }
+    return { metrics, activeLeft, activeWidth };
+  }
+
+  function applySeamlessTrackSnapshot(snap: SeamlessTrackSnapshot | null, instant: boolean) {
+    if (!snap) return;
+    seamlessSlideMetrics = snap.metrics;
+    if (snap.activeLeft === null) return;
+    if (instant || resizeAnchorActive) {
+      suppressTrackTransition = true;
+      seamlessActiveLeft = snap.activeLeft;
+      seamlessActiveWidth = snap.activeWidth;
+      if (!resizeAnchorActive) {
+        scheduleTrackTransitionRestore();
+      }
+    } else {
+      seamlessActiveLeft = snap.activeLeft;
+      seamlessActiveWidth = snap.activeWidth;
+    }
+  }
+
   function recalcSeamlessCenter(instant = false) {
     if (!isHorizontalSeamless || !seamlessTrackEl) return;
-    const activeEl = seamlessTrackEl.querySelector<HTMLElement>(
-      `[data-hslide-idx="${activeHorizontalSlideIdx}"]`
+    const snap = readSeamlessTrackMetrics(activeHorizontalSlideIdx);
+    applySeamlessTrackSnapshot(snap, instant);
+  }
+
+  function scheduleSeamlessCenterRecalc(instant = false) {
+    if (!isHorizontalSeamless) return;
+    frameBatcher.schedule(
+      "seamless-center",
+      () => (isHorizontalSeamless ? readSeamlessTrackMetrics(activeHorizontalSlideIdx) : null),
+      (snap) => {
+        if (!isHorizontalSeamless) return;
+        applySeamlessTrackSnapshot(snap, instant);
+      }
     );
-    if (!activeEl) return;
-    if (instant) {
-      suppressTrackTransition = true;
-      seamlessActiveLeft = activeEl.offsetLeft;
-      seamlessActiveWidth = activeEl.offsetWidth;
-      window.requestAnimationFrame(() => {
-        suppressTrackTransition = false;
-      });
-    } else {
-      seamlessActiveLeft = activeEl.offsetLeft;
-      seamlessActiveWidth = activeEl.offsetWidth;
-    }
   }
 
   function syncHorizontalViewportSize(instant = true) {
     if (!scrollEl) return;
+    // Batched READ phase: read viewport dimensions + seamless track metrics before any writes.
     const w = scrollEl.clientWidth || window.innerWidth;
     const h = scrollEl.clientHeight || window.innerHeight;
-    if (w > 0) horizontalVpWidth = w;
-    if (h > 0) horizontalVpHeight = h;
+    const seamlessSnap = isHorizontalSeamless
+      ? readSeamlessTrackMetrics(activeHorizontalSlideIdx)
+      : null;
+
+    // Batched WRITE phase:
+    if (w > 0 && w !== horizontalVpWidth) horizontalVpWidth = w;
+    if (h > 0 && h !== horizontalVpHeight) horizontalVpHeight = h;
     if (isHorizontalSeamless) {
-      recalcSeamlessCenter(instant);
+      applySeamlessTrackSnapshot(seamlessSnap, instant);
       return;
     }
-    if (instant) {
+    if (instant || resizeAnchorActive) {
       suppressTrackTransition = true;
-      window.requestAnimationFrame(() => {
-        suppressTrackTransition = false;
-      });
+      if (!resizeAnchorActive) {
+        scheduleTrackTransitionRestore();
+      }
     }
   }
 
@@ -646,9 +987,7 @@
     const clampedTop = Math.max(0, Math.min(maxTop, pending.targetScrollTop));
     scrollEl.scrollTop = clampedTop;
     lastScrollOffset = clampedTop;
-    window.requestAnimationFrame(() => {
-      zoomSuppressTransition = false;
-    });
+    scheduleZoomTransitionRestore();
   }
 
   /**
@@ -663,6 +1002,7 @@
     baseDocHeight: number
   ) {
     if (!scrollEl) return;
+    cancelVerticalSmoothScroll();
     commitPendingVerticalZoom();
 
     const st0 = scrollEl.scrollTop;
@@ -706,40 +1046,31 @@
   }
 
   function cancelVerticalSmoothScroll() {
-    if (verticalAnimRaf !== null) {
-      window.cancelAnimationFrame(verticalAnimRaf);
-      verticalAnimRaf = null;
-    }
+    verticalScroller.cancel();
   }
 
-  function animateVerticalScrollBy(deltaPx: number) {
-    if (!scrollEl || isHorizontal) return;
-    const maxTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
-    const startBase = verticalAnimRaf !== null ? verticalAnimTargetTop : scrollEl.scrollTop;
-    verticalAnimTargetTop = Math.max(0, Math.min(maxTop, startBase + deltaPx));
+  function cancelAllSmoothMotion() {
+    verticalScroller.cancel();
+    horizontalTrackSpring.cancel();
+    horizontalSpringActive = false;
+  }
 
-    if (verticalAnimRaf !== null) return;
-
-    const step = () => {
-      if (!scrollEl || isHorizontal) {
-        verticalAnimRaf = null;
-        return;
-      }
-      const speedMult = computeVerticalSpeedMultiplier(behavior.navigationSpeed);
-      const factor = Math.min(0.45, Math.max(0.14, 0.2 * speedMult));
-      const diff = verticalAnimTargetTop - scrollEl.scrollTop;
-      if (Math.abs(diff) <= 1.2) {
-        scrollEl.scrollTop = verticalAnimTargetTop;
-        verticalAnimRaf = null;
-        return;
-      }
-      scrollEl.scrollTop += diff * factor;
-      verticalAnimRaf = window.requestAnimationFrame(step);
-    };
-    verticalAnimRaf = window.requestAnimationFrame(step);
+  function animateVerticalScrollBy(
+    deltaPx: number,
+    opts: { isTrackpad?: boolean; maxLeadPx?: number } = {}
+  ) {
+    if (!scrollEl || isHorizontal || resizeAnchorActive) return;
+    const lambda = computeScrollDecayLambda(behavior.navigationSpeed, opts.isTrackpad ?? false);
+    const maxLeadPx = opts.maxLeadPx ?? Math.max(scrollEl.clientHeight * 1.4, 900);
+    verticalScroller.scrollBy(deltaPx, {
+      lambda,
+      maxLeadPx,
+      reducedMotion: prefersReducedMotion(),
+    });
   }
 
   function resetZoom(anchorClientY?: number, immediate = false) {
+    cancelVerticalSmoothScroll();
     commitPendingVerticalZoom();
     const wasZoomed = zoomScale > 1.01;
     const prevScale = zoomScale;
@@ -784,9 +1115,7 @@
         scrollEl.scrollTop = clampedTop;
         lastScrollOffset = clampedTop;
       }
-      window.requestAnimationFrame(() => {
-        zoomSuppressTransition = false;
-      });
+      scheduleZoomTransitionRestore();
       zoomFocusSettleTimer = window.setTimeout(() => {
         zoomFocusSettleTimer = null;
         zoomTransitionLockUntil = 0;
@@ -819,7 +1148,7 @@
       }
       const img = new Image();
       img.decoding = "async";
-      img.src = imgProxyUrl(token, false);
+      img.src = imgProxyUrl(token, false, { priority: "prefetch" });
     }
   }
 
@@ -914,15 +1243,23 @@
     scheduleToolbarAutoHide();
   });
 
-  function isKeyFocused(key: string): boolean {
-    if (focusedKeys.size === 0) return true;
-    return focusedKeys.has(key);
-  }
-
-  function pageDimBrightness(pageKey: string): number {
-    if (isHorizontal) return 1;
-    return focusBrightness(isKeyFocused(pageKey), vCfg.dimUnfocused, vCfg.dimLevel);
-  }
+  // Re-evaluate continuous vertical dim scrim opacities immediately when dim settings change.
+  $effect(() => {
+    const dimOn = vCfg.dimUnfocused;
+    const dimLvl = vCfg.dimLevel;
+    const horiz = isHorizontal;
+    const count = strip.length;
+    const loading = loadingInitial;
+    void dimOn;
+    void dimLvl;
+    void count;
+    if (horiz || loading || count === 0) return;
+    void tick().then(() => {
+      if (!isHorizontal && !resizeAnchorActive) {
+        updateFocusNow();
+      }
+    });
+  });
 
   function handlePageImageLoaded(
     chapUrl: string,
@@ -965,7 +1302,11 @@
   }
 
   function updateFocusNow() {
-    if (strip.length === 0 || loadingInitial) return;
+    if (focusRaf !== null) {
+      window.cancelAnimationFrame(focusRaf);
+      focusRaf = null;
+    }
+    if (strip.length === 0 || loadingInitial || resizeAnchorActive) return;
     if (Date.now() < zoomTransitionLockUntil) return;
 
     if (isHorizontal) {
@@ -973,23 +1314,48 @@
       if (grp && grp.items.length > 0 && activeChapter) {
         focusedPageIdx = grp.items[0].pageIdx;
         focusedKeys = new Set([`${activeChapter.url}:hg:${grp.groupIdx}`]);
+        lastStableAnchor = {
+          chapterUrl: activeChapter.url,
+          pageIdx: focusedPageIdx,
+          intraPageRatio: 0.45,
+          viewportAnchorFraction: 0.45,
+          atVeryTop: focusedPageIdx === 0 && !horizontalAtEnd,
+          horizontalAtEnd,
+        };
+      } else if (activeChapter && horizontalAtEnd) {
+        lastStableAnchor = {
+          chapterUrl: activeChapter.url,
+          pageIdx: focusedPageIdx,
+          intraPageRatio: 0.45,
+          viewportAnchorFraction: 0.45,
+          atVeryTop: false,
+          horizontalAtEnd: true,
+        };
       }
       return;
     }
 
     if (!scrollEl) return;
+    // Batched READ phase: read all geometry before any style mutations (zero layout thrash).
     const scrollRect = scrollEl.getBoundingClientRect();
     const nextFocused = new Set<string>();
     const centerY = scrollRect.top + scrollRect.height * 0.45;
     const pages = Array.from(scrollEl.querySelectorAll<HTMLElement>("[data-page-key]"));
+    const dimActive = vCfg.dimUnfocused && vCfg.dimLevel > 0;
+    const dimLevel = vCfg.dimLevel;
+    const measured: { el: HTMLElement; top: number; height: number; bottom: number }[] = [];
+
     let best: HTMLElement | null = null;
+    let bestRect: { top: number; height: number } | null = null;
     let bestDist = Number.POSITIVE_INFINITY;
     let bestInActive: HTMLElement | null = null;
+    let bestInActiveRect: { top: number; height: number } | null = null;
     let bestInActiveDist = Number.POSITIVE_INFINITY;
     const normActive = normUrl(activeUrl);
 
     for (const el of pages) {
       const r = el.getBoundingClientRect();
+      measured.push({ el, top: r.top, height: r.height, bottom: r.bottom });
       if (r.top <= centerY && r.bottom >= centerY && el.dataset.pageKey) {
         nextFocused.add(el.dataset.pageKey);
       }
@@ -998,21 +1364,63 @@
       if (dist < bestDist) {
         bestDist = dist;
         best = el;
+        bestRect = { top: r.top, height: r.height };
       }
       const secUrl = el.closest<HTMLElement>("[data-chapter-url]")?.dataset.chapterUrl;
       if (secUrl && normUrl(secUrl) === normActive && dist < bestInActiveDist) {
         bestInActiveDist = dist;
         bestInActive = el;
+        bestInActiveRect = { top: r.top, height: r.height };
       }
     }
     if (best?.dataset.pageKey) {
       nextFocused.add(best.dataset.pageKey);
     }
     const pageForIdx = bestInActive ?? best;
+    const pageForIdxRect = bestInActive ? bestInActiveRect : bestRect;
     if (pageForIdx?.dataset.pageIdx) {
       const rawIdx = Number(pageForIdx.dataset.pageIdx) || 0;
       focusedPageIdx =
         totalPages > 0 ? Math.max(0, Math.min(totalPages - 1, rawIdx)) : Math.max(0, rawIdx);
+      const anchorChap =
+        pageForIdx.closest<HTMLElement>("[data-chapter-url]")?.dataset.chapterUrl ?? activeUrl;
+      if (anchorChap && pageForIdxRect) {
+        lastStableAnchor = {
+          chapterUrl: anchorChap,
+          pageIdx: rawIdx,
+          intraPageRatio: captureIntraPageFocalRatio(
+            scrollRect.top,
+            scrollRect.height,
+            pageForIdxRect.top,
+            pageForIdxRect.height,
+            0.45
+          ),
+          viewportAnchorFraction: 0.45,
+          atVeryTop: scrollEl.scrollTop <= 2,
+          horizontalAtEnd: false,
+        };
+      }
+    }
+
+    // Batched WRITE phase: continuous smoothstep dim-mode opacity on GPU scrims only.
+    if (dimActive && scrollRect.height > 0) {
+      for (const item of measured) {
+        const scrim = item.el.querySelector<HTMLElement>("[data-page-dim-scrim]");
+        if (!scrim) continue;
+        const dim = computeVerticalDynamicDim({
+          pageTop: item.top,
+          pageHeight: item.height,
+          viewportTop: scrollRect.top,
+          viewportHeight: scrollRect.height,
+          dimEnabled: true,
+          dimLevel,
+        });
+        const prev = pageDimOpacityCache.get(scrim);
+        if (prev === undefined || Math.abs(prev - dim.overlayOpacity) >= 0.002) {
+          pageDimOpacityCache.set(scrim, dim.overlayOpacity);
+          scrim.style.opacity = dim.overlayOpacity <= 0.001 ? "0" : dim.overlayOpacity.toFixed(4);
+        }
+      }
     }
 
     if (
@@ -1023,12 +1431,295 @@
     }
   }
 
+  function reclampActiveZoomForResize() {
+    if (!scrollEl || zoomScale <= 1.01) return;
+    const vpRect = scrollEl.getBoundingClientRect();
+    if (vpRect.width <= 0 || vpRect.height <= 0) return;
+
+    if (!isHorizontal && verticalContentEl) {
+      zoomOriginLeft = verticalContentEl.offsetLeft;
+      zoomOriginTop = 0;
+      const baseDocHeight = verticalContentEl.offsetHeight || vpRect.height;
+      verticalZoomExtraBottomPx = Math.max(0, Math.round(baseDocHeight * (zoomScale - 1)));
+    }
+
+    const contentEl = isHorizontal ? horizontalStageEl : verticalContentEl;
+    const rect: RectBox = contentEl
+      ? {
+          left: 0,
+          top: 0,
+          width: contentEl.clientWidth || vpRect.width,
+          height: contentEl.clientHeight || vpRect.height,
+        }
+      : { left: 0, top: 0, width: vpRect.width, height: vpRect.height };
+    zoomContentRect = rect;
+    const clamped = clampZoomPan(
+      zoomTx,
+      isHorizontal ? zoomTy : 0,
+      zoomScale,
+      vpRect.width,
+      vpRect.height,
+      rect,
+      zoomOriginLeft,
+      zoomOriginTop
+    );
+    zoomTx = clamped.tx;
+    zoomTy = isHorizontal ? clamped.ty : 0;
+  }
+
+  function applyLockedResizeAnchor() {
+    if (!scrollEl || !lockedResizeAnchor || loadingInitial || strip.length === 0) return;
+    const anchor = lockedResizeAnchor;
+
+    if (isHorizontal) {
+      const w = scrollEl.clientWidth || window.innerWidth;
+      const h = scrollEl.clientHeight || window.innerHeight;
+      if (w > 0) horizontalVpWidth = w;
+      if (h > 0) horizontalVpHeight = h;
+      scrollEl.scrollLeft = 0;
+
+      if (anchor.horizontalAtEnd) {
+        horizontalAtEnd = true;
+      } else {
+        horizontalAtEnd = false;
+        activeGroupIdx = computeAnchoredHorizontalGroupIndex(
+          anchor.pageIdx,
+          effectivePagesPerGroup,
+          horizontalGroups.length
+        );
+        focusedPageIdx = anchor.pageIdx;
+      }
+
+      if (isHorizontalSeamless && seamlessTrackEl) {
+        const activeEl = seamlessTrackEl.querySelector<HTMLElement>(
+          `[data-hslide-idx="${activeHorizontalSlideIdx}"]`
+        );
+        if (activeEl) {
+          suppressTrackTransition = true;
+          seamlessActiveLeft = activeEl.offsetLeft;
+          seamlessActiveWidth = activeEl.offsetWidth;
+        }
+      }
+
+      reclampActiveZoomForResize();
+      return;
+    }
+
+    if (zoomScale > 1.01) {
+      reclampActiveZoomForResize();
+    }
+
+    if (anchor.atVeryTop) {
+      scrollEl.scrollTop = 0;
+      lastScrollOffset = 0;
+      activeUrl = anchor.chapterUrl;
+      focusedPageIdx = anchor.pageIdx;
+      return;
+    }
+
+    const pageEl = scrollEl.querySelector<HTMLElement>(
+      `[data-page-key="${CSS.escape(`${anchor.chapterUrl}:${anchor.pageIdx}`)}"]`
+    );
+    if (pageEl) {
+      const sRect = scrollEl.getBoundingClientRect();
+      const pRect = pageEl.getBoundingClientRect();
+      const targetTop = computeAnchoredVerticalScrollTop({
+        currentScrollTop: scrollEl.scrollTop,
+        viewportTop: sRect.top,
+        viewportHeight: scrollEl.clientHeight,
+        maxScrollTop: Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight),
+        pageTop: pRect.top,
+        pageHeight: pRect.height,
+        intraPageRatio: anchor.intraPageRatio,
+        viewportAnchorFraction: anchor.viewportAnchorFraction,
+        atVeryTop: anchor.atVeryTop,
+      });
+      scrollEl.scrollTop = targetTop;
+      lastScrollOffset = targetTop;
+      activeUrl = anchor.chapterUrl;
+      focusedPageIdx = anchor.pageIdx;
+    }
+  }
+
+  function finalizeResizeAnchorSession(applyFinalFrame: boolean) {
+    if (resizeSettleTimer !== null) {
+      window.clearTimeout(resizeSettleTimer);
+      resizeSettleTimer = null;
+    }
+    if (resizeRestoreRaf !== null) {
+      window.cancelAnimationFrame(resizeRestoreRaf);
+      resizeRestoreRaf = null;
+    }
+    if (!resizeAnchorActive) return;
+
+    if (applyFinalFrame) {
+      resizeRestoreRaf = window.requestAnimationFrame(() => {
+        resizeRestoreRaf = null;
+        if (resizeAnchorActive) {
+          applyLockedResizeAnchor();
+        }
+        resizeAnchorActive = false;
+        lockedResizeAnchor = null;
+        suppressTrackTransition = false;
+        zoomSuppressTransition = false;
+        updateFocusNow();
+        captureCurrentProgressNow();
+      });
+    } else {
+      resizeAnchorActive = false;
+      lockedResizeAnchor = null;
+      suppressTrackTransition = false;
+      zoomSuppressTransition = false;
+      scheduleFocusUpdate();
+    }
+  }
+
+  function beginOrContinueResizeAnchor(settleDelayMs = RESIZE_SETTLE_MS) {
+    if (!scrollEl || loadingInitial || strip.length === 0) return;
+
+    if (!resizeAnchorActive) {
+      cancelAllSmoothMotion();
+      commitPendingVerticalZoom();
+      if (focusRaf !== null) {
+        window.cancelAnimationFrame(focusRaf);
+        focusRaf = null;
+      }
+
+      const stableMatchesStrip =
+        lastStableAnchor !== null &&
+        strip.some((c) => normUrl(c.url) === normUrl(lastStableAnchor!.chapterUrl));
+
+      if (stableMatchesStrip && lastStableAnchor) {
+        lockedResizeAnchor = { ...lastStableAnchor };
+      } else {
+        let fallbackRatio = 0.45;
+        if (!isHorizontal && activeUrl) {
+          const curEl = scrollEl.querySelector<HTMLElement>(
+            `[data-page-key="${CSS.escape(`${activeUrl}:${focusedPageIdx}`)}"]`
+          );
+          if (curEl) {
+            const sRect = scrollEl.getBoundingClientRect();
+            const pRect = curEl.getBoundingClientRect();
+            fallbackRatio = captureIntraPageFocalRatio(
+              sRect.top,
+              sRect.height,
+              pRect.top,
+              pRect.height,
+              0.45
+            );
+          }
+        }
+        lockedResizeAnchor = {
+          chapterUrl: activeUrl,
+          pageIdx: focusedPageIdx,
+          intraPageRatio: fallbackRatio,
+          viewportAnchorFraction: 0.45,
+          atVeryTop: !isHorizontal && scrollEl.scrollTop <= 2,
+          horizontalAtEnd: isHorizontal && horizontalAtEnd,
+        };
+      }
+
+      resizeAnchorActive = true;
+      if (isHorizontal) {
+        suppressTrackTransition = true;
+      }
+      if (zoomScale > 1.01) {
+        zoomSuppressTransition = true;
+      }
+    }
+
+    suppressAutoHideUntil = Date.now() + 700;
+    applyLockedResizeAnchor();
+
+    if (resizeRestoreRaf !== null) {
+      window.cancelAnimationFrame(resizeRestoreRaf);
+    }
+    resizeRestoreRaf = window.requestAnimationFrame(() => {
+      resizeRestoreRaf = null;
+      if (!resizeAnchorActive) return;
+      applyLockedResizeAnchor();
+    });
+
+    if (resizeSettleTimer !== null) {
+      window.clearTimeout(resizeSettleTimer);
+    }
+    resizeSettleTimer = window.setTimeout(() => {
+      resizeSettleTimer = null;
+      finalizeResizeAnchorSession(true);
+    }, settleDelayMs);
+  }
+
   function scheduleFocusUpdate() {
     if (focusRaf !== null) return;
     focusRaf = window.requestAnimationFrame(() => {
       focusRaf = null;
       updateFocusNow();
     });
+  }
+
+  function computeCurrentChapterRatio(): number {
+    if (isHorizontal) {
+      const totalGroups = Math.max(1, horizontalGroups.length);
+      return horizontalAtEnd
+        ? 1
+        : totalGroups <= 1
+          ? 1
+          : Math.min(1, Math.max(0, activeGroupIdx / (totalGroups - 1)));
+    }
+    if (!scrollEl || !activeChapter) return 0;
+    const activeSec = scrollEl.querySelector<HTMLElement>(
+      `[data-chapter-url="${CSS.escape(activeChapter.url)}"]`
+    );
+    if (activeSec) {
+      const scaleFactor = zoomScale > 1.01 ? zoomScale : 1;
+      const unscaledTop = scrollEl.scrollTop / scaleFactor;
+      const unscaledVpH = scrollEl.clientHeight / scaleFactor;
+      const secHeight = Math.max(1, activeSec.offsetHeight - unscaledVpH);
+      return Math.min(1, Math.max(0, (unscaledTop - activeSec.offsetTop) / secHeight));
+    }
+    const maxScroll = Math.max(1, scrollEl.scrollHeight - scrollEl.clientHeight);
+    return Math.min(1, Math.max(0, scrollEl.scrollTop / maxScroll));
+  }
+
+  function emitReadingNotification(
+    isActiveReading: boolean,
+    forceImmediate = false,
+    overrideRatio?: number,
+    overridePageIndex?: number
+  ) {
+    if (
+      !deviceEnv.isAndroid ||
+      !activeChapter ||
+      loadingInitial ||
+      isChapterAccessLocked(activeChapter)
+    ) {
+      return;
+    }
+    const chapters = manga?.chapters ?? [];
+    const matchedIdx = chapters.findIndex((c) => normUrl(c.url) === normUrl(activeChapter.url));
+    const ratio = overrideRatio ?? computeCurrentChapterRatio();
+    const pageIdx = overridePageIndex ?? focusedPageIdx;
+    readingNotificationStore.syncProgress(
+      {
+        mangaId,
+        mangaTitle: manga?.title || t.readingFallback,
+        coverToken: manga?.coverToken ?? null,
+        ageRating: manga?.ageRating ?? null,
+        tags: manga?.tags ?? [],
+        genres: manga?.genres ?? [],
+        chapterUrl: activeChapter.url,
+        chapterName: activeChapter.name,
+        chapterNumber: activeChapterRef?.number ?? null,
+        chapterIndex: matchedIdx >= 0 ? matchedIdx + 1 : null,
+        totalChapters: chapters.length > 0 ? chapters.length : null,
+        pageIndex: Math.max(0, pageIdx),
+        totalPages: activeChapter.images.length,
+        progressRatio: ratio,
+        nextChapterUrl: activeChapter.next ?? activeChapter.nextFree ?? null,
+        isActiveReading,
+      },
+      forceImmediate
+    );
   }
 
   function flushPendingProgress(keepSessionActive = !closingReader): Promise<void> {
@@ -1045,6 +1736,10 @@
           .upsertReaderSession(snap.mangaId, snap.url, snap.name, snap.ratio, snap.pageIndex, mode)
           .catch(() => {});
       }
+      const activeNow =
+        keepSessionActive &&
+        (typeof document === "undefined" || document.visibilityState !== "hidden");
+      emitReadingNotification(activeNow, !activeNow, snap.ratio, snap.pageIndex);
       return api
         .saveProgress(snap.mangaId, snap.url, snap.name, snap.ratio, snap.pageIndex)
         .catch(() => {});
@@ -1053,7 +1748,7 @@
   }
 
   function captureCurrentProgressNow(keepSessionActive = !closingReader) {
-    if (!activeChapter || loadingInitial) return;
+    if (!activeChapter || loadingInitial || isChapterAccessLocked(activeChapter)) return;
     let ratio = 0;
     if (isHorizontal) {
       const totalGroups = Math.max(1, horizontalGroups.length);
@@ -1077,7 +1772,7 @@
   }
 
   function clearPendingTimers(flush = false, keepSessionActive = !closingReader) {
-    cancelVerticalSmoothScroll();
+    cancelAllSmoothMotion();
     clearPendingVerticalZoomCommit();
     if (flush) {
       void flushPendingProgress(keepSessionActive);
@@ -1098,7 +1793,7 @@
       idleDimTimer,
       toolbarAutoHideTimer,
       singleTapTimer,
-      orientationRestoreTimer,
+      resizeSettleTimer,
       wheelResetTimer,
       zoomFocusSettleTimer,
       longPressTimer,
@@ -1111,7 +1806,7 @@
     idleDimTimer = null;
     toolbarAutoHideTimer = null;
     singleTapTimer = null;
-    orientationRestoreTimer = null;
+    resizeSettleTimer = null;
     wheelResetTimer = null;
     zoomFocusSettleTimer = null;
     longPressTimer = null;
@@ -1119,6 +1814,12 @@
     aiPageDispatchTimer = null;
     aiScrollSettleTimer = null;
     aiScrollSettling = false;
+    resizeAnchorActive = false;
+    lockedResizeAnchor = null;
+    if (resizeRestoreRaf !== null) {
+      window.cancelAnimationFrame(resizeRestoreRaf);
+      resizeRestoreRaf = null;
+    }
     if (focusRaf !== null) {
       window.cancelAnimationFrame(focusRaf);
       focusRaf = null;
@@ -1137,7 +1838,7 @@
   }
 
   function scrollToStartOfContainer(smooth = false) {
-    cancelVerticalSmoothScroll();
+    cancelAllSmoothMotion();
     if (isHorizontal) {
       resetZoom();
       horizontalDragging = false;
@@ -1152,14 +1853,20 @@
       return;
     }
     if (!scrollEl) return;
-    const behaviorScroll: ScrollBehavior = smooth ? "smooth" : "instant";
-    scrollEl.scrollTo({ top: 0, behavior: behaviorScroll });
-    lastScrollOffset = 0;
-    showScrollTopBtn = false;
+    if (smooth && !prefersReducedMotion()) {
+      verticalScroller.scrollTo(0, {
+        lambda: computeScrollDecayLambda(Math.max(6, behavior.navigationSpeed), false),
+      });
+    } else {
+      scrollEl.scrollTop = 0;
+      lastScrollOffset = 0;
+      showScrollTopBtn = false;
+    }
   }
 
   function seekToPage(pageIndex: number) {
     if (!activeChapter) return;
+    cancelVerticalSmoothScroll();
     const clamped = Math.max(0, Math.min(Math.max(0, activeChapter.images.length - 1), pageIndex));
     focusedPageIdx = clamped;
     suppressAutoHideUntil = Date.now() + 450;
@@ -1234,6 +1941,7 @@
 
   async function loadInitial(targetUrl: string, scrollRatio: number, pageIndex: number) {
     const seq = ++loadSeq;
+    verticalChapterTransitionKey += 1;
     closingReader = false;
     clearPendingTimers(true);
     resetZoom();
@@ -1258,23 +1966,54 @@
     isUserScrollingBeforeRestore = false;
     showScrollTopBtn = false;
     lastScrollOffset = 0;
+    lastStableAnchor = null;
+    lockedResizeAnchor = null;
+    resizeAnchorActive = false;
 
     scrollToStartOfContainer();
 
     try {
-      const [mangaData, chapterData] = await Promise.all([
-        api.getManga(mangaId).catch(() => null),
-        api.getChapter(targetUrl, mangaId),
-      ]);
-      if (seq !== loadSeq) return;
+      const cachedManga = libraryCache.getMangaDetail(mangaId);
+      let mangaData: MangaView | null = cachedManga;
+      let chapterData: ChapterView;
+      if (cachedManga) {
+        manga = cachedManga;
+        chapterData = await api.getChapter(targetUrl, mangaId);
+        if (seq !== loadSeq) return;
+        void api
+          .getManga(mangaId)
+          .then((fresh) => {
+            if (seq === loadSeq) {
+              manga = fresh;
+              libraryCache.setMangaDetail(fresh);
+            }
+          })
+          .catch(() => {});
+      } else {
+        [mangaData, chapterData] = await Promise.all([
+          api.getManga(mangaId).catch(() => null),
+          api.getChapter(targetUrl, mangaId),
+        ]);
+        if (seq !== loadSeq) return;
+        if (mangaData) {
+          libraryCache.setMangaDetail(mangaData);
+        }
+        manga = mangaData;
+      }
 
-      manga = mangaData;
       strip = [chapterData];
       activeUrl = chapterData.url;
       loadingInitial = false;
 
       if (deviceEnv.isAndroid) {
         void deviceEnv.setOrientationLock(readerSettings.orientationLock);
+      }
+
+      if (isChapterAccessLocked(chapterData)) {
+        toolbarVisible = true;
+        restoredInitialScroll = true;
+        wakeFloatingControls();
+        return;
       }
 
       await tick();
@@ -1316,6 +2055,7 @@
           mode
         )
         .catch(() => {});
+      emitReadingNotification(true, true, scrollRatio, Math.max(0, pageIndex));
 
       if (behavior.autoMarkReadOnOpen || chapterData.images.length <= 2) {
         markChapterReadLocalAndRemote(chapterData.url);
@@ -1429,120 +2169,27 @@
         void applyKeepScreenOn(false);
       } else {
         void applyKeepScreenOn(behavior.keepScreenOn);
+        emitReadingNotification(true, true);
         if (deviceEnv.isAndroid) {
           void deviceEnv.reassertImmersive();
         }
       }
     };
 
-    const reclampActiveZoomAfterResize = () => {
-      if (!scrollEl || zoomScale <= 1.01) return;
-      const vpRect = scrollEl.getBoundingClientRect();
-      if (vpRect.width <= 0 || vpRect.height <= 0) return;
-      const contentEl = isHorizontal ? horizontalStageEl : verticalContentEl;
-      const rect: RectBox = contentEl
-        ? {
-            left: 0,
-            top: 0,
-            width: contentEl.clientWidth || vpRect.width,
-            height: contentEl.clientHeight || vpRect.height,
-          }
-        : { left: 0, top: 0, width: vpRect.width, height: vpRect.height };
-      zoomContentRect = rect;
-      const clamped = clampZoomPan(
-        zoomTx,
-        isHorizontal ? zoomTy : 0,
-        zoomScale,
-        vpRect.width,
-        vpRect.height,
-        rect,
-        zoomOriginLeft,
-        zoomOriginTop
-      );
-      zoomTx = clamped.tx;
-      zoomTy = isHorizontal ? clamped.ty : 0;
-    };
-
-    const scheduleViewportAnchorRestore = (delayMs = 180) => {
-      if (!scrollEl || loadingInitial || strip.length === 0) return;
-      suppressAutoHideUntil = Date.now() + 650;
-      captureCurrentProgressNow();
-
-      const anchorChap = activeUrl;
-      const anchorPage = focusedPageIdx;
-      const wasHorizontal = isHorizontal;
-      let intraPageRatio = 0.25;
-      if (!wasHorizontal && anchorChap) {
-        const curEl = scrollEl.querySelector<HTMLElement>(
-          `[data-page-key="${CSS.escape(`${anchorChap}:${anchorPage}`)}"]`
-        );
-        if (curEl) {
-          const sRect = scrollEl.getBoundingClientRect();
-          const pRect = curEl.getBoundingClientRect();
-          const focusY = sRect.top + sRect.height * 0.45;
-          intraPageRatio = Math.max(0, Math.min(1, (focusY - pRect.top) / Math.max(1, pRect.height)));
-        }
-      }
-
-      if (orientationRestoreTimer !== null) {
-        window.clearTimeout(orientationRestoreTimer);
-        orientationRestoreTimer = null;
-      }
-
-      const restoreNow = () => {
-        if (!scrollEl || !anchorChap) return;
-        if (isHorizontal) {
-          scrollEl.scrollLeft = 0;
-          if (!horizontalAtEnd) {
-            const perGroup = effectivePagesPerGroup;
-            activeGroupIdx = Math.max(
-              0,
-              Math.min(Math.max(0, horizontalGroups.length - 1), Math.floor(anchorPage / perGroup))
-            );
-          }
-          syncHorizontalViewportSize(true);
-          reclampActiveZoomAfterResize();
-          updateFocusNow();
-          return;
-        }
-        const pageEl = scrollEl.querySelector<HTMLElement>(
-          `[data-page-key="${CSS.escape(`${anchorChap}:${anchorPage}`)}"]`
-        );
-        if (pageEl) {
-          const sRect = scrollEl.getBoundingClientRect();
-          const pRect = pageEl.getBoundingClientRect();
-          const pageTopInScroll = scrollEl.scrollTop + (pRect.top - sRect.top);
-          const targetTop = Math.max(
-            0,
-            Math.round(pageTopInScroll + intraPageRatio * pRect.height - scrollEl.clientHeight * 0.45)
-          );
-          scrollEl.scrollTop = targetTop;
-          lastScrollOffset = targetTop;
-        }
-        reclampActiveZoomAfterResize();
-        updateFocusNow();
-      };
-
-      orientationRestoreTimer = window.setTimeout(() => {
-        orientationRestoreTimer = null;
-        restoreNow();
-      }, delayMs);
-    };
-
     const onOrientationChanged = () => {
       // Strictly preserve current HUD visibility, page index, chapter, and zoom anchor on rotate.
       lastViewportW = window.innerWidth;
       lastViewportH = window.innerHeight;
-      scheduleViewportAnchorRestore(200);
+      beginOrContinueResizeAnchor(260);
     };
 
     const onWindowResize = () => {
       const w = window.innerWidth;
       const h = window.innerHeight;
-      if (Math.abs(w - lastViewportW) < 20 && Math.abs(h - lastViewportH) < 20) return;
+      if (w === lastViewportW && h === lastViewportH) return;
       lastViewportW = w;
       lastViewportH = h;
-      scheduleViewportAnchorRestore(140);
+      beginOrContinueResizeAnchor(RESIZE_SETTLE_MS);
     };
 
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -1575,6 +2222,7 @@
     if (!el) return;
 
     const onTouchStart = (e: TouchEvent) => {
+      cancelVerticalSmoothScroll();
       wakeFloatingControls();
       if (e.touches.length < 2) return;
       if (
@@ -1735,8 +2383,8 @@
     prevLayoutSig = sig;
     prevLayoutOrient = orient;
 
-    const anchorChap = untrack(() => activeUrl);
-    const anchorPage = untrack(() => focusedPageIdx);
+    const anchorChap = untrack(() => lockedResizeAnchor?.chapterUrl ?? activeUrl);
+    const anchorPage = untrack(() => lockedResizeAnchor?.pageIdx ?? focusedPageIdx);
     if (!anchorChap || untrack(() => loadingInitial || strip.length === 0)) return;
 
     void (async () => {
@@ -1751,16 +2399,27 @@
       }
       await tick();
       if (isHorizontal) {
-        horizontalAtEnd = false;
-        activeGroupIdx = Math.max(
-          0,
-          Math.min(Math.max(0, horizontalGroups.length - 1), Math.floor(anchorPage / perGroup))
-        );
+        horizontalAtEnd = Boolean(untrack(() => lockedResizeAnchor?.horizontalAtEnd));
+        if (!horizontalAtEnd) {
+          activeGroupIdx = computeAnchoredHorizontalGroupIndex(
+            anchorPage,
+            perGroup,
+            horizontalGroups.length
+          );
+        }
         syncHorizontalViewportSize(true);
-        updateFocusNow();
+        if (resizeAnchorActive) {
+          applyLockedResizeAnchor();
+        } else {
+          updateFocusNow();
+        }
         return;
       }
       if (!scrollEl) return;
+      if (resizeAnchorActive) {
+        applyLockedResizeAnchor();
+        return;
+      }
       const pageEl = scrollEl.querySelector<HTMLElement>(
         `[data-page-key="${CSS.escape(`${anchorChap}:${anchorPage}`)}"]`
       );
@@ -1778,61 +2437,19 @@
     if (isHorizontal) {
       syncHorizontalViewportSize(true);
     }
-    let lastW = el.clientWidth;
-    let lastH = el.clientHeight;
-    let roDebounceTimer: number | null = null;
+    let lastW = Math.round(el.clientWidth);
+    let lastH = Math.round(el.clientHeight);
     const ro = new ResizeObserver((entries) => {
       const box = entries[0]?.contentRect;
       const nextW = Math.round(box?.width ?? el.clientWidth);
       const nextH = Math.round(box?.height ?? el.clientHeight);
-      if (isHorizontal) {
-        syncHorizontalViewportSize(true);
-      }
-      scheduleFocusUpdate();
-      if (Math.abs(nextW - lastW) < 12 && Math.abs(nextH - lastH) < 12) return;
-      const anchorChap = untrack(() => activeUrl);
-      const anchorPage = untrack(() => focusedPageIdx);
-      const savedRatio = (() => {
-        if (isHorizontal || !anchorChap) return 0.25;
-        const curEl = el.querySelector<HTMLElement>(
-          `[data-page-key="${CSS.escape(`${anchorChap}:${anchorPage}`)}"]`
-        );
-        if (!curEl) return 0.25;
-        const sRect = el.getBoundingClientRect();
-        const pRect = curEl.getBoundingClientRect();
-        const focusY = sRect.top + sRect.height * 0.45;
-        return Math.max(0, Math.min(1, (focusY - pRect.top) / Math.max(1, pRect.height)));
-      })();
+      if (nextW === lastW && nextH === lastH) return;
       lastW = nextW;
       lastH = nextH;
-      if (roDebounceTimer !== null) window.clearTimeout(roDebounceTimer);
-      roDebounceTimer = window.setTimeout(() => {
-        roDebounceTimer = null;
-        if (!scrollEl || loadingInitial || strip.length === 0 || !anchorChap) return;
-        if (isHorizontal) {
-          syncHorizontalViewportSize(true);
-        } else {
-          const pageEl = scrollEl.querySelector<HTMLElement>(
-            `[data-page-key="${CSS.escape(`${anchorChap}:${anchorPage}`)}"]`
-          );
-          if (pageEl) {
-            const sRect = scrollEl.getBoundingClientRect();
-            const pRect = pageEl.getBoundingClientRect();
-            const pageTopInScroll = scrollEl.scrollTop + (pRect.top - sRect.top);
-            const targetTop = Math.max(
-              0,
-              Math.round(pageTopInScroll + savedRatio * pRect.height - scrollEl.clientHeight * 0.45)
-            );
-            scrollEl.scrollTop = targetTop;
-            lastScrollOffset = targetTop;
-          }
-        }
-        updateFocusNow();
-      }, 120);
+      beginOrContinueResizeAnchor(RESIZE_SETTLE_MS);
     });
     ro.observe(el);
     return () => {
-      if (roDebounceTimer !== null) window.clearTimeout(roDebounceTimer);
       ro.disconnect();
     };
   });
@@ -2222,7 +2839,7 @@
   }
 
   function handleViewportContextMenu(e: MouseEvent) {
-    if (loadingInitial || errorState) return;
+    if (loadingInitial || errorState || lockedChapterInfo) return;
     if (e.target instanceof HTMLElement && e.target.closest("button, a, select, input")) {
       return;
     }
@@ -2302,6 +2919,7 @@
     target: EventTarget | null
   ) {
     if (!scrollEl) return;
+    cancelAllSmoothMotion();
     commitPendingVerticalZoom();
     cancelLongPress();
     if (singleTapTimer !== null) {
@@ -2440,6 +3058,15 @@
     if (e.target instanceof HTMLElement && e.target.closest("button, a, select, input")) {
       return;
     }
+    if (lockedChapterInfo) {
+      return;
+    }
+
+    cancelVerticalSmoothScroll();
+
+    if (resizeAnchorActive) {
+      finalizeResizeAnchorSession(false);
+    }
 
     if (pendingVerticalZoomCommit) {
       commitPendingVerticalZoom();
@@ -2462,6 +3089,7 @@
       e.pointerType !== "mouse" &&
       !loadingInitial &&
       !errorState &&
+      !lockedChapterInfo &&
       !horizontalAtEnd &&
       !quickSettingsOpen &&
       !chapterJumpOpen &&
@@ -3017,6 +3645,9 @@
     if (e.target instanceof HTMLElement && e.target.closest("button, a, select, input")) {
       return;
     }
+    if (lockedChapterInfo) {
+      return;
+    }
     // Ignore drags/scroll gestures (> 14px movement to allow slight mobile finger jitter).
     if (Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY) > 14) {
       return;
@@ -3113,6 +3744,17 @@
 
   function handleWheel(e: WheelEvent) {
     if (!scrollEl || e.ctrlKey) return;
+    if (resizeAnchorActive) {
+      finalizeResizeAnchorSession(false);
+    }
+
+    const norm = normalizeWheelDelta({
+      deltaX: e.deltaX,
+      deltaY: e.deltaY,
+      deltaMode: e.deltaMode,
+      viewportWidth: scrollEl.clientWidth || window.innerWidth,
+      viewportHeight: scrollEl.clientHeight || window.innerHeight,
+    });
 
     if (isHorizontal) {
       e.preventDefault();
@@ -3126,8 +3768,8 @@
           height: vpRect.height,
         };
         const clamped = clampZoomPan(
-          zoomTx - e.deltaX,
-          zoomTy - e.deltaY,
+          zoomTx - norm.dx,
+          zoomTy - norm.dy,
           zoomScale,
           vpRect.width,
           vpRect.height,
@@ -3140,16 +3782,21 @@
         return;
       }
 
-      const dominant = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
-      if (Math.abs(dominant) < 2) return;
-      wheelDeltaAccum += dominant;
+      const progress = resolveHorizontalWheelProgress(norm, effectiveHorizontalDirection);
+      if (Math.abs(progress) < 1.5) return;
+      // Reset accumulation cleanly on direction reversal so flipping back feels instant.
+      if (wheelDeltaAccum !== 0 && wheelDeltaAccum * progress < 0) {
+        wheelDeltaAccum = 0;
+      }
+      wheelDeltaAccum += progress;
       if (wheelResetTimer !== null) window.clearTimeout(wheelResetTimer);
       wheelResetTimer = window.setTimeout(() => {
         wheelDeltaAccum = 0;
         wheelResetTimer = null;
       }, 180);
 
-      if (Math.abs(wheelDeltaAccum) >= 36) {
+      const threshold = norm.isTrackpad ? 52 : 34;
+      if (Math.abs(wheelDeltaAccum) >= threshold) {
         const step: 1 | -1 = wheelDeltaAccum > 0 ? 1 : -1;
         wheelDeltaAccum = 0;
         stepHorizontalGroup(step, true);
@@ -3157,21 +3804,28 @@
       return;
     }
 
-    // Vertical mode: smooth speed-adjustable wheel movement for discrete desktop wheel ticks.
-    if (e.deltaMode === 0 && Math.abs(e.deltaY) >= 40) {
-      e.preventDefault();
-      const mult = computeVerticalSpeedMultiplier(behavior.navigationSpeed);
-      animateVerticalScrollBy(e.deltaY * mult);
-    } else if (e.deltaMode === 1) {
-      e.preventDefault();
-      const mult = computeVerticalSpeedMultiplier(behavior.navigationSpeed);
-      animateVerticalScrollBy(e.deltaY * 42 * mult);
-    }
+    // Vertical / Webtoon mode: frame-rate-independent damped smooth scroll for both
+    // discrete mouse wheel (pixel/line/page modes) and high-precision trackpads.
+    if (Math.abs(norm.dy) < 0.5) return;
+    e.preventDefault();
+    const mult = computeVerticalSpeedMultiplier(behavior.navigationSpeed);
+    const deltaPx = norm.isTrackpad
+      ? norm.dy * (0.75 + 0.25 * mult)
+      : norm.dy * mult;
+    animateVerticalScrollBy(deltaPx, {
+      isTrackpad: norm.isTrackpad,
+      maxLeadPx: Math.max(scrollEl.clientHeight * 1.4, 900),
+    });
   }
 
   function handleScroll() {
     cancelLongPress();
     if (isHorizontal || !scrollEl || strip.length === 0 || loadingInitial) return;
+    if (resizeAnchorActive) {
+      lastScrollOffset = scrollEl.scrollTop;
+      return;
+    }
+    verticalScroller.notifyExternalScroll(scrollEl.scrollTop);
 
     wakeFloatingControls();
     notifyAiScrollActivity();
@@ -3230,11 +3884,12 @@
       const chapIdx = strip.findIndex((c) => normUrl(c.url) === normUrl(chapUrl));
       const chap = chapIdx >= 0 ? strip[chapIdx] : undefined;
       if (chap) {
+        const chapLocked = isChapterAccessLocked(chap);
         const chapterChanged = normUrl(activeUrl) !== normUrl(chap.url);
         activeUrl = chap.url;
         if (chapterChanged) {
           updateFocusNow();
-          if (behavior.autoMarkReadOnOpen) {
+          if (behavior.autoMarkReadOnOpen && !chapLocked) {
             markChapterReadLocalAndRemote(chap.url);
           }
           // Reclaim disk storage for earlier finished chapters (2+ chapters behind active view).
@@ -3243,13 +3898,15 @@
             if (oldChap) purgeFinishedChapterCache(oldChap.url);
           }
         }
-        const secHeight = Math.max(1, currentSection.offsetHeight - unscaledVpH);
-        const ratio = Math.min(1, Math.max(0, (unscaledTop - currentSection.offsetTop) / secHeight));
+        if (!chapLocked) {
+          const secHeight = Math.max(1, currentSection.offsetHeight - unscaledVpH);
+          const ratio = Math.min(1, Math.max(0, (unscaledTop - currentSection.offsetTop) / secHeight));
 
-        scheduleSaveProgress(chap.url, chap.name, ratio, focusedPageIdx);
+          scheduleSaveProgress(chap.url, chap.name, ratio, focusedPageIdx);
 
-        if (ratio >= 0.85) {
-          markChapterReadLocalAndRemote(chap.url);
+          if (ratio >= 0.85) {
+            markChapterReadLocalAndRemote(chap.url);
+          }
         }
       }
     }
@@ -3257,7 +3914,7 @@
     if (!restoredInitialScroll || appendingNext) return;
     const remaining = scrollEl.scrollHeight - (top + scrollEl.clientHeight);
     const tail = lastChapter;
-    if (tail?.next) {
+    if (tail?.next && !isChapterAccessLocked(tail)) {
       const progressAll = (top + scrollEl.clientHeight) / Math.max(1, scrollEl.scrollHeight);
       if (progressAll >= 0.7) {
         void prefetchNext(tail.next);
@@ -3270,6 +3927,7 @@
 
   function scheduleSaveProgress(url: string, name: string, ratio: number, pageIndex: number) {
     pendingProgress = { mangaId, url, name, ratio, pageIndex };
+    emitReadingNotification(!closingReader, false, ratio, pageIndex);
     if (saveTimer !== null) {
       window.clearTimeout(saveTimer);
     }
@@ -3454,22 +4112,23 @@
     }
 
     if (isHorizontal) {
-      if (e.key === "ArrowLeft") {
+      const hStep = resolveHorizontalKeyStep(e.key, effectiveHorizontalDirection, e.shiftKey);
+      if (hStep !== 0) {
+        if (resizeAnchorActive) {
+          finalizeResizeAnchorSession(false);
+        }
         e.preventDefault();
-        stepHorizontalGroup(isRtl ? 1 : -1, e.repeat);
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        stepHorizontalGroup(isRtl ? -1 : 1, e.repeat);
-      } else if (e.key === "PageDown" || e.key === " ") {
-        e.preventDefault();
-        stepHorizontalGroup(e.shiftKey ? -1 : 1, e.repeat);
-      } else if (e.key === "PageUp") {
-        e.preventDefault();
-        stepHorizontalGroup(-1, e.repeat);
+        stepHorizontalGroup(hStep, e.repeat);
       } else if (e.key === "Home") {
+        if (resizeAnchorActive) {
+          finalizeResizeAnchorSession(false);
+        }
         e.preventDefault();
         seekToPage(0);
       } else if (e.key === "End" && totalPages > 0) {
+        if (resizeAnchorActive) {
+          finalizeResizeAnchorSession(false);
+        }
         e.preventDefault();
         seekToPage(totalPages - 1);
       }
@@ -3477,18 +4136,50 @@
     }
 
     const mult = computeVerticalSpeedMultiplier(behavior.navigationSpeed);
+    if (
+      resizeAnchorActive &&
+      (e.key === "ArrowDown" ||
+        e.key === "ArrowUp" ||
+        e.key === "PageDown" ||
+        e.key === "PageUp" ||
+        e.key === "Home" ||
+        e.key === "End" ||
+        e.key === " ")
+    ) {
+      finalizeResizeAnchorSession(false);
+    }
     if (e.key === "ArrowDown" && scrollEl) {
       e.preventDefault();
-      animateVerticalScrollBy(Math.round(180 * mult));
+      const stepPx = Math.round((e.repeat ? 135 : 190) * mult);
+      animateVerticalScrollBy(stepPx, {
+        maxLeadPx: Math.max(scrollEl.clientHeight * 0.95, 560),
+      });
     } else if (e.key === "ArrowUp" && scrollEl) {
       e.preventDefault();
-      animateVerticalScrollBy(-Math.round(180 * mult));
+      const stepPx = Math.round((e.repeat ? 135 : 190) * mult);
+      animateVerticalScrollBy(-stepPx, {
+        maxLeadPx: Math.max(scrollEl.clientHeight * 0.95, 560),
+      });
     } else if (e.key === "PageDown" && scrollEl) {
       e.preventDefault();
-      animateVerticalScrollBy(Math.round(scrollEl.clientHeight * 0.85 * mult));
+      animateVerticalScrollBy(Math.round(scrollEl.clientHeight * 0.85 * mult), {
+        maxLeadPx: Math.max(scrollEl.clientHeight * 1.5, 960),
+      });
     } else if (e.key === "PageUp" && scrollEl) {
       e.preventDefault();
-      animateVerticalScrollBy(-Math.round(scrollEl.clientHeight * 0.85 * mult));
+      animateVerticalScrollBy(-Math.round(scrollEl.clientHeight * 0.85 * mult), {
+        maxLeadPx: Math.max(scrollEl.clientHeight * 1.5, 960),
+      });
+    } else if (e.key === "Home" && scrollEl) {
+      e.preventDefault();
+      verticalScroller.scrollTo(0, {
+        lambda: computeScrollDecayLambda(behavior.navigationSpeed, false),
+      });
+    } else if (e.key === "End" && scrollEl) {
+      e.preventDefault();
+      verticalScroller.scrollTo(Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight), {
+        lambda: computeScrollDecayLambda(behavior.navigationSpeed, false),
+      });
     } else if (e.key === "ArrowLeft" && activeChapter?.prev) {
       e.preventDefault();
       jumpToChapter(activeChapter.prev);
@@ -3498,7 +4189,9 @@
     } else if (e.key === " " && scrollEl) {
       e.preventDefault();
       const amount = Math.round(scrollEl.clientHeight * 0.8 * mult);
-      animateVerticalScrollBy(e.shiftKey ? -amount : amount);
+      animateVerticalScrollBy(e.shiftKey ? -amount : amount, {
+        maxLeadPx: Math.max(scrollEl.clientHeight * 1.5, 960),
+      });
     }
   }
 
@@ -3610,20 +4303,20 @@
 >
   <!-- Top Auto-Hide Toolbar (frosted glass, GPU transform/opacity only; Back tracks active One-Handed thumb side) -->
   <header
-    class="glass-chrome fixed top-0 right-0 left-0 z-30 flex items-center justify-between gap-2 border-b px-3 py-2 transition-[opacity,transform] duration-200 sm:px-4 {oneHandedMode === 'right'
+    class="reader-top-bar reader-chrome-transition glass-chrome fixed top-0 right-0 left-0 z-30 flex items-center justify-between gap-2 border-b px-3 py-2 sm:px-4 {oneHandedMode === 'right'
       ? 'flex-row-reverse'
       : ''}"
     style="padding-top: calc(0.5rem + var(--safe-top)); padding-left: max(0.75rem, var(--safe-left)); padding-right: max(0.75rem, var(--safe-right)); border-color: var(--border); opacity: {toolbarVisible
       ? 1
       : 0}; pointer-events: {toolbarVisible ? 'auto' : 'none'}; transform: translate3d(0, {toolbarVisible
       ? '0px'
-      : '-8px'}, 0);"
+      : '-10px'}, 0);"
   >
-    <div class="flex min-w-0 items-center gap-2 {oneHandedMode === 'right' ? 'flex-row-reverse' : ''}">
+    <div class="flex min-w-0 items-center gap-1.5 sm:gap-2 {oneHandedMode === 'right' ? 'flex-row-reverse' : ''}">
       <button
         type="button"
         onclick={exitReader}
-        class="gpu-press touch-target inline-flex min-h-[38px] items-center gap-1 rounded-xl px-2.5 py-1.5 text-sm font-medium hover:opacity-80"
+        class="reader-top-btn gpu-press touch-target inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-sm font-medium hover:opacity-80 sm:px-2.5"
         title={t.backTooltip}
       >
         <ArrowLeft size={17} />
@@ -3631,7 +4324,7 @@
       </button>
 
       <div
-        class="min-w-0 {oneHandedMode === 'right' ? 'border-r pr-2.5 text-right' : 'border-l pl-2.5'}"
+        class="min-w-0 {oneHandedMode === 'right' ? 'border-r pr-2 text-right sm:pr-2.5' : 'border-l pl-2 sm:pl-2.5'}"
         style="border-color: var(--border);"
       >
         <div class="flex items-center gap-1.5 {oneHandedMode === 'right' ? 'justify-end' : ''}">
@@ -3657,11 +4350,18 @@
             </span>
           {/if}
         </div>
-        <div class="truncate text-xs" style="color: var(--text-muted);">
-          {activeChapter?.name ?? ""}
-          {#if totalPages > 0}
-            · {focusedPageIdx + 1} / {totalPages}
-          {/if}
+        <div class="flex items-center gap-1.5 truncate text-xs" style="color: var(--text-muted);">
+          <span class="truncate">
+            {activeChapter?.name ?? activeChapterRef?.name ?? ""}
+            {#if totalPages > 0}
+              · {focusedPageIdx + 1} / {totalPages}
+            {/if}
+          </span>
+          <ChapterAccessBadge
+            accessState={activeChapter?.accessState ?? activeChapterRef?.accessState}
+            waitFreeAt={activeChapter?.waitFreeAt ?? activeChapterRef?.waitFreeAt}
+            compact
+          />
         </div>
       </div>
     </div>
@@ -3672,7 +4372,7 @@
           <button
             type="button"
             onclick={() => resetZoom()}
-            class="gpu-press touch-target inline-flex min-h-[38px] items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-semibold"
+            class="reader-top-btn gpu-press touch-target inline-flex min-h-[38px] items-center gap-1 rounded-xl border px-2 py-1.5 text-xs font-semibold sm:px-2.5"
             style="border-color: var(--accent); background-color: var(--accent-soft); color: var(--accent);"
             title={t.readerResetZoom}
           >
@@ -3686,7 +4386,7 @@
         <button
           type="button"
           onclick={toggleChapterJump}
-          class="gpu-press touch-target inline-flex min-h-[38px] items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium"
+          class="reader-top-btn gpu-press touch-target inline-flex min-h-[38px] items-center justify-center gap-1 rounded-xl border px-2 py-1.5 text-xs font-medium sm:px-2.5"
           style="border-color: {chapterJumpOpen
             ? 'var(--accent)'
             : 'var(--border)'}; background-color: {chapterJumpOpen
@@ -3703,7 +4403,7 @@
         <button
           type="button"
           onclick={toggleBookmark}
-          class="gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border"
+          class="reader-top-btn gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border"
           style="border-color: var(--border); background-color: {manga.bookmarked
             ? 'var(--accent-soft)'
             : 'var(--surface)'}; color: {manga.bookmarked ? 'var(--accent)' : 'var(--text)'};"
@@ -3721,7 +4421,7 @@
       <button
         type="button"
         onclick={toggleQuickSettings}
-        class="gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border"
+        class="reader-top-btn gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border"
         style="border-color: var(--border); background-color: {quickSettingsOpen
           ? 'var(--accent-soft)'
           : 'var(--surface)'}; color: {quickSettingsOpen ? 'var(--accent)' : 'var(--text)'};"
@@ -3735,7 +4435,7 @@
         <button
           type="button"
           onclick={toggleFullscreen}
-          class="gpu-press flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border"
+          class="reader-top-btn gpu-press flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border"
           style="border-color: var(--border); background-color: var(--surface);"
           title={t.fullscreenTooltip}
           aria-label={t.fullscreenTooltip}
@@ -3754,25 +4454,23 @@
     </div>
   </header>
 
-  <!-- Mobile Bottom-Sheet Backdrop when any Reader overlay is open on Compact Mobile (<768px) -->
-  {#if isCompactMobile && (chapterJumpOpen || quickSettingsOpen || quickFloatConfig !== null)}
+  <!-- Reader Overlay Backdrop (PC + Mobile visual parity; subtle scrim on desktop, frosted sheet scrim on mobile) -->
+  {#if chapterJumpOpen || quickSettingsOpen || quickFloatConfig !== null}
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      transition:backdropFade|local
+      transition:backdropFade|local={{ duration: 150 }}
       onclick={closeReaderOverlays}
-      class="fixed inset-0 z-30 bg-black/48 backdrop-blur-[2px]"
+      class={isCompactMobile
+        ? "fixed inset-0 z-30 bg-black/48 backdrop-blur-[2px]"
+        : "fixed inset-0 z-30 bg-black/22"}
     ></div>
   {/if}
 
   <!-- Quick Chapter Jump (Thumb-Reachable Bottom Sheet on <768px, Frosted Popover on >=768px) -->
   {#if chapterJumpOpen && manga}
     <div
-      transition:drawerSlide|local={{
-        side: isCompactMobile ? "bottom" : "top",
-        distance: isCompactMobile ? 52 : 8,
-        duration: isCompactMobile ? 210 : 165,
-      }}
+      transition:adaptiveReaderPanel|local={{ isMobile: isCompactMobile }}
       class={isCompactMobile
         ? "glass-chrome fixed right-0 bottom-0 left-0 z-40 flex max-h-[78dvh] w-full flex-col gap-2.5 overscroll-contain rounded-t-3xl border-t px-4 pt-1 pb-4 text-xs"
         : "glass-chrome fixed z-40 flex max-h-[calc(100dvh-4.75rem-var(--safe-top)-var(--safe-bottom))] w-80 max-w-[calc(100dvw-1.5rem-var(--safe-left)-var(--safe-right))] flex-col gap-2.5 overscroll-contain rounded-2xl border p-3.5 text-xs"}
@@ -3814,6 +4512,7 @@
       <div class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
         {#each filteredJumpChapters() as ch (ch.url)}
           {@const isCurrent = normUrl(ch.url) === normUrl(activeUrl)}
+          {@const isRestricted = (ch.accessState ?? "free") !== "free"}
           <button
             type="button"
             onclick={() => jumpToChapter(ch.url)}
@@ -3822,14 +4521,21 @@
               ? 'var(--accent-soft)'
               : 'var(--surface-subtle)'}; color: {isCurrent
               ? 'var(--accent)'
-              : ch.read
+              : ch.read || isRestricted
                 ? 'var(--text-muted)'
                 : 'var(--text)'}; opacity: {!isCurrent && ch.read ? 0.58 : 1};"
           >
-            <span class="truncate font-medium">{ch.name}</span>
-            {#if ch.read}
-              <Check size={14} class="shrink-0 opacity-75" />
-            {/if}
+            <span class="min-w-0 truncate font-medium">{ch.name}</span>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <ChapterAccessBadge
+                accessState={ch.accessState}
+                waitFreeAt={ch.waitFreeAt}
+                compact
+              />
+              {#if ch.read}
+                <Check size={14} class="shrink-0 opacity-75" />
+              {/if}
+            </div>
           </button>
         {/each}
       </div>
@@ -3839,11 +4545,7 @@
   <!-- Quick Reader Settings (Thumb-Reachable Bottom Sheet on <768px, Frosted Popover on >=768px) -->
   {#if quickSettingsOpen}
     <div
-      transition:drawerSlide|local={{
-        side: isCompactMobile ? "bottom" : "top",
-        distance: isCompactMobile ? 52 : 8,
-        duration: isCompactMobile ? 210 : 165,
-      }}
+      transition:adaptiveReaderPanel|local={{ isMobile: isCompactMobile }}
       role="dialog"
       tabindex="-1"
       onpointerdown={(e) => e.stopPropagation()}
@@ -4016,7 +4718,7 @@
                     max="8"
                     value={hCfg.pagesPerGroup}
                     onchange={(e) => setPagesPerGroup(Number(e.currentTarget.value))}
-                    class="rounded-lg border px-2 py-1 text-center text-xs outline-none"
+                    class="min-w-0 w-full rounded-lg border px-2 py-1 text-center text-xs outline-none"
                     style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text);"
                   />
                 </div>
@@ -4137,7 +4839,7 @@
                   <button
                     type="button"
                     onclick={() => setReaderBg(val as ReaderBg)}
-                    class="gpu-press rounded-lg border py-1.5 font-medium"
+                    class="gpu-press min-w-0 truncate rounded-lg border px-1.5 py-1.5 font-medium"
                     style="border-color: {readerSettings.readerBg === val
                       ? 'var(--accent)'
                       : 'var(--border)'}; background-color: {readerSettings.readerBg === val
@@ -4300,11 +5002,7 @@
   <!-- Long-Press Contextual Configuration Panel (Bottom Sheet on <768px, Frosted Popover on >=768px) -->
   {#if quickFloatConfig !== null}
     <div
-      transition:drawerSlide|local={{
-        side: isCompactMobile ? "bottom" : "top",
-        distance: isCompactMobile ? 52 : 8,
-        duration: isCompactMobile ? 210 : 165,
-      }}
+      transition:adaptiveReaderPanel|local={{ isMobile: isCompactMobile }}
       role="dialog"
       tabindex="-1"
       onpointerdown={(e) => e.stopPropagation()}
@@ -4376,13 +5074,13 @@
 
         <div class="flex shrink-0 flex-col gap-1.5">
           <span class="font-medium">{t.floatingPositionLabel}</span>
-          <div class="flex items-center gap-2">
+          <div class="flex min-w-0 items-center gap-2">
             {#each [["left", t.floatingEdgeLeft], ["right", t.floatingEdgeRight]] as [edge, label] (edge)}
               <button
                 type="button"
                 onclick={() =>
                   settingsStore.update((d) => (d.floating.orientationLock.edge = edge as FloatingEdge))}
-                class="gpu-press rounded-lg border px-2.5 py-1 font-medium"
+                class="gpu-press shrink-0 rounded-lg border px-2 py-1 font-medium"
                 style="border-color: {settingsStore.value.floating.orientationLock.edge === edge
                   ? 'var(--accent)'
                   : 'var(--border)'}; background-color: {settingsStore.value.floating.orientationLock.edge === edge
@@ -4404,9 +5102,9 @@
                 const v = Number(e.currentTarget.value);
                 settingsStore.update((d) => (d.floating.orientationLock.verticalPercent = v), 100);
               }}
-              class="w-full"
+              class="min-w-0 flex-1"
             />
-            <span class="w-8 text-right tabular-nums" style="color: var(--text-muted);">
+            <span class="w-8 shrink-0 text-right tabular-nums" style="color: var(--text-muted);">
               {settingsStore.value.floating.orientationLock.verticalPercent}%
             </span>
           </div>
@@ -4435,13 +5133,13 @@
 
         <div class="flex shrink-0 flex-col gap-1.5">
           <span class="font-medium">{t.floatingPositionLabel}</span>
-          <div class="flex items-center gap-2">
+          <div class="flex min-w-0 items-center gap-2">
             {#each [["left", t.floatingEdgeLeft], ["right", t.floatingEdgeRight]] as [edge, label] (edge)}
               <button
                 type="button"
                 onclick={() =>
                   settingsStore.update((d) => (d.floating.scrollToTop.edge = edge as FloatingEdge))}
-                class="gpu-press rounded-lg border px-2.5 py-1 font-medium"
+                class="gpu-press shrink-0 rounded-lg border px-2 py-1 font-medium"
                 style="border-color: {settingsStore.value.floating.scrollToTop.edge === edge
                   ? 'var(--accent)'
                   : 'var(--border)'}; background-color: {settingsStore.value.floating.scrollToTop.edge === edge
@@ -4463,9 +5161,9 @@
                 const v = Number(e.currentTarget.value);
                 settingsStore.update((d) => (d.floating.scrollToTop.verticalPercent = v), 100);
               }}
-              class="w-full"
+              class="min-w-0 flex-1"
             />
-            <span class="w-8 text-right tabular-nums" style="color: var(--text-muted);">
+            <span class="w-8 shrink-0 text-right tabular-nums" style="color: var(--text-muted);">
               {settingsStore.value.floating.scrollToTop.verticalPercent}%
             </span>
           </div>
@@ -4513,21 +5211,21 @@
     class={isHorizontal
       ? "reader-no-scrollbar relative flex h-full w-full select-none overflow-hidden overscroll-none"
       : "reader-no-scrollbar relative h-full w-full select-none overflow-y-auto overscroll-none"}
-    style={zoomPinching
-      ? "touch-action: none;"
+    style="{zoomPinching
+      ? 'touch-action: none;'
       : isHorizontal
         ? zoomScale > 1.01
           ? zoomPanning
-            ? "touch-action: none; cursor: grabbing;"
-            : "touch-action: none; cursor: grab;"
+            ? 'touch-action: none; cursor: grabbing;'
+            : 'touch-action: none; cursor: grab;'
           : horizontalDragging
-            ? "touch-action: none; cursor: grabbing;"
-            : "touch-action: pan-y;"
+            ? 'touch-action: none; cursor: grabbing;'
+            : 'touch-action: pan-y;'
         : zoomScale > 1.01
           ? zoomPanning
-            ? "touch-action: none; cursor: grabbing;"
-            : "touch-action: none; cursor: grab;"
-          : "touch-action: pan-y;"}
+            ? 'touch-action: none; cursor: grabbing;'
+            : 'touch-action: none; cursor: grab;'
+          : 'touch-action: pan-y;'} overflow-anchor: {resizeAnchorActive ? 'none' : 'auto'};"
   >
     {#if loadingInitial}
       <div
@@ -4536,8 +5234,34 @@
       >
         <LatticeLoader size="lg" label={t.loadingPages} showTimer />
       </div>
+    {:else if lockedChapterInfo}
+      <div
+        in:backdropFade|local={{ duration: 150 }}
+        class="flex h-full w-full items-center justify-center overflow-y-auto px-4 pt-16 pb-8"
+        style="padding-top: calc(4.25rem + var(--safe-top)); padding-bottom: calc(2rem + var(--safe-bottom));"
+      >
+        <ChapterLockState
+          accessState={lockedChapterInfo.accessState}
+          chapterName={lockedChapterInfo.chapterName}
+          chapterUrl={lockedChapterInfo.chapterUrl}
+          waitFreeAt={lockedChapterInfo.waitFreeAt}
+          lockReason={lockedChapterInfo.lockReason}
+          prevFreeUrl={lockedChapterInfo.prevFreeUrl}
+          nextFreeUrl={lockedChapterInfo.nextFreeUrl}
+          prevFreeLabel={lockedChapterInfo.prevFreeLabel}
+          nextFreeLabel={lockedChapterInfo.nextFreeLabel}
+          compact={isCompactMobile}
+          onNavigateChapter={(targetUrl) => jumpToChapter(targetUrl)}
+          onOpenExternal={(targetUrl) => void handleOpenExternalUrl(targetUrl)}
+          onBack={() => void exitReader()}
+          onRetry={() => void loadInitial(chapterUrl, 0, 0)}
+        />
+      </div>
     {:else if errorState}
-      <div class="flex h-full w-full flex-col items-center justify-center gap-4 px-4 py-6">
+      <div
+        in:backdropFade|local={{ duration: 150 }}
+        class="flex h-full w-full flex-col items-center justify-center gap-4 px-4 py-6"
+      >
         <div class="w-full max-w-xl">
           <SourceDiagnosticCard
             error={errorState}
@@ -4679,145 +5403,141 @@
       {/snippet}
 
       <!-- ISOLATED HORIZONTAL READING MODE: LTR/RTL Center-Focus Peek Track + Optional Seamless 0px Join -->
-      <div
-        bind:this={horizontalStageEl}
-        class="relative h-full w-full overflow-hidden"
-        style={horizontalZoomStyle}
-      >
-        {#if isHorizontalSeamless}
-          <!-- Seamless Joined Pages Track (True 0px edge-to-edge touching between pages & spreads) -->
-          <div
-            bind:this={seamlessTrackEl}
-            class="flex h-full w-max items-center"
-            style="flex-direction: {isRtl ? 'row-reverse' : 'row'}; gap: 0px; {seamlessTrackStyle}"
-          >
-            {#each horizontalGroups as group (`${activeChapter.url}:hseam:${group.groupIdx}`)}
-              {@const isActive = group.groupIdx === activeHorizontalSlideIdx}
-              <div
-                data-hslide-idx={group.groupIdx}
-                data-hslide-active={isActive ? "true" : "false"}
-                data-group-key={`${activeChapter.url}:hg:${group.groupIdx}`}
-                class="relative flex h-full shrink-0 items-center"
-                style="flex-direction: {isRtl ? 'row-reverse' : 'row'}; gap: 0px; opacity: {isActive
-                  ? 1
-                  : hCfg.dimUnfocused
-                    ? 0.3
-                    : 1}; transition: opacity 300ms cubic-bezier(0.22, 1, 0.36, 1);"
-              >
-                {#each group.items as entry (`${activeChapter.url}:${entry.pageIdx}`)}
-                  <div class="relative flex h-full shrink-0 items-center justify-center">
-                    <PageImage
-                      token={entry.token}
-                      index={entry.pageIdx}
-                      pageKey={`${activeChapter.url}:${entry.pageIdx}`}
-                      loadMode={computePageLoadMode(
-                        entry.pageIdx,
-                        focusedPageIdx,
-                        readerSettings.preloadImages,
-                        true
-                      )}
-                      horizontal={true}
-                      continuousHorizontal={true}
-                      pageGapPx={0}
-                      snapPage={false}
-                      snapStopAlways={false}
-                      groupPageCount={1}
-                      skipBroken={behavior.skipBrokenImages}
-                      bubbleZoomEnabled={aiBubbleZoom}
-                      translationEnabled={aiTranslateOn}
-                      peekOriginal={aiPeekOriginal}
-                      {activeBubbleKey}
-                      onImageLoaded={(info) => handlePageImageLoaded(activeChapter.url, info)}
-                    />
-                    <span
-                      class="pointer-events-none absolute left-2.5 z-10 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums select-none backdrop-blur-sm"
-                      style="bottom: max(0.75rem, var(--safe-bottom)); background-color: rgba(12, 12, 16, 0.62); color: rgba(255, 255, 255, 0.88);"
-                    >
-                      {t.pageAlt(entry.pageIdx + 1)}
-                    </span>
-                  </div>
-                {/each}
-              </div>
-            {/each}
-
+      {#key activeChapter.url}
+        <div
+          bind:this={horizontalStageEl}
+          in:backdropFade|local={{ duration: 175 }}
+          class="relative h-full w-full overflow-hidden"
+          style={horizontalZoomStyle}
+        >
+          {#if isHorizontalSeamless}
+            <!-- Seamless Joined Pages Track (True 0px edge-to-edge touching between pages & spreads) -->
             <div
-              data-hslide-idx={horizontalEndSlideIdx}
-              data-hslide-active={horizontalAtEnd ? "true" : "false"}
-              class="flex h-full shrink-0 items-center justify-center px-6"
-              style="width: min(86dvw, 28rem); opacity: {horizontalAtEnd
-                ? 1
-                : hCfg.dimUnfocused
-                  ? 0.3
-                  : 1}; transition: opacity 300ms cubic-bezier(0.22, 1, 0.36, 1);"
+              bind:this={seamlessTrackEl}
+              class="flex h-full w-max items-center"
+              style="flex-direction: {isRtl ? 'row-reverse' : 'row'}; gap: 0px; {seamlessTrackStyle}"
             >
-              {@render endOfChapterCard()}
-            </div>
-          </div>
-        {:else}
-          <!-- Separated Center-Focus Peek Track -->
-          <div class="relative h-full w-full" style={horizontalTrackStyle}>
-            {#each visibleHorizontalSlides as slide (`${activeChapter.url}:hslide:${slide.slideIdx}`)}
-              <div
-                data-hslide-idx={slide.slideIdx}
-                data-hslide-active={slide.isActive ? "true" : "false"}
-                class="absolute top-0 bottom-0 flex items-center justify-center py-2"
-                style="left: {slide.leftCss}; width: {horizontalTrackMetrics.slotWidth}px; opacity: {slide.isActive
-                  ? 1
-                  : hCfg.dimUnfocused
-                    ? 0.3
-                    : 1}; transition: opacity 300ms cubic-bezier(0.22, 1, 0.36, 1);"
-              >
-                {#if slide.isEndCard}
-                  {@render endOfChapterCard()}
-                {:else if slide.group}
-                  <!-- Page Container (Respects LTR/RTL Spread Order + Subtle Bottom-Left Page Badge) -->
-                  <div
-                    dir={isRtl ? "rtl" : "ltr"}
-                    data-group-key={`${activeChapter.url}:hg:${slide.group.groupIdx}`}
-                    class="relative flex h-full w-full items-center justify-center"
-                    style="gap: {hCfg.pageGapPx}px;"
-                  >
-                    {#each slide.group.items as entry (`${activeChapter.url}:${entry.pageIdx}`)}
-                      <div
-                        class="relative flex h-full items-center justify-center"
-                        style={slide.group.items.length > 1
-                          ? `max-width: calc((100% - ${(slide.group.items.length - 1) * hCfg.pageGapPx}px) / ${slide.group.items.length});`
-                          : "width: 100%; max-width: 100%;"}
+              {#each horizontalGroups as group (`${activeChapter.url}:hseam:${group.groupIdx}`)}
+                {@const isActive = group.groupIdx === activeHorizontalSlideIdx}
+                {@const slideOpacity = computeHorizontalSlideOpacity(group.groupIdx, true)}
+                <div
+                  data-hslide-idx={group.groupIdx}
+                  data-hslide-active={isActive ? "true" : "false"}
+                  data-group-key={`${activeChapter.url}:hg:${group.groupIdx}`}
+                  class="relative flex h-full shrink-0 items-center"
+                  style="flex-direction: {isRtl ? 'row-reverse' : 'row'}; gap: 0px; opacity: {slideOpacity}; transition: {horizontalSlideDimTransitionCss};"
+                >
+                  {#each group.items as entry (`${activeChapter.url}:${entry.pageIdx}`)}
+                    <div class="relative flex h-full shrink-0 items-center justify-center">
+                      <PageImage
+                        token={entry.token}
+                        index={entry.pageIdx}
+                        pageKey={`${activeChapter.url}:${entry.pageIdx}`}
+                        loadMode={computePageLoadMode(
+                          entry.pageIdx,
+                          focusedPageIdx,
+                          readerSettings.preloadImages,
+                          true
+                        )}
+                        horizontal={true}
+                        continuousHorizontal={true}
+                        pageGapPx={0}
+                        snapPage={false}
+                        snapStopAlways={false}
+                        groupPageCount={1}
+                        skipBroken={behavior.skipBrokenImages}
+                        bubbleZoomEnabled={aiBubbleZoom}
+                        translationEnabled={aiTranslateOn}
+                        peekOriginal={aiPeekOriginal}
+                        {activeBubbleKey}
+                        onImageLoaded={(info) => handlePageImageLoaded(activeChapter.url, info)}
+                      />
+                      <span
+                        class="pointer-events-none absolute left-2.5 z-10 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums select-none backdrop-blur-sm"
+                        style="bottom: max(0.75rem, var(--safe-bottom)); background-color: rgba(12, 12, 16, 0.62); color: rgba(255, 255, 255, 0.88);"
                       >
-                        <PageImage
-                          token={entry.token}
-                          index={entry.pageIdx}
-                          pageKey={`${activeChapter.url}:${entry.pageIdx}`}
-                          loadMode={slide.isActive ? "high" : "preload"}
-                          horizontal={true}
-                          continuousHorizontal={false}
-                          pageGapPx={hCfg.pageGapPx}
-                          snapPage={false}
-                          snapStopAlways={false}
-                          groupPageCount={1}
-                          skipBroken={behavior.skipBrokenImages}
-                          bubbleZoomEnabled={aiBubbleZoom}
-                          translationEnabled={aiTranslateOn}
-                          peekOriginal={aiPeekOriginal}
-                          {activeBubbleKey}
-                          onImageLoaded={(info) => handlePageImageLoaded(activeChapter.url, info)}
-                        />
-                        <!-- Subtle Bottom-Left Page Badge -->
-                        <span
-                          class="pointer-events-none absolute left-2.5 z-10 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums select-none backdrop-blur-sm"
-                          style="bottom: max(0.75rem, var(--safe-bottom)); background-color: rgba(12, 12, 16, 0.62); color: rgba(255, 255, 255, 0.88);"
-                        >
-                          {t.pageAlt(entry.pageIdx + 1)}
-                        </span>
-                      </div>
-                    {/each}
-                  </div>
-                {/if}
+                        {t.pageAlt(entry.pageIdx + 1)}
+                      </span>
+                    </div>
+                  {/each}
+                </div>
+              {/each}
+
+              <div
+                data-hslide-idx={horizontalEndSlideIdx}
+                data-hslide-active={horizontalAtEnd ? "true" : "false"}
+                class="flex h-full shrink-0 items-center justify-center px-4 sm:px-6"
+                style="width: min(88dvw, 28rem); opacity: {computeHorizontalSlideOpacity(
+                  horizontalEndSlideIdx,
+                  true
+                )}; transition: {horizontalSlideDimTransitionCss};"
+              >
+                {@render endOfChapterCard()}
               </div>
-            {/each}
-          </div>
-        {/if}
-      </div>
+            </div>
+          {:else}
+            <!-- Separated Center-Focus Peek Track -->
+            <div class="relative h-full w-full" style={horizontalTrackStyle}>
+              {#each visibleHorizontalSlides as slide (`${activeChapter.url}:hslide:${slide.slideIdx}`)}
+                {@const slideOpacity = computeHorizontalSlideOpacity(slide.slideIdx, false)}
+                <div
+                  data-hslide-idx={slide.slideIdx}
+                  data-hslide-active={slide.isActive ? "true" : "false"}
+                  class="absolute top-0 bottom-0 flex items-center justify-center py-2"
+                  style="left: {slide.leftCss}; width: {horizontalTrackMetrics.slotWidth}px; opacity: {slideOpacity}; transition: {horizontalSlideDimTransitionCss};"
+                >
+                  {#if slide.isEndCard}
+                    {@render endOfChapterCard()}
+                  {:else if slide.group}
+                    <!-- Page Container (Respects LTR/RTL Spread Order + Subtle Bottom-Left Page Badge) -->
+                    <div
+                      dir={isRtl ? "rtl" : "ltr"}
+                      data-group-key={`${activeChapter.url}:hg:${slide.group.groupIdx}`}
+                      class="relative flex h-full w-full items-center justify-center"
+                      style="gap: {hCfg.pageGapPx}px;"
+                    >
+                      {#each slide.group.items as entry (`${activeChapter.url}:${entry.pageIdx}`)}
+                        <div
+                          class="relative flex h-full items-center justify-center"
+                          style={slide.group.items.length > 1
+                            ? `max-width: calc((100% - ${(slide.group.items.length - 1) * hCfg.pageGapPx}px) / ${slide.group.items.length});`
+                            : "width: 100%; max-width: 100%;"}
+                        >
+                          <PageImage
+                            token={entry.token}
+                            index={entry.pageIdx}
+                            pageKey={`${activeChapter.url}:${entry.pageIdx}`}
+                            loadMode={slide.isActive ? "high" : "preload"}
+                            horizontal={true}
+                            continuousHorizontal={false}
+                            pageGapPx={hCfg.pageGapPx}
+                            snapPage={false}
+                            snapStopAlways={false}
+                            groupPageCount={1}
+                            skipBroken={behavior.skipBrokenImages}
+                            bubbleZoomEnabled={aiBubbleZoom}
+                            translationEnabled={aiTranslateOn}
+                            peekOriginal={aiPeekOriginal}
+                            {activeBubbleKey}
+                            onImageLoaded={(info) => handlePageImageLoaded(activeChapter.url, info)}
+                          />
+                          <!-- Subtle Bottom-Left Page Badge -->
+                          <span
+                            class="pointer-events-none absolute left-2.5 z-10 rounded-md px-2 py-0.5 text-[11px] font-medium tabular-nums select-none backdrop-blur-sm"
+                            style="bottom: max(0.75rem, var(--safe-bottom)); background-color: rgba(12, 12, 16, 0.62); color: rgba(255, 255, 255, 0.88);"
+                          >
+                            {t.pageAlt(entry.pageIdx + 1)}
+                          </span>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/key}
 
       <!-- Scoped 3-Zone Invisible Interactive Hitboxes (Horizontal Mode Only; clears HUD top/bottom bars when visible) -->
       {#if zoomScale <= 1.01 && !horizontalAtEnd}
@@ -4867,96 +5587,117 @@
       {/if}
     {:else}
       <!-- VERTICAL READING MODE (Continuous Vertical Scroll + Chapter Dividers) -->
-      <div
-        bind:this={verticalContentEl}
-        class="mx-auto flex w-full max-w-[900px] flex-col items-center pt-14"
-        style="padding-left: max({behavior.verticalMarginPx}px, var(--safe-left)); padding-right: max({behavior.verticalMarginPx}px, var(--safe-right)); padding-bottom: calc(7rem + {verticalZoomExtraBottomPx}px); {verticalZoomStyle}"
-      >
-        {#each strip as chap, chapIdx (chap.url)}
-          {@const isActiveChap = normUrl(chap.url) === normUrl(activeUrl)}
-          <section data-chapter-url={chap.url} class="flex w-full flex-col">
-            {#if chapIdx > 0}
-              <!-- Continuous Chapter Divider -->
+      {#key verticalChapterTransitionKey}
+        <div
+          bind:this={verticalContentEl}
+          in:backdropFade|local={{ duration: 175 }}
+          class="mx-auto flex w-full max-w-[900px] flex-col items-center pt-14"
+          style="padding-left: max({effectiveVerticalMarginPx}px, var(--safe-left)); padding-right: max({effectiveVerticalMarginPx}px, var(--safe-right)); padding-bottom: calc(7rem + {verticalZoomExtraBottomPx}px); {verticalZoomStyle}"
+        >
+          {#each strip as chap, chapIdx (chap.url)}
+            {@const isActiveChap = normUrl(chap.url) === normUrl(activeUrl)}
+            <section data-chapter-url={chap.url} class="flex w-full flex-col">
+              {#if chapIdx > 0}
+                <!-- Continuous Chapter Divider -->
+                <div
+                  class="my-7 flex flex-col items-center gap-1.5 rounded-xl border px-4 py-3 text-center"
+                  style="background-color: var(--surface); border-color: var(--border);"
+                >
+                  <div class="text-[11px]" style="color: var(--text-muted);">
+                    {t.chapterDividerFinished(strip[chapIdx - 1]?.name ?? "")}
+                  </div>
+                  <div class="flex w-full items-center gap-3 text-xs font-semibold">
+                    <div class="h-px flex-1" style="background-color: var(--border);"></div>
+                    <span style="color: var(--accent);">{chap.name}</span>
+                    <div class="h-px flex-1" style="background-color: var(--border);"></div>
+                  </div>
+                </div>
+              {/if}
+
+              {#if isChapterAccessLocked(chap)}
+                <div class="my-4 w-full">
+                  <ChapterLockState
+                    accessState={chap.accessState}
+                    chapterName={chap.name}
+                    chapterUrl={chap.url}
+                    waitFreeAt={chap.waitFreeAt}
+                    lockReason={chap.lockReason}
+                    prevFreeUrl={chap.prevFree}
+                    nextFreeUrl={chap.nextFree}
+                    compact
+                    onNavigateChapter={(targetUrl) => jumpToChapter(targetUrl)}
+                    onOpenExternal={(targetUrl) => void handleOpenExternalUrl(targetUrl)}
+                    onBack={() => void exitReader()}
+                  />
+                </div>
+              {:else}
+                <div class="flex w-full flex-col" style="gap: {effectiveVerticalGapPx}px;">
+                  {#each chap.images as token, imgIdx (`${chap.url}:${imgIdx}`)}
+                    {@const pKey = `${chap.url}:${imgIdx}`}
+                    <PageImage
+                      {token}
+                      index={imgIdx}
+                      pageKey={pKey}
+                      loadMode={computePageLoadMode(
+                        imgIdx,
+                        focusedPageIdx,
+                        readerSettings.preloadImages,
+                        isActiveChap
+                      )}
+                      dimEnabled={vCfg.dimUnfocused && vCfg.dimLevel > 0}
+                      skipBroken={behavior.skipBrokenImages}
+                      bubbleZoomEnabled={aiBubbleZoom}
+                      translationEnabled={aiTranslateOn}
+                      peekOriginal={aiPeekOriginal}
+                      {activeBubbleKey}
+                      onImageLoaded={(info) => handlePageImageLoaded(chap.url, info)}
+                    />
+                  {/each}
+                </div>
+              {/if}
+            </section>
+          {/each}
+
+          <div
+            class="mt-10 flex min-h-14 w-full flex-col items-center justify-center gap-3 px-4"
+            style="overflow-anchor: none;"
+          >
+            {#if appendingNext}
               <div
-                class="my-7 flex flex-col items-center gap-1.5 rounded-xl border px-4 py-3 text-center"
-                style="background-color: var(--surface); border-color: var(--border);"
+                in:viewReveal|local={{ duration: 150, y: 4 }}
+                class="flex items-center gap-2 text-xs"
+                style="color: var(--text-muted);"
               >
-                <div class="text-[11px]" style="color: var(--text-muted);">
-                  {t.chapterDividerFinished(strip[chapIdx - 1]?.name ?? "")}
-                </div>
-                <div class="flex w-full items-center gap-3 text-xs font-semibold">
-                  <div class="h-px flex-1" style="background-color: var(--border);"></div>
-                  <span style="color: var(--accent);">{chap.name}</span>
-                  <div class="h-px flex-1" style="background-color: var(--border);"></div>
-                </div>
+                <LatticeLoader size="sm" label={t.loadingNextChapter} inline />
+              </div>
+            {:else if lastChapter?.next}
+              <div in:viewReveal|local={{ duration: 150, y: 4 }}>
+                <button
+                  type="button"
+                  onclick={() => {
+                    if (lastChapter?.next) {
+                      jumpToChapter(lastChapter.next);
+                    }
+                  }}
+                  class="gpu-press inline-flex min-h-[44px] items-center gap-2 rounded-2xl px-6 py-3 text-sm font-semibold shadow-sm hover:opacity-90"
+                  style="background-color: var(--accent); color: var(--accent-fg);"
+                >
+                  <span>{t.nextChapter}</span>
+                  <ChevronRight size={17} />
+                </button>
+              </div>
+            {:else}
+              <div
+                in:viewReveal|local={{ duration: 150, y: 4 }}
+                class="rounded-xl border px-5 py-3 text-xs font-medium"
+                style="background-color: var(--surface); border-color: var(--border); color: var(--text-muted);"
+              >
+                {t.reachedLatest}
               </div>
             {/if}
-
-            <div class="flex w-full flex-col" style="gap: {effectiveVerticalGapPx}px;">
-              {#each chap.images as token, imgIdx (`${chap.url}:${imgIdx}`)}
-                {@const pKey = `${chap.url}:${imgIdx}`}
-                <PageImage
-                  {token}
-                  index={imgIdx}
-                  pageKey={pKey}
-                  loadMode={computePageLoadMode(
-                    imgIdx,
-                    focusedPageIdx,
-                    readerSettings.preloadImages,
-                    isActiveChap
-                  )}
-                  dimBrightness={pageDimBrightness(pKey)}
-                  skipBroken={behavior.skipBrokenImages}
-                  bubbleZoomEnabled={aiBubbleZoom}
-                  translationEnabled={aiTranslateOn}
-                  peekOriginal={aiPeekOriginal}
-                  {activeBubbleKey}
-                  onImageLoaded={(info) => handlePageImageLoaded(chap.url, info)}
-                />
-              {/each}
-            </div>
-          </section>
-        {/each}
-
-        <div
-          class="mt-10 flex min-h-14 w-full flex-col items-center justify-center gap-3 px-4"
-          style="overflow-anchor: none;"
-        >
-          {#if appendingNext}
-            <div
-              in:viewReveal|local={{ duration: 150, y: 4 }}
-              class="flex items-center gap-2 text-xs"
-              style="color: var(--text-muted);"
-            >
-              <LatticeLoader size="sm" label={t.loadingNextChapter} inline />
-            </div>
-          {:else if lastChapter?.next}
-            <div in:viewReveal|local={{ duration: 150, y: 4 }}>
-              <button
-                type="button"
-                onclick={() => {
-                  if (lastChapter?.next) {
-                    jumpToChapter(lastChapter.next);
-                  }
-                }}
-                class="gpu-press inline-flex min-h-[44px] items-center gap-2 rounded-2xl px-6 py-3 text-sm font-semibold shadow-sm hover:opacity-90"
-                style="background-color: var(--accent); color: var(--accent-fg);"
-              >
-                <span>{t.nextChapter}</span>
-                <ChevronRight size={17} />
-              </button>
-            </div>
-          {:else}
-            <div
-              in:viewReveal|local={{ duration: 150, y: 4 }}
-              class="rounded-xl border px-5 py-3 text-xs font-medium"
-              style="background-color: var(--surface); border-color: var(--border); color: var(--text-muted);"
-            >
-              {t.reachedLatest}
-            </div>
-          {/if}
+          </div>
         </div>
-      </div>
+      {/key}
     {/if}
   </div>
 
@@ -5114,12 +5855,12 @@
   <!-- Bottom Reading Progress Bar with Seek Support & One-Handed Thumb Clustering -->
   {#if !loadingInitial && !errorState && activeChapter && totalPages > 0}
     <footer
-      class="glass-chrome fixed right-0 bottom-0 left-0 z-30 flex items-center gap-2.5 border-t px-3 py-2.5 transition-[opacity,transform] duration-200 sm:gap-3 sm:px-5"
+      class="reader-bottom-bar reader-chrome-transition glass-chrome fixed right-0 bottom-0 left-0 z-30 flex items-center gap-2 border-t px-3 py-2.5 sm:gap-3 sm:px-5"
       style="padding-bottom: calc(0.625rem + var(--safe-bottom)); padding-left: max(0.75rem, var(--safe-left)); padding-right: max(0.75rem, var(--safe-right)); border-color: var(--border); opacity: {toolbarVisible
         ? 1
         : 0}; pointer-events: {toolbarVisible ? 'auto' : 'none'}; transform: translate3d(0, {toolbarVisible
         ? '0px'
-        : '8px'}, 0);"
+        : '10px'}, 0);"
     >
       {#if oneHandedMode === "left"}
         <div class="flex shrink-0 items-center gap-1.5">
@@ -5168,11 +5909,17 @@
           value={selectedChapUrl}
           onchange={(e) => jumpToChapter(e.currentTarget.value)}
           aria-label={t.quickChapterJump}
-          class="min-h-[38px] max-w-[7.5rem] shrink-0 truncate rounded-xl border px-2.5 py-1 text-xs font-medium outline-none sm:max-w-[12rem]"
+          class="hidden min-h-[38px] max-w-[12rem] shrink-0 truncate rounded-xl border px-2.5 py-1 text-xs font-medium outline-none sm:block"
           style="border-color: var(--border); background-color: var(--surface); color: var(--text);"
         >
           {#each [...manga.chapters].reverse() as ch (ch.url)}
-            <option value={ch.url}>{ch.name}</option>
+            <option value={ch.url}>
+              {ch.accessState === "locked"
+                ? `${ch.name} (${t.chapterAccessLocked})`
+                : ch.accessState === "wait_free"
+                  ? `${ch.name} (${t.chapterAccessWaitFree})`
+                  : ch.name}
+            </option>
           {/each}
         </select>
       {/if}
@@ -5275,7 +6022,7 @@
     />
   {/if}
 
-  {#if !loadingInitial && !errorState && activeChapter}
+  {#if !loadingInitial && !errorState && !lockedChapterInfo && activeChapter}
     <ReaderAiPill
       bind:open={aiPillOpen}
       {oneHandedMode}

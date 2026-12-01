@@ -30,20 +30,27 @@ use crate::services::backup_service::{
     BackupProgressEvent,
 };
 use crate::services::comics::{TachibkBackupPreview, TachibkImportReport, TachibkImportRequest};
+use crate::services::extension_runtime::provider::{
+    ExtensionCatalogPage, ExtensionChapterEntry, ExtensionMangaDetails, ExtensionPageItem,
+};
+use crate::services::extensions::{ExtensionError, ExtensionRepoView, InstalledExtensionView};
 use crate::services::layout_detect::LayoutDetectionResult;
 use crate::services::library::{
-    BookmarkItemView, CatalogPageView, FetchMode, HiddenMangaView, HistoryItemView, MangaView,
-    NotificationItemView, ResolveResponse,
+    BookmarkItemView, CatalogPageView, FetchMode, HiddenMangaView, HistoryItemView,
+    LocalMangaLookup, MangaView, NotificationItemView, ResolveResponse,
 };
 use crate::services::reader::{
     ChapterLoadPriority, ChapterView, SavedImageOutcome, SetCoverOutcome,
 };
 use crate::services::rtmaga_codec::BackupBlockSelection;
-use crate::services::sources::{MultiSourceSearchResponse, SavedSourceView};
+use crate::services::sources::{
+    MultiSourceSearchResponse, SavedSourceView, SourceSearchStreamEvent,
+};
 use crate::services::sync::{SyncDecision, SyncSenderMode, SyncStatusView};
 use crate::services::updater::{CheckScope, UpdateSummary};
 use crate::services::{
-    app_release, backup_service, comics, layout_detect, library, reader, sources, sync, updater,
+    app_release, backup_service, comics, extensions, flex_card, layout_detect, library, reader,
+    sources, sync, updater,
 };
 use crate::settings::{ReaderSettings, Settings, SettingsSection, TranslationModelTier};
 use crate::state::AppState;
@@ -55,6 +62,15 @@ pub(crate) async fn resolve_url(
     url: String,
 ) -> Result<ResolveResponse, AppError> {
     library::resolve_url(&state, &url).await
+}
+
+/// Checks SQLite locally for a manga by URL so Browse/Search cards open instantaneously when known.
+#[tauri::command]
+pub(crate) async fn lookup_manga_by_url(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+) -> Result<Option<LocalMangaLookup>, AppError> {
+    library::lookup_manga_by_url(&state, &url).await
 }
 
 /// Loads a locally stored manga detail view by ID.
@@ -415,7 +431,14 @@ async fn apply_settings_side_effects(
         let _ = state.ai.hard_unload_and_purge(Some(app)).await;
     }
     let _ = app.emit("settings://changed", &saved);
-    state.images.evict_if_needed(saved.cache.max_mb).await;
+    state
+        .max_cache_mb
+        .store(saved.cache.max_mb, std::sync::atomic::Ordering::Relaxed);
+    let images_for_evict = state.images.clone();
+    let max_mb = saved.cache.max_mb;
+    tokio::spawn(async move {
+        images_for_evict.evict_if_needed(max_mb).await;
+    });
     if schedule_changed {
         updater::restart_background_loop(app.clone(), Arc::clone(state)).await;
     }
@@ -1100,6 +1123,18 @@ pub(crate) async fn search_saved_sources(
     sources::search_across_sources(&state, &query, filter.unwrap_or_default()).await
 }
 
+/// Searches in parallel across all enabled saved sources and streams each source group as soon as
+/// it finishes via Tauri `Channel`.
+#[tauri::command]
+pub(crate) async fn search_saved_sources_stream(
+    state: State<'_, Arc<AppState>>,
+    query: String,
+    filter: Option<VisibilityFilter>,
+    on_event: Channel<SourceSearchStreamEvent>,
+) -> Result<MultiSourceSearchResponse, AppError> {
+    sources::search_across_sources_stream(&state, &query, filter.unwrap_or_default(), on_event).await
+}
+
 /// Opens the native Windows multi-format comic picker when clicked by the user and imports selected files.
 #[tauri::command]
 pub(crate) async fn pick_and_import_cbz(
@@ -1670,4 +1705,225 @@ async fn persist_ai_tier_setting(
     }
     let _ = app.emit("settings://changed", &saved);
     Ok(())
+}
+
+/// Lists all configured extension repositories.
+#[tauri::command]
+pub(crate) async fn list_extension_repos(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ExtensionRepoView>, ExtensionError> {
+    extensions::list_extension_repos(&state).await
+}
+
+/// Validates, fetches, and adds an extension repository from `url`.
+#[tauri::command]
+pub(crate) async fn add_extension_repo(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    name: Option<String>,
+) -> Result<ExtensionRepoView, ExtensionError> {
+    extensions::add_extension_repo(&state, &url, name.as_deref()).await
+}
+
+/// Refreshes a configured extension repository and updates its cached catalog.
+#[tauri::command]
+pub(crate) async fn refresh_extension_repo(
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+) -> Result<ExtensionRepoView, ExtensionError> {
+    extensions::refresh_extension_repo(&state, id).await
+}
+
+/// Removes a configured extension repository by ID.
+#[tauri::command]
+pub(crate) async fn remove_extension_repo(
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+) -> Result<(), ExtensionError> {
+    extensions::remove_extension_repo(&state, id).await
+}
+
+/// Lists all installed extensions.
+#[tauri::command]
+pub(crate) async fn list_installed_extensions(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<InstalledExtensionView>, ExtensionError> {
+    extensions::list_installed_extensions(&state).await
+}
+
+/// Downloads, validates, and installs an extension from a direct manifest or package URL.
+#[tauri::command]
+pub(crate) async fn import_extension_from_url(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    repo_id: Option<i64>,
+) -> Result<InstalledExtensionView, ExtensionError> {
+    extensions::import_extension_from_url(&state, &url, repo_id).await
+}
+
+/// Validates and installs an extension from a local filesystem path or uploaded file payload.
+#[tauri::command]
+pub(crate) async fn import_extension_from_file(
+    state: State<'_, Arc<AppState>>,
+    path: Option<String>,
+    file_name: Option<String>,
+    bytes_base64: Option<String>,
+) -> Result<InstalledExtensionView, ExtensionError> {
+    extensions::import_extension_from_file(
+        &state,
+        path.as_deref(),
+        file_name.as_deref(),
+        bytes_base64.as_deref(),
+    )
+    .await
+}
+
+/// Enables or disables an installed extension.
+#[tauri::command]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "Tauri IPC command toggle maps directly to boolean enabled flag"
+)]
+pub(crate) async fn set_extension_enabled(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+    enabled: bool,
+) -> Result<InstalledExtensionView, ExtensionError> {
+    extensions::set_extension_enabled(&state, Some(&app), id, enabled).await
+}
+
+/// Uninstalls an extension, unloads its runtime, and cleans up any locally persisted artifact.
+#[tauri::command]
+pub(crate) async fn remove_installed_extension(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+) -> Result<(), ExtensionError> {
+    extensions::remove_installed_extension(&state, Some(&app), id).await
+}
+
+/// Browses the paginated catalog of an installed extension through its lazy sandboxed runtime.
+#[tauri::command]
+pub(crate) async fn extension_catalog(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    extension_id: i64,
+    page: Option<u32>,
+) -> Result<ExtensionCatalogPage, ExtensionError> {
+    extensions::extension_catalog(&state, Some(&app), extension_id, page.unwrap_or(1)).await
+}
+
+/// Searches titles inside an installed extension through its lazy sandboxed runtime.
+#[tauri::command]
+pub(crate) async fn extension_search(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    extension_id: i64,
+    query: String,
+    page: Option<u32>,
+) -> Result<ExtensionCatalogPage, ExtensionError> {
+    extensions::extension_search(&state, Some(&app), extension_id, &query, page.unwrap_or(1)).await
+}
+
+/// Fetches detailed series metadata (including age rating and scanlation group) from an installed extension.
+#[tauri::command]
+pub(crate) async fn extension_manga_details(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    extension_id: i64,
+    manga_id: String,
+) -> Result<ExtensionMangaDetails, ExtensionError> {
+    extensions::extension_manga_details(&state, Some(&app), extension_id, &manga_id).await
+}
+
+/// Fetches chapter listings (including access states) from an installed extension.
+#[tauri::command]
+pub(crate) async fn extension_chapters(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    extension_id: i64,
+    manga_id: String,
+) -> Result<Vec<ExtensionChapterEntry>, ExtensionError> {
+    extensions::extension_chapters(&state, Some(&app), extension_id, &manga_id).await
+}
+
+/// Resolves ordered media pages for a chapter from an installed extension.
+#[tauri::command]
+pub(crate) async fn extension_pages(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    extension_id: i64,
+    chapter_id: String,
+) -> Result<Vec<ExtensionPageItem>, ExtensionError> {
+    extensions::extension_pages(&state, Some(&app), extension_id, &chapter_id).await
+}
+
+/// Unloads idle extension runtimes from memory and sweeps transient staging directories.
+#[tauri::command]
+pub(crate) async fn unload_idle_extension_runtimes(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    max_idle_secs: Option<u64>,
+) -> Result<usize, ExtensionError> {
+    Ok(extensions::unload_idle_extension_runtimes(&state, Some(&app), max_idle_secs).await)
+}
+
+/// Updates or posts the Android reading progress notification (silent low-priority + OEM island/Live Update + quick actions).
+#[tauri::command]
+pub(crate) async fn update_reading_progress_notification(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    input: crate::android_notifications::ReadingProgressInput,
+) -> Result<crate::android_notifications::ReadingNotificationShowResult, AppError> {
+    crate::android_notifications::handle_update_reading_progress_notification(&app, &state, input)
+        .await
+}
+
+/// Dismisses any active Android reading progress notification and cancels pending inactivity timers.
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri::command extracts owned AppHandle"
+)]
+pub(crate) fn dismiss_reading_progress_notification(app: AppHandle) -> Result<(), AppError> {
+    crate::android_notifications::handle_dismiss_reading_progress_notification(&app)
+}
+
+/// Drains any buffered reading progress notification tap deep-link (cold start or warm resume).
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri::command extracts owned AppHandle"
+)]
+pub(crate) fn take_pending_reading_notification_action(
+    app: AppHandle,
+) -> Result<Option<crate::android_notifications::ReadingNotificationDeepLink>, AppError> {
+    crate::android_notifications::handle_take_pending_reading_notification_action(&app)
+}
+
+/// Encodes Radiant Flex Card RGBA frames off the async runtime into an infinite-loop `GIF89a` binary response.
+#[tauri::command]
+pub(crate) async fn export_flex_card_gif(
+    request: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response, AppError> {
+    flex_card::export_flex_card_gif(&request).await
+}
+
+/// Saves a rendered Flex Card PNG or Radiant GIF to user storage (Windows Save dialog / Android `MediaStore`).
+#[tauri::command]
+pub(crate) async fn save_flex_card_media(
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<flex_card::FlexCardMediaSaveResult, AppError> {
+    flex_card::save_flex_card_media(&app, &request).await
+}
+
+/// Copies a rendered Flex Card PNG or Radiant GIF to the native OS clipboard (Windows `arboard` / Android `FileProvider` URI).
+#[tauri::command]
+pub(crate) async fn copy_flex_card_to_clipboard(
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<flex_card::FlexCardClipboardResult, AppError> {
+    flex_card::copy_flex_card_to_clipboard(&app, &request).await
 }

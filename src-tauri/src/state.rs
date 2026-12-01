@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 use mangacore::Registry;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -12,6 +12,7 @@ use crate::cache::{CatalogCache, ChapterCache, ImageCache};
 use crate::repo::Database;
 use crate::services::ai::AiEngine;
 use crate::services::app_release::AppReleaseInfo;
+use crate::services::extension_runtime::ExtensionRuntimePool;
 use crate::services::sync::SyncManager;
 use crate::settings::Settings;
 
@@ -32,6 +33,8 @@ pub(crate) struct AppState {
     pub catalogs: CatalogCache,
     /// Live user settings synchronized with SQLite.
     pub settings: RwLock<Settings>,
+    /// Lock-free mirror of `settings.cache.max_mb` for hot `img://` proxy requests.
+    pub max_cache_mb: AtomicU32,
     /// Persistent local HMAC key securing `img://` proxy tokens across app restarts.
     pub proxy_key: [u8; 32],
     /// Handle to the background periodic update-checker task.
@@ -50,6 +53,8 @@ pub(crate) struct AppState {
     pub chapter_cancel_tx: watch::Sender<u64>,
     /// Unified 2-tier on-device AI speech-bubble & translation engine.
     pub ai: AiEngine,
+    /// Lazy-loading multi-runtime pool for installed third-party extensions.
+    pub ext_runtime: ExtensionRuntimePool,
 }
 
 impl AppState {
@@ -64,6 +69,9 @@ impl AppState {
     ) -> Arc<Self> {
         let (chapter_cancel_tx, _rx) = watch::channel(0_u64);
         let ai = AiEngine::new(&data_dir, settings.accessibility.translation_model_tier);
+        let ext_runtime = ExtensionRuntimePool::new(&data_dir);
+
+        let max_cache_mb = AtomicU32::new(settings.cache.max_mb);
 
         Arc::new(Self {
             data_dir,
@@ -73,6 +81,7 @@ impl AppState {
             chapters: ChapterCache::new(),
             catalogs: CatalogCache::new(),
             settings: RwLock::new(settings),
+            max_cache_mb,
             proxy_key,
             update_task: Mutex::new(None),
             update_check_running: AtomicBool::new(false),
@@ -82,6 +91,7 @@ impl AppState {
             chapter_load_seq: AtomicU64::new(0),
             chapter_cancel_tx,
             ai,
+            ext_runtime,
         })
     }
 

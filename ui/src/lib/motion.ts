@@ -223,12 +223,39 @@ export function viewReveal(
 }
 
 /**
- * Directional GPU-only horizontal slide transition for switching between the 5 main tabs
+ * Adaptive GPU-only reader panel transition:
+ * slides up from bottom edge as a sheet on compact mobile, or reveals with crisp
+ * vertical glide + scale + opacity as a frosted popover on desktop/tablet.
+ */
+export function adaptiveReaderPanel(
+  _node: Element,
+  params: { isMobile?: boolean; duration?: number } = {}
+): TransitionConfig {
+  if (prefersReducedMotion()) {
+    return { duration: 0 };
+  }
+  if (params.isMobile) {
+    return drawerSlide(_node, {
+      side: "bottom",
+      distance: 48,
+      duration: params.duration ?? 200,
+    });
+  }
+  return popoverPop(_node, {
+    duration: params.duration ?? 175,
+    y: -10,
+    start: 0.968,
+  });
+}
+
+/**
+ * Directional GPU-only slide transition for switching between the 5 main tabs
  * (`home`, `sources`, `bookmarks`, `history`, `settings`), aligned with the user's tab order.
+ * Runs identically across Desktop PC and Mobile (honoring `prefers-reduced-motion`).
  */
 export function tabSlide(
   _node: Element,
-  params: { dir?: -1 | 0 | 1; duration?: number; distance?: number } = {}
+  params: { dir?: -1 | 0 | 1; axis?: "x" | "y"; duration?: number; distance?: number } = {}
 ): TransitionConfig {
   if (prefersReducedMotion()) {
     return { duration: 0 };
@@ -237,14 +264,20 @@ export function tabSlide(
   if (dir === 0) {
     return viewReveal(_node, { duration: params.duration ?? 155, y: 6 });
   }
+  const axis = params.axis ?? "x";
   const duration = Math.min(220, Math.max(140, params.duration ?? 190));
-  const distance = params.distance ?? 40;
+  const distance = params.distance ?? (axis === "y" ? 28 : 40);
   return {
     duration,
     easing: easeOutQuart,
     css: (t, u) => {
       const opacity = Math.min(1, 0.35 + t * 0.65);
-      return `opacity: ${opacity.toFixed(3)}; transform: translate3d(${(u * dir * distance).toFixed(2)}px, 0, 0);`;
+      const offset = (u * dir * distance).toFixed(2);
+      const transform =
+        axis === "y"
+          ? `translate3d(0, ${offset}px, 0)`
+          : `translate3d(${offset}px, 0, 0)`;
+      return `opacity: ${opacity.toFixed(3)}; transform: ${transform};`;
     },
   };
 }

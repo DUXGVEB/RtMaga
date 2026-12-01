@@ -202,7 +202,7 @@ pub fn match_builtin_adapter_id(host_lower: &str) -> Option<&'static str> {
     } else if is_moetruyen_host(host_lower) {
         Some("moetruyen")
     } else {
-        None
+        crate::source::jp::match_jp_adapter_id(host_lower, None)
     }
 }
 
@@ -263,13 +263,16 @@ fn build_builtin_outcome(
         "mangadex" => Some("https://mangadex.org/search?q={query}".to_owned()),
         "truyenqq" => Some(format!("{origin}/tim-kiem.html?q={{query}}")),
         "moetruyen" => Some(format!("{origin}/manga?q={{query}}")),
-        _ => None,
+        other => crate::source::jp::portal_by_id(other)
+            .and_then(|p| p.search_template)
+            .map(str::to_owned),
     };
     let display_name = match adapter_id {
         "mangadex" => "MangaDex".to_owned(),
         "truyenqq" => "TruyenQQ".to_owned(),
         "moetruyen" => "MoeTruyen".to_owned(),
-        _ => bare_host.to_owned(),
+        other => crate::source::jp::portal_by_id(other)
+            .map_or_else(|| bare_host.to_owned(), |p| p.name.to_owned()),
     };
     let filter_schema = match adapter_id {
         "mangadex" => mangadex_filter_schema(),

@@ -240,6 +240,9 @@ pub fn classify_normalized_url(
     if let Some(kind) = crate::source::moetruyen::classify_url(url) {
         return (Some("moetruyen"), "MoeTruyen".to_owned(), kind);
     }
+    if let Some((adapter_id, display, kind)) = crate::source::jp::classify_jp_url(url) {
+        return (Some(adapter_id), display.to_owned(), kind);
+    }
 
     let kind = classify_generic_url_kind(url);
     let site = host_lower.trim_start_matches("www.").to_owned();
@@ -254,7 +257,7 @@ fn detect_known_adapter(host_lower: &str) -> Option<&'static str> {
     } else if crate::source::moetruyen::is_moetruyen_host(host_lower) {
         Some("moetruyen")
     } else {
-        None
+        crate::source::jp::match_jp_adapter_id(host_lower, None)
     }
 }
 
@@ -263,7 +266,8 @@ fn adapter_display_name(id: &str) -> String {
         "mangadex" => "MangaDex".to_owned(),
         "truyenqq" => "TruyenQQ".to_owned(),
         "moetruyen" => "MoeTruyen".to_owned(),
-        other => other.to_owned(),
+        other => crate::source::jp::portal_by_id(other)
+            .map_or_else(|| other.to_owned(), |p| p.name.to_owned()),
     }
 }
 

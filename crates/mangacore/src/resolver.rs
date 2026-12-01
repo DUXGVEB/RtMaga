@@ -352,11 +352,7 @@ pub fn resolve_page_images(
         }
 
         index_by_primary.insert(key, pages.len());
-        pages.push(PageImage {
-            url: primary,
-            fallbacks,
-            referer: cand.referer,
-        });
+        pages.push(PageImage::simple(primary, fallbacks, cand.referer));
     }
 
     ResolvedImageCollection {

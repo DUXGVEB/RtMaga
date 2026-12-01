@@ -6,10 +6,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use reqwest::Client;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tracing::{debug, warn};
 use url::Url;
 
@@ -515,13 +517,28 @@ struct CachedDnsEntry {
     expires_at: Instant,
 }
 
-/// Custom `reqwest` DNS resolver backed by RFC 8484 DNS-over-HTTPS with TTL caching.
+/// Custom `reqwest` DNS resolver backed by RFC 8484 DNS-over-HTTPS with TTL caching
+/// and single-flight query deduplication.
 #[derive(Debug)]
 pub struct DohResolver {
     endpoint: ResolvedDohEndpoint,
     client: Client,
     cache: Arc<DashMap<String, CachedDnsEntry>>,
+    in_flight: Arc<DashMap<String, watch::Sender<bool>>>,
     allow_system_fallback: bool,
+}
+
+struct InFlightGuard {
+    in_flight: Arc<DashMap<String, watch::Sender<bool>>>,
+    host: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight.remove(&self.host);
+        let _ = self.tx.send(true);
+    }
 }
 
 /// Controls fallback behavior when a `DoH` lookup cannot reach the configured provider.
@@ -546,7 +563,11 @@ impl DohResolver {
     ) -> Result<Self, ScrapeError> {
         let mut builder = Client::builder()
             .user_agent(DEFAULT_USER_AGENT)
+            .connect_timeout(Duration::from_secs(3))
             .timeout(DOH_QUERY_TIMEOUT)
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(4)
+            .http2_adaptive_window(true)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none());
 
@@ -562,8 +583,45 @@ impl DohResolver {
             endpoint,
             client,
             cache: Arc::new(DashMap::new()),
+            in_flight: Arc::new(DashMap::new()),
             allow_system_fallback: fallback == DohFallbackPolicy::SystemDns,
         })
+    }
+
+    fn lookup_cached(&self, lower: &str) -> Option<Vec<IpAddr>> {
+        let entry = self.cache.get(lower)?;
+        if Instant::now() < entry.expires_at {
+            Some(entry.addrs.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert_cache(&self, lower: String, ips: Vec<IpAddr>, ttl: u32) {
+        if self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
+            let now = Instant::now();
+            self.cache.retain(|_, v| v.expires_at > now);
+            if self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                let mut entries: Vec<(String, Instant)> = self
+                    .cache
+                    .iter()
+                    .map(|e| (e.key().clone(), e.value().expires_at))
+                    .collect();
+                entries.sort_by_key(|(_, exp)| *exp);
+                let to_remove = entries.len() / 2;
+                for (key, _) in entries.into_iter().take(to_remove.max(1)) {
+                    self.cache.remove(&key);
+                }
+            }
+        }
+        let clamped_ttl = ttl.clamp(MIN_CACHE_TTL_SECS, MAX_CACHE_TTL_SECS);
+        self.cache.insert(
+            lower,
+            CachedDnsEntry {
+                addrs: ips,
+                expires_at: Instant::now() + Duration::from_secs(u64::from(clamped_ttl)),
+            },
+        );
     }
 
     async fn resolve_host(&self, host: &str) -> Result<Vec<IpAddr>, String> {
@@ -572,25 +630,40 @@ impl DohResolver {
             return Ok(vec![ip]);
         }
 
-        if let Some(entry) = self.cache.get(&lower)
-            && Instant::now() < entry.expires_at
-        {
-            return Ok(entry.addrs.clone());
+        if let Some(ips) = self.lookup_cached(&lower) {
+            return Ok(ips);
         }
 
-        match self.query_doh_records(&lower).await {
+        // Single-flight deduplication: concurrent cold lookups for the same hostname wait on
+        // the active leader query instead of issuing N redundant DoH POSTs.
+        let maybe_rx = match self.in_flight.entry(lower.clone()) {
+            Entry::Occupied(existing) => Some(existing.get().subscribe()),
+            Entry::Vacant(vacant) => {
+                let (tx, _rx) = watch::channel(false);
+                vacant.insert(tx.clone());
+                let _guard = InFlightGuard {
+                    in_flight: Arc::clone(&self.in_flight),
+                    host: lower.clone(),
+                    tx,
+                };
+                return self.resolve_host_uncached(&lower).await;
+            }
+        };
+
+        if let Some(mut rx) = maybe_rx {
+            let _ = rx.changed().await;
+            if let Some(ips) = self.lookup_cached(&lower) {
+                return Ok(ips);
+            }
+        }
+
+        self.resolve_host_uncached(&lower).await
+    }
+
+    async fn resolve_host_uncached(&self, lower: &str) -> Result<Vec<IpAddr>, String> {
+        match self.query_doh_records(lower).await {
             Ok((ips, ttl)) if !ips.is_empty() => {
-                if self.cache.len() >= MAX_DNS_CACHE_ENTRIES {
-                    self.cache.clear();
-                }
-                let clamped_ttl = ttl.clamp(MIN_CACHE_TTL_SECS, MAX_CACHE_TTL_SECS);
-                self.cache.insert(
-                    lower,
-                    CachedDnsEntry {
-                        addrs: ips.clone(),
-                        expires_at: Instant::now() + Duration::from_secs(u64::from(clamped_ttl)),
-                    },
-                );
+                self.insert_cache(lower.to_owned(), ips.clone(), ttl);
                 Ok(ips)
             }
             Ok(_) => Err(format!(
@@ -599,7 +672,7 @@ impl DohResolver {
             Err(err) => {
                 if self.allow_system_fallback {
                     warn!(%err, host = %lower, "DoH lookup failed; falling back to system DNS");
-                    resolve_system_dns(&lower).await
+                    resolve_system_dns(lower).await
                 } else {
                     Err(err)
                 }
@@ -656,6 +729,7 @@ impl Resolve for DohResolver {
         let endpoint = self.endpoint.clone();
         let client = self.client.clone();
         let cache = Arc::clone(&self.cache);
+        let in_flight = Arc::clone(&self.in_flight);
         let allow_fallback = self.allow_system_fallback;
 
         Box::pin(async move {
@@ -663,6 +737,7 @@ impl Resolve for DohResolver {
                 endpoint,
                 client,
                 cache,
+                in_flight,
                 allow_system_fallback: allow_fallback,
             };
             match helper.resolve_host(&host).await {
@@ -946,6 +1021,48 @@ mod tests {
         assert!(
             !ep.bootstrap_ips.is_empty(),
             "NextDNS must include bootstrap IPs"
+        );
+    }
+
+    #[test]
+    fn dns_cache_eviction_retains_unexpired_entries_before_halving() {
+        let ep = DohConfig::default()
+            .resolve_endpoint()
+            .expect("default DoH");
+        let resolver = DohResolver::new(ep, DohFallbackPolicy::FailClosed).expect("resolver");
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or_else(Instant::now);
+        let future = Instant::now() + Duration::from_secs(300);
+
+        for idx in 0..MAX_DNS_CACHE_ENTRIES {
+            resolver.cache.insert(
+                format!("expired-{idx}.example.org"),
+                CachedDnsEntry {
+                    addrs: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+                    expires_at: if idx == 0 { future } else { past },
+                },
+            );
+        }
+
+        resolver.insert_cache(
+            "fresh.example.org".to_owned(),
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35))],
+            120,
+        );
+
+        assert!(
+            resolver.lookup_cached("expired-0.example.org").is_some(),
+            "unexpired entry must survive expired-only pruning"
+        );
+        assert!(
+            resolver.lookup_cached("fresh.example.org").is_some(),
+            "newly inserted entry must be cached"
+        );
+        assert_eq!(
+            resolver.cache.len(),
+            2,
+            "expired entries should be pruned without wiping live entries"
         );
     }
 }

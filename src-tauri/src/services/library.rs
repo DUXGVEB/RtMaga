@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use mangacore::{
-    CatalogFilterQuery, CatalogPage, CmsKind, RecognitionDiagnostic, RecognitionStatus, Resolved,
-    ScrapeError, SiteFilterSchema, UrlKind, UserQueryKind, apply_page_to_template,
-    browse_or_filter_cms, classify_user_input, match_builtin_adapter_id, merge_filter_schemas,
-    normalize_url, resolve_exact_from_source, rewrite_domain_override,
+    CatalogFilterQuery, CatalogPage, ChapterAccessState, CmsKind, RecognitionDiagnostic,
+    RecognitionStatus, RequestPriority, Resolved, ScrapeError, SiteFilterSchema, UrlKind,
+    UserQueryKind, apply_page_to_template, browse_or_filter_cms, classify_user_input,
+    match_builtin_adapter_id, merge_filter_schemas, normalize_url, resolve_exact_from_source,
+    rewrite_domain_override,
 };
 use serde::Serialize;
 use url::Url;
@@ -47,6 +48,9 @@ pub(crate) struct ChapterRefView {
     pub published_at: Option<String>,
     pub language: Option<String>,
     pub source_id: Option<String>,
+    pub access_state: ChapterAccessState,
+    pub scanlation_group: Option<String>,
+    pub wait_free_at: Option<String>,
 }
 
 /// Reading progress snapshot attached to a manga view.
@@ -95,6 +99,8 @@ pub(crate) struct MangaView {
     pub status: Option<String>,
     pub language: Option<String>,
     pub available_languages: Vec<String>,
+    pub age_rating: Option<String>,
+    pub scanlation_group: Option<String>,
     pub chapters: Vec<ChapterRefView>,
     pub progress: Option<ProgressView>,
 }
@@ -242,6 +248,71 @@ pub(crate) struct NotificationItemView {
     pub created_at: i64,
 }
 
+/// Age threshold (seconds) after which a locally stored manga opened from Browse/Search triggers
+/// a silent background refresh to pick up newly released chapters.
+const MANGA_STALE_AFTER_SECS: i64 = 15 * 60;
+
+/// Instant local-first lookup result returned when clicking a manga card in Browse or Search.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalMangaLookup {
+    pub manga: MangaView,
+    pub is_stale: bool,
+}
+
+/// Checks SQLite locally for a manga matching `raw_url` (or its active mirror domain) so the UI
+/// can open already-known manga instantaneously (<2ms) without waiting on the network.
+///
+/// # Errors
+///
+/// Returns [`AppError::Db`] on SQLite failure.
+pub(crate) async fn lookup_manga_by_url(
+    state: &AppState,
+    raw_url: &str,
+) -> Result<Option<LocalMangaLookup>, AppError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    if let Ok(norm) = normalize_url(trimmed) {
+        candidates.push(norm.into());
+    }
+    let rewritten = rewrite_raw_url_if_mirrored(state, trimmed).await;
+    if let Ok(norm_rewritten) = normalize_url(&rewritten) {
+        let s: String = norm_rewritten.into();
+        if !candidates.contains(&s) {
+            candidates.push(s);
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push(trimmed.to_owned());
+    }
+
+    let mut found: Option<(i64, i64)> = None;
+    for cand in &candidates {
+        if let Some(hit) = state.db.find_manga_id_and_updated_by_url(cand).await? {
+            found = Some(hit);
+            break;
+        }
+    }
+
+    let Some((manga_id, updated_at)) = found else {
+        return Ok(None);
+    };
+
+    let view = build_manga_view(state, manga_id).await?;
+    let is_local = crate::services::comics::is_local_site(&view.site);
+    let now = crate::repo::now_unix_secs();
+    let is_stale = !is_local
+        && (view.chapters.is_empty() || now.saturating_sub(updated_at) > MANGA_STALE_AFTER_SECS);
+    Ok(Some(LocalMangaLookup {
+        manga: view,
+        is_stale,
+    }))
+}
+
 /// Resolves an arbitrary pasted link (web URL or `rtmaga://` deep link), persists manga/filter
 /// metadata in SQLite, auto-records discovered sources, and returns the UI view.
 ///
@@ -268,19 +339,22 @@ pub(crate) async fn resolve_url(
     let effective_input = rewrite_raw_url_if_mirrored(state, raw_url).await;
     match state
         .registry
-        .resolve_with_diagnostics(&effective_input, policy)
+        .resolve_with_diagnostics_full(&effective_input, policy, RequestPriority::Foreground)
         .await
     {
-        Ok((resolved, diagnostic)) => {
+        Ok(out) => {
+            if let Some(ch) = out.parsed_chapter {
+                state.chapters.insert(ch.url.clone(), Arc::new(ch)).await;
+            }
             let parsed_target = Url::parse(
-                diagnostic
+                out.diagnostic
                     .resolved_url
                     .as_deref()
                     .unwrap_or(&effective_input),
             )
             .or_else(|_| normalize_url(&effective_input))
             .ok();
-            finish_resolved_response(state, parsed_target, resolved, diagnostic).await
+            finish_resolved_response(state, parsed_target, out.resolved, out.diagnostic).await
         }
         Err(boxed) => record_and_return_resolve_error(state, boxed.0, boxed.1).await,
     }
@@ -457,26 +531,41 @@ pub(crate) async fn enrich_and_cache_catalog_view(
     cat.filter_schema = merge_filter_schemas(Some(&builtin_schema), cat.filter_schema);
 
     if !host.is_empty()
-        && let Ok(merged_host) = state
-            .db
-            .merge_host_filter_schema(&host, &cat.filter_schema)
-            .await
+        && let Ok(Some(cached_host)) = state.db.get_host_filter_schema(&host).await
     {
-        cat.filter_schema = merged_host;
+        cat.filter_schema = merge_filter_schemas(Some(&cached_host), cat.filter_schema);
     }
 
     let resolved_source_id = if let Some(ref saved) = matched_source {
-        if let Ok(merged_src) = state
-            .db
-            .merge_saved_source_filter_schema(saved.id, &cat.filter_schema)
-            .await
+        if let Some(ref raw_json) = saved.filter_schema_json
+            && let Ok(stored_src) = serde_json::from_str::<SiteFilterSchema>(raw_json)
         {
-            cat.filter_schema = merged_src;
+            cat.filter_schema = merge_filter_schemas(Some(&stored_src), cat.filter_schema);
         }
         Some(saved.id)
     } else {
         explicit_source_id
     };
+
+    // Persist discovered filter schemas asynchronously so catalog rendering never blocks on SQLite writes.
+    if !host.is_empty() || resolved_source_id.is_some() {
+        let db = state.db.clone();
+        let host_owned = host.clone();
+        let schema_to_save = cat.filter_schema.clone();
+        let sid_to_save = matched_source.as_ref().map(|s| s.id);
+        tokio::spawn(async move {
+            if !host_owned.is_empty() {
+                let _ = db
+                    .merge_host_filter_schema(&host_owned, &schema_to_save)
+                    .await;
+            }
+            if let Some(sid) = sid_to_save {
+                let _ = db
+                    .merge_saved_source_filter_schema(sid, &schema_to_save)
+                    .await;
+            }
+        });
+    }
 
     let next_to_prefetch = cat.pagination.next_url.clone();
     let view = map_catalog_view(cat, resolved_source_id, &state.proxy_key);
@@ -686,6 +775,9 @@ async fn finish_resolved_response(
                     published_at: at.published_at,
                     language: at.language,
                     source_id: at.source_id,
+                    access_state: at.access_state,
+                    scanlation_group: at.scanlation_group,
+                    wait_free_at: at.wait_free_at,
                 });
             Ok(ResolveResponse {
                 kind: "chapter".to_owned(),
@@ -1198,17 +1290,16 @@ pub(crate) async fn clear_history(state: &AppState) -> Result<(), AppError> {
 }
 
 async fn build_manga_view(state: &AppState, manga_id: i64) -> Result<MangaView, AppError> {
-    let row = state
-        .db
-        .get_manga_by_id(manga_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound {
-            message: format!("manga {manga_id} not found"),
-        })?;
-    let chapters = state.db.list_chapters(manga_id).await?;
-    let progress = state.db.get_history_for_manga(manga_id).await?;
-    let bookmarked = state.db.is_bookmarked(manga_id).await?;
-    let (unread_count, is_completed) = state.db.get_manga_read_summary(manga_id).await?;
+    let (row_opt, chapters, progress, bookmarked, (unread_count, is_completed)) = tokio::try_join!(
+        state.db.get_manga_by_id(manga_id),
+        state.db.list_chapters(manga_id),
+        state.db.get_history_for_manga(manga_id),
+        state.db.is_bookmarked(manga_id),
+        state.db.get_manga_read_summary(manga_id),
+    )?;
+    let row = row_opt.ok_or_else(|| AppError::NotFound {
+        message: format!("manga {manga_id} not found"),
+    })?;
 
     Ok(map_manga_view(
         row,
@@ -1285,6 +1376,8 @@ fn map_manga_view(
         status: row.status,
         language: row.language,
         available_languages: parse_json_vec(row.available_languages_json),
+        age_rating: row.age_rating,
+        scanlation_group: row.scanlation_group,
         chapters: chapters
             .into_iter()
             .map(|c| ChapterRefView {
@@ -1297,6 +1390,9 @@ fn map_manga_view(
                 published_at: c.published_at,
                 language: c.language,
                 source_id: c.source_id,
+                access_state: ChapterAccessState::from_storage_str(&c.access_state),
+                scanlation_group: c.scanlation_group,
+                wait_free_at: c.wait_free_at,
             })
             .collect(),
         progress: progress.map(|p| ProgressView {

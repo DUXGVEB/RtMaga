@@ -15,7 +15,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 base64.workspace = true
+boa_engine.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
 dashmap.workspace = true
@@ -28,6 +30,7 @@ imagesize.workspace = true
 infer.workspace = true
 lz4_flex.workspace = true
 moka.workspace = true
+piccolo.workspace = true
 prost.workspace = true
 qrcode.workspace = true
 quick-xml.workspace = true
@@ -51,8 +54,10 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
+wasmi.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+arboard.workspace = true
 mangacore = { path = "../crates/mangacore", features = ["headless"] }
 ort.workspace = true
 

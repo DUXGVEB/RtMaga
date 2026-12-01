@@ -18,10 +18,17 @@
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|density|fontScale|layoutDirection"
             android:resizeableActivity="true"
+            android:supportsPictureInPicture="false"
             android:launchMode="singleTask"
             android:label="@string/main_activity_title"
             android:name=".MainActivity"
             android:exported="true">
+            <layout
+                android:defaultWidth="420dp"
+                android:defaultHeight="680dp"
+                android:gravity="center"
+                android:minHeight="360dp"
+                android:minWidth="300dp" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -29,6 +36,17 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <receiver
+            android:name=".ReadingProgressActionReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.rtmaga.reader.action.READING_RESUME" />
+                <action android:name="com.rtmaga.reader.action.READING_OPEN_POPUP" />
+                <action android:name="com.rtmaga.reader.action.READING_TIMEOUT_DISMISS" />
+                <action android:name="com.rtmaga.reader.action.READING_DISMISS" />
+            </intent-filter>
+        </receiver>
 
         <service
             android:name=".TaskRemovedCleanupService"

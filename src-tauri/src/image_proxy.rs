@@ -1,18 +1,26 @@
 //! Signed `img://` custom protocol proxy that fetches images with proper `Referer`,
 //! scoped source/manga cache ownership, and structured diagnostic logging.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http::{Response, StatusCode};
-use mangacore::{PageImage, ScrapeError};
+use mangacore::{
+    DescrambleSpec, ImageFetchOptions, ImageValidationMode, PageImage, RequestPriority,
+    ScrapeError, descramble_image, inspect_image_bytes,
+};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tracing::warn;
 use url::Url;
 
 use crate::cache::ImageCache;
-use crate::cache::image::CacheEntryMeta;
+use crate::cache::image::{CacheEntryMeta, CachedImage, compress_cover_thumbnail};
 use crate::repo::diagnostics::NewDiagnosticLog;
 use crate::state::AppState;
 
@@ -39,6 +47,12 @@ struct TokenPayload {
     /// Optional owning chapter URL for post-chapter cache reclamation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ch: Option<String>,
+    /// Optional metadata-driven tile/XOR descrambling instructions signed into the token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    d: Option<DescrambleSpec>,
+    /// Optional extra HTTP request headers signed into the token.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    h: BTreeMap<String, String>,
 }
 
 /// Encodes a [`PageImage`] into an HMAC-signed token safe for the `img://` protocol.
@@ -67,6 +81,8 @@ pub(crate) fn encode_page_token(
         s: derived_site,
         c: false,
         ch: chapter_url.map(str::to_owned),
+        d: image.descramble.clone(),
+        h: image.headers.clone(),
     };
     sign_payload(&payload, key)
 }
@@ -93,6 +109,8 @@ pub(crate) fn encode_cover_token(
         s: derived_site,
         c: true,
         ch: None,
+        d: None,
+        h: BTreeMap::new(),
     };
     sign_payload(&payload, key)
 }
@@ -130,6 +148,8 @@ pub(crate) struct VerifiedImageToken {
     pub site: Option<String>,
     pub is_cover: bool,
     pub chapter_url: Option<String>,
+    pub descramble: Option<DescrambleSpec>,
+    pub headers: BTreeMap<String, String>,
 }
 
 /// Verifies an HMAC-signed `img://` token and returns its trusted metadata.
@@ -143,7 +163,82 @@ pub(crate) fn verify_image_token(token: &str, key: &[u8; 32]) -> Option<Verified
         site: payload.s,
         is_cover: payload.c,
         chapter_url: payload.ch,
+        descramble: payload.d,
+        headers: payload.h,
     })
+}
+
+fn cache_key_for_token(url: &str, descramble: Option<&DescrambleSpec>) -> String {
+    match descramble {
+        None => ImageCache::key_for_url(url),
+        Some(spec) => {
+            use sha2::Digest as _;
+            use std::fmt::Write as _;
+
+            let base_key = ImageCache::key_for_url(url);
+            let sig = serde_json::to_string(spec).unwrap_or_default();
+            let mut hasher = Sha256::new();
+            hasher.update(base_key.as_bytes());
+            hasher.update(b"|descramble|");
+            hasher.update(sig.as_bytes());
+            let digest = hasher.finalize();
+            let mut out = String::with_capacity(64);
+            for b in digest {
+                let _ = write!(&mut out, "{b:02x}");
+            }
+            out
+        }
+    }
+}
+
+/// Executes metadata-driven tile or XOR descrambling off the async runtime via `spawn_blocking`
+/// and validates the resulting image bytes via magic-byte header inspection.
+async fn descramble_if_needed(
+    raw_bytes: Bytes,
+    content_type: String,
+    descramble: Option<DescrambleSpec>,
+) -> Result<(Bytes, String), ScrapeError> {
+    let Some(spec) = descramble else {
+        return Ok((raw_bytes, content_type));
+    };
+
+    tokio::task::spawn_blocking(move || -> Result<(Bytes, String), ScrapeError> {
+        let out = descramble_image(&raw_bytes, &spec, Some(&content_type))?;
+        inspect_image_bytes(&out.bytes).map_err(|err| ScrapeError::CorruptedData {
+            detail: format!("descrambled image failed header validation: {err:?}"),
+        })?;
+        Ok((Bytes::from(out.bytes), out.content_type))
+    })
+    .await
+    .map_err(|err| ScrapeError::CorruptedData {
+        detail: format!("image descramble worker panicked or cancelled: {err}"),
+    })?
+}
+
+async fn fetch_and_descramble_candidate(
+    state: &AppState,
+    candidate_url: &Url,
+    referer: Option<&Url>,
+    headers: &BTreeMap<String, String>,
+    descramble: Option<&DescrambleSpec>,
+    opts: ImageFetchOptions,
+) -> Result<(Bytes, String), ScrapeError> {
+    let validation = if matches!(descramble, Some(DescrambleSpec::XorMask { .. })) {
+        ImageValidationMode::DeferredForDescramble
+    } else {
+        ImageValidationMode::StrictMagicBytes
+    };
+    let fetched = state
+        .registry
+        .http()
+        .fetch_image_with_headers(candidate_url, referer, headers, validation, opts)
+        .await?;
+    if fetched.bytes.is_empty() {
+        return Err(ScrapeError::CorruptedData {
+            detail: "upstream returned an empty image".to_owned(),
+        });
+    }
+    descramble_if_needed(fetched.bytes, fetched.content_type, descramble.cloned()).await
 }
 
 /// Resolves raw image bytes and MIME content-type for a verified `img://` page or cover token
@@ -172,7 +267,7 @@ pub(crate) async fn resolve_image_bytes(
         return Ok((bytes, mime, verified));
     }
 
-    let cache_key = ImageCache::key_for_url(&verified.url);
+    let cache_key = cache_key_for_token(&verified.url, verified.descramble.as_ref());
     let meta = CacheEntryMeta {
         site: verified.site.as_deref(),
         manga_id: verified.manga_id,
@@ -196,7 +291,7 @@ pub(crate) async fn resolve_image_bytes(
     }
 
     let referer = Url::parse(&verified.referer).ok();
-    let max_mb = state.current_settings().await.cache.max_mb;
+    let max_mb = state.max_cache_mb.load(Ordering::Relaxed);
 
     let mut urls_to_try = Vec::with_capacity(1 + verified.fallbacks.len());
     urls_to_try.push(verified.url.as_str());
@@ -209,41 +304,31 @@ pub(crate) async fn resolve_image_bytes(
         let Ok(candidate_url) = Url::parse(candidate_str) else {
             continue;
         };
-        match state
-            .registry
-            .http()
-            .fetch_image(&candidate_url, referer.as_ref())
-            .await
+        match fetch_and_descramble_candidate(
+            state,
+            &candidate_url,
+            referer.as_ref(),
+            &verified.headers,
+            verified.descramble.as_ref(),
+            ImageFetchOptions::default(),
+        )
+        .await
         {
-            Ok(fetched) if !fetched.bytes.is_empty() => {
+            Ok((bytes, content_type)) => {
                 if verified.is_cover {
+                    let (thumb_bytes, thumb_ct) =
+                        compress_cover_thumbnail(bytes, &content_type).await;
                     state
                         .images
-                        .put_cover(
-                            &cache_key,
-                            &fetched.bytes,
-                            &fetched.content_type,
-                            meta.clone(),
-                        )
+                        .put_cover(&cache_key, &thumb_bytes, &thumb_ct, meta.clone())
                         .await;
-                } else {
-                    state
-                        .images
-                        .put(
-                            &cache_key,
-                            &fetched.bytes,
-                            &fetched.content_type,
-                            max_mb,
-                            meta.clone(),
-                        )
-                        .await;
+                    return Ok((thumb_bytes.to_vec(), thumb_ct, verified));
                 }
-                return Ok((fetched.bytes.to_vec(), fetched.content_type, verified));
-            }
-            Ok(_) => {
-                last_err = Some(crate::error::AppError::CorruptedData {
-                    message: "upstream returned an empty image".to_owned(),
-                });
+                state
+                    .images
+                    .put(&cache_key, &bytes, &content_type, max_mb, meta.clone())
+                    .await;
+                return Ok((bytes.to_vec(), content_type, verified));
             }
             Err(err) => {
                 last_err = Some(crate::error::AppError::from(err));
@@ -264,6 +349,66 @@ enum ResponseCachePolicy {
     NoStorePage,
 }
 
+/// Pre-warms a chapter page image at [`RequestPriority::Prefetch`] priority into hot RAM and
+/// disk cache (used when preloading the leading pages of the next chapter).
+pub(crate) async fn prefetch_page_token(state: &AppState, token: &str) {
+    let Some(payload) = decode_and_verify(token, &state.proxy_key) else {
+        return;
+    };
+    if payload.c || crate::services::comics::is_local_comic_url(&payload.u) {
+        return;
+    }
+    let cache_key = cache_key_for_token(&payload.u, payload.d.as_ref());
+    if payload.d.is_none() && state.images.has_cached_url(&payload.u) {
+        return;
+    }
+    let Some(_flight_guard) = state.images.begin_single_flight(&cache_key).await else {
+        return;
+    };
+    if payload.d.is_none() && state.images.has_cached_url(&payload.u) {
+        return;
+    }
+    let referer = Url::parse(&payload.r).ok();
+    let max_mb = state.max_cache_mb.load(Ordering::Relaxed);
+    let meta = CacheEntryMeta {
+        site: payload.s.as_deref(),
+        manga_id: payload.m,
+        is_cover: false,
+        chapter_url: payload.ch.as_deref(),
+    };
+    let opts = ImageFetchOptions {
+        priority: RequestPriority::Prefetch,
+        max_retries: Some(0),
+        timeout: Some(Duration::from_secs(10)),
+    };
+    let mut urls_to_try = Vec::with_capacity(1 + payload.f.len());
+    urls_to_try.push(payload.u.as_str());
+    for fb in &payload.f {
+        urls_to_try.push(fb.as_str());
+    }
+    for candidate_str in urls_to_try {
+        let Ok(candidate_url) = Url::parse(candidate_str) else {
+            continue;
+        };
+        if let Ok((bytes, content_type)) = fetch_and_descramble_candidate(
+            state,
+            &candidate_url,
+            referer.as_ref(),
+            &payload.h,
+            payload.d.as_ref(),
+            opts,
+        )
+        .await
+        {
+            state
+                .images
+                .put_write_behind(&cache_key, bytes, content_type, max_mb, meta)
+                .await;
+            return;
+        }
+    }
+}
+
 /// Handles an incoming `img://` (or `http://img.localhost/`) protocol request asynchronously.
 pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Response<Vec<u8>> {
     let Ok(parsed_uri) = Url::parse(uri) else {
@@ -271,9 +416,18 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
     };
 
     let token = parsed_uri.path().trim_start_matches('/');
-    let bypass_cache = parsed_uri
-        .query_pairs()
-        .any(|(k, v)| k == "retry" && v == "1");
+    let mut bypass_cache = false;
+    let mut want_full = false;
+    let mut priority = RequestPriority::Foreground;
+    for (k, v) in parsed_uri.query_pairs() {
+        if k == "retry" && v == "1" {
+            bypass_cache = true;
+        } else if k == "full" && v == "1" {
+            want_full = true;
+        } else if k == "p" && (v == "bg" || v == "prefetch") {
+            priority = RequestPriority::Prefetch;
+        }
+    }
 
     let Some(payload) = decode_and_verify(token, &state.proxy_key) else {
         return error_response(StatusCode::FORBIDDEN, "invalid image token");
@@ -284,7 +438,7 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
     } else {
         ResponseCachePolicy::NoStorePage
     };
-    let cache_key = ImageCache::key_for_url(&payload.u);
+    let cache_key = cache_key_for_token(&payload.u, payload.d.as_ref());
     let meta = CacheEntryMeta {
         site: payload.s.as_deref(),
         manga_id: payload.m,
@@ -306,6 +460,23 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
             Ok((bytes, mime)) => image_ok_response(bytes, &mime, ResponseCachePolicy::NoStorePage),
             Err(err) => error_response(StatusCode::UNPROCESSABLE_ENTITY, &err.to_string()),
         };
+    }
+
+    // Original full-resolution cover request (triggered only when the user clicks to view a cover).
+    // Serves from short-lived full_cover_ram or fetches original bytes without overwriting the
+    // lightweight compressed thumbnail persisted in `<data_dir>/covers/`.
+    if payload.c && want_full {
+        if crate::services::comics::is_local_comic_url(&payload.u) {
+            return match state.images.get_cover(&cache_key, meta).await {
+                Some(hit) => image_ok_response(
+                    hit.bytes.to_vec(),
+                    &hit.content_type,
+                    ResponseCachePolicy::Cover,
+                ),
+                None => error_response(StatusCode::NOT_FOUND, "local comic cover not found"),
+            };
+        }
+        return fetch_full_cover_image(state, &payload, &cache_key, bypass_cache).await;
     }
 
     // Always check persistent shared cover store first for cover requests (`payload.c == true`)
@@ -343,7 +514,116 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
         guard
     };
 
-    fetch_and_cache_image(state, &payload, &cache_key, meta, policy).await
+    fetch_and_cache_image(state, &payload, &cache_key, meta, policy, priority).await
+}
+
+async fn fetch_full_cover_image(
+    state: &AppState,
+    payload: &TokenPayload,
+    cache_key: &str,
+    bypass_cache: bool,
+) -> Response<Vec<u8>> {
+    if !bypass_cache && let Some(hit) = state.images.get_full_cover_ram(cache_key).await {
+        return image_ok_response(
+            hit.bytes.to_vec(),
+            &hit.content_type,
+            ResponseCachePolicy::Cover,
+        );
+    }
+
+    let flight_key = format!("full:{cache_key}");
+    let _flight_guard = if bypass_cache {
+        None
+    } else {
+        let guard = state.images.begin_single_flight(&flight_key).await;
+        if guard.is_none()
+            && let Some(hit) = state.images.get_full_cover_ram(cache_key).await
+        {
+            return image_ok_response(
+                hit.bytes.to_vec(),
+                &hit.content_type,
+                ResponseCachePolicy::Cover,
+            );
+        }
+        guard
+    };
+
+    let referer = Url::parse(&payload.r).ok();
+    // Upgrade resized thumbnail cover URLs to full-resolution original artwork when supported by the source adapter.
+    let upgraded = mangacore::upgrade_original_cover_url(&payload.u);
+    let mut urls_to_try: Vec<&str> = Vec::with_capacity(2 + payload.f.len());
+    if let Some(ref high_res) = upgraded {
+        urls_to_try.push(high_res.as_str());
+    }
+    urls_to_try.push(payload.u.as_str());
+    for fb in &payload.f {
+        urls_to_try.push(fb.as_str());
+    }
+
+    let mut last_status = StatusCode::BAD_GATEWAY;
+    let mut last_detail = "failed to fetch full cover image".to_owned();
+    let total = urls_to_try.len();
+
+    for (idx, candidate_str) in urls_to_try.into_iter().enumerate() {
+        let Ok(candidate_url) = Url::parse(candidate_str) else {
+            continue;
+        };
+        let opts = ImageFetchOptions {
+            priority: RequestPriority::Foreground,
+            max_retries: Some(if total > 1 && idx + 1 < total { 1 } else { 2 }),
+            timeout: Some(Duration::from_secs(15)),
+        };
+        match state
+            .registry
+            .http()
+            .fetch_image_with_options(&candidate_url, referer.as_ref(), opts)
+            .await
+        {
+            Ok(fetched) if !fetched.bytes.is_empty() => {
+                state
+                    .images
+                    .put_full_cover_ram(
+                        cache_key,
+                        CachedImage {
+                            bytes: fetched.bytes.clone(),
+                            content_type: fetched.content_type.clone(),
+                        },
+                    )
+                    .await;
+                return image_ok_response(
+                    fetched.bytes.to_vec(),
+                    &fetched.content_type,
+                    ResponseCachePolicy::Cover,
+                );
+            }
+            Ok(_) => {
+                last_status = StatusCode::UNPROCESSABLE_ENTITY;
+                "upstream returned an empty 0-byte cover image".clone_into(&mut last_detail);
+            }
+            Err(err) => {
+                let (st, _) = classify_image_fetch_err(&err);
+                last_status = st;
+                last_detail = err.to_string();
+            }
+        }
+    }
+
+    // Graceful offline fallback: if network is unreachable, serve the cached thumbnail.
+    let meta = CacheEntryMeta {
+        site: payload.s.as_deref(),
+        manga_id: payload.m,
+        is_cover: true,
+        chapter_url: None,
+    };
+    if let Some(hit) = state.images.get_cover(cache_key, meta).await {
+        return image_ok_response(
+            hit.bytes.to_vec(),
+            &hit.content_type,
+            ResponseCachePolicy::Cover,
+        );
+    }
+
+    error_response(last_status, &last_detail)
 }
 
 async fn fetch_and_cache_image(
@@ -352,9 +632,10 @@ async fn fetch_and_cache_image(
     cache_key: &str,
     meta: CacheEntryMeta<'_>,
     policy: ResponseCachePolicy,
+    priority: RequestPriority,
 ) -> Response<Vec<u8>> {
     let referer = Url::parse(&payload.r).ok();
-    let max_mb = state.current_settings().await.cache.max_mb;
+    let max_mb = state.max_cache_mb.load(Ordering::Relaxed);
 
     let mut urls_to_try = Vec::with_capacity(1 + payload.f.len());
     urls_to_try.push(payload.u.as_str());
@@ -365,50 +646,57 @@ async fn fetch_and_cache_image(
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_category = "network";
     let mut last_detail = "failed to fetch image".to_owned();
+    let total_candidates = urls_to_try.len();
 
-    for candidate_str in urls_to_try {
+    for (idx, candidate_str) in urls_to_try.into_iter().enumerate() {
         let Ok(candidate_url) = Url::parse(candidate_str) else {
             continue;
         };
-        match state
-            .registry
-            .http()
-            .fetch_image(&candidate_url, referer.as_ref())
-            .await
+        let has_more_mirrors = total_candidates > 1 && idx + 1 < total_candidates;
+        let opts = ImageFetchOptions {
+            priority,
+            max_retries: Some(if has_more_mirrors { 1 } else { 2 }),
+            timeout: Some(Duration::from_secs(if has_more_mirrors { 12 } else { 16 })),
+        };
+        match fetch_and_descramble_candidate(
+            state,
+            &candidate_url,
+            referer.as_ref(),
+            &payload.h,
+            payload.d.as_ref(),
+            opts,
+        )
+        .await
         {
-            Ok(fetched) if !fetched.bytes.is_empty() => {
+            Ok((bytes, content_type)) => {
                 if payload.c {
+                    let (thumb_bytes, thumb_ct) =
+                        compress_cover_thumbnail(bytes, &content_type).await;
                     state
                         .images
-                        .put_cover(
+                        .put_cover_write_behind(
                             cache_key,
-                            &fetched.bytes,
-                            &fetched.content_type,
+                            thumb_bytes.clone(),
+                            thumb_ct.clone(),
                             meta.clone(),
                         )
                         .await;
-                } else {
-                    state
-                        .images
-                        .put(
-                            cache_key,
-                            &fetched.bytes,
-                            &fetched.content_type,
-                            max_mb,
-                            meta.clone(),
-                        )
-                        .await;
+                    return image_ok_response(thumb_bytes.to_vec(), &thumb_ct, policy);
                 }
-                return image_ok_response(fetched.bytes.to_vec(), &fetched.content_type, policy);
-            }
-            Ok(_) => {
-                warn!(%candidate_url, "image response was empty");
-                last_status = StatusCode::UNPROCESSABLE_ENTITY;
-                last_category = "corrupted_data";
-                "upstream returned an empty 0-byte image".clone_into(&mut last_detail);
+                state
+                    .images
+                    .put_write_behind(
+                        cache_key,
+                        bytes.clone(),
+                        content_type.clone(),
+                        max_mb,
+                        meta.clone(),
+                    )
+                    .await;
+                return image_ok_response(bytes.to_vec(), &content_type, policy);
             }
             Err(err) => {
-                warn!(%candidate_url, %err, "failed to fetch image candidate");
+                warn!(%candidate_url, %err, "failed to fetch or descramble image candidate");
                 let (st, cat) = classify_image_fetch_err(&err);
                 last_status = st;
                 last_category = cat;
@@ -509,11 +797,14 @@ mod tests {
     #[test]
     fn signed_token_round_trips_and_rejects_tampering() {
         let key = [42_u8; 32];
-        let img = PageImage {
-            url: Url::parse("https://cdn.example.com/16695/44/0.jpg").unwrap(),
-            fallbacks: vec![Url::parse("https://cdn2.example.com/16695/44/0.jpg?cdn=1").unwrap()],
-            referer: Url::parse("https://example.com/series/demo-chap-44").unwrap(),
-        };
+        let img = PageImage::simple(
+            Url::parse("https://cdn.example.com/16695/44/0.jpg").expect("valid test url"),
+            vec![
+                Url::parse("https://cdn2.example.com/16695/44/0.jpg?cdn=1")
+                    .expect("valid fallback url"),
+            ],
+            Url::parse("https://example.com/series/demo-chap-44").expect("valid referer url"),
+        );
 
         let token = encode_page_token(
             &img,
@@ -523,11 +814,15 @@ mod tests {
             &key,
         );
         let decoded = decode_and_verify(&token, &key).expect("valid token must decode");
-        assert_eq!(decoded.u, img.url.as_str());
-        assert_eq!(decoded.f.len(), 1);
-        assert_eq!(decoded.r, img.referer.as_str());
-        assert_eq!(decoded.m, Some(7));
-        assert_eq!(decoded.s.as_deref(), Some("example.com"));
+        assert_eq!(decoded.u, img.url.as_str(), "primary URL must round-trip");
+        assert_eq!(decoded.f.len(), 1, "fallback count must round-trip");
+        assert_eq!(decoded.r, img.referer.as_str(), "referer must round-trip");
+        assert_eq!(decoded.m, Some(7), "manga_id must round-trip");
+        assert_eq!(
+            decoded.s.as_deref(),
+            Some("example.com"),
+            "site must round-trip"
+        );
         assert!(!decoded.c, "page tokens must not be marked as cover");
         assert_eq!(
             decoded.ch.as_deref(),
@@ -546,7 +841,122 @@ mod tests {
         assert!(cover_decoded.c, "cover tokens must be marked as cover");
 
         let tampered = format!("{token}x");
-        assert!(decode_and_verify(&tampered, &key).is_none());
-        assert!(decode_and_verify(&token, &[7_u8; 32]).is_none());
+        assert!(
+            decode_and_verify(&tampered, &key).is_none(),
+            "tampered token must be rejected"
+        );
+        assert!(
+            decode_and_verify(&token, &[7_u8; 32]).is_none(),
+            "wrong key must reject token"
+        );
     }
+
+    #[test]
+    fn signed_token_preserves_descramble_spec_and_custom_headers() {
+        let key = [99_u8; 32];
+        let mut img = PageImage::simple(
+            Url::parse("https://cdn.example.invalid/pages/p01.jpg").expect("valid synthetic url"),
+            Vec::new(),
+            Url::parse("https://shonenjumpplus.com/episode/900001").expect("valid referer"),
+        );
+        img.descramble = Some(DescrambleSpec::GigaViewerGrid {
+            cols: 4,
+            rows: 4,
+            divide_num: 4,
+            multiple: 8,
+        });
+        img.headers
+            .insert("Origin".to_owned(), "https://shonenjumpplus.com".to_owned());
+
+        let token = encode_page_token(
+            &img,
+            Some(101),
+            Some("shonenjumpplus"),
+            Some("https://shonenjumpplus.com/episode/900001"),
+            &key,
+        );
+        let verified = verify_image_token(&token, &key).expect("signed token verifies");
+        assert_eq!(
+            verified.descramble, img.descramble,
+            "DescrambleSpec must survive HMAC signing"
+        );
+        assert_eq!(
+            verified.headers, img.headers,
+            "custom per-page headers must survive HMAC signing"
+        );
+        assert_ne!(
+            cache_key_for_token(&verified.url, verified.descramble.as_ref()),
+            cache_key_for_token(&verified.url, None),
+            "descrambled images must use a distinct cache key from raw unscrambled entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn descramble_if_needed_restores_tile_and_xor_payloads_off_runtime() {
+        use std::io::Cursor;
+
+        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+        use mangacore::scramble_image_for_spec;
+
+        let mut img = RgbaImage::new(72, 72);
+        for y in 0..72_u32 {
+            for x in 0..72_u32 {
+                let r = u8::try_from((x * 3 + y * 5) % 256).expect("fits u8");
+                let g = u8::try_from((x * 7 + y * 2) % 256).expect("fits u8");
+                let b = u8::try_from((x + y * 9) % 256).expect("fits u8");
+                img.put_pixel(x, y, Rgba([r, g, b, 255]));
+            }
+        }
+        let mut png_buf = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut png_buf, ImageFormat::Png)
+            .expect("synthetic PNG encodes");
+        let plain_png = png_buf.into_inner();
+
+        let gv_spec = DescrambleSpec::GigaViewerGrid {
+            cols: 4,
+            rows: 4,
+            divide_num: 4,
+            multiple: 8,
+        };
+        let scrambled = scramble_image_for_spec(&plain_png, &gv_spec).expect("gv scramble works");
+        let (restored_bytes, restored_ct) = descramble_if_needed(
+            Bytes::from(scrambled),
+            "image/png".to_owned(),
+            Some(gv_spec),
+        )
+        .await
+        .expect("spawn_blocking GigaViewer descramble succeeds");
+        assert_eq!(restored_ct, "image/png", "tile descramble emits PNG");
+        let restored_rgba = image::load_from_memory(&restored_bytes)
+            .expect("restored PNG decodes")
+            .to_rgba8();
+        assert_eq!(
+            restored_rgba.as_raw(),
+            img.as_raw(),
+            "off-runtime GigaViewer descramble must restore exact pixels"
+        );
+
+        let xor_spec = DescrambleSpec::XorMask {
+            key_hex: format!("{:016x}", 0x0123_4567_89ab_cdef_u64),
+        };
+        let masked = scramble_image_for_spec(&plain_png, &xor_spec).expect("xor mask works");
+        let (unmasked_bytes, unmasked_ct) = descramble_if_needed(
+            Bytes::from(masked),
+            "application/octet-stream".to_owned(),
+            Some(xor_spec),
+        )
+        .await
+        .expect("spawn_blocking XOR descramble succeeds");
+        assert_eq!(
+            unmasked_ct, "image/png",
+            "XOR unmasking must recover canonical image MIME"
+        );
+        assert_eq!(
+            unmasked_bytes.as_ref(),
+            plain_png.as_slice(),
+            "XOR unmasking must recover byte-exact original PNG"
+        );
+    }
+
 }

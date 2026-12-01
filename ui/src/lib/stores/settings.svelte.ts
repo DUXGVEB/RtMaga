@@ -103,6 +103,11 @@ export const DEFAULT_SETTINGS: Settings = {
     translationTargetLang: null,
     firstAiPromptSeen: false,
   },
+  readingNotification: {
+    enabled: true,
+    autoDismissMinutes: 30,
+    privacyMode: "auto",
+  },
   updates: {
     enabled: true,
     intervalHours: 6,
@@ -206,6 +211,10 @@ function mergeSettings(raw: Partial<Settings>): Settings {
     accessibility: {
       ...DEFAULT_SETTINGS.accessibility,
       ...(raw.accessibility ?? {}),
+    },
+    readingNotification: {
+      ...DEFAULT_SETTINGS.readingNotification,
+      ...(raw.readingNotification ?? {}),
     },
     updates: { ...DEFAULT_SETTINGS.updates, ...(raw.updates ?? {}) },
     sources: { ...DEFAULT_SETTINGS.sources, ...(raw.sources ?? {}) },

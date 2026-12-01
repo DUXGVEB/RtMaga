@@ -2,6 +2,7 @@
 
 pub(crate) mod bookmark;
 pub(crate) mod diagnostics;
+pub(crate) mod extensions;
 pub(crate) mod history;
 pub(crate) mod manga;
 pub(crate) mod notification;

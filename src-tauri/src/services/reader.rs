@@ -1,20 +1,33 @@
 //! Chapter loading, obsolete-scrape cancellation, neighbor-chapter fallback from SQLite,
 //! and image token signing.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
-use mangacore::{normalize_url, redact_url_for_diagnostics};
+use mangacore::{
+    ChapterAccessState, RequestPriority, ScrapeError, SourceDiagnosticReport, SourceErrorCode,
+    UrlKind, normalize_url, redact_url_for_diagnostics,
+};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
+use tokio::sync::Semaphore;
 
 use crate::cache::ImageCache;
-use crate::cache::image::CacheEntryMeta;
+use crate::cache::image::{CacheEntryMeta, compress_cover_thumbnail};
 use crate::error::AppError;
-use crate::image_proxy::{encode_cover_token, encode_page_token, resolve_image_bytes};
+use crate::image_proxy::{
+    encode_cover_token, encode_page_token, prefetch_page_token, resolve_image_bytes,
+};
 use crate::repo::diagnostics::NewDiagnosticLog;
+use crate::repo::manga::ChapterRow;
 use crate::state::AppState;
+
+/// Bounds background leading-page pre-warming for prefetched next chapters.
+static NEXT_CHAPTER_WARM_SEM: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
+
+/// Number of leading pages pre-warmed into RAM/disk when prefetching the next chapter.
+const NEXT_CHAPTER_WARM_PAGES: usize = 4;
 
 /// Outcome returned when saving a reader page image directly to Pictures/Gallery.
 #[derive(Debug, Clone, Serialize)]
@@ -55,17 +68,192 @@ pub(crate) struct ChapterView {
     pub images: Vec<String>,
     pub prev: Option<String>,
     pub next: Option<String>,
+    pub prev_free: Option<String>,
+    pub next_free: Option<String>,
     pub manga_id: Option<i64>,
+    pub access_state: ChapterAccessState,
+    pub wait_free_at: Option<String>,
+    pub scanlation_group: Option<String>,
+    pub lock_reason: Option<String>,
+}
+
+/// Local database metadata and free-chapter navigation neighbors for a target chapter URL.
+#[derive(Debug, Clone, Default)]
+struct StoredChapterContext {
+    manga_id: Option<i64>,
+    site_for_cache: Option<String>,
+    display_name: Option<String>,
+    prev: Option<String>,
+    next: Option<String>,
+    prev_free: Option<String>,
+    next_free: Option<String>,
+    access_state: ChapterAccessState,
+    wait_free_at: Option<String>,
+    scanlation_group: Option<String>,
+}
+
+fn find_neighbor_free_urls(
+    chapters: &[ChapterRow],
+    pos: usize,
+) -> (Option<String>, Option<String>) {
+    let prev_free = chapters
+        .get(..pos)
+        .and_then(|head| {
+            head.iter().rev().find(|c| {
+                ChapterAccessState::from_storage_str(&c.access_state) == ChapterAccessState::Free
+            })
+        })
+        .map(|c| c.url.clone());
+
+    let next_free = chapters
+        .get(pos.saturating_add(1)..)
+        .and_then(|tail| {
+            tail.iter().find(|c| {
+                ChapterAccessState::from_storage_str(&c.access_state) == ChapterAccessState::Free
+            })
+        })
+        .map(|c| c.url.clone());
+
+    (prev_free, next_free)
+}
+
+async fn load_stored_chapter_context(
+    state: &AppState,
+    chapter_url: &str,
+    known_manga_id: Option<i64>,
+    fallback_host: Option<String>,
+) -> Result<StoredChapterContext, AppError> {
+    let manga_id = match known_manga_id {
+        Some(id) => Some(id),
+        None => state.db.find_manga_id_by_chapter_url(chapter_url).await?,
+    };
+
+    let mut ctx = StoredChapterContext {
+        manga_id,
+        site_for_cache: fallback_host,
+        ..StoredChapterContext::default()
+    };
+
+    if let Some(id) = manga_id {
+        let (chapters, manga_row) =
+            tokio::try_join!(state.db.list_chapters(id), state.db.get_manga_by_id(id))?;
+        let target_norm = chapter_url.trim_end_matches('/');
+        if let Some(pos) = chapters
+            .iter()
+            .position(|c| c.url.trim_end_matches('/') == target_norm)
+        {
+            let row = &chapters[pos];
+            ctx.display_name = Some(row.name.clone());
+            ctx.access_state = ChapterAccessState::from_storage_str(&row.access_state);
+            ctx.wait_free_at.clone_from(&row.wait_free_at);
+            ctx.scanlation_group.clone_from(&row.scanlation_group);
+            if pos > 0 {
+                ctx.prev = Some(chapters[pos - 1].url.clone());
+            }
+            if pos + 1 < chapters.len() {
+                ctx.next = Some(chapters[pos + 1].url.clone());
+            }
+            let (prev_free, next_free) = find_neighbor_free_urls(&chapters, pos);
+            ctx.prev_free = prev_free;
+            ctx.next_free = next_free;
+        }
+        if let Some(site) = manga_row.map(|m| m.site) {
+            ctx.site_for_cache = Some(site);
+        }
+    }
+
+    Ok(ctx)
+}
+
+fn is_paywall_diagnostic(report: &SourceDiagnosticReport) -> bool {
+    report.detected_page_type == UrlKind::PaywallPage
+        || report.error_code == Some(SourceErrorCode::PaywallOrSubscriptionRequired)
+}
+
+fn is_paywall_or_locked_failure(
+    err: &ScrapeError,
+    report: &SourceDiagnosticReport,
+    stored_state: ChapterAccessState,
+) -> bool {
+    if is_paywall_diagnostic(report) {
+        return true;
+    }
+    let code = report.error_code.unwrap_or_else(|| err.error_code());
+    if code == SourceErrorCode::PaywallOrSubscriptionRequired {
+        return true;
+    }
+    stored_state.is_restricted()
+        && matches!(
+            code,
+            SourceErrorCode::ChapterContentNotLoaded
+                | SourceErrorCode::AccessDenied
+                | SourceErrorCode::LoginRequired
+                | SourceErrorCode::DrmProtectedContent
+        )
+}
+
+fn extract_lock_reason(report: &SourceDiagnosticReport) -> Option<String> {
+    report
+        .explanation_en
+        .as_deref()
+        .or(report.title_en.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn build_locked_chapter_view(
+    chapter_url: &str,
+    fallback_name: Option<&str>,
+    fallback_prev: Option<String>,
+    fallback_next: Option<String>,
+    ctx: &StoredChapterContext,
+    access_state: ChapterAccessState,
+    lock_reason: Option<String>,
+) -> ChapterView {
+    let name = ctx
+        .display_name
+        .clone()
+        .or_else(|| {
+            fallback_name
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| chapter_url.to_owned());
+
+    ChapterView {
+        url: chapter_url.to_owned(),
+        name,
+        images: Vec::new(),
+        prev: fallback_prev.or_else(|| ctx.prev.clone()),
+        next: fallback_next.or_else(|| ctx.next.clone()),
+        prev_free: ctx.prev_free.clone(),
+        next_free: ctx.next_free.clone(),
+        manga_id: ctx.manga_id,
+        access_state,
+        wait_free_at: ctx.wait_free_at.clone(),
+        scanlation_group: ctx.scanlation_group.clone(),
+        lock_reason,
+    }
 }
 
 /// Fetches a chapter's ordered image tokens and neighbor URLs, cancelling obsolete in-flight
 /// primary loads if the user switches chapters rapidly.
 ///
+/// When a chapter is marked [`ChapterAccessState::Locked`] in SQLite or upstream returns a
+/// paywall/locked state with zero readable pages, returns a structured [`ChapterView`] carrying
+/// the chapter's [`ChapterAccessState`] and nearest free neighbor links instead of a generic
+/// broken-image error.
+///
 /// # Errors
 ///
 /// Returns [`AppError`] on invalid URL, scraping failure, superseded cancellation, or database error.
+#[expect(
+    clippy::too_many_lines,
+    reason = "coordinates local archive dispatch, locked-chapter short-circuiting, scrape cancellation, and warm prefetch"
+)]
 pub(crate) async fn get_chapter(
-    state: &AppState,
+    state: &Arc<AppState>,
     raw_url: &str,
     known_manga_id: Option<i64>,
     priority: ChapterLoadPriority,
@@ -82,10 +270,34 @@ pub(crate) async fn get_chapter(
         })?;
         let (chapter, manga_id) =
             crate::services::comics::load_local_chapter(state, &local_url).await?;
-        return build_chapter_view(state, &chapter, known_manga_id.or(Some(manga_id))).await;
+        let ctx = load_stored_chapter_context(
+            state,
+            chapter.url.as_str(),
+            known_manga_id.or(Some(manga_id)),
+            None,
+        )
+        .await?;
+        return Ok(build_chapter_view_with_context(state, &chapter, &ctx));
     }
 
     let url = normalize_url(raw_url)?;
+    let fallback_host = url
+        .host_str()
+        .map(|h| h.trim_start_matches("www.").to_ascii_lowercase());
+    let ctx =
+        load_stored_chapter_context(state, url.as_str(), known_manga_id, fallback_host).await?;
+
+    if ctx.access_state == ChapterAccessState::Locked {
+        return Ok(build_locked_chapter_view(
+            url.as_str(),
+            None,
+            None,
+            None,
+            &ctx,
+            ChapterAccessState::Locked,
+            None,
+        ));
+    }
 
     let chapter = if let Some(cached) = state.chapters.get(&url).await {
         cached
@@ -93,9 +305,45 @@ pub(crate) async fn get_chapter(
         let policy = state.current_settings().await.headless_policy();
         let scrape_res = fetch_chapter_respecting_cancel(state, &url, policy, priority).await?;
         let fetched = match scrape_res {
-            Ok((c, _report)) => Arc::new(c),
+            Ok((c, report)) => {
+                if c.images.is_empty()
+                    && (ctx.access_state.is_restricted() || is_paywall_diagnostic(&report))
+                {
+                    let effective_state = if ctx.access_state == ChapterAccessState::WaitFree {
+                        ChapterAccessState::WaitFree
+                    } else {
+                        ChapterAccessState::Locked
+                    };
+                    return Ok(build_locked_chapter_view(
+                        c.url.as_str(),
+                        Some(c.name.as_str()),
+                        c.prev.as_ref().map(|u| u.as_str().to_owned()),
+                        c.next.as_ref().map(|u| u.as_str().to_owned()),
+                        &ctx,
+                        effective_state,
+                        extract_lock_reason(&report),
+                    ));
+                }
+                Arc::new(c)
+            }
             Err(boxed) => {
                 let (err, report) = *boxed;
+                if is_paywall_or_locked_failure(&err, &report, ctx.access_state) {
+                    let effective_state = if ctx.access_state == ChapterAccessState::WaitFree {
+                        ChapterAccessState::WaitFree
+                    } else {
+                        ChapterAccessState::Locked
+                    };
+                    return Ok(build_locked_chapter_view(
+                        url.as_str(),
+                        None,
+                        None,
+                        None,
+                        &ctx,
+                        effective_state,
+                        extract_lock_reason(&report),
+                    ));
+                }
                 let detail_json =
                     serde_json::to_string_pretty(&report).unwrap_or_else(|_| err.to_string());
                 let app_err = AppError::from_scrape_and_report(&err, report.clone());
@@ -130,7 +378,29 @@ pub(crate) async fn get_chapter(
         fetched
     };
 
-    build_chapter_view(state, &chapter, known_manga_id).await
+    let view = build_chapter_view_with_context(state, &chapter, &ctx);
+
+    // When prefetching the next chapter, warm its first few page images in the background at
+    // Prefetch priority so flipping chapters paints page 1 immediately from RAM.
+    if priority == ChapterLoadPriority::Prefetch && !view.images.is_empty() {
+        let tokens: Vec<String> = view
+            .images
+            .iter()
+            .take(NEXT_CHAPTER_WARM_PAGES)
+            .cloned()
+            .collect();
+        let state_ref = Arc::clone(state);
+        tokio::spawn(async move {
+            let Ok(_permit) = NEXT_CHAPTER_WARM_SEM.acquire().await else {
+                return;
+            };
+            for tok in tokens {
+                prefetch_page_token(&state_ref, &tok).await;
+            }
+        });
+    }
+
+    Ok(view)
 }
 
 async fn fetch_chapter_respecting_cancel(
@@ -146,7 +416,10 @@ async fn fetch_chapter_respecting_cancel(
     AppError,
 > {
     if priority != ChapterLoadPriority::Primary {
-        return Ok(state.registry.chapter_with_diagnostics(url, policy).await);
+        return Ok(state
+            .registry
+            .chapter_with_diagnostics_and_priority(url, policy, RequestPriority::Prefetch)
+            .await);
     }
 
     let my_seq = state.chapter_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -154,7 +427,7 @@ async fn fetch_chapter_respecting_cancel(
     let mut rx = state.chapter_cancel_tx.subscribe();
 
     tokio::select! {
-        res = state.registry.chapter_with_diagnostics(url, policy) => Ok(res),
+        res = state.registry.chapter_with_diagnostics_and_priority(url, policy, RequestPriority::Foreground) => Ok(res),
         () = async move {
             while rx.changed().await.is_ok() {
                 if *rx.borrow() != my_seq {
@@ -167,74 +440,62 @@ async fn fetch_chapter_respecting_cancel(
     }
 }
 
-async fn build_chapter_view(
-    state: &AppState,
+fn encode_chapter_page_tokens(
     chapter: &mangacore::Chapter,
-    known_manga_id: Option<i64>,
-) -> Result<ChapterView, AppError> {
-    let manga_id = match known_manga_id {
-        Some(id) => Some(id),
-        None => {
-            state
-                .db
-                .find_manga_id_by_chapter_url(chapter.url.as_str())
-                .await?
-        }
-    };
-
-    let mut prev = chapter.prev.as_ref().map(|u| u.as_str().to_owned());
-    let mut next = chapter.next.as_ref().map(|u| u.as_str().to_owned());
-    let mut display_name = chapter.name.clone();
-
-    // Fill missing prev/next and canonical chapter name from SQLite chapter list.
-    if let Some(id) = manga_id {
-        let chapters = state.db.list_chapters(id).await?;
-        let target_norm = chapter.url.as_str().trim_end_matches('/');
-        if let Some(pos) = chapters
-            .iter()
-            .position(|c| c.url.trim_end_matches('/') == target_norm)
-        {
-            display_name.clone_from(&chapters[pos].name);
-            if prev.is_none() && pos > 0 {
-                prev = Some(chapters[pos - 1].url.clone());
-            }
-            if next.is_none() && pos + 1 < chapters.len() {
-                next = Some(chapters[pos + 1].url.clone());
-            }
-        }
-    }
-
-    let site_for_cache = if let Some(id) = manga_id {
-        state.db.get_manga_by_id(id).await?.map(|m| m.site)
-    } else {
-        chapter
-            .url
-            .host_str()
-            .map(|h| h.trim_start_matches("www.").to_ascii_lowercase())
-    };
-
-    let images = chapter
+    ctx: &StoredChapterContext,
+    proxy_key: &[u8; 32],
+) -> Vec<String> {
+    chapter
         .images
         .iter()
         .map(|img| {
             encode_page_token(
                 img,
-                manga_id,
-                site_for_cache.as_deref(),
+                ctx.manga_id,
+                ctx.site_for_cache.as_deref(),
                 Some(chapter.url.as_str()),
-                &state.proxy_key,
+                proxy_key,
             )
         })
-        .collect();
+        .collect()
+}
 
-    Ok(ChapterView {
+fn build_chapter_view_with_context(
+    state: &AppState,
+    chapter: &mangacore::Chapter,
+    ctx: &StoredChapterContext,
+) -> ChapterView {
+    let prev = chapter
+        .prev
+        .as_ref()
+        .map(|u| u.as_str().to_owned())
+        .or_else(|| ctx.prev.clone());
+    let next = chapter
+        .next
+        .as_ref()
+        .map(|u| u.as_str().to_owned())
+        .or_else(|| ctx.next.clone());
+    let display_name = ctx
+        .display_name
+        .clone()
+        .unwrap_or_else(|| chapter.name.clone());
+
+    let images = encode_chapter_page_tokens(chapter, ctx, &state.proxy_key);
+
+    ChapterView {
         url: chapter.url.as_str().to_owned(),
         name: display_name,
         images,
         prev,
         next,
-        manga_id,
-    })
+        prev_free: ctx.prev_free.clone(),
+        next_free: ctx.next_free.clone(),
+        manga_id: ctx.manga_id,
+        access_state: ctx.access_state,
+        wait_free_at: ctx.wait_free_at.clone(),
+        scanlation_group: ctx.scanlation_group.clone(),
+        lock_reason: None,
+    }
 }
 
 fn infer_image_ext_and_mime(bytes: &[u8], declared_mime: &str) -> (&'static str, &'static str) {
@@ -414,7 +675,7 @@ pub(crate) async fn set_manga_cover_from_page(
 
     let (bytes, declared_mime, verified) = resolve_image_bytes(state, token).await?;
     let (_ext, mime) = infer_image_ext_and_mime(&bytes, &declared_mime);
-    let max_mb = state.current_settings().await.cache.max_mb;
+    let (thumb_bytes, thumb_ct) = compress_cover_thumbnail(Bytes::from(bytes), mime).await;
 
     let cover_url = if crate::services::comics::is_local_comic_url(&verified.url) {
         let ts = crate::repo::now_unix_secs();
@@ -426,11 +687,10 @@ pub(crate) async fn set_manga_cover_from_page(
     let cover_key = ImageCache::key_for_url(&cover_url);
     state
         .images
-        .put(
+        .put_cover(
             &cover_key,
-            &Bytes::from(bytes),
-            mime,
-            max_mb,
+            &thumb_bytes,
+            &thumb_ct,
             CacheEntryMeta {
                 site: Some(&row.site),
                 manga_id: Some(manga_id),
@@ -454,4 +714,222 @@ pub(crate) async fn set_manga_cover_from_page(
         manga_id,
         cover_token,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use mangacore::{
+        ChapterAccessState, ScrapeError, SourceDiagnosticReport, SourceErrorCode, UrlKind,
+    };
+    use url::Url;
+
+    use super::{
+        StoredChapterContext, build_locked_chapter_view, find_neighbor_free_urls,
+        is_paywall_or_locked_failure,
+    };
+    use crate::repo::manga::ChapterRow;
+
+    fn mk_row(url: &str, name: &str, idx: i64, access_state: &str) -> ChapterRow {
+        ChapterRow {
+            url: url.to_owned(),
+            name: name.to_owned(),
+            number: None,
+            idx,
+            read: 0,
+            volume: None,
+            published_at: None,
+            language: None,
+            source_id: None,
+            access_state: access_state.to_owned(),
+            scanlation_group: None,
+            wait_free_at: None,
+        }
+    }
+
+    #[test]
+    fn finds_nearest_previous_and_next_free_chapters() {
+        let rows = vec![
+            mk_row("https://example.com/ch-1", "Ch 1", 0, "free"),
+            mk_row("https://example.com/ch-2", "Ch 2", 1, "wait_free"),
+            mk_row("https://example.com/ch-3", "Ch 3", 2, "locked"),
+            mk_row("https://example.com/ch-4", "Ch 4", 3, "locked"),
+            mk_row("https://example.com/ch-5", "Ch 5", 4, "free"),
+        ];
+
+        let (prev_free, next_free) = find_neighbor_free_urls(&rows, 2);
+        assert_eq!(
+            prev_free.as_deref(),
+            Some("https://example.com/ch-1"),
+            "must skip wait_free and resolve nearest previous free chapter"
+        );
+        assert_eq!(
+            next_free.as_deref(),
+            Some("https://example.com/ch-5"),
+            "must skip locked and resolve nearest next free chapter"
+        );
+
+        let (first_prev, first_next) = find_neighbor_free_urls(&rows, 0);
+        assert_eq!(
+            first_prev, None,
+            "first chapter has no previous free chapter"
+        );
+        assert_eq!(
+            first_next.as_deref(),
+            Some("https://example.com/ch-5"),
+            "first chapter next_free skips intermediate restricted chapters"
+        );
+    }
+
+    #[test]
+    fn classifies_paywall_and_wait_free_failures_as_locked_state() {
+        let url = Url::parse("https://example.com/ch-9").expect("valid test url");
+        let missing_err = ScrapeError::MissingImages { url: url.clone() };
+
+        let paywall_report = SourceDiagnosticReport::start(
+            url.as_str(),
+            UrlKind::PaywallPage,
+            Some("example.com".to_owned()),
+        );
+        assert!(
+            is_paywall_or_locked_failure(&missing_err, &paywall_report, ChapterAccessState::Free),
+            "PaywallPage diagnostic must produce structured locked state"
+        );
+
+        let mut code_report = SourceDiagnosticReport::start(
+            url.as_str(),
+            UrlKind::ChapterPage,
+            Some("example.com".to_owned()),
+        );
+        code_report.error_code = Some(SourceErrorCode::PaywallOrSubscriptionRequired);
+        assert!(
+            is_paywall_or_locked_failure(&missing_err, &code_report, ChapterAccessState::Free),
+            "PaywallOrSubscriptionRequired error code must produce structured locked state"
+        );
+
+        let generic_report = SourceDiagnosticReport::start(
+            url.as_str(),
+            UrlKind::ChapterPage,
+            Some("example.com".to_owned()),
+        );
+        assert!(
+            !is_paywall_or_locked_failure(&missing_err, &generic_report, ChapterAccessState::Free),
+            "generic missing-images failure on a free chapter must stay an error"
+        );
+        assert!(
+            is_paywall_or_locked_failure(
+                &missing_err,
+                &generic_report,
+                ChapterAccessState::WaitFree
+            ),
+            "missing images on a stored wait_free chapter must resolve to structured wait_free lock state"
+        );
+    }
+
+    #[test]
+    fn locked_chapter_view_preserves_navigation_and_metadata() {
+        let ctx = StoredChapterContext {
+            manga_id: Some(42),
+            site_for_cache: Some("example.com".to_owned()),
+            display_name: Some("Chapter 10".to_owned()),
+            prev: Some("https://example.com/ch-9".to_owned()),
+            next: Some("https://example.com/ch-11".to_owned()),
+            prev_free: Some("https://example.com/ch-8".to_owned()),
+            next_free: Some("https://example.com/ch-12".to_owned()),
+            access_state: ChapterAccessState::WaitFree,
+            wait_free_at: Some("23h".to_owned()),
+            scanlation_group: Some("Official".to_owned()),
+        };
+
+        let view = build_locked_chapter_view(
+            "https://example.com/ch-10",
+            None,
+            None,
+            None,
+            &ctx,
+            ChapterAccessState::WaitFree,
+            Some("Requires daily wait-free ticket".to_owned()),
+        );
+        assert!(
+            view.images.is_empty(),
+            "locked chapter view must contain zero broken image tokens"
+        );
+        assert_eq!(
+            view.access_state,
+            ChapterAccessState::WaitFree,
+            "access_state must match WaitFree"
+        );
+        assert_eq!(
+            view.prev_free.as_deref(),
+            Some("https://example.com/ch-8"),
+            "prev_free must be preserved"
+        );
+        assert_eq!(
+            view.next_free.as_deref(),
+            Some("https://example.com/ch-12"),
+            "next_free must be preserved"
+        );
+        assert_eq!(
+            view.wait_free_at.as_deref(),
+            Some("23h"),
+            "wait_free_at must be preserved"
+        );
+        assert_eq!(
+            view.lock_reason.as_deref(),
+            Some("Requires daily wait-free ticket"),
+            "lock_reason must be preserved"
+        );
+    }
+
+    #[test]
+    fn encodes_page_descramble_spec_and_headers_into_signed_chapter_tokens() {
+        use mangacore::{Chapter, DescrambleSpec, PageImage};
+
+        use super::encode_chapter_page_tokens;
+        use crate::image_proxy::verify_image_token;
+
+        let key = [17_u8; 32];
+        let ep_url = Url::parse("https://comic.pixiv.net/viewer/stories/900001")
+            .expect("valid synthetic story url");
+        let mut page = PageImage::simple(
+            Url::parse("https://cdn.example.invalid/pixiv/p01.jpg").expect("valid synthetic image"),
+            Vec::new(),
+            ep_url.clone(),
+        );
+        page.descramble = Some(DescrambleSpec::XorMask {
+            key_hex: "00112233".to_owned(),
+        });
+        page.headers
+            .insert("X-Requested-With".to_owned(), "pixivcomic".to_owned());
+
+        let chapter = Chapter {
+            url: ep_url,
+            name: "Episode 1".to_owned(),
+            images: vec![page.clone()],
+            prev: None,
+            next: None,
+            manga_url: None,
+        };
+        let ctx = StoredChapterContext {
+            manga_id: Some(77),
+            site_for_cache: Some("pixiv_comic".to_owned()),
+            ..StoredChapterContext::default()
+        };
+
+        let tokens = encode_chapter_page_tokens(&chapter, &ctx, &key);
+        assert_eq!(tokens.len(), 1, "must produce one signed token per page");
+        let verified = verify_image_token(&tokens[0], &key).expect("chapter page token verifies");
+        assert_eq!(
+            verified.descramble, page.descramble,
+            "reader token registration must forward page.descramble"
+        );
+        assert_eq!(
+            verified.headers, page.headers,
+            "reader token registration must forward per-page headers"
+        );
+        assert_eq!(
+            verified.referer,
+            page.referer.as_str(),
+            "reader token registration must forward page.referer"
+        );
+    }
 }

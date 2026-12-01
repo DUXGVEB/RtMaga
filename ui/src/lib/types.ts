@@ -273,6 +273,64 @@ export interface CacheSettings {
   maxMb: number;
 }
 
+export type ReadingNotificationPrivacyMode = "auto" | "always" | "off";
+
+export interface ReadingNotificationSettings {
+  enabled: boolean;
+  autoDismissMinutes: number;
+  privacyMode: ReadingNotificationPrivacyMode;
+}
+
+export interface ReadingNotificationLabels {
+  channelName: string;
+  channelDescription: string;
+  chapterPrefix: string;
+  pageLabel: string;
+  continueAction: string;
+  nextChapterAction: string;
+  openPopupAction: string;
+  privacyPlaceholderTitle: string;
+  privacyPlaceholderSubtitle: string;
+}
+
+export interface ReadingProgressNotificationInput {
+  mangaId: number;
+  mangaTitle: string;
+  coverToken: string | null;
+  ageRating: string | null;
+  tags: string[];
+  genres: string[];
+  chapterUrl: string;
+  chapterName: string;
+  chapterNumber: number | null;
+  chapterIndex: number | null;
+  totalChapters: number | null;
+  pageIndex: number;
+  totalPages: number;
+  progressRatio: number;
+  nextChapterUrl: string | null;
+  isActiveReading: boolean;
+  labels: ReadingNotificationLabels;
+}
+
+export interface ReadingNotificationShowResult {
+  shown: boolean;
+  popupActionIncluded: boolean;
+  strategy: string;
+}
+
+export type ReadingNotificationActionKind = "continue" | "next_chapter";
+
+export interface ReadingNotificationDeepLink {
+  nonce: string;
+  mangaId: number;
+  chapterUrl: string;
+  pageIndex: number;
+  scrollRatio: number;
+  actionKind: ReadingNotificationActionKind;
+  openedInPopup: boolean;
+}
+
 export interface Settings {
   language: Language;
   theme: Theme;
@@ -281,6 +339,7 @@ export interface Settings {
   reader: ReaderSettings;
   floating: FloatingButtonsSettings;
   accessibility: AccessibilitySettings;
+  readingNotification: ReadingNotificationSettings;
   updates: UpdateSettings;
   sources: SourceSettings;
   doh: DohConfig;
@@ -499,6 +558,8 @@ export interface RecognitionDiagnostic {
   timestampUnix: number;
 }
 
+export type ChapterAccessState = "free" | "wait_free" | "locked";
+
 export interface ChapterRefView {
   url: string;
   name: string;
@@ -509,6 +570,9 @@ export interface ChapterRefView {
   publishedAt: string | null;
   language: string | null;
   sourceId: string | null;
+  accessState: ChapterAccessState;
+  scanlationGroup: string | null;
+  waitFreeAt: string | null;
 }
 
 export interface ProgressView {
@@ -549,6 +613,8 @@ export interface MangaView {
   status: string | null;
   language: string | null;
   availableLanguages: string[];
+  ageRating: string | null;
+  scanlationGroup: string | null;
   chapters: ChapterRefView[];
   progress: ProgressView | null;
 }
@@ -660,7 +726,13 @@ export interface ChapterView {
   images: string[];
   prev: string | null;
   next: string | null;
+  prevFree: string | null;
+  nextFree: string | null;
   mangaId: number | null;
+  accessState: ChapterAccessState;
+  waitFreeAt: string | null;
+  scanlationGroup: string | null;
+  lockReason: string | null;
 }
 
 export interface HistoryItemView {
@@ -715,6 +787,16 @@ export interface SourceSearchGroupView {
 export interface MultiSourceSearchResponse {
   query: string;
   groups: SourceSearchGroupView[];
+}
+
+export type SourceSearchStreamEvent =
+  | { event: "started"; query: string; total: number }
+  | { event: "group"; group: SourceSearchGroupView; done: number; total: number }
+  | { event: "finished"; query: string; total: number };
+
+export interface LocalMangaLookup {
+  manga: MangaView;
+  isStale: boolean;
 }
 
 export type FeedbackReportKind = "bug" | "suggestion";
@@ -1164,3 +1246,120 @@ export interface PageAiResultView {
   missingNmtPacks?: AiNmtPackView[];
   error?: string | null;
 }
+
+export type ExtensionHostStatus = "supported" | "unsupported_os";
+
+export interface ExtensionRepoEntryView {
+  id: string;
+  name: string;
+  version: string;
+  language: string;
+  packageUrl: string | null;
+  hostSupported: boolean;
+}
+
+export interface ExtensionRepoView {
+  id: number;
+  name: string;
+  repoUrl: string;
+  lastSyncedAt: number | null;
+  enabled: boolean;
+  createdAt: number;
+  extensionCount: number;
+  entries: ExtensionRepoEntryView[];
+}
+
+export interface InstalledExtensionView {
+  id: number;
+  repoId: number | null;
+  name: string;
+  version: string;
+  language: string;
+  sourceUrl: string | null;
+  hasLocalPackage: boolean;
+  enabled: boolean;
+  hostStatus: ExtensionHostStatus;
+  installedAt: number;
+}
+
+export type ExtensionError =
+  | { kind: "invalid_or_unsupported"; message: string; detail?: string | null }
+  | {
+      kind: "unsupported_host_os";
+      host_os: string;
+      required_runtime: string;
+      message: string;
+    }
+  | { kind: "network"; message: string }
+  | { kind: "not_found"; message: string }
+  | { kind: "db"; message: string }
+  | { kind: "internal"; message: string };
+
+export interface ExtensionCatalogItem {
+  id: string;
+  url: string;
+  title: string;
+  coverUrl: string | null;
+  latestChapter: string | null;
+  status: string | null;
+  genres: string[];
+  ageRating: string | null;
+  scanlationGroup: string | null;
+}
+
+export interface ExtensionCatalogPage {
+  items: ExtensionCatalogItem[];
+  page: number;
+  hasNext: boolean;
+  totalPages: number | null;
+}
+
+export interface ExtensionMangaDetails {
+  id: string;
+  url: string;
+  title: string;
+  altTitles: string[];
+  authors: string[];
+  artists: string[];
+  description: string | null;
+  coverUrl: string | null;
+  status: string | null;
+  genres: string[];
+  tags: string[];
+  language: string | null;
+  ageRating: string | null;
+  scanlationGroup: string | null;
+}
+
+export interface ExtensionChapterEntry {
+  id: string;
+  url: string;
+  name: string;
+  number: number | null;
+  volume: string | null;
+  publishedAt: string | null;
+  language: string | null;
+  accessState: ChapterAccessState;
+  scanlationGroup: string | null;
+  waitFreeAt: string | null;
+}
+
+export interface ExtensionPageItem {
+  index: number;
+  url: string;
+  headers: Record<string, string>;
+  referer: string | null;
+  mimeHint: string | null;
+}
+
+export type {
+  FlexCardAspectRatio,
+  FlexCardBgMode,
+  FlexCardClipboardResult,
+  FlexCardCoverTransform,
+  FlexCardExportFormat,
+  FlexCardGifPreset,
+  FlexCardLogoVariant,
+  FlexCardMediaSaveResult,
+  FlexCardStaticPreset,
+} from "./flexCard";

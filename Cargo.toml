@@ -14,8 +14,10 @@ publish = false
 authors = ["RtMaga"]
 
 [workspace.dependencies]
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 async-trait = "0.1"
 base64 = "0.22"
+boa_engine = { version = "0.22", default-features = false }
 bytes = "1"
 chromiumoxide = { version = "0.9", default-features = false }
 crc32fast = "1"
@@ -31,13 +33,14 @@ infer = { version = "0.19", default-features = false }
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 moka = { version = "0.12", features = ["future"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["download-binaries", "tls-native", "std", "directml", "api-17"] }
+piccolo = "0.3"
 prost = "0.13"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 quick-xml = "0.38"
 rand = "0.8"
 rars = { version = "0.13", default-features = false, features = ["encryption"] }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies", "gzip", "brotli", "deflate", "json", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "cookies", "gzip", "brotli", "deflate", "json", "socks"] }
 rmp-serde = "1"
 scraper = "0.23"
 serde = { version = "1", features = ["derive"] }
@@ -56,6 +59,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2", features = ["serde"] }
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

@@ -22,6 +22,9 @@
       }
       activeAnim = null;
     }
+    if (ghostEl) {
+      ghostEl.style.willChange = "";
+    }
   }
 
   function settledRect(el: HTMLElement): DOMRect {
@@ -34,7 +37,14 @@
       if (tf && tf !== "none") {
         try {
           const m = new DOMMatrixReadOnly(tf);
-          return new DOMRect(rect.left - m.m41, rect.top - m.m42, rect.width, rect.height);
+          const sx = Math.abs(m.a) > 0.05 ? m.a : 1;
+          const sy = Math.abs(m.d) > 0.05 ? m.d : 1;
+          return new DOMRect(
+            rect.left - m.m41,
+            rect.top - m.m42,
+            rect.width / sx,
+            rect.height / sy
+          );
         } catch {
           // Ignore unsupported transform matrices.
         }
@@ -50,8 +60,14 @@
     }
 
     const selector = `[data-hero-cover-target="manga-${flight.mangaId}"]`;
+    // Wall-clock deadline (340ms) plus minimum frame count ensures 120Hz/144Hz/240Hz
+    // desktop displays get the exact same target-discovery window as 60Hz mobile screens.
+    const startedAt = performance.now();
+    const MAX_TARGET_WAIT_MS = 340;
+    const MIN_ATTEMPTS = 16;
     let attempts = 0;
-    const maxAttempts = 16;
+
+    node.style.willChange = "transform, opacity";
 
     const locateAndFly = () => {
       searchRaf = null;
@@ -68,6 +84,14 @@
         const dy = flight.from.top - targetRect.top;
         const sx = Math.max(0.1, flight.from.width / targetRect.width);
         const sy = Math.max(0.1, flight.from.height / targetRect.height);
+        const travelPx = Math.hypot(dx, dy);
+        // Scale flight duration gently for longer desktop monitor hops while staying crisp.
+        const flightDuration = Math.round(
+          Math.max(
+            MOTION_DURATION.heroFlight,
+            Math.min(310, MOTION_DURATION.heroFlight + Math.max(0, travelPx - 360) * 0.05)
+          )
+        );
 
         // Lock layout box to exact destination rect and animate ONLY GPU-composited transform + opacity.
         node.style.left = `${targetRect.left.toFixed(2)}px`;
@@ -89,7 +113,7 @@
             },
           ],
           {
-            duration: MOTION_DURATION.heroFlight,
+            duration: flightDuration,
             easing: MOTION_EASING.heroCss,
             fill: "forwards",
           }
@@ -98,6 +122,7 @@
         activeAnim = anim;
         const done = () => {
           if (activeAnim === anim) activeAnim = null;
+          node.style.willChange = "";
           heroTransitionStore.finish(flight.id);
         };
         anim.onfinish = done;
@@ -106,7 +131,7 @@
       }
 
       attempts += 1;
-      if (attempts < maxAttempts) {
+      if (attempts < MIN_ATTEMPTS || performance.now() - startedAt < MAX_TARGET_WAIT_MS) {
         searchRaf = requestAnimationFrame(locateAndFly);
         return;
       }
@@ -122,6 +147,7 @@
       activeAnim = fadeAnim;
       const done = () => {
         if (activeAnim === fadeAnim) activeAnim = null;
+        node.style.willChange = "";
         heroTransitionStore.finish(flight.id);
       };
       fadeAnim.onfinish = done;
@@ -185,6 +211,5 @@
     background-color: var(--surface-subtle);
     border: 1px solid var(--border);
     box-shadow: var(--shadow-md);
-    will-change: transform, opacity;
   }
 </style>

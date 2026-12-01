@@ -14,8 +14,8 @@ use url::Url;
 use crate::error::ScrapeError;
 use crate::http::HttpClient;
 use crate::model::{
-    CatalogEntry, CatalogPage, Chapter, ChapterRef, Manga, NavLink, PageImage, PaginationInfo,
-    Resolved, SiteId,
+    CatalogEntry, CatalogPage, Chapter, ChapterAccessState, ChapterRef, Manga, NavLink, PageImage,
+    PaginationInfo, Resolved, SiteId,
 };
 use crate::parse::filters::{
     CatalogFilterQuery, FilterAxis, FilterAxisKind, FilterOptionItem, FilterTagOption,
@@ -31,7 +31,11 @@ pub const API_BASE: &str = "https://api.mangadex.org";
 pub const UPLOADS_BASE: &str = "https://uploads.mangadex.org";
 
 /// User-Agent sent to `MangaDex` API endpoints per API documentation guidelines.
-const MANGADEX_USER_AGENT: &str = "RtMaga/2.4.0 (+https://github.com/DUXGVEB/Rt-Maga)";
+const MANGADEX_USER_AGENT: &str = concat!(
+    "RtMaga/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/DUXGVEB/Rt-Maga)"
+);
 
 /// Page size for catalog and search listings.
 const CATALOG_LIMIT: u32 = 24;
@@ -50,6 +54,25 @@ pub fn is_mangadex_host(host_lower: &str) -> bool {
         host_lower,
         "mangadex.org" | "www.mangadex.org" | "api.mangadex.org"
     )
+}
+
+/// Upgrades known resized thumbnail cover URLs (e.g. `.256.jpg` / `.512.jpg`) to their
+/// true full-resolution original artwork URL.
+#[must_use]
+pub fn upgrade_original_cover_url(raw: &str) -> Option<String> {
+    let mut parsed = Url::parse(raw).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "uploads.mangadex.org" && parsed.path().starts_with("/covers/") {
+        let path = parsed.path().to_owned();
+        if let Some(stripped) = path
+            .strip_suffix(".256.jpg")
+            .or_else(|| path.strip_suffix(".512.jpg"))
+        {
+            parsed.set_path(stripped);
+            return Some(parsed.into());
+        }
+    }
+    None
 }
 
 /// Classifies a `MangaDex` URL into its semantic [`UrlKind`], returning `None` for other sites.
@@ -453,6 +476,8 @@ pub fn parse_manga_detail_json(body: &str, request_url: &Url) -> Result<Manga, S
         language: entity.attributes.original_language,
         available_languages,
         chapter_count: None,
+        age_rating: None,
+        scanlation_group: None,
     })
 }
 
@@ -521,6 +546,9 @@ pub fn parse_chapter_feed_json(
                 .translated_language
                 .filter(|l| !l.trim().is_empty()),
             source_id: Some(format!("mangadex:{}", item.id)),
+            access_state: ChapterAccessState::Free,
+            scanlation_group: None,
+            wait_free_at: None,
         });
     }
 
@@ -747,11 +775,7 @@ pub fn parse_at_home_json(
         {
             fallbacks.push(fb);
         }
-        images.push(PageImage {
-            url: primary_url,
-            fallbacks,
-            referer: referer.clone(),
-        });
+        images.push(PageImage::simple(primary_url, fallbacks, referer.clone()));
     }
 
     if images.is_empty() {
@@ -805,6 +829,23 @@ pub fn parse_chapter_meta_json(
 }
 
 impl MangaDexSource {
+    fn build_feed_url(id: &str, offset: u32) -> Result<Url, ScrapeError> {
+        let mut feed_url = Url::parse(&format!("{API_BASE}/manga/{id}/feed"))
+            .map_err(|e| ScrapeError::InvalidUrl(e.to_string()))?;
+        feed_url
+            .query_pairs_mut()
+            .append_pair("limit", "500")
+            .append_pair("offset", &offset.to_string())
+            .append_pair("order[volume]", "asc")
+            .append_pair("order[chapter]", "asc")
+            .append_pair("contentRating[]", "safe")
+            .append_pair("contentRating[]", "suggestive")
+            .append_pair("contentRating[]", "erotica")
+            .append_pair("contentRating[]", "pornographic")
+            .append_pair("includeEmptyPages", "0");
+        Ok(feed_url)
+    }
+
     async fn fetch_manga_by_id(&self, http: &HttpClient, id: &str) -> Result<Manga, ScrapeError> {
         let mut detail_url = Url::parse(&format!("{API_BASE}/manga/{id}"))
             .map_err(|e| ScrapeError::InvalidUrl(e.to_string()))?;
@@ -813,37 +854,38 @@ impl MangaDexSource {
             .append_pair("includes[]", "cover_art")
             .append_pair("includes[]", "author")
             .append_pair("includes[]", "artist");
+        let first_feed_url = Self::build_feed_url(id, 0)?;
 
-        let detail_resp = http
-            .fetch_json(&detail_url, "mangadex", Some(MANGADEX_USER_AGENT))
-            .await?;
+        // Fetch manga metadata and the first 500 chapters in parallel (saves 1 full RTT).
+        let (detail_resp, first_feed_resp) = tokio::try_join!(
+            http.fetch_json(&detail_url, "mangadex", Some(MANGADEX_USER_AGENT)),
+            http.fetch_json(&first_feed_url, "mangadex", Some(MANGADEX_USER_AGENT)),
+        )?;
+
         let mut manga = parse_manga_detail_json(&detail_resp.html, &detail_url)?;
+        let (first_batch, total) = parse_chapter_feed_json(&first_feed_resp.html, &first_feed_url)?;
+        let first_empty = first_batch.is_empty();
+        let mut all_chapters = first_batch;
 
-        let mut all_chapters = Vec::new();
-        for page_idx in 0..MAX_FEED_PAGES {
-            let offset = page_idx * 500;
-            let mut feed_url = Url::parse(&format!("{API_BASE}/manga/{id}/feed"))
-                .map_err(|e| ScrapeError::InvalidUrl(e.to_string()))?;
-            feed_url
-                .query_pairs_mut()
-                .append_pair("limit", "500")
-                .append_pair("offset", &offset.to_string())
-                .append_pair("order[volume]", "asc")
-                .append_pair("order[chapter]", "asc")
-                .append_pair("contentRating[]", "safe")
-                .append_pair("contentRating[]", "suggestive")
-                .append_pair("contentRating[]", "erotica")
-                .append_pair("contentRating[]", "pornographic")
-                .append_pair("includeEmptyPages", "0");
-
-            let feed_resp = http
-                .fetch_json(&feed_url, "mangadex", Some(MANGADEX_USER_AGENT))
-                .await?;
-            let (batch, total) = parse_chapter_feed_json(&feed_resp.html, &feed_url)?;
-            let batch_empty = batch.is_empty();
-            all_chapters.extend(batch);
-            if batch_empty || offset + 500 >= total {
-                break;
+        if !first_empty && total > 500 {
+            let pages_needed = total.div_ceil(500).min(MAX_FEED_PAGES);
+            let mut set = tokio::task::JoinSet::new();
+            for page_idx in 1..pages_needed {
+                let offset = page_idx * 500;
+                if let Ok(feed_url) = Self::build_feed_url(id, offset) {
+                    let http_clone = http.clone();
+                    set.spawn(async move {
+                        let resp = http_clone
+                            .fetch_json(&feed_url, "mangadex", Some(MANGADEX_USER_AGENT))
+                            .await?;
+                        parse_chapter_feed_json(&resp.html, &feed_url).map(|(batch, _)| batch)
+                    });
+                }
+            }
+            while let Some(res) = set.join_next().await {
+                if let Ok(Ok(batch)) = res {
+                    all_chapters.extend(batch);
+                }
             }
         }
 
@@ -1007,6 +1049,9 @@ impl Source for MangaDexSource {
                             published_at: None,
                             language: None,
                             source_id: Some(format!("mangadex:{ch_id}")),
+                            access_state: ChapterAccessState::Free,
+                            scanlation_group: None,
+                            wait_free_at: None,
                         });
                     return Ok(Resolved::Chapter {
                         manga: Box::new(manga),
@@ -1042,19 +1087,31 @@ impl Source for MangaDexSource {
         let canon_ch_url = canonical_chapter_url(&ch_id)?;
         let at_home_url = Url::parse(&format!("{API_BASE}/at-home/server/{ch_id}"))
             .map_err(|e| ScrapeError::InvalidUrl(e.to_string()))?;
-        let at_home_resp = http
-            .fetch_json(&at_home_url, "mangadex", Some(MANGADEX_USER_AGENT))
-            .await?;
+        let meta_url = Url::parse(&format!("{API_BASE}/chapter/{ch_id}?includes[]=manga")).ok();
+
+        // Request at-home image list and optional chapter metadata concurrently (0 extra RTT).
+        let (at_home_res, meta_res) = tokio::join!(
+            http.fetch_json(&at_home_url, "mangadex", Some(MANGADEX_USER_AGENT)),
+            async {
+                if let Some(ref u) = meta_url {
+                    Some((
+                        u.clone(),
+                        http.fetch_json(u, "mangadex", Some(MANGADEX_USER_AGENT))
+                            .await,
+                    ))
+                } else {
+                    None
+                }
+            }
+        );
+
+        let at_home_resp = at_home_res?;
         let images = parse_at_home_json(&at_home_resp.html, &canon_ch_url, &at_home_url)?;
 
         let mut name = "Chapter".to_owned();
         let mut manga_url = None;
-        if let Ok(meta_url) = Url::parse(&format!("{API_BASE}/chapter/{ch_id}?includes[]=manga"))
-            && let Ok(meta_resp) = http
-                .fetch_json(&meta_url, "mangadex", Some(MANGADEX_USER_AGENT))
-                .await
-            && let Ok((parent_id, parsed_name, _)) =
-                parse_chapter_meta_json(&meta_resp.html, &meta_url)
+        if let Some((ref m_url, Ok(meta_resp))) = meta_res
+            && let Ok((parent_id, parsed_name, _)) = parse_chapter_meta_json(&meta_resp.html, m_url)
         {
             name = parsed_name;
             if let Some(pid) = parent_id {

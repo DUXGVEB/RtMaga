@@ -34,3 +34,17 @@
 -keep class com.rtmaga.reader.LlamaMtmdBridge { *; }
 -keep class ai.onnxruntime.** { *; }
 -keep class com.google.mlkit.** { *; }
+-keep class com.rtmaga.reader.ReadingProgressPlugin { *; }
+-keep class com.rtmaga.reader.ReadingProgressPlugin$* { *; }
+-keep class com.rtmaga.reader.ShowReadingProgressArgs { *; }
+-keep class com.rtmaga.reader.ReadingProgressActionReceiver { *; }
+-keep class com.rtmaga.reader.ReadingProgressActionReceiver$* { *; }
+-keep class com.rtmaga.reader.FlexSharePlugin { *; }
+-keep class com.rtmaga.reader.FlexSharePlugin$* { *; }
+-keep class com.rtmaga.reader.SaveFlexMediaArgs { *; }
+-keep class com.rtmaga.reader.CopyFlexMediaArgs { *; }
+-keep class com.rtmaga.reader.ExtensionRuntimePlugin { *; }
+-keep class com.rtmaga.reader.ExtensionRuntimePlugin$* { *; }
+-keep class com.rtmaga.reader.LoadExtensionArgs { *; }
+-keep class com.rtmaga.reader.InvokeExtensionArgs { *; }
+-keep class com.rtmaga.reader.UnloadExtensionArgs { *; }

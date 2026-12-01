@@ -52,6 +52,7 @@ class MainActivity : TauriActivity() {
       navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
     )
     super.onCreate(savedInstanceState)
+    ReadingProgressPlugin.captureIntent(intent)
 
     configureCutoutAndWindow()
     attachInsetsListener()
@@ -67,6 +68,7 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     webViewRef = webView
+    ReadingProgressPlugin.attachWebView(webView)
     webView.isVerticalScrollBarEnabled = false
     webView.isHorizontalScrollBarEnabled = false
     // Preserve WebView HTTP disk cache across launches: chapter pages already send
@@ -76,6 +78,12 @@ class MainActivity : TauriActivity() {
       applyImmersiveMode()
       pushEnvToWebView(orientationChanged = false)
     }, 150)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    ReadingProgressPlugin.handleIncomingIntent(this, intent, webViewRef)
   }
 
   override fun onStop() {

@@ -28,9 +28,6 @@ use crate::error::AppError;
 use crate::image_proxy::verify_image_token;
 use crate::state::AppState;
 
-/// Maximum header bytes probed per page over HTTP Range (`64 KiB`).
-const HEADER_SNIFF_MAX_BYTES: usize = 64 * 1024;
-
 /// Maximum number of leading chapter pages sampled by the multi-signal heuristic.
 pub(crate) const MAX_SNIFF_PAGES: usize = 6;
 
@@ -774,17 +771,10 @@ async fn sniff_single_page_sample(state: &AppState, token: &str) -> Option<PageS
         }
     }
 
-    // Priority C: Bounded 64 KiB HTTP Range header probe (DoH + fail-closed Proxy + SSRF safe).
-    let target_url = Url::parse(&verified.url).ok()?;
-    let referer = Url::parse(&verified.referer).ok();
-    let header_bytes = state
-        .registry
-        .http()
-        .fetch_image_header_bytes(&target_url, referer.as_ref(), HEADER_SNIFF_MAX_BYTES)
-        .await
-        .ok()?;
-
-    sniff_page_sample_blocking(header_bytes).await
+    // Zero-network design: do NOT fire speculative HTTP Range probes here because they compete
+    // directly with visible page images on the same CDN host. Uncached remote chapters are
+    // classified passively by `Reader.svelte` as soon as the first images finish decoding.
+    None
 }
 
 async fn sniff_page_sample_blocking(bytes: Vec<u8>) -> Option<PageSample> {

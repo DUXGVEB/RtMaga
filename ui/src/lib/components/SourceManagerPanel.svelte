@@ -5,11 +5,13 @@
     ArrowLeftRight,
     BookOpen,
     Check,
+    ChevronDown,
     Compass,
     Edit3,
     ExternalLink,
     Filter,
     Globe,
+    Pin,
     Plus,
     Search,
     Trash2,
@@ -17,6 +19,11 @@
   } from "lucide-svelte";
   import { flip } from "svelte/animate";
   import { api, formatAppError, imgProxyUrl } from "../api";
+  import {
+    JP_OFFICIAL_PORTALS,
+    filterJpPortals,
+    type JpOfficialPortal,
+  } from "../jpPortals";
   import {
     adaptiveOverlay,
     backdropFade,
@@ -51,7 +58,9 @@
     SavedSourceView,
     SiteFilterSchema,
     SortDirection,
+    SourceSearchGroupView,
   } from "../types";
+  import ExtensionImportPanel from "./ExtensionImportPanel.svelte";
   import LatticeLoader from "./LatticeLoader.svelte";
   import SquishSwitch from "./SquishSwitch.svelte";
   import WebFilterBar from "./WebFilterBar.svelte";
@@ -79,6 +88,8 @@
   let searchQuery = $state("");
   let searching = $state(false);
   let searchResult = $state<MultiSourceSearchResponse | null>(null);
+  let searchProgress = $state<{ done: number; total: number } | null>(null);
+  let searchSeq = 0;
   let openingEntryUrl = $state<string | null>(null);
 
   // Active per-website filter bar state (shown when a saved source is selected OR a direct link is typed)
@@ -102,8 +113,40 @@
   let confirmDeleteId = $state<number | null>(null);
   const modalGuard = createOverlayGuard(180);
 
+  // Collapsible Japanese Official Portals section (collapsed by default)
+  let jpPortalsExpanded = $state(false);
+  let jpPortalSearch = $state("");
+  let jpPortalLangFilter = $state<"ja" | "all">("ja");
+  let pinningPortalId = $state<string | null>(null);
+
   let lastInitQuery = "";
   const t = $derived(settingsStore.t);
+
+  const filteredJpPortals = $derived(
+    filterJpPortals(JP_OFFICIAL_PORTALS, jpPortalSearch, jpPortalLangFilter)
+  );
+
+  const savedSourceHosts = $derived(
+    new Set(sources.map((s) => hostFromUrl(s.baseUrl).toLowerCase()))
+  );
+
+  function isJpPortalPinned(portal: JpOfficialPortal): boolean {
+    return savedSourceHosts.has(hostFromUrl(portal.baseUrl).toLowerCase());
+  }
+
+  async function pinJpPortal(portal: JpOfficialPortal) {
+    if (pinningPortalId) return;
+    pinningPortalId = portal.id;
+    try {
+      await api.addSavedSource(portal.baseUrl, portal.name, "auto");
+      await loadSources();
+      toasts.push(t.jpPortalsPinnedToast(portal.name), "success", 2800);
+    } catch (err) {
+      toasts.push(formatAppError(err, settingsStore.value.language).detail, "error", 3600);
+    } finally {
+      pinningPortalId = null;
+    }
+  }
 
   function isLikelyDirectLink(raw: string): boolean {
     const trimmed = raw.trim();
@@ -280,12 +323,28 @@
     return list;
   });
 
+  function mergeStreamGroup(
+    existing: SourceSearchGroupView[],
+    incoming: SourceSearchGroupView
+  ): SourceSearchGroupView[] {
+    const filtered = existing.filter((g) => g.source.id !== incoming.source.id);
+    filtered.push(incoming);
+    return filtered.sort((a, b) => {
+      const aHas = a.entries.length > 0 ? 1 : 0;
+      const bHas = b.entries.length > 0 ? 1 : 0;
+      return bHas - aHas;
+    });
+  }
+
   async function runSearch(overrideQuery?: string) {
     const q = (overrideQuery ?? searchQuery).trim();
-    if (!q || searching) return;
+    if (!q) return;
 
     if (isLikelyDirectLink(q)) {
+      if (searching) return;
+      const seq = ++searchSeq;
       searching = true;
+      searchProgress = null;
       try {
         const key = filterKeyFor(null, q);
         const existingFilters = webFilterStore.getQuery(key);
@@ -298,16 +357,19 @@
 
         if (hasFilters) {
           const cat = await api.browseCatalogUrl(q, 1, existingFilters, false);
+          if (seq !== searchSeq) return;
           await loadSources();
           router.goBrowse(cat.url, cat, false, cat.sourceId ?? undefined);
           return;
         }
 
         const res = await api.resolveUrl(q);
+        if (seq !== searchSeq) return;
         await loadSources();
         if (res.kind === "catalog" && res.catalog) {
           router.goBrowse(res.catalog.url, res.catalog, false, res.catalog.sourceId ?? undefined);
         } else if (res.manga) {
+          libraryCache.setMangaDetail(res.manga);
           if (res.startAt) {
             router.goReader(res.manga.id, res.startAt.url);
           } else {
@@ -315,46 +377,87 @@
           }
         }
       } catch (err) {
-        toasts.push(formatAppError(err, settingsStore.value.language).detail, "error");
+        if (seq === searchSeq) {
+          toasts.push(formatAppError(err, settingsStore.value.language).detail, "error");
+        }
       } finally {
-        searching = false;
+        if (seq === searchSeq) {
+          searching = false;
+        }
       }
       return;
     }
 
+    const seq = ++searchSeq;
     searching = true;
     failedEntryCovers = {};
+    searchProgress = null;
+    searchResult = { query: q, groups: [] };
     try {
-      searchResult = await api.searchSavedSources(q, visibilityFilter);
+      const finalRes = await api.searchSavedSourcesStream(q, visibilityFilter, (ev) => {
+        if (seq !== searchSeq) return;
+        if (ev.event === "started") {
+          searchProgress = { done: 0, total: ev.total };
+        } else if (ev.event === "group") {
+          searchProgress = { done: ev.done, total: ev.total };
+          const prev = searchResult?.groups ?? [];
+          searchResult = {
+            query: q,
+            groups: mergeStreamGroup(prev, ev.group),
+          };
+        } else if (ev.event === "finished") {
+          searchProgress = null;
+        }
+      });
+      if (seq !== searchSeq) return;
+      searchResult = finalRes;
     } catch (err) {
-      toasts.push(formatAppError(err, settingsStore.value.language).detail, "error");
+      if (seq === searchSeq) {
+        toasts.push(formatAppError(err, settingsStore.value.language).detail, "error");
+      }
     } finally {
-      searching = false;
+      if (seq === searchSeq) {
+        searching = false;
+        searchProgress = null;
+      }
     }
   }
 
-  async function openCatalogEntry(entry: CatalogEntryView, triggerEl?: HTMLElement | null) {
+  async function openCatalogEntry(
+    entry: CatalogEntryView,
+    triggerEl?: HTMLElement | null,
+    siteLabel = ""
+  ) {
     if (openingEntryUrl) return;
     const coverEl = triggerEl?.querySelector<HTMLElement>("[data-hero-cover-src]") ?? null;
     openingEntryUrl = entry.url;
     try {
-      const res = await api.resolveUrl(entry.url);
-      if (res.kind === "catalog" && res.catalog) {
-        router.goBrowse(res.catalog.url, res.catalog, false, res.catalog.sourceId ?? undefined);
-      } else if (res.manga) {
-        if (res.startAt) {
-          router.goReader(res.manga.id, res.startAt.url);
-        } else {
-          heroTransitionStore.captureFromElement(
-            coverEl,
-            res.manga.coverToken ?? entry.coverToken,
-            res.manga.id
-          );
-          router.goManga(res.manga.id);
+      const localHit = await api.lookupMangaByUrl(entry.url).catch(() => null);
+      if (localHit) {
+        libraryCache.setMangaDetail(localHit.manga);
+        if (localHit.isStale) {
+          libraryCache.markNeedsBackgroundRefresh(localHit.manga.id);
         }
+        heroTransitionStore.captureFromElement(
+          coverEl,
+          localHit.manga.coverToken ?? entry.coverToken,
+          localHit.manga.id
+        );
+        router.goManga(localHit.manga.id);
+        return;
       }
-    } catch (err) {
-      toasts.push(formatAppError(err, settingsStore.value.language).detail, "error", 3600);
+
+      const tempId = libraryCache.registerPendingManga({
+        url: entry.url,
+        title: entry.title,
+        coverToken: entry.coverToken,
+        site: siteLabel,
+        genres: entry.genres,
+        status: entry.status,
+        latestChapter: entry.latestChapter,
+      });
+      heroTransitionStore.captureFromElement(coverEl, entry.coverToken, tempId);
+      router.goManga(tempId);
     } finally {
       openingEntryUrl = null;
     }
@@ -624,6 +727,9 @@
           <button
             type="button"
             onclick={() => {
+              searchSeq += 1;
+              searching = false;
+              searchProgress = null;
               searchQuery = "";
               searchResult = null;
             }}
@@ -686,13 +792,27 @@
     <!-- Multi-Source Search Results -->
     <div in:viewReveal|local={{ duration: 165, y: 6 }} class="flex flex-col gap-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="text-sm font-semibold">
-          {t.sourcesResultsHeading(searchResult.query, totalSearchHits)}
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="text-sm font-semibold">
+            {t.sourcesResultsHeading(searchResult.query, totalSearchHits)}
+          </div>
+          {#if searching && searchProgress}
+            <span
+              class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+              style="background-color: var(--accent-soft); color: var(--accent);"
+            >
+              <LatticeLoader size="xs" tone="inherit" inline />
+              <span>{t.sourcesSearchProgress(searchProgress.done, searchProgress.total)}</span>
+            </span>
+          {/if}
         </div>
         <button
           type="button"
           use:pressable
           onclick={() => {
+            searchSeq += 1;
+            searching = false;
+            searchProgress = null;
             searchResult = null;
           }}
           class="btn-3d btn-3d-surface rounded-xl px-3 py-1.5 text-xs font-medium"
@@ -701,7 +821,16 @@
         </button>
       </div>
 
-      {#if searchResult.groups.length === 0}
+      {#if searchResult.groups.length === 0 && searching}
+        <div class="flex flex-col gap-3">
+          {#each Array(2) as _, i (i)}
+            <div
+              class="h-32 animate-pulse rounded-2xl border"
+              style="background-color: var(--surface); border-color: var(--border);"
+            ></div>
+          {/each}
+        </div>
+      {:else if searchResult.groups.length === 0}
         <div
           class="rounded-2xl border border-dashed py-10 text-center text-xs"
           style="border-color: var(--border); color: var(--text-muted);"
@@ -764,7 +893,7 @@
                       type="button"
                       use:pressable
                       disabled={openingEntryUrl !== null}
-                      onclick={(e) => void openCatalogEntry(entry, e.currentTarget)}
+                      onclick={(e) => void openCatalogEntry(entry, e.currentTarget, group.source.displayName)}
                       class="card-cq card-contain card-press surface-card group flex flex-col overflow-hidden rounded-2xl text-left disabled:opacity-70"
                       class:stagger-item={animateStagger}
                       style={animateStagger ? `--stagger-delay: ${staggerDelay(idx, 16, 180, group.entries.length)}ms;` : undefined}
@@ -822,6 +951,200 @@
       {/if}
     </div>
   {:else}
+    <!-- Unified Brand-Agnostic Extension & Repository Import Panel -->
+    <ExtensionImportPanel />
+
+    <!-- Collapsible Japanese Official Free Portals (collapsed by default) -->
+    <section
+      class="flex flex-col rounded-2xl border"
+      style="background-color: var(--surface); border-color: var(--border);"
+    >
+      <button
+        type="button"
+        use:pressable
+        onclick={() => {
+          jpPortalsExpanded = !jpPortalsExpanded;
+        }}
+        aria-expanded={jpPortalsExpanded}
+        class="flex w-full items-center justify-between gap-3 rounded-2xl px-4 py-3 text-left transition-colors hover:opacity-95"
+      >
+        <div class="flex min-w-0 items-center gap-2.5">
+          <div
+            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border"
+            style="background-color: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 28%, transparent); color: var(--accent);"
+          >
+            <Globe size={15} />
+          </div>
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="truncate text-sm font-semibold">{t.jpPortalsSectionTitle}</span>
+              <span
+                class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                style="background-color: var(--surface-hover); color: var(--text-muted);"
+              >
+                {t.jpPortalsCountLabel(JP_OFFICIAL_PORTALS.length)}
+              </span>
+              <span
+                class="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                style="background-color: var(--accent-soft); color: var(--accent);"
+              >
+                JA
+              </span>
+            </div>
+            <p class="mt-0.5 truncate text-xs" style="color: var(--text-muted);">
+              {t.jpPortalsSectionDesc}
+            </p>
+          </div>
+        </div>
+        <ChevronDown
+          size={16}
+          class="chevron-rot shrink-0"
+          style="color: var(--text-muted);"
+          data-open={jpPortalsExpanded ? "true" : "false"}
+        />
+      </button>
+
+      {#if jpPortalsExpanded}
+        <div
+          transition:collapseReveal|local
+          class="flex flex-col gap-3 border-t px-4 py-3.5"
+          style="border-color: var(--border);"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div
+              class="flex min-w-44 flex-1 items-center gap-2 rounded-lg border px-2.5 py-1.5 sm:max-w-xs"
+              style="background-color: var(--surface-subtle); border-color: var(--border);"
+            >
+              <Search size={13} class="shrink-0" style="color: var(--text-muted);" />
+              <input
+                type="text"
+                bind:value={jpPortalSearch}
+                placeholder={t.jpPortalsSearchPlaceholder}
+                class="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                style="color: var(--text);"
+              />
+              {#if jpPortalSearch}
+                <button
+                  type="button"
+                  onclick={() => {
+                    jpPortalSearch = "";
+                  }}
+                  class="rounded p-0.5 opacity-70 hover:opacity-100"
+                  style="color: var(--text-muted);"
+                  aria-label={t.clearUrlBtn}
+                >
+                  <X size={12} />
+                </button>
+              {/if}
+            </div>
+
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                use:pressable
+                onclick={() => {
+                  jpPortalLangFilter = "ja";
+                }}
+                class="btn-3d btn-3d-subtle rounded-lg px-2.5 py-1 text-[11px] font-semibold"
+                style="background-color: {jpPortalLangFilter === 'ja'
+                  ? 'var(--accent-soft)'
+                  : 'var(--surface-subtle)'}; border-color: {jpPortalLangFilter === 'ja'
+                  ? 'var(--accent)'
+                  : 'var(--border)'}; color: {jpPortalLangFilter === 'ja'
+                  ? 'var(--accent)'
+                  : 'var(--text-muted)'};"
+              >
+                {t.jpPortalsLangFilterJa}
+              </button>
+              <button
+                type="button"
+                use:pressable
+                onclick={() => {
+                  jpPortalLangFilter = "all";
+                }}
+                class="btn-3d btn-3d-subtle rounded-lg px-2.5 py-1 text-[11px] font-medium"
+                style="background-color: {jpPortalLangFilter === 'all'
+                  ? 'var(--accent-soft)'
+                  : 'var(--surface-subtle)'}; border-color: {jpPortalLangFilter === 'all'
+                  ? 'var(--accent)'
+                  : 'var(--border)'}; color: {jpPortalLangFilter === 'all'
+                  ? 'var(--accent)'
+                  : 'var(--text-muted)'};"
+              >
+                {t.jpPortalsLangFilterAll}
+              </button>
+            </div>
+          </div>
+
+          {#if filteredJpPortals.length === 0}
+            <div
+              class="rounded-xl border border-dashed py-6 text-center text-xs"
+              style="border-color: var(--border); color: var(--text-muted);"
+            >
+              {t.jpPortalsEmptySearch}
+            </div>
+          {:else}
+            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {#each filteredJpPortals as portal (portal.id)}
+                {@const pinned = isJpPortalPinned(portal)}
+                {@const busyPin = pinningPortalId === portal.id}
+                <article
+                  class="flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5"
+                  style="background-color: var(--surface-subtle); border-color: var(--border);"
+                >
+                  <div class="min-w-0 flex-1">
+                    <div class="truncate text-xs font-semibold">{portal.name}</div>
+                    <div class="truncate text-[11px]" style="color: var(--text-muted);">
+                      {portal.nativeName} · {hostFromUrl(portal.baseUrl)}
+                    </div>
+                  </div>
+                  <div class="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      use:pressable
+                      onclick={() => router.goBrowse(portal.baseUrl)}
+                      class="btn-3d btn-3d-subtle inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
+                      style="background-color: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 30%, transparent); color: var(--accent);"
+                      title={t.jpPortalsBrowseBtn}
+                    >
+                      <ExternalLink size={11} />
+                      <span>{t.jpPortalsBrowseBtn}</span>
+                    </button>
+                    {#if pinned}
+                      <span
+                        class="inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium"
+                        style="border-color: var(--border); background-color: var(--surface); color: var(--text-muted);"
+                      >
+                        <Check size={11} />
+                        <span>{t.jpPortalsPinnedBadge}</span>
+                      </span>
+                    {:else}
+                      <button
+                        type="button"
+                        use:pressable
+                        disabled={pinningPortalId !== null}
+                        onclick={() => void pinJpPortal(portal)}
+                        class="btn-3d btn-3d-subtle inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+                        style="color: var(--text);"
+                        title={t.jpPortalsPinBtn}
+                      >
+                        {#if busyPin}
+                          <LatticeLoader size="xs" tone="inherit" inline />
+                        {:else}
+                          <Pin size={11} />
+                        {/if}
+                        <span>{t.jpPortalsPinBtn}</span>
+                      </button>
+                    {/if}
+                  </div>
+                </article>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </section>
+
     <!-- Sort & Filter Controls -->
     {#if sources.length > 0}
       <div class="flex flex-wrap items-center justify-between gap-2">

@@ -7,8 +7,8 @@ use moka::future::Cache;
 
 use crate::services::library::CatalogPageView;
 
-const CATALOG_CACHE_MAX_ENTRIES: u64 = 48;
-const CATALOG_CACHE_TTL: Duration = Duration::from_mins(3);
+const CATALOG_CACHE_MAX_ENTRIES: u64 = 96;
+const CATALOG_CACHE_TTL: Duration = Duration::from_mins(12);
 
 /// Concurrent TTL cache for catalog/search pages keyed by canonical request signature.
 #[derive(Debug, Clone)]
@@ -23,7 +23,7 @@ impl Default for CatalogCache {
 }
 
 impl CatalogCache {
-    /// Creates a catalog page cache with a 3-minute TTL and 48-page capacity.
+    /// Creates a catalog page cache with a 12-minute TTL and 96-page capacity.
     pub(crate) fn new() -> Self {
         Self {
             inner: Cache::builder()

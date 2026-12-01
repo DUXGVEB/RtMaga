@@ -5,6 +5,7 @@
 
 mod android_env;
 mod android_installer;
+mod android_notifications;
 mod cache;
 mod commands;
 mod error;
@@ -13,6 +14,8 @@ mod repo;
 mod services;
 mod settings;
 mod state;
+#[cfg(desktop)]
+mod window_bounds;
 
 use std::sync::Arc;
 
@@ -51,7 +54,10 @@ pub fn run() {
     let builder = builder
         .plugin(android_installer::init_plugin())
         .plugin(android_env::init_plugin())
-        .plugin(android_env::init_ai_plugin());
+        .plugin(android_env::init_ai_plugin())
+        .plugin(android_notifications::init_plugin())
+        .plugin(services::flex_card::init_plugin())
+        .plugin(services::extension_runtime::jvm_dex_runtime::init_plugin());
 
     let builder = builder
         .register_asynchronous_uri_scheme_protocol("img", |ctx, request, responder| {
@@ -66,6 +72,7 @@ pub fn run() {
         .setup(setup_app)
         .invoke_handler(tauri::generate_handler![
             commands::resolve_url,
+            commands::lookup_manga_by_url,
             commands::get_manga,
             commands::refresh_manga,
             commands::open_manual_verification,
@@ -144,6 +151,7 @@ pub fn run() {
             commands::browse_catalog_url,
             commands::get_web_filter_schema,
             commands::search_saved_sources,
+            commands::search_saved_sources_stream,
             commands::pick_and_import_cbz,
             commands::import_cbz_paths,
             commands::begin_cbz_upload,
@@ -174,6 +182,27 @@ pub fn run() {
             commands::ai_hard_unload_and_purge,
             commands::build_feedback_report,
             commands::save_feedback_report_file,
+            commands::list_extension_repos,
+            commands::add_extension_repo,
+            commands::refresh_extension_repo,
+            commands::remove_extension_repo,
+            commands::list_installed_extensions,
+            commands::import_extension_from_url,
+            commands::import_extension_from_file,
+            commands::set_extension_enabled,
+            commands::remove_installed_extension,
+            commands::extension_catalog,
+            commands::extension_search,
+            commands::extension_manga_details,
+            commands::extension_chapters,
+            commands::extension_pages,
+            commands::unload_idle_extension_runtimes,
+            commands::update_reading_progress_notification,
+            commands::dismiss_reading_progress_notification,
+            commands::take_pending_reading_notification_action,
+            commands::export_flex_card_gif,
+            commands::save_flex_card_media,
+            commands::copy_flex_card_to_clipboard,
         ]);
 
     match builder.build(tauri::generate_context!()) {
@@ -210,6 +239,7 @@ fn handle_run_event(handle: &tauri::AppHandle, event: &tauri::RunEvent) {
                 .ai
                 .hard_unload_and_purge(Some(&handle_clone))
                 .await;
+            let _ = state_ref.ext_runtime.unload_all(Some(&handle_clone)).await;
             chapters.invalidate_all();
             catalogs.invalidate_all();
             images.clear_all_chapter_pages().await
@@ -224,6 +254,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let crash_file = data_dir.join("crash_last.txt");
     install_panic_hook(crash_file.clone());
 
+    let startup_ts = repo::now_unix_secs();
     let app_state = match tauri::async_runtime::block_on(init_app_state(
         data_dir,
         &db_path,
@@ -245,8 +276,38 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle_for_release = app.handle().clone();
     let state_for_bg = Arc::clone(&app_state);
     let state_for_release = Arc::clone(&app_state);
+    let state_for_maintenance = Arc::clone(&app_state);
     let cache_root_for_cleanup = app.path().app_cache_dir().ok();
     app.manage(app_state);
+
+    // Run non-critical startup hygiene asynchronously after first-frame render so app launch
+    // never blocks on disk sweeps or SQLite WAL checkpoints.
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        state_for_maintenance.ext_runtime.sweep_stale_temp_dirs();
+        state_for_maintenance
+            .images
+            .clear_stale_chapter_pages_before(startup_ts)
+            .await;
+
+        match state_for_maintenance
+            .db
+            .prune_stale_manga(STALE_MANGA_RETENTION_DAYS)
+            .await
+        {
+            Ok(pruned_ids) if !pruned_ids.is_empty() => {
+                for pid in &pruned_ids {
+                    let _ = state_for_maintenance.images.clear_by_manga(*pid).await;
+                }
+                info!(
+                    removed = pruned_ids.len(),
+                    "pruned stale manga entries and cached images"
+                );
+            }
+            Err(err) => warn!(%err, "failed to prune stale manga entries"),
+            _ => {}
+        }
+    });
 
     if let Some(cache_root) = cache_root_for_cleanup {
         tauri::async_runtime::spawn(async move {
@@ -260,10 +321,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app_release::spawn_startup_check(handle_for_release, state_for_release);
 
     #[cfg(desktop)]
-    if let Some(window) = app.get_webview_window("main")
-        && let Err(err) = window.set_fullscreen(true)
-    {
-        warn!(%err, "failed to enter default desktop fullscreen mode on startup");
+    if let Some(window) = app.get_webview_window("main") {
+        window_bounds::attach_resize_guard(&window);
+        if let Err(err) = window.set_fullscreen(true) {
+            warn!(%err, "failed to enter default desktop fullscreen mode on startup");
+        }
     }
 
     Ok(())
@@ -298,26 +360,6 @@ async fn init_app_state(
     };
     let registry = Registry::with_http(http);
     let images = ImageCache::new(cache_dir, db.clone()).await?;
-
-    // Reclaim any transient chapter pages left behind by prior sessions or OS force-kills,
-    // while keeping small cover thumbnails and all per-manga settings intact.
-    if let Err(err) = images.clear_all_chapter_pages().await {
-        warn!(%err, "failed to sweep transient chapter page cache on startup");
-    }
-
-    match db.prune_stale_manga(STALE_MANGA_RETENTION_DAYS).await {
-        Ok(pruned_ids) if !pruned_ids.is_empty() => {
-            for pid in &pruned_ids {
-                let _ = images.clear_by_manga(*pid).await;
-            }
-            info!(
-                removed = pruned_ids.len(),
-                "pruned stale manga entries and cached images"
-            );
-        }
-        Err(err) => warn!(%err, "failed to prune stale manga entries"),
-        _ => {}
-    }
 
     Ok(AppState::new(
         data_dir, db, registry, images, settings, proxy_key,

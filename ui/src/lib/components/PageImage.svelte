@@ -17,6 +17,7 @@
     horizontal = false,
     continuousHorizontal = false,
     pageGapPx = 8,
+    dimEnabled = false,
     dimBrightness = 1,
     snapPage = false,
     snapStopAlways = false,
@@ -35,6 +36,7 @@
     horizontal?: boolean;
     continuousHorizontal?: boolean;
     pageGapPx?: number;
+    dimEnabled?: boolean;
     dimBrightness?: number;
     snapPage?: boolean;
     snapStopAlways?: boolean;
@@ -53,6 +55,7 @@
     null
   );
   let shouldLoad = $state(false);
+  let lockedPriority = $state<"high" | "prefetch">("high");
   let loaded = $state(false);
   let failed = $state(false);
   let retryCount = $state(0);
@@ -73,6 +76,7 @@
       retryCount = 0;
       autoAttempts = 0;
       knownAspect = null;
+      lockedPriority = loadMode === "preload" ? "prefetch" : "high";
     }
     lastToken = currentToken;
   });
@@ -85,6 +89,9 @@
   $effect(() => {
     const mode = loadMode;
     if (mode === "high" || mode === "preload") {
+      if (!shouldLoad) {
+        lockedPriority = mode === "preload" ? "prefetch" : "high";
+      }
       shouldLoad = true;
     } else if (mode === "unload" && shouldLoad) {
       shouldLoad = false;
@@ -122,13 +129,13 @@
   });
 
   const src = $derived(
-    retryCount > 0 ? `${imgProxyUrl(token, true)}&t=${retryCount}` : imgProxyUrl(token, false)
+    retryCount > 0
+      ? imgProxyUrl(token, true, { priority: "high", bust: retryCount })
+      : imgProxyUrl(token, false, { priority: lockedPriority })
   );
 
-  const filterStyle = $derived(
-    dimBrightness < 0.999
-      ? `filter: brightness(${dimBrightness}); transition: filter 160ms ease;`
-      : "transition: filter 160ms ease;"
+  const fallbackDimOpacity = $derived(
+    dimBrightness < 0.999 ? Number(Math.max(0, Math.min(0.85, 1 - dimBrightness)).toFixed(4)) : 0
   );
 
   const horizontalBoxStyle = $derived(() => {
@@ -253,7 +260,7 @@
   class={horizontal
     ? "relative flex h-full shrink-0 items-center justify-center"
     : "relative flex w-full justify-center"}
-  style="{filterStyle} {horizontalBoxStyle()} {snapStyle()}"
+  style="{horizontalBoxStyle()} {snapStyle()}"
 >
   {#if failed}
     {#if skipBroken}
@@ -331,7 +338,7 @@
     />
     {#if loaded && (bubbleZoomEnabled || translationEnabled) && imgOverlayBox && imgOverlayBox.width > 16}
       <div
-        class="pointer-events-none absolute"
+        class="pointer-events-none absolute z-20"
         style="left: {imgOverlayBox.left}px; top: {imgOverlayBox.top}px; width: {imgOverlayBox.width}px; height: {imgOverlayBox.height}px;"
       >
         <ReaderAiOverlay
@@ -353,4 +360,19 @@
       style={placeholderStyle()}
     ></div>
   {/if}
+  {#if !horizontal && (dimEnabled || fallbackDimOpacity > 0.001)}
+    <div
+      data-page-dim-scrim
+      aria-hidden="true"
+      class="page-dim-scrim pointer-events-none absolute inset-0 z-10"
+      style={dimEnabled ? undefined : `opacity: ${fallbackDimOpacity};`}
+    ></div>
+  {/if}
 </div>
+
+<style>
+  .page-dim-scrim {
+    background-color: #000000;
+    opacity: 0;
+  }
+</style>

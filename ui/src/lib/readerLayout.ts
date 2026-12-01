@@ -372,16 +372,98 @@ export function computeHorizontalTrackMetrics(
   const safeW = Math.max(240, vpWidth);
   const safeH = Math.max(200, vpHeight);
   const count = Math.max(1, Math.min(8, Math.floor(pagesPerGroup) || 1));
-  const maxFraction = count > 1 ? 0.84 : safeW < 640 ? 0.8 : 0.78;
+  const maxFraction =
+    count > 1 ? (safeW < 480 ? 0.88 : 0.84) : safeW < 480 ? 0.84 : safeW < 640 ? 0.8 : 0.78;
   const idealByHeight = safeH * 0.75 * count;
   const minSlot = Math.min(safeW * 0.78, count > 1 ? 300 : 220);
   const slotWidth = Math.round(Math.max(minSlot, Math.min(safeW * maxFraction, idealByHeight)));
-  const gapPx = Math.max(10, Math.min(48, Math.round(configuredGapPx || 16)));
+  const maxGapForPeek = Math.max(8, Math.floor((safeW - slotWidth) / 2) - 4);
+  const rawGap = Math.max(10, Math.min(48, Math.round(configuredGapPx || 16)));
+  const gapPx = Math.min(rawGap, maxGapForPeek);
   return {
     slotWidth,
     gapPx,
     stride: slotWidth + gapPx,
   };
+}
+
+/**
+ * Scales configured vertical side margins smoothly as the viewport narrows toward 340px so
+ * wide-desktop margins remain exact while narrow portrait windows never crush manga pages.
+ */
+export function computeResponsiveVerticalMarginPx(
+  configuredMarginPx: number,
+  viewportWidth: number
+): number {
+  const safeMargin = Math.max(0, Math.round(configuredMarginPx || 0));
+  if (safeMargin === 0) return 0;
+  const safeW = Math.max(240, viewportWidth);
+  const minContentWidth = Math.min(
+    safeW,
+    safeW < 520 ? Math.max(300, Math.round(safeW * 0.88)) : Math.max(460, Math.round(safeW * 0.65))
+  );
+  const maxSideMargin = Math.max(0, Math.floor((safeW - minContentWidth) / 2));
+  return Math.min(safeMargin, maxSideMargin);
+}
+
+export interface VerticalAnchorTargetParams {
+  currentScrollTop: number;
+  viewportTop: number;
+  viewportHeight: number;
+  maxScrollTop: number;
+  pageTop: number;
+  pageHeight: number;
+  intraPageRatio: number;
+  viewportAnchorFraction?: number;
+  atVeryTop?: boolean;
+}
+
+/**
+ * Captures the normalized `[0..1]` vertical position inside a page element that currently
+ * intersects the viewport's focal line (`viewportTop + viewportHeight * viewportAnchorFraction`).
+ */
+export function captureIntraPageFocalRatio(
+  viewportTop: number,
+  viewportHeight: number,
+  pageTop: number,
+  pageHeight: number,
+  viewportAnchorFraction = 0.45
+): number {
+  const safeH = Math.max(1, pageHeight);
+  const focalY = viewportTop + viewportHeight * viewportAnchorFraction;
+  return Math.max(0, Math.min(1, (focalY - pageTop) / safeH));
+}
+
+/**
+ * Computes the exact vertical `scrollTop` that keeps the anchored page's `intraPageRatio`
+ * pinned at the viewport focal line across live window resize events.
+ */
+export function computeAnchoredVerticalScrollTop(params: VerticalAnchorTargetParams): number {
+  if (params.atVeryTop) {
+    return 0;
+  }
+  const anchorFrac = params.viewportAnchorFraction ?? 0.45;
+  const ratio = Math.max(0, Math.min(1, params.intraPageRatio));
+  const pageTopInScroll = params.currentScrollTop + (params.pageTop - params.viewportTop);
+  const targetFocalDocY = pageTopInScroll + ratio * Math.max(1, params.pageHeight);
+  const rawScrollTop = Math.round(targetFocalDocY - params.viewportHeight * anchorFrac);
+  const safeMax = Math.max(0, params.maxScrollTop);
+  return Math.max(0, Math.min(safeMax, rawScrollTop));
+}
+
+/**
+ * Maps an anchored page index to its horizontal slide/group index after viewport resize or
+ * spread-count changes (such as collapsing a 2-page spread into 1-page portrait).
+ */
+export function computeAnchoredHorizontalGroupIndex(
+  anchoredPageIdx: number,
+  pagesPerGroup: number,
+  totalGroups: number
+): number {
+  if (totalGroups <= 1) return 0;
+  const perGroup = Math.max(1, Math.min(8, Math.floor(pagesPerGroup) || 1));
+  const safePage = Math.max(0, Math.floor(anchoredPageIdx));
+  return Math.max(0, Math.min(totalGroups - 1, Math.floor(safePage / perGroup)));
 }
 
 /**
@@ -548,4 +630,107 @@ export function resolveHorizontalTapAction(
     return opts.isRtl ? "prev" : "next";
   }
   return "toolbar";
+}
+
+export interface RafBatcherHooks {
+  raf?: (cb: FrameRequestCallback) => number;
+  cancelRaf?: (id: number) => void;
+}
+
+export interface RafReadWriteBatcher {
+  /**
+   * Coalesces repeated triggers under the same `key` into at most ONE `requestAnimationFrame`
+   * pass where every queued `read()` executes strictly before any `write()` (zero layout thrash).
+   */
+  schedule: <T>(key: string, read: () => T, write: (snapshot: T) => void) => void;
+  /** Cancels a single queued keyed task and clears the rAF when no tasks remain. */
+  cancel: (key: string) => void;
+  /** Cancels every queued task and the pending rAF handle (airtight unmount cleanup). */
+  cancelAll: () => void;
+  /** Returns true when a coalesced frame pass (or specific keyed task) is pending. */
+  hasPending: (key?: string) => boolean;
+}
+
+interface QueuedBatchTask {
+  read: () => unknown;
+  write: (snapshot: unknown) => void;
+}
+
+/**
+ * Strict Read-then-Write `requestAnimationFrame` coalescer for real-time window resize,
+ * ResizeObserver, and scroll anchoring passes. Guarantees at most one layout read phase
+ * followed by one DOM/state write phase per display frame.
+ */
+export function createRafReadWriteBatcher(hooks: RafBatcherHooks = {}): RafReadWriteBatcher {
+  const scheduleRaf =
+    hooks.raf ??
+    ((cb: FrameRequestCallback) =>
+      typeof window !== "undefined" ? window.requestAnimationFrame(cb) : 0);
+  const clearRaf =
+    hooks.cancelRaf ??
+    ((id: number) => {
+      if (typeof window !== "undefined") window.cancelAnimationFrame(id);
+    });
+
+  let rafId: number | null = null;
+  let generation = 0;
+  const tasks = new Map<string, QueuedBatchTask>();
+
+  const flush: FrameRequestCallback = () => {
+    rafId = null;
+    if (tasks.size === 0) return;
+
+    const runGen = generation;
+    const batch = Array.from(tasks.values());
+    tasks.clear();
+
+    // Phase 1 (READ): capture all DOM geometry before any style or scroll mutations.
+    const snapshots: unknown[] = new Array(batch.length);
+    for (let i = 0; i < batch.length; i += 1) {
+      if (generation !== runGen) return;
+      snapshots[i] = batch[i].read();
+    }
+
+    // Phase 2 (WRITE): apply mutations without interleaving geometry reads.
+    for (let i = 0; i < batch.length; i += 1) {
+      if (generation !== runGen) return;
+      batch[i].write(snapshots[i]);
+    }
+  };
+
+  return {
+    schedule<T>(key: string, read: () => T, write: (snapshot: T) => void) {
+      tasks.set(key, {
+        read: read as () => unknown,
+        write: write as (snapshot: unknown) => void,
+      });
+      if (rafId === null) {
+        rafId = scheduleRaf(flush);
+      }
+    },
+
+    cancel(key: string) {
+      tasks.delete(key);
+      if (tasks.size === 0 && rafId !== null) {
+        clearRaf(rafId);
+        rafId = null;
+      }
+    },
+
+    cancelAll() {
+      generation += 1;
+      tasks.clear();
+      if (rafId !== null) {
+        clearRaf(rafId);
+        rafId = null;
+      }
+    },
+
+    hasPending(key?: string) {
+      if (key !== undefined) {
+        return tasks.has(key);
+      }
+      return rafId !== null || tasks.size > 0;
+    },
+  };
 }

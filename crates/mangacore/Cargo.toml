@@ -17,6 +17,7 @@ bytes.workspace = true
 chromiumoxide = { workspace = true, optional = true }
 dashmap.workspace = true
 futures = { workspace = true, optional = true }
+image.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 scraper.workspace = true

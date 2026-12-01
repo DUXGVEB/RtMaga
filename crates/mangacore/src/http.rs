@@ -1,6 +1,7 @@
 //! Polite HTTP client with cookie jar, per-host concurrency limits, retries, SSRF checks,
 //! and optional application-internal HTTP/HTTPS/SOCKS5 (`socks5h://`) proxy routing.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,12 +12,13 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use reqwest::cookie::Jar;
 use reqwest::header::{
-    ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderValue, REFERER, RETRY_AFTER, USER_AGENT,
+    ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, REFERER,
+    RETRY_AFTER, USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -30,8 +32,11 @@ use crate::throttle::BandwidthLimiter;
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
+/// TCP + TLS handshake timeout so dead origins or mirrors fail fast.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// Maximum request timeout for page and image downloads.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(18);
 
 /// Timeout used for explicit proxy connectivity & latency checks.
 const PROXY_TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,6 +46,12 @@ const MAX_RETRIES: u8 = 3;
 
 /// Maximum `Retry-After` or adaptive rate-limit wait honored for a single request.
 const MAX_RETRY_AFTER_SECS: u64 = 15;
+
+/// Duration a host stays adaptively throttled after returning HTTP 429.
+const ADAPTIVE_429_WINDOW: Duration = Duration::from_secs(60);
+
+/// Maximum concurrent low-priority background network requests across the client.
+const BG_MAX_CONCURRENT_REQUESTS: usize = 2;
 
 /// Default maximum concurrent requests allowed per remote host.
 const DEFAULT_MAX_CONN_PER_HOST: usize = 4;
@@ -434,10 +445,51 @@ pub struct FetchedBytes {
     pub content_type: String,
 }
 
-/// Shared HTTP client with cookie jar, per-host concurrency limiting, and optional proxy routing.
+/// Scheduling priority for outbound HTTP requests.
+///
+/// User-visible foreground requests always take precedence over prefetch and background traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum RequestPriority {
+    /// Active user-visible request (current screen, clicked manga, visible chapter pages).
+    #[default]
+    Foreground,
+    /// Speculative preloading for nearby pages, next chapter, or next catalog page.
+    Prefetch,
+    /// Low-priority background maintenance (update checks, cover hydration, source probes).
+    Background,
+}
+
+/// Controls whether [`HttpClient::fetch_image_with_headers`] validates image magic bytes
+/// immediately on download or defers validation until after XOR unmasking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ImageValidationMode {
+    /// Validate image MIME type and binary magic-byte headers immediately during HTTP read.
+    #[default]
+    StrictMagicBytes,
+    /// Defer binary magic-byte inspection because the payload is XOR-masked and will be unmasked
+    /// and validated via [`inspect_image_bytes`] immediately afterward.
+    DeferredForDescramble,
+}
+
+/// Per-call tuning options for [`HttpClient::fetch_image_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ImageFetchOptions {
+    /// Scheduling priority for this image request.
+    pub priority: RequestPriority,
+    /// Optional override for retry count (e.g. `Some(1)` for fail-fast primary URLs with mirrors).
+    pub max_retries: Option<u8>,
+    /// Optional override for per-request timeout.
+    pub timeout: Option<Duration>,
+}
+
+/// Shared HTTP client with cookie jar, per-host concurrency limiting, priority scheduling,
+/// adaptive HTTP 429 throttling, and optional proxy routing.
 #[derive(Debug, Clone)]
 pub struct HttpClient {
     inner: Arc<HttpClientInner>,
+    default_priority: RequestPriority,
 }
 
 #[derive(Debug)]
@@ -450,11 +502,37 @@ struct HttpClientInner {
     nav_semaphores: DashMap<String, Arc<Semaphore>>,
     img_semaphores: DashMap<String, Arc<Semaphore>>,
     host_cooldowns: DashMap<String, Instant>,
+    host_429_until: DashMap<String, Instant>,
+    host_429_nav_gates: DashMap<String, Arc<Semaphore>>,
+    host_429_img_gates: DashMap<String, Arc<Semaphore>>,
+    foreground_active: Arc<AtomicUsize>,
+    foreground_idle: Arc<Notify>,
+    bg_gate: Arc<Semaphore>,
     max_conn_per_host: AtomicUsize,
     proxy_config: RwLock<ProxyConfig>,
     doh_config: RwLock<DohConfig>,
     proxy_clients: DashMap<String, Client>,
     limiter: BandwidthLimiter,
+}
+
+struct ForegroundGuard {
+    active: Arc<AtomicUsize>,
+    idle: Arc<Notify>,
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle.notify_waiters();
+        }
+    }
+}
+
+struct PermitBundle {
+    _fg: Option<ForegroundGuard>,
+    _bg: Option<OwnedSemaphorePermit>,
+    _host: OwnedSemaphorePermit,
+    _penalty: Option<OwnedSemaphorePermit>,
 }
 
 impl HttpClient {
@@ -503,13 +581,30 @@ impl HttpClient {
                 nav_semaphores: DashMap::new(),
                 img_semaphores: DashMap::new(),
                 host_cooldowns: DashMap::new(),
+                host_429_until: DashMap::new(),
+                host_429_nav_gates: DashMap::new(),
+                host_429_img_gates: DashMap::new(),
+                foreground_active: Arc::new(AtomicUsize::new(0)),
+                foreground_idle: Arc::new(Notify::new()),
+                bg_gate: Arc::new(Semaphore::new(BG_MAX_CONCURRENT_REQUESTS)),
                 max_conn_per_host: AtomicUsize::new(policy.max_conn_per_host.max(1)),
                 proxy_config: RwLock::new(policy.proxy.sanitized()),
                 doh_config: RwLock::new(clean_doh),
                 proxy_clients: DashMap::new(),
                 limiter: BandwidthLimiter::new(policy.speed_limit_kbps),
             }),
+            default_priority: RequestPriority::Foreground,
         })
+    }
+
+    /// Returns a lightweight clone of this client that schedules calls without an explicit
+    /// priority at `priority` (sharing the same connection pool, cookies, and rate limiters).
+    #[must_use]
+    pub fn with_default_priority(&self, priority: RequestPriority) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            default_priority: priority,
+        }
     }
 
     /// Updates the global aggregate network download speed ceiling live (`0` = unlimited).
@@ -808,27 +903,47 @@ impl HttpClient {
         post_form_with_client(&direct, url, form, referer, None, ctx).await
     }
 
-    /// Fetches an HTML page while enforcing per-host concurrency limits, proxy routing,
-    /// SSRF checks, and anti-bot challenge detection.
+    /// Fetches an HTML page using this client's default [`RequestPriority`] while enforcing
+    /// per-host concurrency limits, proxy routing, SSRF checks, and anti-bot challenge detection.
     ///
     /// # Errors
     ///
     /// Returns [`ScrapeError::DisallowedHost`], [`ScrapeError::Blocked`], [`ScrapeError::Proxy`],
     /// [`ScrapeError::HttpStatus`], or [`ScrapeError::Network`].
     pub async fn fetch_html(&self, url: &Url) -> Result<FetchedPage, ScrapeError> {
-        let page = self.fetch_html_once(url).await?;
+        self.fetch_html_with_priority(url, self.default_priority)
+            .await
+    }
+
+    /// Fetches an HTML page with an explicit [`RequestPriority`] so background/prefetch tasks
+    /// yield to what the user is actively viewing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError::DisallowedHost`], [`ScrapeError::Blocked`], [`ScrapeError::Proxy`],
+    /// [`ScrapeError::HttpStatus`], or [`ScrapeError::Network`].
+    pub async fn fetch_html_with_priority(
+        &self,
+        url: &Url,
+        priority: RequestPriority,
+    ) -> Result<FetchedPage, ScrapeError> {
+        let page = self.fetch_html_once(url, priority).await?;
         if looks_like_soft_age_gate(&page.html) {
             self.seed_age_consent_cookies(&page.final_url);
-            if let Ok(retried) = self.fetch_html_once(&page.final_url).await {
+            if let Ok(retried) = self.fetch_html_once(&page.final_url, priority).await {
                 return Ok(retried);
             }
         }
         Ok(page)
     }
 
-    async fn fetch_html_once(&self, url: &Url) -> Result<FetchedPage, ScrapeError> {
+    async fn fetch_html_once(
+        &self,
+        url: &Url,
+        priority: RequestPriority,
+    ) -> Result<FetchedPage, ScrapeError> {
         validate_public_http_url(url)?;
-        let _permit = self.acquire_host_permit(url).await;
+        let _permit = self.acquire_host_permit_with_priority(url, priority).await;
         let ctx = self.fetch_ctx();
 
         if let Some((endpoint, allow_fallback)) = self.proxy_config().resolve_for_url(url) {
@@ -857,8 +972,9 @@ impl HttpClient {
         fetch_html_with_client(&direct, url, None, ctx).await
     }
 
-    /// Fetches a JSON API endpoint while enforcing SSRF checks, per-host concurrency limits,
-    /// proxy/DoH routing, rate-limit detection, and structured API error reporting.
+    /// Fetches a JSON API endpoint at [`RequestPriority::Foreground`] priority while enforcing
+    /// SSRF checks, per-host concurrency limits, proxy/DoH routing, rate-limit detection, and
+    /// structured API error reporting.
     ///
     /// # Errors
     ///
@@ -871,8 +987,26 @@ impl HttpClient {
         service: &'static str,
         user_agent_override: Option<&str>,
     ) -> Result<FetchedPage, ScrapeError> {
+        self.fetch_json_with_priority(url, service, user_agent_override, self.default_priority)
+            .await
+    }
+
+    /// Fetches a JSON API endpoint with an explicit [`RequestPriority`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError::DisallowedHost`], [`ScrapeError::DnsFailure`],
+    /// [`ScrapeError::TlsFailure`], [`ScrapeError::RateLimited`],
+    /// [`ScrapeError::AccessRestricted`], [`ScrapeError::ApiFailure`], or [`ScrapeError::Proxy`].
+    pub async fn fetch_json_with_priority(
+        &self,
+        url: &Url,
+        service: &'static str,
+        user_agent_override: Option<&str>,
+        priority: RequestPriority,
+    ) -> Result<FetchedPage, ScrapeError> {
         validate_public_http_url(url)?;
-        let _permit = self.acquire_host_permit(url).await;
+        let _permit = self.acquire_host_permit_with_priority(url, priority).await;
         let ctx = self.fetch_ctx();
 
         if let Some((endpoint, allow_fallback)) = self.proxy_config().resolve_for_url(url) {
@@ -926,7 +1060,120 @@ impl HttpClient {
         fetch_json_with_client(&direct, url, service, user_agent_override, None, ctx).await
     }
 
-    /// Downloads raw image bytes with an explicit `Referer` header and active proxy routing.
+    /// Fetches a text/JSON/XML API endpoint with explicit extra HTTP headers (such as `Referer`,
+    /// `Origin`, or `X-Requested-With`) while enforcing SSRF checks, proxy/DoH routing,
+    /// concurrency limits, and bandwidth caps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError`] on disallowed host, proxy error, rate limit, HTTP status, or transport error.
+    pub async fn fetch_text_with_headers(
+        &self,
+        url: &Url,
+        headers: &[(&str, &str)],
+        service: &'static str,
+    ) -> Result<FetchedPage, ScrapeError> {
+        validate_public_http_url(url)?;
+        let _permit = self
+            .acquire_host_permit_with_priority(url, self.default_priority)
+            .await;
+        let ctx = self.fetch_ctx();
+
+        if let Some((endpoint, allow_fallback)) = self.proxy_config().resolve_for_url(url) {
+            let proxy_client = match self.client_for_proxy(&endpoint) {
+                Ok(c) => c,
+                Err(err) if allow_fallback => {
+                    warn!(%err, "proxy unavailable for custom-header request; falling back to direct mode");
+                    let direct = self.direct_client()?;
+                    return fetch_text_headers_with_client(
+                        &direct, url, headers, service, None, ctx,
+                    )
+                    .await;
+                }
+                Err(err) => return Err(err),
+            };
+            match fetch_text_headers_with_client(
+                &proxy_client,
+                url,
+                headers,
+                service,
+                Some(&endpoint),
+                ctx,
+            )
+            .await
+            {
+                Ok(page) => return Ok(page),
+                Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
+                    warn!(%err, "proxied custom-header request failed; falling back to direct mode");
+                    let direct = self.direct_client()?;
+                    return fetch_text_headers_with_client(
+                        &direct, url, headers, service, None, ctx,
+                    )
+                    .await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let direct = self.direct_client()?;
+        fetch_text_headers_with_client(&direct, url, headers, service, None, ctx).await
+    }
+
+    /// Fetches raw binary bytes from an API endpoint (such as protobuf responses) with optional
+    /// extra HTTP headers while enforcing SSRF, proxy/DoH, concurrency, and bandwidth limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError`] on disallowed host, proxy error, HTTP status, or transport failure.
+    pub async fn fetch_api_bytes(
+        &self,
+        url: &Url,
+        headers: &[(&str, &str)],
+        service: &'static str,
+    ) -> Result<FetchedBytes, ScrapeError> {
+        validate_public_http_url(url)?;
+        let _permit = self
+            .acquire_host_permit_with_priority(url, self.default_priority)
+            .await;
+        let ctx = self.fetch_ctx();
+
+        if let Some((endpoint, allow_fallback)) = self.proxy_config().resolve_for_url(url) {
+            let proxy_client = match self.client_for_proxy(&endpoint) {
+                Ok(c) => c,
+                Err(err) if allow_fallback => {
+                    warn!(%err, "proxy unavailable for binary API request; falling back to direct mode");
+                    let direct = self.direct_client()?;
+                    return fetch_api_bytes_with_client(&direct, url, headers, service, None, ctx)
+                        .await;
+                }
+                Err(err) => return Err(err),
+            };
+            match fetch_api_bytes_with_client(
+                &proxy_client,
+                url,
+                headers,
+                service,
+                Some(&endpoint),
+                ctx,
+            )
+            .await
+            {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
+                    let direct = self.direct_client()?;
+                    return fetch_api_bytes_with_client(&direct, url, headers, service, None, ctx)
+                        .await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let direct = self.direct_client()?;
+        fetch_api_bytes_with_client(&direct, url, headers, service, None, ctx).await
+    }
+
+    /// Downloads raw image bytes with an explicit `Referer` header and active proxy routing at
+    /// [`RequestPriority::Foreground`] priority.
     ///
     /// # Errors
     ///
@@ -938,8 +1185,34 @@ impl HttpClient {
         url: &Url,
         referer: Option<&Url>,
     ) -> Result<FetchedBytes, ScrapeError> {
+        self.fetch_image_with_options(
+            url,
+            referer,
+            ImageFetchOptions {
+                priority: self.default_priority,
+                ..ImageFetchOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Downloads raw image bytes with custom priority, retry budget, and timeout options.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError::DisallowedHost`], [`ScrapeError::Proxy`], [`ScrapeError::RateLimited`],
+    /// [`ScrapeError::HttpStatus`], [`ScrapeError::InvalidImageFormat`], [`ScrapeError::Timeout`],
+    /// or [`ScrapeError::Network`].
+    pub async fn fetch_image_with_options(
+        &self,
+        url: &Url,
+        referer: Option<&Url>,
+        options: ImageFetchOptions,
+    ) -> Result<FetchedBytes, ScrapeError> {
         validate_public_http_url(url)?;
-        let _permit = self.acquire_img_permit(url).await;
+        let _permit = self
+            .acquire_img_permit_with_priority(url, options.priority)
+            .await;
         let ctx = self.fetch_ctx();
         // (so CDN images inherit their manga source's ForceProxy / CustomProxy / ForceDirect rule),
         // before falling back to global mode.
@@ -951,24 +1224,108 @@ impl HttpClient {
                 Err(err) if allow_fallback => {
                     warn!(%err, "proxy unavailable for image; falling back to direct mode");
                     let direct = self.direct_client()?;
-                    return fetch_image_with_client(&direct, url, referer, None, ctx).await;
+                    return fetch_image_with_client(&direct, url, referer, None, ctx, options)
+                        .await;
                 }
                 Err(err) => return Err(err),
             };
 
-            match fetch_image_with_client(&proxy_client, url, referer, Some(&endpoint), ctx).await {
+            match fetch_image_with_client(
+                &proxy_client,
+                url,
+                referer,
+                Some(&endpoint),
+                ctx,
+                options,
+            )
+            .await
+            {
                 Ok(bytes) => return Ok(bytes),
                 Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
                     warn!(%err, "proxied image fetch failed; falling back to direct mode");
                     let direct = self.direct_client()?;
-                    return fetch_image_with_client(&direct, url, referer, None, ctx).await;
+                    return fetch_image_with_client(&direct, url, referer, None, ctx, options)
+                        .await;
                 }
                 Err(err) => return Err(err),
             }
         }
 
         let direct = self.direct_client()?;
-        fetch_image_with_client(&direct, url, referer, None, ctx).await
+        fetch_image_with_client(&direct, url, referer, None, ctx, options).await
+    }
+
+    /// Downloads image bytes with explicit custom HTTP headers and an [`ImageValidationMode`].
+    ///
+    /// Use [`ImageValidationMode::DeferredForDescramble`] ONLY when the payload is XOR-masked and
+    /// will be unmasked and validated via [`inspect_image_bytes`] immediately after download.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError`] on disallowed host, proxy failure, HTTP status, invalid image, or
+    /// transport error.
+    pub async fn fetch_image_with_headers(
+        &self,
+        url: &Url,
+        referer: Option<&Url>,
+        headers: &BTreeMap<String, String>,
+        validation: ImageValidationMode,
+        options: ImageFetchOptions,
+    ) -> Result<FetchedBytes, ScrapeError> {
+        if headers.is_empty() && validation == ImageValidationMode::StrictMagicBytes {
+            return self.fetch_image_with_options(url, referer, options).await;
+        }
+        validate_public_http_url(url)?;
+        let _permit = self
+            .acquire_img_permit_with_priority(url, options.priority)
+            .await;
+        let ctx = self.fetch_ctx();
+        let route = self.proxy_config().resolve_for_image(url, referer);
+
+        if let Some((endpoint, allow_fallback)) = route {
+            let proxy_client = match self.client_for_proxy(&endpoint) {
+                Ok(c) => c,
+                Err(err) if allow_fallback => {
+                    warn!(%err, "proxy unavailable for custom-header image; falling back to direct mode");
+                    let direct = self.direct_client()?;
+                    return fetch_image_headers_with_client(
+                        &direct, url, referer, headers, validation, None, ctx, options,
+                    )
+                    .await;
+                }
+                Err(err) => return Err(err),
+            };
+
+            match fetch_image_headers_with_client(
+                &proxy_client,
+                url,
+                referer,
+                headers,
+                validation,
+                Some(&endpoint),
+                ctx,
+                options,
+            )
+            .await
+            {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
+                    warn!(%err, "proxied custom-header image fetch failed; falling back to direct mode");
+                    let direct = self.direct_client()?;
+                    return fetch_image_headers_with_client(
+                        &direct, url, referer, headers, validation, None, ctx, options,
+                    )
+                    .await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let direct = self.direct_client()?;
+        fetch_image_headers_with_client(
+            &direct, url, referer, headers, validation, None, ctx, options,
+        )
+        .await
     }
 
     /// Fetches only the leading `max_bytes` (e.g. 64 KiB) of an image via HTTP `Range` request,
@@ -1048,6 +1405,7 @@ impl HttpClient {
         FetchCtx {
             limiter: &self.inner.limiter,
             cooldowns: &self.inner.host_cooldowns,
+            host_429_until: &self.inner.host_429_until,
             session_domains: &self.inner.session_domains,
             timeout_secs: self.inner.timeout.as_secs(),
         }
@@ -1072,9 +1430,92 @@ impl HttpClient {
         Ok(client)
     }
 
-    async fn acquire_host_permit(&self, url: &Url) -> tokio::sync::OwnedSemaphorePermit {
+    async fn wait_for_foreground_idle(&self) {
+        loop {
+            let notified = self.inner.foreground_idle.notified();
+            if self.inner.foreground_active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn enter_foreground(&self) -> ForegroundGuard {
+        self.inner.foreground_active.fetch_add(1, Ordering::AcqRel);
+        ForegroundGuard {
+            active: Arc::clone(&self.inner.foreground_active),
+            idle: Arc::clone(&self.inner.foreground_idle),
+        }
+    }
+
+    fn is_host_rate_limited(&self, host_key: &str) -> bool {
+        let now = Instant::now();
+        if let Some(until) = self.inner.host_429_until.get(host_key).map(|e| *e.value()) {
+            if until > now {
+                return true;
+            }
+            self.inner.host_429_until.remove(host_key);
+        }
+        false
+    }
+
+    async fn acquire_host_permit(&self, url: &Url) -> PermitBundle {
+        self.acquire_host_permit_with_priority(url, self.default_priority)
+            .await
+    }
+
+    async fn acquire_host_permit_with_priority(
+        &self,
+        url: &Url,
+        priority: RequestPriority,
+    ) -> PermitBundle {
+        let fg_guard = match priority {
+            RequestPriority::Foreground => Some(self.enter_foreground()),
+            RequestPriority::Prefetch => {
+                if self.inner.foreground_active.load(Ordering::Acquire) > 0 {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        self.wait_for_foreground_idle(),
+                    )
+                    .await;
+                }
+                None
+            }
+            RequestPriority::Background => {
+                self.wait_for_foreground_idle().await;
+                None
+            }
+        };
+        let bg_permit = if priority == RequestPriority::Background {
+            let p = Arc::clone(&self.inner.bg_gate)
+                .acquire_owned()
+                .await
+                .expect("background request semaphore is never closed");
+            self.wait_for_foreground_idle().await;
+            Some(p)
+        } else {
+            None
+        };
+
         wait_for_host_cooldown(&self.inner.host_cooldowns, url).await;
         let host = url.host_str().unwrap_or("default").to_ascii_lowercase();
+        let penalty_permit = if self.is_host_rate_limited(&host) {
+            let gate = Arc::clone(
+                self.inner
+                    .host_429_nav_gates
+                    .entry(host.clone())
+                    .or_insert_with(|| Arc::new(Semaphore::new(1)))
+                    .value(),
+            );
+            Some(
+                gate.acquire_owned()
+                    .await
+                    .expect("host 429 nav gate is never closed"),
+            )
+        } else {
+            None
+        };
+
         let limit = self.inner.max_conn_per_host.load(Ordering::Acquire).max(1);
         let sem = Arc::clone(
             self.inner
@@ -1088,15 +1529,74 @@ impl HttpClient {
             .await
             .expect("host navigation semaphore is never closed");
         wait_for_host_cooldown(&self.inner.host_cooldowns, url).await;
-        permit
+        PermitBundle {
+            _fg: fg_guard,
+            _bg: bg_permit,
+            _host: permit,
+            _penalty: penalty_permit,
+        }
     }
 
-    async fn acquire_img_permit(&self, url: &Url) -> tokio::sync::OwnedSemaphorePermit {
+    async fn acquire_img_permit(&self, url: &Url) -> PermitBundle {
+        self.acquire_img_permit_with_priority(url, self.default_priority)
+            .await
+    }
+
+    async fn acquire_img_permit_with_priority(
+        &self,
+        url: &Url,
+        priority: RequestPriority,
+    ) -> PermitBundle {
+        let fg_guard = match priority {
+            RequestPriority::Foreground => Some(self.enter_foreground()),
+            RequestPriority::Prefetch => {
+                if self.inner.foreground_active.load(Ordering::Acquire) > 0 {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        self.wait_for_foreground_idle(),
+                    )
+                    .await;
+                }
+                None
+            }
+            RequestPriority::Background => {
+                self.wait_for_foreground_idle().await;
+                None
+            }
+        };
+        let bg_permit = if priority == RequestPriority::Background {
+            let p = Arc::clone(&self.inner.bg_gate)
+                .acquire_owned()
+                .await
+                .expect("background request semaphore is never closed");
+            self.wait_for_foreground_idle().await;
+            Some(p)
+        } else {
+            None
+        };
+
         wait_for_host_cooldown(&self.inner.host_cooldowns, url).await;
         let host = url.host_str().unwrap_or("default").to_ascii_lowercase();
+        let penalty_permit = if self.is_host_rate_limited(&host) {
+            let gate = Arc::clone(
+                self.inner
+                    .host_429_img_gates
+                    .entry(host.clone())
+                    .or_insert_with(|| Arc::new(Semaphore::new(2)))
+                    .value(),
+            );
+            Some(
+                gate.acquire_owned()
+                    .await
+                    .expect("host 429 image gate is never closed"),
+            )
+        } else {
+            None
+        };
+
         let base_limit = self.inner.max_conn_per_host.load(Ordering::Acquire).max(1);
         let img_limit = if base_limit >= 4 {
-            (base_limit.saturating_mul(2)).min(10)
+            (base_limit.saturating_mul(2)).min(12)
         } else {
             base_limit
         };
@@ -1107,12 +1607,27 @@ impl HttpClient {
                 .or_insert_with(|| Arc::new(Semaphore::new(img_limit)))
                 .value(),
         );
+        // If foreground traffic is active and only 1 slot remains for this host, give foreground
+        // a brief head-start before prefetch claims the last slot.
+        if priority == RequestPriority::Prefetch
+            && self.inner.foreground_active.load(Ordering::Acquire) > 0
+            && sem.available_permits() <= 1
+        {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(200), self.wait_for_foreground_idle())
+                    .await;
+        }
         let permit = sem
             .acquire_owned()
             .await
             .expect("host image semaphore is never closed");
         wait_for_host_cooldown(&self.inner.host_cooldowns, url).await;
-        permit
+        PermitBundle {
+            _fg: fg_guard,
+            _bg: bg_permit,
+            _host: permit,
+            _penalty: penalty_permit,
+        }
     }
 }
 
@@ -1120,6 +1635,7 @@ impl HttpClient {
 struct FetchCtx<'a> {
     limiter: &'a BandwidthLimiter,
     cooldowns: &'a DashMap<String, Instant>,
+    host_429_until: &'a DashMap<String, Instant>,
     session_domains: &'a DashMap<String, usize>,
     timeout_secs: u64,
 }
@@ -1178,6 +1694,22 @@ fn compute_rate_limit_delay(retry_after: Option<u64>, attempt: u8) -> Duration {
     }
     let exp_ms = 1_200_u64.saturating_mul(1_u64 << attempt.min(3));
     Duration::from_millis(exp_ms.min(MAX_RETRY_AFTER_SECS * 1_000))
+}
+
+fn record_host_429_penalty(host_429_until: &DashMap<String, Instant>, url: &Url) {
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    let host_key = host.to_ascii_lowercase();
+    let target = Instant::now() + ADAPTIVE_429_WINDOW;
+    host_429_until
+        .entry(host_key)
+        .and_modify(|existing| {
+            if target > *existing {
+                *existing = target;
+            }
+        })
+        .or_insert(target);
 }
 
 fn record_host_cooldown(cooldowns: &DashMap<String, Instant>, url: &Url, delay: Duration) {
@@ -1262,7 +1794,11 @@ fn build_reqwest_client(
         .user_agent(user_agent)
         .default_headers(headers)
         .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .http2_adaptive_window(true)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
@@ -1350,6 +1886,7 @@ async fn fetch_html_with_client(
                     status,
                     retry_after,
                     attempt,
+                    MAX_RETRIES,
                     url,
                     &final_url,
                     &ctx,
@@ -1452,7 +1989,7 @@ async fn sleep_before_attempt(
     if let Some(delay) = next_delay.take() {
         tokio::time::sleep(delay).await;
     } else if attempt > 0 {
-        tokio::time::sleep(Duration::from_millis(400 * u64::from(attempt))).await;
+        tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
     }
     if attempt > 0 {
         wait_for_host_cooldown(ctx.cooldowns, url).await;
@@ -1467,6 +2004,7 @@ fn should_retry_http_status(
     status: StatusCode,
     retry_after: Option<u64>,
     attempt: u8,
+    max_retries: u8,
     req_url: &Url,
     final_url: &Url,
     ctx: &FetchCtx<'_>,
@@ -1477,12 +2015,14 @@ fn should_retry_http_status(
         let delay = compute_rate_limit_delay(retry_after, attempt);
         record_host_cooldown(ctx.cooldowns, req_url, delay);
         record_host_cooldown(ctx.cooldowns, final_url, delay);
-        if attempt < MAX_RETRIES {
+        record_host_429_penalty(ctx.host_429_until, req_url);
+        record_host_429_penalty(ctx.host_429_until, final_url);
+        if attempt < max_retries {
             warn!(%err, attempt, delay_ms = delay.as_millis(), "rate limited (HTTP 429), backing off");
             *next_delay = Some(delay);
             return true;
         }
-    } else if status.is_server_error() && attempt < MAX_RETRIES {
+    } else if status.is_server_error() && attempt < max_retries {
         warn!(%err, attempt, "transient http status, retrying");
         return true;
     }
@@ -1541,6 +2081,7 @@ async fn fetch_json_with_client(
                     status,
                     retry_after,
                     attempt,
+                    MAX_RETRIES,
                     url,
                     &final_url,
                     &ctx,
@@ -1723,15 +2264,23 @@ async fn fetch_image_with_client(
     referer: Option<&Url>,
     proxy_ep: Option<&ProxyEndpoint>,
     ctx: FetchCtx<'_>,
+    options: ImageFetchOptions,
 ) -> Result<FetchedBytes, ScrapeError> {
+    let max_retries = options.max_retries.unwrap_or(MAX_RETRIES);
+    let effective_timeout_secs = options
+        .timeout
+        .map_or(ctx.timeout_secs, |d| d.as_secs().max(1));
     let mut last_err: Option<ScrapeError> = None;
     let mut next_delay: Option<Duration> = None;
-    for attempt in 0..=MAX_RETRIES {
+    for attempt in 0..=max_retries {
         sleep_before_attempt(attempt, &mut next_delay, url, ctx).await;
 
         let mut req = client
             .get(url.as_str())
             .header(ACCEPT, "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+        if let Some(custom_timeout) = options.timeout {
+            req = req.timeout(custom_timeout);
+        }
         if let Some(ref_url) = referer
             && let Ok(val) = HeaderValue::from_str(ref_url.as_str())
         {
@@ -1756,6 +2305,102 @@ async fn fetch_image_with_client(
                     status,
                     retry_after,
                     attempt,
+                    max_retries,
+                    url,
+                    &final_url,
+                    &ctx,
+                    &mut next_delay,
+                    &err,
+                ) {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => {
+                let retryable = err.is_timeout() || err.is_connect();
+                let mapped = map_transport_err(err, proxy_ep, url, effective_timeout_secs);
+                if retryable && attempt < max_retries {
+                    last_err = Some(mapped);
+                    continue;
+                }
+                return Err(mapped);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| ScrapeError::HttpStatus {
+        status: 500,
+        url: url.clone(),
+    }))
+}
+
+fn is_safe_custom_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && !matches!(
+            lower.as_str(),
+            "host" | "content-length" | "transfer-encoding" | "connection" | "proxy-authorization"
+        )
+}
+
+async fn fetch_text_headers_with_client(
+    client: &Client,
+    url: &Url,
+    headers: &[(&str, &str)],
+    service: &'static str,
+    proxy_ep: Option<&ProxyEndpoint>,
+    ctx: FetchCtx<'_>,
+) -> Result<FetchedPage, ScrapeError> {
+    let mut last_err: Option<ScrapeError> = None;
+    let mut next_delay: Option<Duration> = None;
+    for attempt in 0..=MAX_RETRIES {
+        sleep_before_attempt(attempt, &mut next_delay, url, ctx).await;
+
+        let mut req = client.get(url.as_str());
+        for &(k, v) in headers {
+            if is_safe_custom_header(k)
+                && let (Ok(name), Ok(val)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(v),
+                )
+            {
+                req = req.header(name, val);
+            }
+        }
+
+        match req.send().await {
+            Ok(response) => {
+                let status = response.status();
+                if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                    return Err(ScrapeError::Proxy(
+                        "proxy authentication failed (HTTP 407)".to_owned(),
+                    ));
+                }
+                let retry_after = parse_retry_after_secs(response.headers());
+                let content_type = extract_media_type(response.headers());
+                let final_url = response.url().clone();
+                let raw_bytes =
+                    read_bounded_bytes(response, MAX_HTML_BYTES, &final_url, ctx.limiter).await?;
+                let response_bytes = raw_bytes.len();
+                let body = String::from_utf8_lossy(&raw_bytes).into_owned();
+
+                if status.is_success() {
+                    return Ok(FetchedPage {
+                        final_url,
+                        html: body,
+                        status: status.as_u16(),
+                        content_type,
+                        response_bytes,
+                    });
+                }
+
+                let err = map_api_error_status(service, status, &final_url, retry_after, &body);
+                if should_retry_http_status(
+                    status,
+                    retry_after,
+                    attempt,
+                    MAX_RETRIES,
                     url,
                     &final_url,
                     &ctx,
@@ -1771,6 +2416,161 @@ async fn fetch_image_with_client(
                 let retryable = err.is_timeout() || err.is_connect();
                 let mapped = map_transport_err(err, proxy_ep, url, ctx.timeout_secs);
                 if retryable && attempt < MAX_RETRIES {
+                    last_err = Some(mapped);
+                    continue;
+                }
+                return Err(mapped);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| ScrapeError::ApiFailure {
+        service: service.to_owned(),
+        url: url.as_str().to_owned(),
+        status: Some(500),
+        detail: "exhausted retries".to_owned(),
+    }))
+}
+
+async fn fetch_api_bytes_with_client(
+    client: &Client,
+    url: &Url,
+    headers: &[(&str, &str)],
+    service: &'static str,
+    proxy_ep: Option<&ProxyEndpoint>,
+    ctx: FetchCtx<'_>,
+) -> Result<FetchedBytes, ScrapeError> {
+    let mut req = client.get(url.as_str());
+    for &(k, v) in headers {
+        if is_safe_custom_header(k)
+            && let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            )
+        {
+            req = req.header(name, val);
+        }
+    }
+
+    let response = req
+        .send()
+        .await
+        .map_err(|e| map_transport_err(e, proxy_ep, url, ctx.timeout_secs))?;
+    let status = response.status();
+    if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        return Err(ScrapeError::Proxy(
+            "proxy authentication failed (HTTP 407)".to_owned(),
+        ));
+    }
+    let retry_after = parse_retry_after_secs(response.headers());
+    let content_type = extract_media_type(response.headers())
+        .unwrap_or_else(|| "application/octet-stream".to_owned());
+    let final_url = response.url().clone();
+    let bytes = read_bounded_bytes(response, MAX_HTML_BYTES, &final_url, ctx.limiter).await?;
+    if status.is_success() {
+        return Ok(FetchedBytes {
+            bytes,
+            content_type,
+        });
+    }
+    let snippet = String::from_utf8_lossy(&bytes).into_owned();
+    Err(map_api_error_status(
+        service,
+        status,
+        &final_url,
+        retry_after,
+        &snippet,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors fetch_image_with_client with explicit custom headers and XOR pre-validation toggle"
+)]
+async fn fetch_image_headers_with_client(
+    client: &Client,
+    url: &Url,
+    referer: Option<&Url>,
+    headers: &BTreeMap<String, String>,
+    validation: ImageValidationMode,
+    proxy_ep: Option<&ProxyEndpoint>,
+    ctx: FetchCtx<'_>,
+    options: ImageFetchOptions,
+) -> Result<FetchedBytes, ScrapeError> {
+    let max_retries = options.max_retries.unwrap_or(MAX_RETRIES);
+    let effective_timeout_secs = options
+        .timeout
+        .map_or(ctx.timeout_secs, |d| d.as_secs().max(1));
+    let mut last_err: Option<ScrapeError> = None;
+    let mut next_delay: Option<Duration> = None;
+    for attempt in 0..=max_retries {
+        sleep_before_attempt(attempt, &mut next_delay, url, ctx).await;
+
+        let mut req = client
+            .get(url.as_str())
+            .header(ACCEPT, "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+        if let Some(custom_timeout) = options.timeout {
+            req = req.timeout(custom_timeout);
+        }
+        if let Some(ref_url) = referer
+            && let Ok(val) = HeaderValue::from_str(ref_url.as_str())
+        {
+            req = req.header(REFERER, val);
+        }
+        for (k, v) in headers {
+            if is_safe_custom_header(k)
+                && let (Ok(name), Ok(val)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(v),
+                )
+            {
+                req = req.header(name, val);
+            }
+        }
+
+        match req.send().await {
+            Ok(response) => {
+                let status = response.status();
+                if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                    return Err(ScrapeError::Proxy(
+                        "proxy authentication failed (HTTP 407)".to_owned(),
+                    ));
+                }
+                let retry_after = parse_retry_after_secs(response.headers());
+                let final_url = response.url().clone();
+                if status.is_success() {
+                    if validation == ImageValidationMode::StrictMagicBytes {
+                        return read_and_validate_image(response, url, ctx.limiter).await;
+                    }
+                    let content_type = extract_image_content_type(response.headers(), url);
+                    let bytes =
+                        read_bounded_bytes(response, MAX_IMAGE_BYTES, url, ctx.limiter).await?;
+                    return Ok(FetchedBytes {
+                        bytes,
+                        content_type,
+                    });
+                }
+                let err = map_image_status_err(status, url, &final_url, retry_after);
+                if should_retry_http_status(
+                    status,
+                    retry_after,
+                    attempt,
+                    max_retries,
+                    url,
+                    &final_url,
+                    &ctx,
+                    &mut next_delay,
+                    &err,
+                ) {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => {
+                let retryable = err.is_timeout() || err.is_connect();
+                let mapped = map_transport_err(err, proxy_ep, url, effective_timeout_secs);
+                if retryable && attempt < max_retries {
                     last_err = Some(mapped);
                     continue;
                 }
@@ -2731,7 +3531,54 @@ mod tests {
             started.elapsed() >= Duration::from_millis(850),
             "Retry-After: 1 must pause before retrying"
         );
+        assert!(
+            client.is_host_rate_limited("rate-limit-test.example.com"),
+            "host that returned 429 must enter adaptive throttle window"
+        );
+        assert!(
+            !client.is_host_rate_limited("healthy-cdn.example.com"),
+            "unrelated healthy hosts must stay unthrottled"
+        );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn background_priority_waits_until_foreground_requests_finish() {
+        let client = HttpClient::new().expect("default http client");
+        let url = Url::parse("https://priority-test.example.com/page").expect("valid url");
+
+        // Hold an active foreground permit.
+        let fg_permit = client
+            .acquire_host_permit_with_priority(&url, RequestPriority::Foreground)
+            .await;
+
+        let bg_client = client.clone();
+        let bg_url = url.clone();
+        let bg_task = tokio::spawn(async move {
+            let _bg = bg_client
+                .acquire_host_permit_with_priority(&bg_url, RequestPriority::Background)
+                .await;
+            Instant::now()
+        });
+
+        // Background must stay blocked while foreground is active.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !bg_task.is_finished(),
+            "background request must yield while a foreground request is active"
+        );
+
+        let release_at = Instant::now();
+        drop(fg_permit);
+
+        let bg_acquired_at = tokio::time::timeout(Duration::from_secs(2), bg_task)
+            .await
+            .expect("background task should unblock after foreground completes")
+            .expect("background task should not panic");
+        assert!(
+            bg_acquired_at >= release_at,
+            "background permit must only be acquired after foreground finishes"
+        );
     }
 }

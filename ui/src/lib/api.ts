@@ -27,17 +27,27 @@ import type {
   DiagnosticLogEntry,
   DohConfig,
   DohTestResult,
+  ExtensionCatalogPage,
+  ExtensionChapterEntry,
+  ExtensionError,
+  ExtensionMangaDetails,
+  ExtensionPageItem,
+  ExtensionRepoView,
   FeedbackReportRequest,
+  FlexCardClipboardResult,
+  FlexCardMediaSaveResult,
   FormattedAppError,
   FormattedFeedbackReport,
   FoundUpdate,
   HiddenMangaView,
   HideAction,
   HistoryItemView,
+  InstalledExtensionView,
   InstallUpdateOutcome,
   Language,
   LastReadingDestination,
   LayoutDetectionResult,
+  LocalMangaLookup,
   MangaView,
   MultiSourceSearchResponse,
   NetworkProviderInfo,
@@ -51,6 +61,9 @@ import type {
   ProxyTestResult,
   ReaderModeOverride,
   ReaderSettings,
+  ReadingNotificationDeepLink,
+  ReadingNotificationShowResult,
+  ReadingProgressNotificationInput,
   ResolveResponse,
   SavedDiagnosticFile,
   SavedImageOutcome,
@@ -60,6 +73,7 @@ import type {
   SettingsSection,
   SiteFilterSchema,
   SourcePlacement,
+  SourceSearchStreamEvent,
   SyncDecision,
   SyncSenderMode,
   SyncStatusView,
@@ -74,14 +88,32 @@ import type {
   VisibilityPatch,
 } from "./types";
 
+export interface ImgProxyOptions {
+  /** Request the original full-resolution cover image (bypassing compressed thumbnail cache). */
+  full?: boolean;
+  /** Hint request scheduler priority (`prefetch` yields to active foreground traffic). */
+  priority?: "high" | "prefetch";
+  /** Cache-busting attempt counter for retries. */
+  bust?: number;
+}
+
 /**
  * Converts a backend-signed image token into the Tauri custom protocol URL.
  * On Windows WebView2 and Android WebView, custom schemes map to `http://<scheme>.localhost/`.
  */
-export function imgProxyUrl(token: string, retry = false): string {
+export function imgProxyUrl(
+  token: string,
+  retry = false,
+  opts?: ImgProxyOptions
+): string {
   const usesHttpLocalhost = /windows|android/i.test(navigator.userAgent);
   const base = usesHttpLocalhost ? `http://img.localhost/${token}` : `img://localhost/${token}`;
-  return retry ? `${base}?retry=1` : base;
+  const params: string[] = [];
+  if (retry) params.push("retry=1");
+  if (opts?.full) params.push("full=1");
+  if (opts?.priority === "prefetch") params.push("p=prefetch");
+  if (opts?.bust !== undefined && opts.bust > 0) params.push(`t=${opts.bust}`);
+  return params.length > 0 ? `${base}?${params.join("&")}` : base;
 }
 
 export function formatAppError(
@@ -116,7 +148,10 @@ export function formatAppError(
           rep.recoveryActions.includes("sign_in_via_browser")
             ? targetUrl
             : undefined;
-        const externalUrl = rep.browserReadingAvailable ? targetUrl : undefined;
+        const externalUrl =
+          rep.browserReadingAvailable || e.code === "PAYWALL_OR_SUBSCRIPTION_REQUIRED"
+            ? targetUrl
+            : undefined;
         return {
           title,
           detail,
@@ -128,7 +163,8 @@ export function formatAppError(
           suggestedAction,
           retryable: rep.retryable,
           userInteractionRequired: rep.userInteractionRequired,
-          browserReadingAvailable: rep.browserReadingAvailable,
+          browserReadingAvailable:
+            rep.browserReadingAvailable || e.code === "PAYWALL_OR_SUBSCRIPTION_REQUIRED",
           report: rep,
         };
       }
@@ -297,8 +333,69 @@ export function formatAppError(
   };
 }
 
+/** Returns `true` when a resolved chapter payload is access-locked/wait-free with zero readable pages. */
+export function isChapterAccessLocked(chapter: ChapterView | null | undefined): boolean {
+  if (!chapter) return false;
+  return (
+    chapter.images.length === 0 &&
+    (chapter.accessState === "locked" || chapter.accessState === "wait_free")
+  );
+}
+
+/** Returns `true` when a formatted error specifically indicates a paywall or subscription lock. */
+export function isPaywallAppError(err: FormattedAppError | null | undefined): boolean {
+  return Boolean(err && err.code === "PAYWALL_OR_SUBSCRIPTION_REQUIRED");
+}
+
+/** Formats structured extension/repository import errors into localized, brand-agnostic UI copy. */
+export function formatExtensionError(err: unknown, lang: Language = "en"): FormattedAppError {
+  const t = getDict(lang);
+  if (typeof err === "object" && err !== null && "kind" in err) {
+    const e = err as ExtensionError;
+    switch (e.kind) {
+      case "invalid_or_unsupported": {
+        const msg = e.message?.trim();
+        const extra = e.detail?.trim();
+        const detail =
+          msg && extra
+            ? `${msg} (${extra})`
+            : msg || t.extErrInvalidDetail;
+        return {
+          title: t.extErrInvalidTitle,
+          detail,
+        };
+      }
+      case "unsupported_host_os":
+        return {
+          title: t.extErrUnsupportedOsTitle,
+          detail: t.extErrUnsupportedOsDetail,
+        };
+      case "network":
+        return {
+          title: t.extErrNetworkTitle,
+          detail: e.message?.trim() || t.errNetworkTitle,
+          retryable: true,
+        };
+      case "not_found":
+        return {
+          title: t.errNotFoundTitle,
+          detail: e.message,
+        };
+      case "db":
+      case "internal":
+        return {
+          title: t.errAppTitle,
+          detail: e.message,
+        };
+    }
+  }
+  return formatAppError(err, lang);
+}
+
 export const api = {
   resolveUrl: (url: string) => invoke<ResolveResponse>("resolve_url", { url }),
+  lookupMangaByUrl: (url: string) =>
+    invoke<LocalMangaLookup | null>("lookup_manga_by_url", { url }),
   getManga: (id: number) => invoke<MangaView>("get_manga", { id }),
   refreshManga: (id: number) => invoke<MangaView>("refresh_manga", { id }),
   openManualVerification: (url: string) =>
@@ -492,6 +589,21 @@ export const api = {
     }),
   searchSavedSources: (query: string, filter: VisibilityFilter = "main_only") =>
     invoke<MultiSourceSearchResponse>("search_saved_sources", { query, filter }),
+  searchSavedSourcesStream: (
+    query: string,
+    filter: VisibilityFilter = "main_only",
+    onEvent?: (ev: SourceSearchStreamEvent) => void
+  ) => {
+    const channel = new Channel<SourceSearchStreamEvent>();
+    if (onEvent) {
+      channel.onmessage = onEvent;
+    }
+    return invoke<MultiSourceSearchResponse>("search_saved_sources_stream", {
+      query,
+      filter,
+      onEvent: channel,
+    });
+  },
 
   pickAndImportCbz: (targetMangaId?: number | null) =>
     invoke<MangaView | null>("pick_and_import_cbz", {
@@ -666,6 +778,71 @@ export const api = {
   },
   aiCancelJobs: () => invoke<number>("ai_cancel_jobs"),
   aiHardUnloadAndPurge: () => invoke<AiStatusView>("ai_hard_unload_and_purge"),
+
+  listExtensionRepos: () => invoke<ExtensionRepoView[]>("list_extension_repos"),
+  addExtensionRepo: (url: string, name?: string | null) =>
+    invoke<ExtensionRepoView>("add_extension_repo", { url, name: name ?? null }),
+  refreshExtensionRepo: (id: number) =>
+    invoke<ExtensionRepoView>("refresh_extension_repo", { id }),
+  removeExtensionRepo: (id: number) => invoke<void>("remove_extension_repo", { id }),
+  listInstalledExtensions: () => invoke<InstalledExtensionView[]>("list_installed_extensions"),
+  importExtensionFromUrl: (url: string, repoId?: number | null) =>
+    invoke<InstalledExtensionView>("import_extension_from_url", {
+      url,
+      repoId: repoId ?? null,
+    }),
+  importExtensionFromFile: (params: {
+    path?: string | null;
+    fileName?: string | null;
+    bytesBase64?: string | null;
+  }) =>
+    invoke<InstalledExtensionView>("import_extension_from_file", {
+      path: params.path ?? null,
+      fileName: params.fileName ?? null,
+      bytesBase64: params.bytesBase64 ?? null,
+    }),
+  importExtensionBrowserFile: async (file: File): Promise<InstalledExtensionView> => {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    let binary = "";
+    for (let i = 0; i < buf.length; i += 0x8000) {
+      binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    }
+    return invoke<InstalledExtensionView>("import_extension_from_file", {
+      path: null,
+      fileName: file.name,
+      bytesBase64: btoa(binary),
+    });
+  },
+  setExtensionEnabled: (id: number, enabled: boolean) =>
+    invoke<InstalledExtensionView>("set_extension_enabled", { id, enabled }),
+  removeInstalledExtension: (id: number) =>
+    invoke<void>("remove_installed_extension", { id }),
+  extensionCatalog: (extensionId: number, page = 1) =>
+    invoke<ExtensionCatalogPage>("extension_catalog", { extensionId, page }),
+  extensionSearch: (extensionId: number, query: string, page = 1) =>
+    invoke<ExtensionCatalogPage>("extension_search", { extensionId, query, page }),
+  extensionMangaDetails: (extensionId: number, mangaId: string) =>
+    invoke<ExtensionMangaDetails>("extension_manga_details", { extensionId, mangaId }),
+  extensionChapters: (extensionId: number, mangaId: string) =>
+    invoke<ExtensionChapterEntry[]>("extension_chapters", { extensionId, mangaId }),
+  extensionPages: (extensionId: number, chapterId: string) =>
+    invoke<ExtensionPageItem[]>("extension_pages", { extensionId, chapterId }),
+  unloadIdleExtensionRuntimes: (maxIdleSecs?: number | null) =>
+    invoke<number>("unload_idle_extension_runtimes", { maxIdleSecs: maxIdleSecs ?? null }),
+
+  updateReadingProgressNotification: (input: ReadingProgressNotificationInput) =>
+    invoke<ReadingNotificationShowResult>("update_reading_progress_notification", { input }),
+  dismissReadingProgressNotification: () =>
+    invoke<void>("dismiss_reading_progress_notification"),
+  takePendingReadingNotificationAction: () =>
+    invoke<ReadingNotificationDeepLink | null>("take_pending_reading_notification_action"),
+
+  exportFlexCardGif: (packedEnvelope: Uint8Array | ArrayBuffer) =>
+    invoke<ArrayBuffer>("export_flex_card_gif", packedEnvelope),
+  saveFlexCardMedia: (packedEnvelope: Uint8Array | ArrayBuffer) =>
+    invoke<FlexCardMediaSaveResult>("save_flex_card_media", packedEnvelope),
+  copyFlexCardToClipboard: (packedEnvelope: Uint8Array | ArrayBuffer) =>
+    invoke<FlexCardClipboardResult>("copy_flex_card_to_clipboard", packedEnvelope),
 
   onAiDownloadProgress: (cb: (ev: AiDownloadProgressEvent) => void): Promise<UnlistenFn> =>
     listen<AiDownloadProgressEvent>("ai://download-progress", (e) => cb(e.payload)),

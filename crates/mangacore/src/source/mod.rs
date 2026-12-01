@@ -3,9 +3,12 @@
 pub mod generic;
 #[cfg(feature = "headless")]
 pub mod headless;
+pub mod jp;
 pub mod mangadex;
 pub mod moetruyen;
 pub mod truyenqq;
+
+pub use mangadex::upgrade_original_cover_url;
 
 use async_trait::async_trait;
 use url::Url;
@@ -51,11 +54,13 @@ pub struct AdapterMetadata {
 /// Returns the built-in dedicated website adapters checked before the generic fallback.
 #[must_use]
 pub fn default_adapters() -> Vec<Box<dyn Source>> {
-    vec![
+    let mut adapters: Vec<Box<dyn Source>> = vec![
         Box::new(mangadex::MangaDexSource),
         Box::new(truyenqq::TruyenQQSource),
         Box::new(moetruyen::MoeTruyenSource),
-    ]
+    ];
+    adapters.extend(jp::jp_adapters());
+    adapters
 }
 
 /// Returns the default baseline [`SiteFilterSchema`] for a built-in adapter ID or host.

@@ -1,3 +1,4 @@
+import { FLEX_CARD_DICTIONARIES, type FlexCardDictionary } from "./flexCard";
 import type { Language } from "./types";
 
 export const LANGUAGE_OPTIONS: { code: Language; label: string; locale: string }[] = [
@@ -4537,6 +4538,9 @@ interface V11Dictionary {
   importMangaBtn: string;
   importFilesOption: string;
   importFolderOption: string;
+  viewOriginalCover: string;
+  loadingOriginalCover: string;
+  sourcesSearchProgress: (done: number, total: number) => string;
 }
 
 const V11_EN: V11Dictionary = {
@@ -4590,6 +4594,9 @@ const V11_EN: V11Dictionary = {
   importMangaBtn: "Import Manga",
   importFilesOption: "Files",
   importFolderOption: "Folder",
+  viewOriginalCover: "View original cover",
+  loadingOriginalCover: "Loading full resolution…",
+  sourcesSearchProgress: (done, total) => `${done}/${total} sources`,
 };
 
 const V11_VI: V11Dictionary = {
@@ -4643,6 +4650,9 @@ const V11_VI: V11Dictionary = {
   importMangaBtn: "Nhập truyện",
   importFilesOption: "Tệp",
   importFolderOption: "Thư mục",
+  viewOriginalCover: "Xem ảnh bìa gốc",
+  loadingOriginalCover: "Đang tải ảnh gốc…",
+  sourcesSearchProgress: (done, total) => `${done}/${total} nguồn`,
 };
 
 const V11_ZH: V11Dictionary = {
@@ -4695,6 +4705,9 @@ const V11_ZH: V11Dictionary = {
   importMangaBtn: "导入漫画",
   importFilesOption: "文件",
   importFolderOption: "文件夹",
+  viewOriginalCover: "查看原图封面",
+  loadingOriginalCover: "正在加载原图…",
+  sourcesSearchProgress: (done, total) => `${done}/${total} 个图源`,
 };
 
 const V11_JA: V11Dictionary = {
@@ -4748,6 +4761,9 @@ const V11_JA: V11Dictionary = {
   importMangaBtn: "マンガを取込",
   importFilesOption: "ファイル",
   importFolderOption: "フォルダ",
+  viewOriginalCover: "元の表紙を見る",
+  loadingOriginalCover: "高解像度を読み込み中…",
+  sourcesSearchProgress: (done, total) => `${done}/${total} ソース`,
 };
 
 const V11_RU: V11Dictionary = {
@@ -4801,6 +4817,9 @@ const V11_RU: V11Dictionary = {
   importMangaBtn: "Импорт манги",
   importFilesOption: "Файлы",
   importFolderOption: "Папка",
+  viewOriginalCover: "Открыть оригинал обложки",
+  loadingOriginalCover: "Загрузка оригинала…",
+  sourcesSearchProgress: (done, total) => `${done}/${total} источн.`,
 };
 
 const V11_KO: V11Dictionary = {
@@ -4854,6 +4873,9 @@ const V11_KO: V11Dictionary = {
   importMangaBtn: "만화 가져오기",
   importFilesOption: "파일",
   importFolderOption: "폴더",
+  viewOriginalCover: "원본 표지 보기",
+  loadingOriginalCover: "원본 해상도 불러오는 중…",
+  sourcesSearchProgress: (done, total) => `${done}/${total} 소스`,
 };
 
 const V11_TH: V11Dictionary = {
@@ -4907,6 +4929,9 @@ const V11_TH: V11Dictionary = {
   importMangaBtn: "นำเข้ามังงะ",
   importFilesOption: "ไฟล์",
   importFolderOption: "โฟลเดอร์",
+  viewOriginalCover: "ดูภาพปกต้นฉบับ",
+  loadingOriginalCover: "กำลังโหลดความละเอียดเต็ม…",
+  sourcesSearchProgress: (done, total) => `${done}/${total} แหล่ง`,
 };
 
 const V11_DICTIONARIES: Record<Language, V11Dictionary> = {
@@ -4919,6 +4944,862 @@ const V11_DICTIONARIES: Record<Language, V11Dictionary> = {
   th: V11_TH,
 };
 
+interface V12Dictionary {
+  chapterAccessFilterLabel: string;
+  chapterAccessAll: string;
+  chapterAccessFree: string;
+  chapterAccessWaitFree: string;
+  chapterAccessLocked: string;
+  chapterAccessWaitFreeUntil: (when: string) => string;
+  chapterAccessFilterEmpty: string;
+  chapterAccessResetFilter: string;
+  chapterLockLockedTitle: string;
+  chapterLockLockedDesc: string;
+  chapterLockWaitFreeTitle: string;
+  chapterLockWaitFreeDesc: string;
+  chapterLockPrevFreeBtn: string;
+  chapterLockNextFreeBtn: string;
+  chapterLockOpenSourceBtn: string;
+  chapterLockBackToManga: string;
+  chapterLockNoFreeChapters: string;
+  mangaAgeRatingLabel: string;
+  mangaScanlationGroupLabel: string;
+}
+
+const V12_EN: V12Dictionary = {
+  chapterAccessFilterLabel: "Access",
+  chapterAccessAll: "All",
+  chapterAccessFree: "Free",
+  chapterAccessWaitFree: "Wait-Free",
+  chapterAccessLocked: "Locked",
+  chapterAccessWaitFreeUntil: (when: string) => `Unlocks ${when}`,
+  chapterAccessFilterEmpty: "No chapters match this access filter.",
+  chapterAccessResetFilter: "Show all chapters",
+  chapterLockLockedTitle: "Chapter is locked",
+  chapterLockLockedDesc:
+    "This chapter requires a paid unlock, coins, or subscription on the source website.",
+  chapterLockWaitFreeTitle: "Wait-Free chapter",
+  chapterLockWaitFreeDesc:
+    "This chapter unlocks on a wait timer or requires a free pass on the source website.",
+  chapterLockPrevFreeBtn: "Previous free chapter",
+  chapterLockNextFreeBtn: "Next free chapter",
+  chapterLockOpenSourceBtn: "Open on source website",
+  chapterLockBackToManga: "Back to manga",
+  chapterLockNoFreeChapters: "No free chapters are available for this series yet.",
+  mangaAgeRatingLabel: "Rating",
+  mangaScanlationGroupLabel: "Group",
+};
+
+const V12_VI: V12Dictionary = {
+  chapterAccessFilterLabel: "Quyền đọc",
+  chapterAccessAll: "Tất cả",
+  chapterAccessFree: "Miễn phí",
+  chapterAccessWaitFree: "Chờ miễn phí",
+  chapterAccessLocked: "Đã khóa",
+  chapterAccessWaitFreeUntil: (when: string) => `Mở khóa ${when}`,
+  chapterAccessFilterEmpty: "Không có chương nào khớp bộ lọc quyền đọc.",
+  chapterAccessResetFilter: "Hiện tất cả chương",
+  chapterLockLockedTitle: "Chương đã bị khóa",
+  chapterLockLockedDesc:
+    "Chương này yêu cầu mở khóa trả phí, xu hoặc gói đăng ký trên trang nguồn.",
+  chapterLockWaitFreeTitle: "Chương chờ miễn phí",
+  chapterLockWaitFreeDesc:
+    "Chương này mở khóa theo bộ đếm thời gian chờ hoặc cần vé miễn phí trên trang nguồn.",
+  chapterLockPrevFreeBtn: "Chương miễn phí trước",
+  chapterLockNextFreeBtn: "Chương miễn phí tiếp",
+  chapterLockOpenSourceBtn: "Mở trên trang nguồn",
+  chapterLockBackToManga: "Quay lại truyện",
+  chapterLockNoFreeChapters: "Hiện chưa có chương miễn phí nào trong bộ truyện này.",
+  mangaAgeRatingLabel: "Độ tuổi",
+  mangaScanlationGroupLabel: "Nhóm dịch",
+};
+
+const V12_ZH: V12Dictionary = {
+  chapterAccessFilterLabel: "阅读权限",
+  chapterAccessAll: "全部",
+  chapterAccessFree: "免费",
+  chapterAccessWaitFree: "等待免费",
+  chapterAccessLocked: "已锁定",
+  chapterAccessWaitFreeUntil: (when: string) => `${when} 解锁`,
+  chapterAccessFilterEmpty: "没有符合此权限筛选条件的章节。",
+  chapterAccessResetFilter: "显示全部章节",
+  chapterLockLockedTitle: "章节已锁定",
+  chapterLockLockedDesc: "此章节需要在源网站付费解锁、使用代币或订阅后才能阅读。",
+  chapterLockWaitFreeTitle: "等待免费章节",
+  chapterLockWaitFreeDesc: "此章节需等待倒计时结束或在源网站领取免费券后解锁。",
+  chapterLockPrevFreeBtn: "上一免费章节",
+  chapterLockNextFreeBtn: "下一免费章节",
+  chapterLockOpenSourceBtn: "在源网站打开",
+  chapterLockBackToManga: "返回漫画详情",
+  chapterLockNoFreeChapters: "该作品暂无可免费阅读的章节。",
+  mangaAgeRatingLabel: "分级",
+  mangaScanlationGroupLabel: "汉化组",
+};
+
+const V12_JA: V12Dictionary = {
+  chapterAccessFilterLabel: "閲覧条件",
+  chapterAccessAll: "すべて",
+  chapterAccessFree: "無料",
+  chapterAccessWaitFree: "待てば無料",
+  chapterAccessLocked: "ロック中",
+  chapterAccessWaitFreeUntil: (when: string) => `${when}に解放`,
+  chapterAccessFilterEmpty: "この条件に一致する話はありません。",
+  chapterAccessResetFilter: "すべての話を表示",
+  chapterLockLockedTitle: "この話はロックされています",
+  chapterLockLockedDesc:
+    "この話を読むには、配信元サイトでの購入・コイン・サブスクリプションが必要です。",
+  chapterLockWaitFreeTitle: "待てば無料の話",
+  chapterLockWaitFreeDesc:
+    "この話は配信元サイトでの待機時間経過または無料チケットで解放されます。",
+  chapterLockPrevFreeBtn: "前の無料話へ",
+  chapterLockNextFreeBtn: "次の無料話へ",
+  chapterLockOpenSourceBtn: "配信元サイトで開く",
+  chapterLockBackToManga: "作品ページへ戻る",
+  chapterLockNoFreeChapters: "この作品には現在無料で読める話がありません。",
+  mangaAgeRatingLabel: "年齢制限",
+  mangaScanlationGroupLabel: "グループ",
+};
+
+const V12_RU: V12Dictionary = {
+  chapterAccessFilterLabel: "Доступ",
+  chapterAccessAll: "Все",
+  chapterAccessFree: "Бесплатно",
+  chapterAccessWaitFree: "Ожидание",
+  chapterAccessLocked: "Платно",
+  chapterAccessWaitFreeUntil: (when: string) => `Откроется: ${when}`,
+  chapterAccessFilterEmpty: "Нет глав для выбранного фильтра доступа.",
+  chapterAccessResetFilter: "Показать все главы",
+  chapterLockLockedTitle: "Глава заблокирована",
+  chapterLockLockedDesc:
+    "Для чтения этой главы требуется покупка, монеты или подписка на сайте-источнике.",
+  chapterLockWaitFreeTitle: "Бесплатно после ожидания",
+  chapterLockWaitFreeDesc:
+    "Эта глава откроется по таймеру ожидания или по бесплатному пропуску на сайте-источнике.",
+  chapterLockPrevFreeBtn: "Предыдущая бесплатная",
+  chapterLockNextFreeBtn: "Следующая бесплатная",
+  chapterLockOpenSourceBtn: "Открыть на сайте",
+  chapterLockBackToManga: "К странице манги",
+  chapterLockNoFreeChapters: "В этой серии пока нет бесплатных глав.",
+  mangaAgeRatingLabel: "Рейтинг",
+  mangaScanlationGroupLabel: "Команда",
+};
+
+const V12_KO: V12Dictionary = {
+  chapterAccessFilterLabel: "열람 상태",
+  chapterAccessAll: "전체",
+  chapterAccessFree: "무료",
+  chapterAccessWaitFree: "기다무",
+  chapterAccessLocked: "잠김",
+  chapterAccessWaitFreeUntil: (when: string) => `${when} 해제`,
+  chapterAccessFilterEmpty: "선택한 열람 조건에 맞는 화가 없습니다.",
+  chapterAccessResetFilter: "모든 화 보기",
+  chapterLockLockedTitle: "잠긴 회차입니다",
+  chapterLockLockedDesc:
+    "이 회차는 원본 사이트에서 유료 결제, 코인 또는 구독이 필요합니다.",
+  chapterLockWaitFreeTitle: "기다리면 무료 회차",
+  chapterLockWaitFreeDesc:
+    "이 회차는 대기 시간이 지나거나 원본 사이트의 무료 이용권으로 열람할 수 있습니다.",
+  chapterLockPrevFreeBtn: "이전 무료 화",
+  chapterLockNextFreeBtn: "다음 무료 화",
+  chapterLockOpenSourceBtn: "원본 사이트에서 열기",
+  chapterLockBackToManga: "작품 페이지로",
+  chapterLockNoFreeChapters: "현재 무료로 볼 수 있는 회차가 없습니다.",
+  mangaAgeRatingLabel: "연령 등급",
+  mangaScanlationGroupLabel: "번역팀",
+};
+
+const V12_TH: V12Dictionary = {
+  chapterAccessFilterLabel: "สิทธิ์การอ่าน",
+  chapterAccessAll: "ทั้งหมด",
+  chapterAccessFree: "ฟรี",
+  chapterAccessWaitFree: "รออ่านฟรี",
+  chapterAccessLocked: "ล็อกอยู่",
+  chapterAccessWaitFreeUntil: (when: string) => `ปลดล็อก ${when}`,
+  chapterAccessFilterEmpty: "ไม่มีตอนที่ตรงกับตัวกรองสิทธิ์การอ่านนี้",
+  chapterAccessResetFilter: "แสดงทุกตอน",
+  chapterLockLockedTitle: "ตอนนี้ถูกล็อกอยู่",
+  chapterLockLockedDesc:
+    "ตอนนี้ต้องปลดล็อกแบบชำระเงิน ใช้เหรียญ หรือสมัครสมาชิกบนเว็บไซต์ต้นทาง",
+  chapterLockWaitFreeTitle: "ตอนรออ่านฟรี",
+  chapterLockWaitFreeDesc:
+    "ตอนนี้จะปลดล็อกเมื่อครบเวลารอ หรือใช้บัตรอ่านฟรีบนเว็บไซต์ต้นทาง",
+  chapterLockPrevFreeBtn: "ตอนฟรีก่อนหน้า",
+  chapterLockNextFreeBtn: "ตอนฟรีถัดไป",
+  chapterLockOpenSourceBtn: "เปิดบนเว็บต้นทาง",
+  chapterLockBackToManga: "กลับไปหน้ามังงะ",
+  chapterLockNoFreeChapters: "ยังไม่มีตอนที่อ่านฟรีได้ในเรื่องนี้",
+  mangaAgeRatingLabel: "เรตอายุ",
+  mangaScanlationGroupLabel: "กลุ่มแปล",
+};
+
+const V12_DICTIONARIES: Record<Language, V12Dictionary> = {
+  en: V12_EN,
+  vi: V12_VI,
+  zh: V12_ZH,
+  ja: V12_JA,
+  ru: V12_RU,
+  ko: V12_KO,
+  th: V12_TH,
+};
+
+export interface V13Dictionary {
+  extSectionTitle: string;
+  extAddRepoBtn: string;
+  extInstallBtn: string;
+  extImportModalTitle: string;
+  extModeRepo: string;
+  extModeUrl: string;
+  extModeFile: string;
+  extRepoUrlLabel: string;
+  extRepoUrlPlaceholder: string;
+  extRepoNameLabel: string;
+  extRepoNamePlaceholder: string;
+  extDirectUrlLabel: string;
+  extDirectUrlPlaceholder: string;
+  extLocalFileHint: string;
+  extChooseFileBtn: string;
+  extDropFileHint: string;
+  extRepositoriesHeading: string;
+  extInstalledHeading: string;
+  extEmptyRepos: string;
+  extEmptyInstalled: string;
+  extRefreshRepoBtn: string;
+  extRemoveBtn: string;
+  extUninstallBtn: string;
+  extBrowseEntriesBtn: string;
+  extHideEntriesBtn: string;
+  extInstallEntryBtn: string;
+  extRepoCountLabel: (n: number) => string;
+  extInstalledCountLabel: (n: number) => string;
+  extLastSyncedLabel: (when: string) => string;
+  extUnsupportedOsBadge: string;
+  extSupportedBadge: string;
+  extDisabledBadge: string;
+  extToggleAria: string;
+  extRepoAddedToast: (name: string) => string;
+  extRepoRefreshedToast: (name: string) => string;
+  extRepoRemovedToast: string;
+  extInstalledToast: (name: string) => string;
+  extRemovedToast: string;
+  extErrInvalidTitle: string;
+  extErrInvalidDetail: string;
+  extErrUnsupportedOsTitle: string;
+  extErrUnsupportedOsDetail: string;
+  extErrNetworkTitle: string;
+  readingNotifSection: string;
+  readingNotifEnableLabel: string;
+  readingNotifEnableDesc: string;
+  readingNotifTimeoutLabel: string;
+  readingNotifTimeout15m: string;
+  readingNotifTimeout30m: string;
+  readingNotifTimeout1h: string;
+  readingNotifTimeout2h: string;
+  readingNotifTimeoutOff: string;
+  readingNotifPrivacyLabel: string;
+  readingNotifPrivacyDesc: string;
+  readingNotifPrivacyAuto: string;
+  readingNotifPrivacyAlways: string;
+  readingNotifPrivacyOff: string;
+  readingNotifChapterShort: string;
+  readingNotifPageLabel: string;
+  readingNotifOpenPopupAction: string;
+  readingNotifPrivacyTitle: string;
+  readingNotifPrivacySubtitle: string;
+}
+
+const V13_EN: V13Dictionary = {
+  extSectionTitle: "Extensions & Repositories",
+  extAddRepoBtn: "Add Repository",
+  extInstallBtn: "Install Extension",
+  extImportModalTitle: "Add Repository or Install Extension",
+  extModeRepo: "Repository URL",
+  extModeUrl: "Direct URL",
+  extModeFile: "Local File",
+  extRepoUrlLabel: "Repository URL",
+  extRepoUrlPlaceholder: "https://example.com/index.json",
+  extRepoNameLabel: "Repository name (optional)",
+  extRepoNamePlaceholder: "Auto-detected from repository",
+  extDirectUrlLabel: "Manifest or package URL",
+  extDirectUrlPlaceholder: "https://example.com/manifest.json",
+  extLocalFileHint: "Select an extension manifest or package archive from your device.",
+  extChooseFileBtn: "Import Package",
+  extDropFileHint: "Or drop a package or manifest file here",
+  extRepositoriesHeading: "Repositories",
+  extInstalledHeading: "Installed Extensions",
+  extEmptyRepos: "No repositories added yet.",
+  extEmptyInstalled: "No extensions installed yet.",
+  extRefreshRepoBtn: "Refresh",
+  extRemoveBtn: "Remove",
+  extUninstallBtn: "Uninstall",
+  extBrowseEntriesBtn: "Entries",
+  extHideEntriesBtn: "Hide",
+  extInstallEntryBtn: "Install",
+  extRepoCountLabel: (n: number) => (n === 1 ? "1 repository" : `${n} repositories`),
+  extInstalledCountLabel: (n: number) => (n === 1 ? "1 extension" : `${n} extensions`),
+  extLastSyncedLabel: (when: string) => `Synced ${when}`,
+  extUnsupportedOsBadge: "Unsupported on this OS",
+  extSupportedBadge: "Compatible",
+  extDisabledBadge: "Disabled",
+  extToggleAria: "Toggle extension enabled state",
+  extRepoAddedToast: (name: string) => `Repository added: ${name}`,
+  extRepoRefreshedToast: (name: string) => `Repository refreshed: ${name}`,
+  extRepoRemovedToast: "Repository removed.",
+  extInstalledToast: (name: string) => `Extension installed: ${name}`,
+  extRemovedToast: "Extension uninstalled.",
+  extErrInvalidTitle: "Invalid or unsupported extension/repository",
+  extErrInvalidDetail:
+    "The provided URL, manifest, or archive is not a recognized extension or repository.",
+  extErrUnsupportedOsTitle: "Unsupported operating system",
+  extErrUnsupportedOsDetail: "This extension is not supported on this operating system.",
+  extErrNetworkTitle: "Network error",
+  readingNotifSection: "Reading Progress Notification",
+  readingNotifEnableLabel: "Show reading progress",
+  readingNotifEnableDesc: "Silent notification to resume or open in pop-up",
+  readingNotifTimeoutLabel: "Auto-dismiss after",
+  readingNotifTimeout15m: "15m",
+  readingNotifTimeout30m: "30m",
+  readingNotifTimeout1h: "1h",
+  readingNotifTimeout2h: "2h",
+  readingNotifTimeoutOff: "Off",
+  readingNotifPrivacyLabel: "Privacy mode",
+  readingNotifPrivacyDesc: "Mask sensitive titles and covers on lock screen",
+  readingNotifPrivacyAuto: "Auto",
+  readingNotifPrivacyAlways: "Always",
+  readingNotifPrivacyOff: "Off",
+  readingNotifChapterShort: "Ch.",
+  readingNotifPageLabel: "Page",
+  readingNotifOpenPopupAction: "Open Pop-up",
+  readingNotifPrivacyTitle: "Reading in progress",
+  readingNotifPrivacySubtitle: "Tap to resume",
+};
+
+const V13_VI: V13Dictionary = {
+  extSectionTitle: "Tiện ích mở rộng & Kho nguồn",
+  extAddRepoBtn: "Thêm kho nguồn",
+  extInstallBtn: "Cài đặt tiện ích",
+  extImportModalTitle: "Thêm kho nguồn hoặc cài đặt tiện ích",
+  extModeRepo: "URL kho nguồn",
+  extModeUrl: "URL trực tiếp",
+  extModeFile: "Tệp cục bộ",
+  extRepoUrlLabel: "URL kho nguồn",
+  extRepoUrlPlaceholder: "https://example.com/index.json",
+  extRepoNameLabel: "Tên kho nguồn (tùy chọn)",
+  extRepoNamePlaceholder: "Tự động nhận diện từ kho nguồn",
+  extDirectUrlLabel: "URL tệp kê khai hoặc gói tiện ích",
+  extDirectUrlPlaceholder: "https://example.com/manifest.json",
+  extLocalFileHint: "Chọn tệp kê khai hoặc gói lưu trữ tiện ích từ thiết bị của bạn.",
+  extChooseFileBtn: "Nhập gói tiện ích",
+  extDropFileHint: "Hoặc kéo thả gói tiện ích / tệp kê khai vào đây",
+  extRepositoriesHeading: "Kho nguồn",
+  extInstalledHeading: "Tiện ích đã cài",
+  extEmptyRepos: "Chưa thêm kho nguồn nào.",
+  extEmptyInstalled: "Chưa cài đặt tiện ích nào.",
+  extRefreshRepoBtn: "Làm mới",
+  extRemoveBtn: "Xóa",
+  extUninstallBtn: "Gỡ cài đặt",
+  extBrowseEntriesBtn: "Danh sách",
+  extHideEntriesBtn: "Thu gọn",
+  extInstallEntryBtn: "Cài đặt",
+  extRepoCountLabel: (n: number) => `${n} kho nguồn`,
+  extInstalledCountLabel: (n: number) => `${n} tiện ích`,
+  extLastSyncedLabel: (when: string) => `Đồng bộ ${when}`,
+  extUnsupportedOsBadge: "Không hỗ trợ trên hệ điều hành này",
+  extSupportedBadge: "Tương thích",
+  extDisabledBadge: "Đã tắt",
+  extToggleAria: "Bật hoặc tắt tiện ích",
+  extRepoAddedToast: (name: string) => `Đã thêm kho nguồn: ${name}`,
+  extRepoRefreshedToast: (name: string) => `Đã làm mới kho nguồn: ${name}`,
+  extRepoRemovedToast: "Đã xóa kho nguồn.",
+  extInstalledToast: (name: string) => `Đã cài đặt tiện ích: ${name}`,
+  extRemovedToast: "Đã gỡ cài đặt tiện ích.",
+  extErrInvalidTitle: "Tiện ích hoặc kho nguồn không hợp lệ / không được hỗ trợ",
+  extErrInvalidDetail:
+    "URL, tệp kê khai hoặc tệp lưu trữ đã cung cấp không phải là tiện ích hoặc kho nguồn hợp lệ.",
+  extErrUnsupportedOsTitle: "Hệ điều hành không được hỗ trợ",
+  extErrUnsupportedOsDetail: "Tiện ích này không được hỗ trợ trên hệ điều hành hiện tại.",
+  extErrNetworkTitle: "Lỗi mạng",
+  readingNotifSection: "Thông báo tiến trình đọc",
+  readingNotifEnableLabel: "Hiển thị tiến trình đọc",
+  readingNotifEnableDesc: "Thông báo im lặng để đọc tiếp hoặc mở cửa sổ nổi",
+  readingNotifTimeoutLabel: "Tự ẩn sau",
+  readingNotifTimeout15m: "15 phút",
+  readingNotifTimeout30m: "30 phút",
+  readingNotifTimeout1h: "1 giờ",
+  readingNotifTimeout2h: "2 giờ",
+  readingNotifTimeoutOff: "Tắt",
+  readingNotifPrivacyLabel: "Chế độ riêng tư",
+  readingNotifPrivacyDesc: "Ẩn tiêu đề và ảnh bìa nhạy cảm trên màn hình khóa",
+  readingNotifPrivacyAuto: "Tự động",
+  readingNotifPrivacyAlways: "Luôn bật",
+  readingNotifPrivacyOff: "Tắt",
+  readingNotifChapterShort: "Chương",
+  readingNotifPageLabel: "Trang",
+  readingNotifOpenPopupAction: "Mở cửa sổ nổi",
+  readingNotifPrivacyTitle: "Đang đọc truyện",
+  readingNotifPrivacySubtitle: "Chạm để đọc tiếp",
+};
+
+const V13_ZH: V13Dictionary = {
+  extSectionTitle: "扩展与仓库",
+  extAddRepoBtn: "添加仓库",
+  extInstallBtn: "安装扩展",
+  extImportModalTitle: "添加仓库或安装扩展",
+  extModeRepo: "仓库链接",
+  extModeUrl: "直接链接",
+  extModeFile: "本地文件",
+  extRepoUrlLabel: "仓库 URL",
+  extRepoUrlPlaceholder: "https://example.com/index.json",
+  extRepoNameLabel: "仓库名称（可选）",
+  extRepoNamePlaceholder: "自动从仓库读取",
+  extDirectUrlLabel: "清单或安装包 URL",
+  extDirectUrlPlaceholder: "https://example.com/manifest.json",
+  extLocalFileHint: "从设备选择扩展清单或压缩安装包。",
+  extChooseFileBtn: "导入扩展包",
+  extDropFileHint: "或将扩展包/清单文件拖放到此处",
+  extRepositoriesHeading: "仓库列表",
+  extInstalledHeading: "已安装扩展",
+  extEmptyRepos: "尚未添加任何仓库。",
+  extEmptyInstalled: "尚未安装任何扩展。",
+  extRefreshRepoBtn: "刷新",
+  extRemoveBtn: "移除",
+  extUninstallBtn: "卸载",
+  extBrowseEntriesBtn: "条目",
+  extHideEntriesBtn: "收起",
+  extInstallEntryBtn: "安装",
+  extRepoCountLabel: (n: number) => `${n} 个仓库`,
+  extInstalledCountLabel: (n: number) => `${n} 个扩展`,
+  extLastSyncedLabel: (when: string) => `同步于 ${when}`,
+  extUnsupportedOsBadge: "当前系统不支持",
+  extSupportedBadge: "兼容",
+  extDisabledBadge: "已禁用",
+  extToggleAria: "切换扩展启用状态",
+  extRepoAddedToast: (name: string) => `已添加仓库：${name}`,
+  extRepoRefreshedToast: (name: string) => `已刷新仓库：${name}`,
+  extRepoRemovedToast: "已移除仓库。",
+  extInstalledToast: (name: string) => `已安装扩展：${name}`,
+  extRemovedToast: "已卸载扩展。",
+  extErrInvalidTitle: "无效或不支持的扩展/仓库",
+  extErrInvalidDetail: "提供的链接、清单或压缩包无法识别为有效的扩展或仓库。",
+  extErrUnsupportedOsTitle: "不支持的操作系统",
+  extErrUnsupportedOsDetail: "此扩展不支持当前操作系统。",
+  extErrNetworkTitle: "网络错误",
+  readingNotifSection: "阅读进度通知",
+  readingNotifEnableLabel: "显示阅读进度",
+  readingNotifEnableDesc: "静默通知，快速继续阅读或以悬浮窗打开",
+  readingNotifTimeoutLabel: "自动关闭延迟",
+  readingNotifTimeout15m: "15分钟",
+  readingNotifTimeout30m: "30分钟",
+  readingNotifTimeout1h: "1小时",
+  readingNotifTimeout2h: "2小时",
+  readingNotifTimeoutOff: "关闭",
+  readingNotifPrivacyLabel: "隐私模式",
+  readingNotifPrivacyDesc: "在锁屏界面隐藏敏感标题与封面",
+  readingNotifPrivacyAuto: "自动",
+  readingNotifPrivacyAlways: "始终",
+  readingNotifPrivacyOff: "关闭",
+  readingNotifChapterShort: "章节",
+  readingNotifPageLabel: "页",
+  readingNotifOpenPopupAction: "悬浮窗打开",
+  readingNotifPrivacyTitle: "正在阅读",
+  readingNotifPrivacySubtitle: "点击继续阅读",
+};
+
+const V13_JA: V13Dictionary = {
+  extSectionTitle: "拡張機能とリポジトリ",
+  extAddRepoBtn: "リポジトリを追加",
+  extInstallBtn: "拡張機能をインストール",
+  extImportModalTitle: "リポジトリ追加 / 拡張機能インストール",
+  extModeRepo: "リポジトリURL",
+  extModeUrl: "直接URL",
+  extModeFile: "ローカルファイル",
+  extRepoUrlLabel: "リポジトリURL",
+  extRepoUrlPlaceholder: "https://example.com/index.json",
+  extRepoNameLabel: "リポジトリ名（任意）",
+  extRepoNamePlaceholder: "リポジトリから自動取得",
+  extDirectUrlLabel: "マニフェストまたはパッケージURL",
+  extDirectUrlPlaceholder: "https://example.com/manifest.json",
+  extLocalFileHint: "端末から拡張マニフェストまたはパッケージを選択してください。",
+  extChooseFileBtn: "パッケージをインポート",
+  extDropFileHint: "またはパッケージ/マニフェストをここにドロップ",
+  extRepositoriesHeading: "リポジトリ",
+  extInstalledHeading: "インストール済み拡張機能",
+  extEmptyRepos: "リポジトリはまだ追加されていません。",
+  extEmptyInstalled: "インストール済みの拡張機能はありません。",
+  extRefreshRepoBtn: "更新",
+  extRemoveBtn: "削除",
+  extUninstallBtn: "アンインストール",
+  extBrowseEntriesBtn: "一覧",
+  extHideEntriesBtn: "閉じる",
+  extInstallEntryBtn: "インストール",
+  extRepoCountLabel: (n: number) => `${n} 件のリポジトリ`,
+  extInstalledCountLabel: (n: number) => `${n} 件の拡張機能`,
+  extLastSyncedLabel: (when: string) => `同期: ${when}`,
+  extUnsupportedOsBadge: "このOSでは非対応",
+  extSupportedBadge: "対応",
+  extDisabledBadge: "無効",
+  extToggleAria: "拡張機能の有効/無効を切り替え",
+  extRepoAddedToast: (name: string) => `リポジトリを追加しました: ${name}`,
+  extRepoRefreshedToast: (name: string) => `リポジトリを更新しました: ${name}`,
+  extRepoRemovedToast: "リポジトリを削除しました。",
+  extInstalledToast: (name: string) => `拡張機能をインストールしました: ${name}`,
+  extRemovedToast: "拡張機能をアンインストールしました。",
+  extErrInvalidTitle: "無効または未対応の拡張機能・リポジトリ",
+  extErrInvalidDetail:
+    "指定されたURL、マニフェスト、またはアーカイブは有効な拡張機能・リポジトリとして認識できませんでした。",
+  extErrUnsupportedOsTitle: "非対応のOS",
+  extErrUnsupportedOsDetail: "この拡張機能は現在のOSではサポートされていません。",
+  extErrNetworkTitle: "ネットワークエラー",
+  readingNotifSection: "読書進捗通知",
+  readingNotifEnableLabel: "読書進捗を表示",
+  readingNotifEnableDesc: "静音通知から続き読みやポップアップ表示",
+  readingNotifTimeoutLabel: "自動消去までの時間",
+  readingNotifTimeout15m: "15分",
+  readingNotifTimeout30m: "30分",
+  readingNotifTimeout1h: "1時間",
+  readingNotifTimeout2h: "2時間",
+  readingNotifTimeoutOff: "オフ",
+  readingNotifPrivacyLabel: "プライバシーモード",
+  readingNotifPrivacyDesc: "ロック画面で対象作品のタイトルと表紙を隠す",
+  readingNotifPrivacyAuto: "自動",
+  readingNotifPrivacyAlways: "常に",
+  readingNotifPrivacyOff: "オフ",
+  readingNotifChapterShort: "Ch.",
+  readingNotifPageLabel: "ページ",
+  readingNotifOpenPopupAction: "ポップアップで開く",
+  readingNotifPrivacyTitle: "読書中",
+  readingNotifPrivacySubtitle: "タップして再開",
+};
+
+const V13_RU: V13Dictionary = {
+  extSectionTitle: "Расширения и репозитории",
+  extAddRepoBtn: "Добавить репозиторий",
+  extInstallBtn: "Установить расширение",
+  extImportModalTitle: "Добавить репозиторий или установить расширение",
+  extModeRepo: "URL репозитория",
+  extModeUrl: "Прямой URL",
+  extModeFile: "Локальный файл",
+  extRepoUrlLabel: "URL репозитория",
+  extRepoUrlPlaceholder: "https://example.com/index.json",
+  extRepoNameLabel: "Название (необязательно)",
+  extRepoNamePlaceholder: "Определяется автоматически",
+  extDirectUrlLabel: "URL манифеста или пакета",
+  extDirectUrlPlaceholder: "https://example.com/manifest.json",
+  extLocalFileHint: "Выберите файл манифеста или архив пакета на устройстве.",
+  extChooseFileBtn: "Импорт пакета",
+  extDropFileHint: "Или перетащите файл пакета / манифеста сюда",
+  extRepositoriesHeading: "Репозитории",
+  extInstalledHeading: "Установленные расширения",
+  extEmptyRepos: "Репозитории пока не добавлены.",
+  extEmptyInstalled: "Расширения пока не установлены.",
+  extRefreshRepoBtn: "Обновить",
+  extRemoveBtn: "Удалить",
+  extUninstallBtn: "Удалить",
+  extBrowseEntriesBtn: "Список",
+  extHideEntriesBtn: "Скрыть",
+  extInstallEntryBtn: "Установить",
+  extRepoCountLabel: (n: number) => `Репозиториев: ${n}`,
+  extInstalledCountLabel: (n: number) => `Расширений: ${n}`,
+  extLastSyncedLabel: (when: string) => `Обновлено: ${when}`,
+  extUnsupportedOsBadge: "Не поддерживается в этой ОС",
+  extSupportedBadge: "Совместимо",
+  extDisabledBadge: "Отключено",
+  extToggleAria: "Переключить состояние расширения",
+  extRepoAddedToast: (name: string) => `Репозиторий добавлен: ${name}`,
+  extRepoRefreshedToast: (name: string) => `Репозиторий обновлён: ${name}`,
+  extRepoRemovedToast: "Репозиторий удалён.",
+  extInstalledToast: (name: string) => `Расширение установлено: ${name}`,
+  extRemovedToast: "Расширение удалено.",
+  extErrInvalidTitle: "Недопустимое или неподдерживаемое расширение/репозиторий",
+  extErrInvalidDetail:
+    "Указанный URL, манифест или архив не распознан как корректное расширение или репозиторий.",
+  extErrUnsupportedOsTitle: "Неподдерживаемая ОС",
+  extErrUnsupportedOsDetail: "Это расширение не поддерживается в текущей операционной системе.",
+  extErrNetworkTitle: "Ошибка сети",
+  readingNotifSection: "Уведомление о чтении",
+  readingNotifEnableLabel: "Показывать прогресс чтения",
+  readingNotifEnableDesc: "Тихое уведомление для продолжения или всплывающего окна",
+  readingNotifTimeoutLabel: "Автоскрытие через",
+  readingNotifTimeout15m: "15 мин",
+  readingNotifTimeout30m: "30 мин",
+  readingNotifTimeout1h: "1 ч",
+  readingNotifTimeout2h: "2 ч",
+  readingNotifTimeoutOff: "Выкл",
+  readingNotifPrivacyLabel: "Режим приватности",
+  readingNotifPrivacyDesc: "Скрывать чувствительные названия и обложки на экране блокировки",
+  readingNotifPrivacyAuto: "Авто",
+  readingNotifPrivacyAlways: "Всегда",
+  readingNotifPrivacyOff: "Выкл",
+  readingNotifChapterShort: "Гл.",
+  readingNotifPageLabel: "Стр.",
+  readingNotifOpenPopupAction: "Всплывающее окно",
+  readingNotifPrivacyTitle: "Идёт чтение",
+  readingNotifPrivacySubtitle: "Нажмите, чтобы продолжить",
+};
+
+const V13_KO: V13Dictionary = {
+  extSectionTitle: "확장 프로그램 및 저장소",
+  extAddRepoBtn: "저장소 추가",
+  extInstallBtn: "확장 프로그램 설치",
+  extImportModalTitle: "저장소 추가 또는 확장 프로그램 설치",
+  extModeRepo: "저장소 URL",
+  extModeUrl: "직접 URL",
+  extModeFile: "로컬 파일",
+  extRepoUrlLabel: "저장소 URL",
+  extRepoUrlPlaceholder: "https://example.com/index.json",
+  extRepoNameLabel: "저장소 이름(선택)",
+  extRepoNamePlaceholder: "저장소에서 자동 감지",
+  extDirectUrlLabel: "매니페스트 또는 패키지 URL",
+  extDirectUrlPlaceholder: "https://example.com/manifest.json",
+  extLocalFileHint: "기기에서 확장 매니페스트 또는 패키지 파일을 선택하세요.",
+  extChooseFileBtn: "패키지 가져오기",
+  extDropFileHint: "또는 패키지/매니페스트 파일을 여기에 끌어다 놓으세요",
+  extRepositoriesHeading: "저장소",
+  extInstalledHeading: "설치된 확장 프로그램",
+  extEmptyRepos: "추가된 저장소가 없습니다.",
+  extEmptyInstalled: "설치된 확장 프로그램이 없습니다.",
+  extRefreshRepoBtn: "새로고침",
+  extRemoveBtn: "제거",
+  extUninstallBtn: "제거",
+  extBrowseEntriesBtn: "목록",
+  extHideEntriesBtn: "접기",
+  extInstallEntryBtn: "설치",
+  extRepoCountLabel: (n: number) => `저장소 ${n}개`,
+  extInstalledCountLabel: (n: number) => `확장 ${n}개`,
+  extLastSyncedLabel: (when: string) => `동기화: ${when}`,
+  extUnsupportedOsBadge: "이 OS에서 지원되지 않음",
+  extSupportedBadge: "호환됨",
+  extDisabledBadge: "비활성화됨",
+  extToggleAria: "확장 프로그램 활성화 전환",
+  extRepoAddedToast: (name: string) => `저장소가 추가되었습니다: ${name}`,
+  extRepoRefreshedToast: (name: string) => `저장소가 새로고침되었습니다: ${name}`,
+  extRepoRemovedToast: "저장소가 제거되었습니다.",
+  extInstalledToast: (name: string) => `확장 프로그램이 설치되었습니다: ${name}`,
+  extRemovedToast: "확장 프로그램이 제거되었습니다.",
+  extErrInvalidTitle: "잘못되었거나 지원되지 않는 확장/저장소",
+  extErrInvalidDetail:
+    "제공된 URL, 매니페스트 또는 아카이브를 유효한 확장 프로그램이나 저장소로 인식할 수 없습니다.",
+  extErrUnsupportedOsTitle: "지원되지 않는 운영체제",
+  extErrUnsupportedOsDetail: "이 확장 프로그램은 현재 운영체제에서 지원되지 않습니다.",
+  extErrNetworkTitle: "네트워크 오류",
+  readingNotifSection: "읽기 진행 알림",
+  readingNotifEnableLabel: "읽기 진행 표시",
+  readingNotifEnableDesc: "무음 알림으로 이어 읽기 또는 팝업 열기",
+  readingNotifTimeoutLabel: "자동 닫기 시간",
+  readingNotifTimeout15m: "15분",
+  readingNotifTimeout30m: "30분",
+  readingNotifTimeout1h: "1시간",
+  readingNotifTimeout2h: "2시간",
+  readingNotifTimeoutOff: "끄기",
+  readingNotifPrivacyLabel: "프라이버시 모드",
+  readingNotifPrivacyDesc: "잠금 화면에서 민감한 제목과 표지 가리기",
+  readingNotifPrivacyAuto: "자동",
+  readingNotifPrivacyAlways: "항상",
+  readingNotifPrivacyOff: "끄기",
+  readingNotifChapterShort: "Ch.",
+  readingNotifPageLabel: "페이지",
+  readingNotifOpenPopupAction: "팝업으로 열기",
+  readingNotifPrivacyTitle: "읽는 중",
+  readingNotifPrivacySubtitle: "탭하여 이어 읽기",
+};
+
+const V13_TH: V13Dictionary = {
+  extSectionTitle: "ส่วนเสริมและคลังแหล่งข้อมูล",
+  extAddRepoBtn: "เพิ่มคลังแหล่งข้อมูล",
+  extInstallBtn: "ติดตั้งส่วนเสริม",
+  extImportModalTitle: "เพิ่มคลังแหล่งข้อมูลหรือติดตั้งส่วนเสริม",
+  extModeRepo: "URL คลังแหล่งข้อมูล",
+  extModeUrl: "URL โดยตรง",
+  extModeFile: "ไฟล์ในเครื่อง",
+  extRepoUrlLabel: "URL คลังแหล่งข้อมูล",
+  extRepoUrlPlaceholder: "https://example.com/index.json",
+  extRepoNameLabel: "ชื่อคลัง (ไม่บังคับ)",
+  extRepoNamePlaceholder: "ตรวจจับอัตโนมัติจากคลัง",
+  extDirectUrlLabel: "URL ไฟล์ manifest หรือแพ็กเกจ",
+  extDirectUrlPlaceholder: "https://example.com/manifest.json",
+  extLocalFileHint: "เลือกไฟล์ manifest หรือไฟล์แพ็กเกจส่วนเสริมจากอุปกรณ์ของคุณ",
+  extChooseFileBtn: "นำเข้าแพ็กเกจ",
+  extDropFileHint: "หรือวางไฟล์แพ็กเกจ / manifest ที่นี่",
+  extRepositoriesHeading: "คลังแหล่งข้อมูล",
+  extInstalledHeading: "ส่วนเสริมที่ติดตั้งแล้ว",
+  extEmptyRepos: "ยังไม่ได้เพิ่มคลังแหล่งข้อมูล",
+  extEmptyInstalled: "ยังไม่ได้ติดตั้งส่วนเสริม",
+  extRefreshRepoBtn: "รีเฟรช",
+  extRemoveBtn: "ลบ",
+  extUninstallBtn: "ถอนการติดตั้ง",
+  extBrowseEntriesBtn: "รายการ",
+  extHideEntriesBtn: "ซ่อน",
+  extInstallEntryBtn: "ติดตั้ง",
+  extRepoCountLabel: (n: number) => `${n} คลัง`,
+  extInstalledCountLabel: (n: number) => `${n} ส่วนเสริม`,
+  extLastSyncedLabel: (when: string) => `ซิงก์เมื่อ ${when}`,
+  extUnsupportedOsBadge: "ไม่รองรับบนระบบปฏิบัติการนี้",
+  extSupportedBadge: "รองรับ",
+  extDisabledBadge: "ปิดใช้งาน",
+  extToggleAria: "เปิดหรือปิดใช้งานส่วนเสริม",
+  extRepoAddedToast: (name: string) => `เพิ่มคลังแล้ว: ${name}`,
+  extRepoRefreshedToast: (name: string) => `รีเฟรชคลังแล้ว: ${name}`,
+  extRepoRemovedToast: "ลบคลังแหล่งข้อมูลแล้ว",
+  extInstalledToast: (name: string) => `ติดตั้งส่วนเสริมแล้ว: ${name}`,
+  extRemovedToast: "ถอนการติดตั้งส่วนเสริมแล้ว",
+  extErrInvalidTitle: "ส่วนเสริมหรือคลังแหล่งข้อมูลไม่ถูกต้องหรือไม่รองรับ",
+  extErrInvalidDetail:
+    "ไม่สามารถระบุ URL ไฟล์ manifest หรือไฟล์แพ็กเกจที่ระบุว่าเป็นส่วนเสริมหรือคลังที่ถูกต้องได้",
+  extErrUnsupportedOsTitle: "ระบบปฏิบัติการไม่รองรับ",
+  extErrUnsupportedOsDetail: "ส่วนเสริมนี้ไม่รองรับบนระบบปฏิบัติการนี้",
+  extErrNetworkTitle: "ข้อผิดพลาดเครือข่าย",
+  readingNotifSection: "การแจ้งเตือนความคืบหน้าการอ่าน",
+  readingNotifEnableLabel: "แสดงความคืบหน้าการอ่าน",
+  readingNotifEnableDesc: "การแจ้งเตือนแบบเงียบเพื่ออ่านต่อหรือเปิดหน้าต่างลอย",
+  readingNotifTimeoutLabel: "ซ่อนอัตโนมัติหลัง",
+  readingNotifTimeout15m: "15 นาที",
+  readingNotifTimeout30m: "30 นาที",
+  readingNotifTimeout1h: "1 ชม.",
+  readingNotifTimeout2h: "2 ชม.",
+  readingNotifTimeoutOff: "ปิด",
+  readingNotifPrivacyLabel: "โหมดความเป็นส่วนตัว",
+  readingNotifPrivacyDesc: "ซ่อนชื่อเรื่องและภาพปกที่ละเอียดอ่อนบนหน้าจอล็อก",
+  readingNotifPrivacyAuto: "อัตโนมัติ",
+  readingNotifPrivacyAlways: "ตลอดเวลา",
+  readingNotifPrivacyOff: "ปิด",
+  readingNotifChapterShort: "ตอน",
+  readingNotifPageLabel: "หน้า",
+  readingNotifOpenPopupAction: "เปิดหน้าต่างลอย",
+  readingNotifPrivacyTitle: "กำลังอ่านอยู่",
+  readingNotifPrivacySubtitle: "แตะเพื่ออ่านต่อ",
+};
+
+const V13_DICTIONARIES: Record<Language, V13Dictionary> = {
+  en: V13_EN,
+  vi: V13_VI,
+  zh: V13_ZH,
+  ja: V13_JA,
+  ru: V13_RU,
+  ko: V13_KO,
+  th: V13_TH,
+};
+
+export interface V14Dictionary {
+  jpPortalsSectionTitle: string;
+  jpPortalsSectionDesc: string;
+  jpPortalsCountLabel: (n: number) => string;
+  jpPortalsSearchPlaceholder: string;
+  jpPortalsLangFilterAll: string;
+  jpPortalsLangFilterJa: string;
+  jpPortalsBrowseBtn: string;
+  jpPortalsPinBtn: string;
+  jpPortalsPinnedBadge: string;
+  jpPortalsPinnedToast: (name: string) => string;
+  jpPortalsEmptySearch: string;
+}
+
+const V14_EN: V14Dictionary = {
+  jpPortalsSectionTitle: "Japanese Official Portals",
+  jpPortalsSectionDesc: "Built-in free Japanese publisher web portals with automatic URL support",
+  jpPortalsCountLabel: (n: number) => `${n} portals`,
+  jpPortalsSearchPlaceholder: "Filter Japanese portals...",
+  jpPortalsLangFilterAll: "All",
+  jpPortalsLangFilterJa: "JA · 日本語",
+  jpPortalsBrowseBtn: "Browse",
+  jpPortalsPinBtn: "Pin",
+  jpPortalsPinnedBadge: "Pinned",
+  jpPortalsPinnedToast: (name: string) => `Pinned to Sources: ${name}`,
+  jpPortalsEmptySearch: "No Japanese portals match your filter.",
+};
+
+const V14_VI: V14Dictionary = {
+  jpPortalsSectionTitle: "Cổng truyện Nhật miễn phí",
+  jpPortalsSectionDesc: "26 cổng web truyện chính thức của Nhật hỗ trợ nhận diện link tự động",
+  jpPortalsCountLabel: (n: number) => `${n} cổng`,
+  jpPortalsSearchPlaceholder: "Lọc cổng truyện Nhật...",
+  jpPortalsLangFilterAll: "Tất cả",
+  jpPortalsLangFilterJa: "JA · 日本語",
+  jpPortalsBrowseBtn: "Duyệt",
+  jpPortalsPinBtn: "Ghim",
+  jpPortalsPinnedBadge: "Đã ghim",
+  jpPortalsPinnedToast: (name: string) => `Đã ghim vào Nguồn: ${name}`,
+  jpPortalsEmptySearch: "Không có cổng truyện Nhật nào khớp với bộ lọc.",
+};
+
+const V14_ZH: V14Dictionary = {
+  jpPortalsSectionTitle: "日本官方免费漫画平台",
+  jpPortalsSectionDesc: "内置日本出版社官方免费漫画网站，支持粘贴链接自动解析",
+  jpPortalsCountLabel: (n: number) => `${n} 个平台`,
+  jpPortalsSearchPlaceholder: "筛选日本官方平台...",
+  jpPortalsLangFilterAll: "全部",
+  jpPortalsLangFilterJa: "JA · 日本語",
+  jpPortalsBrowseBtn: "浏览",
+  jpPortalsPinBtn: "固定",
+  jpPortalsPinnedBadge: "已固定",
+  jpPortalsPinnedToast: (name: string) => `已固定到书源：${name}`,
+  jpPortalsEmptySearch: "没有符合条件的日本漫画平台。",
+};
+
+const V14_JA: V14Dictionary = {
+  jpPortalsSectionTitle: "日本の公式無料マンガ",
+  jpPortalsSectionDesc: "URLの自動認識に対応した日本公式Webマンガポータル",
+  jpPortalsCountLabel: (n: number) => `${n} サイト`,
+  jpPortalsSearchPlaceholder: "公式ポータルを検索...",
+  jpPortalsLangFilterAll: "すべて",
+  jpPortalsLangFilterJa: "JA · 日本語",
+  jpPortalsBrowseBtn: "開く",
+  jpPortalsPinBtn: "ピン留め",
+  jpPortalsPinnedBadge: "登録済み",
+  jpPortalsPinnedToast: (name: string) => `ソースにピン留めしました: ${name}`,
+  jpPortalsEmptySearch: "一致する公式ポータルが見つかりません。",
+};
+
+const V14_RU: V14Dictionary = {
+  jpPortalsSectionTitle: "Официальные японские порталы",
+  jpPortalsSectionDesc: "Встроенные официальные бесплатные веб-порталы манги Японии",
+  jpPortalsCountLabel: (n: number) => `Порталов: ${n}`,
+  jpPortalsSearchPlaceholder: "Поиск японских порталов...",
+  jpPortalsLangFilterAll: "Все",
+  jpPortalsLangFilterJa: "JA · 日本語",
+  jpPortalsBrowseBtn: "Открыть",
+  jpPortalsPinBtn: "Закрепить",
+  jpPortalsPinnedBadge: "Закреплено",
+  jpPortalsPinnedToast: (name: string) => `Закреплено в источниках: ${name}`,
+  jpPortalsEmptySearch: "Подходящие японские порталы не найдены.",
+};
+
+const V14_KO: V14Dictionary = {
+  jpPortalsSectionTitle: "일본 공식 무료 만화 포털",
+  jpPortalsSectionDesc: "URL 자동 인식을 지원하는 일본 공식 웹 만화 포털",
+  jpPortalsCountLabel: (n: number) => `${n}개 포털`,
+  jpPortalsSearchPlaceholder: "일본 포털 검색...",
+  jpPortalsLangFilterAll: "전체",
+  jpPortalsLangFilterJa: "JA · 日本語",
+  jpPortalsBrowseBtn: "탐색",
+  jpPortalsPinBtn: "고정",
+  jpPortalsPinnedBadge: "고정됨",
+  jpPortalsPinnedToast: (name: string) => `소스에 고정됨: ${name}`,
+  jpPortalsEmptySearch: "일치하는 일본 포털이 없습니다.",
+};
+
+const V14_TH: V14Dictionary = {
+  jpPortalsSectionTitle: "พอร์ทัลมังงะญี่ปุ่นทางการฟรี",
+  jpPortalsSectionDesc: "เว็บมังงะญี่ปุ่นทางการฟรีในตัว รองรับการวางลิงก์อัตโนมัติ",
+  jpPortalsCountLabel: (n: number) => `${n} พอร์ทัล`,
+  jpPortalsSearchPlaceholder: "ค้นหาพอร์ทัลญี่ปุ่น...",
+  jpPortalsLangFilterAll: "ทั้งหมด",
+  jpPortalsLangFilterJa: "JA · 日本語",
+  jpPortalsBrowseBtn: "เรียกดู",
+  jpPortalsPinBtn: "ปักหมุด",
+  jpPortalsPinnedBadge: "ปักหมุดแล้ว",
+  jpPortalsPinnedToast: (name: string) => `ปักหมุดไปยังแหล่งที่มาแล้ว: ${name}`,
+  jpPortalsEmptySearch: "ไม่พบพอร์ทัลมังงะญี่ปุ่นที่ตรงกัน",
+};
+
+const V14_DICTIONARIES: Record<Language, V14Dictionary> = {
+  en: V14_EN,
+  vi: V14_VI,
+  zh: V14_ZH,
+  ja: V14_JA,
+  ru: V14_RU,
+  ko: V14_KO,
+  th: V14_TH,
+};
+
 export type FullDictionary = Dictionary &
   V3Dictionary &
   V4Dictionary &
@@ -4928,7 +5809,11 @@ export type FullDictionary = Dictionary &
   V8Dictionary &
   V9Dictionary &
   V10Dictionary &
-  V11Dictionary;
+  V11Dictionary &
+  V12Dictionary &
+  V13Dictionary &
+  V14Dictionary &
+  FlexCardDictionary;
 
 const DICTIONARIES: Record<Language, Dictionary> = { en, vi, zh, ja, ru, ko, th };
 
@@ -4944,6 +5829,10 @@ export function getDict(lang: Language): FullDictionary {
     ...(V9_DICTIONARIES[lang] ?? V9_EN),
     ...(V10_DICTIONARIES[lang] ?? V10_EN),
     ...(V11_DICTIONARIES[lang] ?? V11_EN),
+    ...(V12_DICTIONARIES[lang] ?? V12_EN),
+    ...(V13_DICTIONARIES[lang] ?? V13_EN),
+    ...(V14_DICTIONARIES[lang] ?? V14_EN),
+    ...(FLEX_CARD_DICTIONARIES[lang] ?? FLEX_CARD_DICTIONARIES.en),
   };
 }
 

@@ -16,6 +16,7 @@
     Sun,
   } from "lucide-svelte";
   import RtMagaLogo from "./RtMagaLogo.svelte";
+  import RtMagaWordmark from "./RtMagaWordmark.svelte";
   import { badgePop, viewReveal } from "../motion";
   import { appReleaseStore } from "../stores/appRelease.svelte";
   import { deviceEnv } from "../stores/deviceEnv.svelte";
@@ -61,7 +62,7 @@
 </script>
 
 <aside
-  class="sidebar-shell glass-chrome hidden h-full shrink-0 flex-col justify-between overflow-y-auto border-r select-none md:flex"
+  class="sidebar-shell glass-chrome hidden h-full min-w-0 shrink-0 flex-col justify-between overflow-x-hidden overflow-y-auto border-r select-none md:flex"
   class:sidebar-rail={isRailMode}
   class:sidebar-expanded={!isRailMode}
   style="padding-top: calc(1rem + var(--safe-top)); padding-bottom: calc(1rem + var(--safe-bottom)); padding-left: max({isRailMode
@@ -79,14 +80,14 @@
       <button
         type="button"
         onclick={() => router.goHome()}
-        class="gpu-press flex min-w-0 items-center gap-2.5 rounded-xl p-1.5 text-left"
+        class="gpu-press flex min-w-0 items-center rounded-xl p-1.5 text-left"
         title="RtMaga"
         aria-label="RtMaga"
       >
-        <RtMagaLogo size={32} class="shrink-0" />
+        <RtMagaLogo size={32} class="relative z-10 shrink-0" />
         {#if !isRailMode}
           <div in:viewReveal|local={{ duration: 140, y: 0 }} class="min-w-0 leading-tight">
-            <div class="truncate text-sm font-bold tracking-tight">RtMaga</div>
+            <RtMagaWordmark />
           </div>
         {/if}
       </button>
@@ -155,9 +156,11 @@
             aria-label={t.navHome}
           >
             <span class="nav-indicator" aria-hidden="true"></span>
-            <Home size={19} strokeWidth={active ? 2.2 : 1.85} />
+            <span class="nav-icon-wrap" aria-hidden="true">
+              <Home size={19} strokeWidth={active ? 2.2 : 1.85} />
+            </span>
             {#if !isRailMode}
-              <span class="truncate">{t.navHome}</span>
+              <span in:viewReveal|local={{ duration: 140, y: 0 }} class="truncate">{t.navHome}</span>
             {/if}
             {#if updatesStore.newCount > 0}
               <span
@@ -184,9 +187,11 @@
             aria-label={t.navSources}
           >
             <span class="nav-indicator" aria-hidden="true"></span>
-            <Compass size={19} strokeWidth={active ? 2.2 : 1.85} />
+            <span class="nav-icon-wrap" aria-hidden="true">
+              <Compass size={19} strokeWidth={active ? 2.2 : 1.85} />
+            </span>
             {#if !isRailMode}
-              <span class="truncate">{t.navSources}</span>
+              <span in:viewReveal|local={{ duration: 140, y: 0 }} class="truncate">{t.navSources}</span>
             {/if}
           </button>
         {:else if dest === "bookmarks"}
@@ -202,9 +207,11 @@
             aria-label={t.navBookmarks}
           >
             <span class="nav-indicator" aria-hidden="true"></span>
-            <Bookmark size={19} strokeWidth={active ? 2.2 : 1.85} />
+            <span class="nav-icon-wrap" aria-hidden="true">
+              <Bookmark size={19} strokeWidth={active ? 2.2 : 1.85} />
+            </span>
             {#if !isRailMode}
-              <span class="truncate">{t.navBookmarks}</span>
+              <span in:viewReveal|local={{ duration: 140, y: 0 }} class="truncate">{t.navBookmarks}</span>
             {/if}
           </button>
         {:else if dest === "history"}
@@ -220,9 +227,11 @@
             aria-label={t.navHistory}
           >
             <span class="nav-indicator" aria-hidden="true"></span>
-            <Clock size={19} strokeWidth={active ? 2.2 : 1.85} />
+            <span class="nav-icon-wrap" aria-hidden="true">
+              <Clock size={19} strokeWidth={active ? 2.2 : 1.85} />
+            </span>
             {#if !isRailMode}
-              <span class="truncate">{t.navHistory}</span>
+              <span in:viewReveal|local={{ duration: 140, y: 0 }} class="truncate">{t.navHistory}</span>
             {/if}
           </button>
         {:else}
@@ -238,9 +247,11 @@
             aria-label={t.navSettings}
           >
             <span class="nav-indicator" aria-hidden="true"></span>
-            <Settings size={19} strokeWidth={active ? 2.2 : 1.85} />
+            <span class="nav-icon-wrap" aria-hidden="true">
+              <Settings size={19} strokeWidth={active ? 2.2 : 1.85} />
+            </span>
             {#if !isRailMode}
-              <span class="truncate">{t.navSettings}</span>
+              <span in:viewReveal|local={{ duration: 140, y: 0 }} class="truncate">{t.navSettings}</span>
             {/if}
           </button>
         {/if}
@@ -258,9 +269,11 @@
         aria-label={t.randomMangaTrigger}
       >
         <span class="nav-indicator" aria-hidden="true"></span>
-        <Dices size={19} strokeWidth={randomMangaStore.isOpen ? 2.2 : 1.85} />
+        <span class="nav-icon-wrap" aria-hidden="true">
+          <Dices size={19} strokeWidth={randomMangaStore.isOpen ? 2.2 : 1.85} />
+        </span>
         {#if !isRailMode}
-          <span class="truncate">{t.randomMangaTrigger}</span>
+          <span in:viewReveal|local={{ duration: 140, y: 0 }} class="truncate">{t.randomMangaTrigger}</span>
         {/if}
       </button>
     </nav>
@@ -371,10 +384,18 @@
     cursor: pointer;
     text-align: left;
     transition:
-      transform var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1)),
+      transform var(--dur-press, 120ms) var(--ease-tactile, cubic-bezier(0.22, 1.35, 0.36, 1)),
       opacity var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1)),
       background-color var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1)),
       color var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1));
+  }
+
+  .nav-icon-wrap {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    transition: transform var(--dur-fast, 140ms) var(--ease-tactile, cubic-bezier(0.22, 1.35, 0.36, 1));
   }
 
   .nav-item-rail {
@@ -403,10 +424,20 @@
     color: var(--text);
   }
 
+  @media (hover: hover) and (pointer: fine) {
+    .nav-item:hover:not(:disabled) .nav-icon-wrap {
+      transform: scale(1.06);
+    }
+  }
+
   .nav-item.active {
     background-color: var(--accent-soft);
     color: var(--accent);
     font-weight: 600;
+  }
+
+  .nav-item.active .nav-icon-wrap {
+    transform: scale(1.06);
   }
 
   .nav-item.active .nav-indicator {
@@ -414,24 +445,31 @@
     transform: translate3d(0, -50%, 0) scaleY(1);
   }
 
+  @media (prefers-reduced-motion: reduce) {
+    .nav-item:hover:not(:disabled) .nav-icon-wrap,
+    .nav-item.active .nav-icon-wrap {
+      transform: none;
+    }
+  }
+
   .nav-item:disabled {
     opacity: 0.55;
     cursor: default;
   }
 
-  @media (max-height: 500px) {
+  @media (max-height: 560px) {
     .sidebar-shell {
       padding-top: calc(0.5rem + var(--safe-top)) !important;
       padding-bottom: calc(0.5rem + var(--safe-bottom)) !important;
     }
 
     .sidebar-top {
-      gap: 0.6rem;
+      gap: 0.55rem;
     }
 
     .nav-item {
-      min-height: 2.35rem;
-      padding: 0.35rem 0.55rem;
+      min-height: 2.25rem;
+      padding: 0.3rem 0.5rem;
       font-size: 0.8rem;
     }
   }

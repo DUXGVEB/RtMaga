@@ -694,6 +694,59 @@ impl Default for CacheSettings {
     }
 }
 
+/// Allowed auto-dismiss inactivity timeouts (in minutes) for the Android reading progress notification.
+/// `0` disables automatic timeout dismissal.
+pub(crate) const READING_NOTIF_TIMEOUT_PRESETS: [u16; 5] = [0, 15, 30, 60, 120];
+
+/// Default auto-dismiss inactivity timeout (in minutes) for the Android reading progress notification.
+pub(crate) const DEFAULT_READING_NOTIF_TIMEOUT_MINS: u16 = 30;
+
+/// Privacy masking behavior for Android reading progress notifications and lock-screen display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub(crate) enum ReadingNotificationPrivacyMode {
+    /// Automatically hide title and cover thumbnail when the series has age-restricted or sensitive tags.
+    #[default]
+    Auto,
+    /// Always mask title and cover thumbnail on notifications and lock screen.
+    Always,
+    /// Never mask title or cover thumbnail.
+    Off,
+}
+
+/// Persisted preferences for the Android reading progress notification & OS-adaptive pop-up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct ReadingNotificationSettings {
+    /// Show a silent low-priority reading progress notification with quick resume actions.
+    pub enabled: bool,
+    /// Auto-dismiss inactivity timeout in minutes (`0` = off, `15`, `30`, `60`, or `120`).
+    pub auto_dismiss_minutes: u16,
+    /// Controls title/cover masking for sensitive manga (`auto`, `always`, or `off`).
+    pub privacy_mode: ReadingNotificationPrivacyMode,
+}
+
+impl Default for ReadingNotificationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_dismiss_minutes: DEFAULT_READING_NOTIF_TIMEOUT_MINS,
+            privacy_mode: ReadingNotificationPrivacyMode::Auto,
+        }
+    }
+}
+
+impl ReadingNotificationSettings {
+    /// Normalizes the auto-dismiss timeout to an allowed preset (`0 | 15 | 30 | 60 | 120`).
+    pub(crate) fn sanitized(mut self) -> Self {
+        if !READING_NOTIF_TIMEOUT_PRESETS.contains(&self.auto_dismiss_minutes) {
+            self.auto_dismiss_minutes = DEFAULT_READING_NOTIF_TIMEOUT_MINS;
+        }
+        self
+    }
+}
+
 /// Root settings object persisted as JSON in SQLite.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -714,6 +767,8 @@ pub(crate) struct Settings {
     pub accessibility: AccessibilitySettings,
     /// Background chapter and app update check settings.
     pub updates: UpdateSettings,
+    /// Android reading progress notification, auto-dismiss timeout, and privacy preferences.
+    pub reading_notification: ReadingNotificationSettings,
     /// Scraper source settings.
     pub sources: SourceSettings,
     /// In-app provider-based DNS-over-HTTPS (`DoH`) protection configuration.
@@ -766,6 +821,7 @@ impl Settings {
         sanitize_floating_pos(&mut self.floating.orientation_lock);
 
         self.updates.interval_hours = self.updates.interval_hours.clamp(1, 48);
+        self.reading_notification = self.reading_notification.sanitized();
         self.sources.max_conn_per_host = self.sources.max_conn_per_host.clamp(1, 8);
         self.sources.speed_limit_kbps = self.sources.speed_limit_kbps.min(MAX_SPEED_LIMIT_KBPS);
         self.doh = self.doh.sanitized();
@@ -859,6 +915,11 @@ impl Settings {
             },
             "cache": {
                 "maxMb": self.cache.max_mb,
+            },
+            "readingNotification": {
+                "enabled": self.reading_notification.enabled,
+                "autoDismissMinutes": self.reading_notification.auto_dismiss_minutes,
+                "privacyMode": self.reading_notification.privacy_mode,
             },
             "accessibility": {
                 "oneHandedMode": self.accessibility.one_handed_mode,
@@ -1121,6 +1182,64 @@ mod tests {
             resettable.accessibility,
             AccessibilitySettings::default(),
             "resetting accessibility restores defaults without panicking"
+        );
+    }
+
+    #[test]
+    fn reading_notification_settings_defaults_sanitize_and_roundtrip() {
+        let legacy = serde_json::from_str::<Settings>(r#"{"language":"vi"}"#)
+            .expect("legacy payload without readingNotification must parse")
+            .sanitized();
+        assert!(
+            legacy.reading_notification.enabled,
+            "reading_notification.enabled defaults to true"
+        );
+        assert_eq!(
+            legacy.reading_notification.auto_dismiss_minutes, 30,
+            "reading_notification.auto_dismiss_minutes defaults to 30"
+        );
+        assert_eq!(
+            legacy.reading_notification.privacy_mode,
+            ReadingNotificationPrivacyMode::Auto,
+            "reading_notification.privacy_mode defaults to auto"
+        );
+
+        let custom_json = r#"{
+            "readingNotification": {
+                "enabled": false,
+                "autoDismissMinutes": 120,
+                "privacyMode": "always"
+            }
+        }"#;
+        let parsed = serde_json::from_str::<Settings>(custom_json)
+            .expect("readingNotification payload must parse")
+            .sanitized();
+        assert!(
+            !parsed.reading_notification.enabled,
+            "disabled toggle round-trips"
+        );
+        assert_eq!(
+            parsed.reading_notification.auto_dismiss_minutes, 120,
+            "120m preset round-trips"
+        );
+        assert_eq!(
+            parsed.reading_notification.privacy_mode,
+            ReadingNotificationPrivacyMode::Always,
+            "always privacy mode round-trips"
+        );
+
+        let mut invalid = parsed;
+        invalid.reading_notification.auto_dismiss_minutes = 42;
+        let sanitized = invalid.sanitized();
+        assert_eq!(
+            sanitized.reading_notification.auto_dismiss_minutes, 30,
+            "unrecognized timeout must sanitize back to 30m default"
+        );
+
+        let diag = sanitized.redacted_for_diagnostics();
+        assert_eq!(
+            diag["readingNotification"]["privacyMode"], "always",
+            "diagnostics snapshot includes readingNotification section"
         );
     }
 }

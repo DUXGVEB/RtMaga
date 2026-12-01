@@ -18,7 +18,7 @@ use crate::http::{DEFAULT_USER_AGENT, FetchedPage, HttpClient, validate_public_h
 const MAX_CONCURRENT_TABS: usize = 2;
 
 /// Wait time after page load and scrolling for lazy-loaded DOM nodes to settle.
-const RENDER_SETTLE_DELAY: Duration = Duration::from_millis(900);
+const RENDER_SETTLE_DELAY: Duration = Duration::from_millis(350);
 
 /// Maximum wait time for a user to finish manual site verification in a visible window.
 const MANUAL_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -449,7 +449,7 @@ async fn render_and_extract(
             for (let y = 0; y <= limit; y += step) {
                 window.scrollTo(0, y);
                 window.dispatchEvent(new Event('scroll'));
-                await new Promise(r => setTimeout(r, 90));
+                await new Promise(r => setTimeout(r, 50));
             }
             window.scrollTo(0, 0);
         })()
@@ -502,12 +502,14 @@ async fn wait_for_dynamic_dom(page: &chromiumoxide::Page) {
             return false;
         })()
     ";
-    for _ in 0..6 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+    for attempt in 0..10 {
         if let Ok(eval) = page.evaluate(ready_expr).await
             && eval.into_value::<bool>().ok() == Some(true)
         {
             break;
+        }
+        if attempt < 9 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 }
