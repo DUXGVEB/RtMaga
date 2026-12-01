@@ -691,7 +691,7 @@
       if (scrollEl) {
         scrollEl.scrollTop = pos;
         if (!resizeAnchorActive && !loadingInitial && Date.now() >= zoomTransitionLockUntil) {
-          scheduleScrollFrame();
+          scheduleFocusUpdate();
         }
       }
     },
@@ -704,7 +704,7 @@
       zoomPanning ||
       Boolean(pendingVerticalZoomCommit),
     onSettled: () => {
-      scheduleScrollFrame();
+      scheduleFocusUpdate();
     },
   });
 
@@ -1265,8 +1265,8 @@
     chapUrl: string,
     info: { index: number; width: number; height: number }
   ) {
-    if (isHorizontalSeamless) {
-      window.requestAnimationFrame(() => recalcSeamlessCenter(true));
+    if (isHorizontalSeamless && !resizeAnchorActive) {
+      scheduleSeamlessCenterRecalc(true);
     }
     if (normUrl(chapUrl) !== normUrl(activeUrl)) return;
 
@@ -1301,124 +1301,145 @@
     }
   }
 
-  function updateFocusNow() {
-    if (focusRaf !== null) {
-      window.cancelAnimationFrame(focusRaf);
-      focusRaf = null;
-    }
-    if (strip.length === 0 || loadingInitial || resizeAnchorActive) return;
-    if (Date.now() < zoomTransitionLockUntil) return;
+  interface VerticalPageReadEntry {
+    pageKey: string;
+    pageIdx: number;
+    chapterUrl: string;
+    top: number;
+    height: number;
+    bottom: number;
+    scrim: HTMLElement | null;
+  }
 
-    if (isHorizontal) {
-      const grp = currentHorizontalGroup;
-      if (grp && grp.items.length > 0 && activeChapter) {
-        focusedPageIdx = grp.items[0].pageIdx;
-        focusedKeys = new Set([`${activeChapter.url}:hg:${grp.groupIdx}`]);
-        lastStableAnchor = {
-          chapterUrl: activeChapter.url,
-          pageIdx: focusedPageIdx,
-          intraPageRatio: 0.45,
-          viewportAnchorFraction: 0.45,
-          atVeryTop: focusedPageIdx === 0 && !horizontalAtEnd,
-          horizontalAtEnd,
-        };
-      } else if (activeChapter && horizontalAtEnd) {
-        lastStableAnchor = {
-          chapterUrl: activeChapter.url,
-          pageIdx: focusedPageIdx,
-          intraPageRatio: 0.45,
-          viewportAnchorFraction: 0.45,
-          atVeryTop: false,
-          horizontalAtEnd: true,
-        };
-      }
-      return;
-    }
+  interface VerticalFocusReadSnapshot {
+    scrollTop: number;
+    viewportTop: number;
+    viewportHeight: number;
+    dimActive: boolean;
+    dimLevel: number;
+    pages: VerticalPageReadEntry[];
+  }
 
-    if (!scrollEl) return;
-    // Batched READ phase: read all geometry before any style mutations (zero layout thrash).
-    const scrollRect = scrollEl.getBoundingClientRect();
-    const nextFocused = new Set<string>();
-    const centerY = scrollRect.top + scrollRect.height * 0.45;
-    const pages = Array.from(scrollEl.querySelectorAll<HTMLElement>("[data-page-key]"));
+  function getCachedDimScrim(pageEl: HTMLElement): HTMLElement | null {
+    const cached = pageDimScrimCache.get(pageEl);
+    if (cached && cached.isConnected) return cached;
+    const found = pageEl.querySelector<HTMLElement>("[data-page-dim-scrim]");
+    if (found) {
+      pageDimScrimCache.set(pageEl, found);
+    }
+    return found;
+  }
+
+  // Pure READ phase for vertical focus & smoothstep dim interpolation (zero DOM writes).
+  function readVerticalFocusSnapshot(
+    el: HTMLElement,
+    preReadScrollRect?: DOMRect,
+    preReadScrollTop?: number
+  ): VerticalFocusReadSnapshot {
+    const scrollRect = preReadScrollRect ?? el.getBoundingClientRect();
+    const scrollTop = preReadScrollTop ?? el.scrollTop;
     const dimActive = vCfg.dimUnfocused && vCfg.dimLevel > 0;
     const dimLevel = vCfg.dimLevel;
-    const measured: { el: HTMLElement; top: number; height: number; bottom: number }[] = [];
+    const pageEls = el.querySelectorAll<HTMLElement>("[data-page-key]");
+    const pages: VerticalPageReadEntry[] = [];
 
-    let best: HTMLElement | null = null;
-    let bestRect: { top: number; height: number } | null = null;
+    for (const pageEl of pageEls) {
+      const r = pageEl.getBoundingClientRect();
+      const chapterUrl =
+        pageEl.closest<HTMLElement>("[data-chapter-url]")?.dataset.chapterUrl ?? activeUrl;
+      pages.push({
+        pageKey: pageEl.dataset.pageKey ?? "",
+        pageIdx: Number(pageEl.dataset.pageIdx) || 0,
+        chapterUrl,
+        top: r.top,
+        height: r.height,
+        bottom: r.bottom,
+        scrim: dimActive ? getCachedDimScrim(pageEl) : null,
+      });
+    }
+
+    return {
+      scrollTop,
+      viewportTop: scrollRect.top,
+      viewportHeight: scrollRect.height,
+      dimActive,
+      dimLevel,
+      pages,
+    };
+  }
+
+  // Pure WRITE phase for vertical focus & GPU dim scrim opacity (zero DOM reads).
+  function applyVerticalFocusSnapshot(snap: VerticalFocusReadSnapshot, targetActiveUrl = activeUrl) {
+    const nextFocused = new Set<string>();
+    const centerY = snap.viewportTop + snap.viewportHeight * 0.45;
+    const normActive = normUrl(targetActiveUrl);
+
+    let best: VerticalPageReadEntry | null = null;
     let bestDist = Number.POSITIVE_INFINITY;
-    let bestInActive: HTMLElement | null = null;
-    let bestInActiveRect: { top: number; height: number } | null = null;
+    let bestInActive: VerticalPageReadEntry | null = null;
     let bestInActiveDist = Number.POSITIVE_INFINITY;
-    const normActive = normUrl(activeUrl);
 
-    for (const el of pages) {
-      const r = el.getBoundingClientRect();
-      measured.push({ el, top: r.top, height: r.height, bottom: r.bottom });
-      if (r.top <= centerY && r.bottom >= centerY && el.dataset.pageKey) {
-        nextFocused.add(el.dataset.pageKey);
+    for (const item of snap.pages) {
+      if (item.top <= centerY && item.bottom >= centerY && item.pageKey) {
+        nextFocused.add(item.pageKey);
       }
-      const elCenter = r.top + r.height / 2;
+      const elCenter = item.top + item.height / 2;
       const dist = Math.abs(elCenter - centerY);
       if (dist < bestDist) {
         bestDist = dist;
-        best = el;
-        bestRect = { top: r.top, height: r.height };
+        best = item;
       }
-      const secUrl = el.closest<HTMLElement>("[data-chapter-url]")?.dataset.chapterUrl;
-      if (secUrl && normUrl(secUrl) === normActive && dist < bestInActiveDist) {
+      if (item.chapterUrl && normUrl(item.chapterUrl) === normActive && dist < bestInActiveDist) {
         bestInActiveDist = dist;
-        bestInActive = el;
-        bestInActiveRect = { top: r.top, height: r.height };
+        bestInActive = item;
       }
     }
-    if (best?.dataset.pageKey) {
-      nextFocused.add(best.dataset.pageKey);
+
+    if (best?.pageKey) {
+      nextFocused.add(best.pageKey);
     }
+
     const pageForIdx = bestInActive ?? best;
-    const pageForIdxRect = bestInActive ? bestInActiveRect : bestRect;
-    if (pageForIdx?.dataset.pageIdx) {
-      const rawIdx = Number(pageForIdx.dataset.pageIdx) || 0;
+    if (pageForIdx) {
+      const rawIdx = pageForIdx.pageIdx;
       focusedPageIdx =
         totalPages > 0 ? Math.max(0, Math.min(totalPages - 1, rawIdx)) : Math.max(0, rawIdx);
-      const anchorChap =
-        pageForIdx.closest<HTMLElement>("[data-chapter-url]")?.dataset.chapterUrl ?? activeUrl;
-      if (anchorChap && pageForIdxRect) {
+      const anchorChap = pageForIdx.chapterUrl || targetActiveUrl;
+      if (anchorChap) {
         lastStableAnchor = {
           chapterUrl: anchorChap,
           pageIdx: rawIdx,
           intraPageRatio: captureIntraPageFocalRatio(
-            scrollRect.top,
-            scrollRect.height,
-            pageForIdxRect.top,
-            pageForIdxRect.height,
+            snap.viewportTop,
+            snap.viewportHeight,
+            pageForIdx.top,
+            pageForIdx.height,
             0.45
           ),
           viewportAnchorFraction: 0.45,
-          atVeryTop: scrollEl.scrollTop <= 2,
+          atVeryTop: snap.scrollTop <= 2,
           horizontalAtEnd: false,
         };
       }
     }
 
-    // Batched WRITE phase: continuous smoothstep dim-mode opacity on GPU scrims only.
-    if (dimActive && scrollRect.height > 0) {
-      for (const item of measured) {
-        const scrim = item.el.querySelector<HTMLElement>("[data-page-dim-scrim]");
-        if (!scrim) continue;
+    // Batched WRITE: continuous smoothstep dim-mode opacity on GPU scrims only.
+    if (snap.dimActive && snap.viewportHeight > 0) {
+      for (const item of snap.pages) {
+        if (!item.scrim) continue;
         const dim = computeVerticalDynamicDim({
           pageTop: item.top,
           pageHeight: item.height,
-          viewportTop: scrollRect.top,
-          viewportHeight: scrollRect.height,
+          viewportTop: snap.viewportTop,
+          viewportHeight: snap.viewportHeight,
           dimEnabled: true,
-          dimLevel,
+          dimLevel: snap.dimLevel,
         });
-        const prev = pageDimOpacityCache.get(scrim);
+        const prev = pageDimOpacityCache.get(item.scrim);
         if (prev === undefined || Math.abs(prev - dim.overlayOpacity) >= 0.002) {
-          pageDimOpacityCache.set(scrim, dim.overlayOpacity);
-          scrim.style.opacity = dim.overlayOpacity <= 0.001 ? "0" : dim.overlayOpacity.toFixed(4);
+          pageDimOpacityCache.set(item.scrim, dim.overlayOpacity);
+          item.scrim.style.opacity =
+            dim.overlayOpacity <= 0.001 ? "0" : dim.overlayOpacity.toFixed(4);
         }
       }
     }
@@ -1431,113 +1452,274 @@
     }
   }
 
-  function reclampActiveZoomForResize() {
-    if (!scrollEl || zoomScale <= 1.01) return;
-    const vpRect = scrollEl.getBoundingClientRect();
-    if (vpRect.width <= 0 || vpRect.height <= 0) return;
-
-    if (!isHorizontal && verticalContentEl) {
-      zoomOriginLeft = verticalContentEl.offsetLeft;
-      zoomOriginTop = 0;
-      const baseDocHeight = verticalContentEl.offsetHeight || vpRect.height;
-      verticalZoomExtraBottomPx = Math.max(0, Math.round(baseDocHeight * (zoomScale - 1)));
+  function updateHorizontalFocusNow() {
+    const grp = currentHorizontalGroup;
+    if (grp && grp.items.length > 0 && activeChapter) {
+      focusedPageIdx = grp.items[0].pageIdx;
+      focusedKeys = new Set([`${activeChapter.url}:hg:${grp.groupIdx}`]);
+      lastStableAnchor = {
+        chapterUrl: activeChapter.url,
+        pageIdx: focusedPageIdx,
+        intraPageRatio: 0.45,
+        viewportAnchorFraction: 0.45,
+        atVeryTop: focusedPageIdx === 0 && !horizontalAtEnd,
+        horizontalAtEnd,
+      };
+    } else if (activeChapter && horizontalAtEnd) {
+      lastStableAnchor = {
+        chapterUrl: activeChapter.url,
+        pageIdx: focusedPageIdx,
+        intraPageRatio: 0.45,
+        viewportAnchorFraction: 0.45,
+        atVeryTop: false,
+        horizontalAtEnd: true,
+      };
     }
-
-    const contentEl = isHorizontal ? horizontalStageEl : verticalContentEl;
-    const rect: RectBox = contentEl
-      ? {
-          left: 0,
-          top: 0,
-          width: contentEl.clientWidth || vpRect.width,
-          height: contentEl.clientHeight || vpRect.height,
-        }
-      : { left: 0, top: 0, width: vpRect.width, height: vpRect.height };
-    zoomContentRect = rect;
-    const clamped = clampZoomPan(
-      zoomTx,
-      isHorizontal ? zoomTy : 0,
-      zoomScale,
-      vpRect.width,
-      vpRect.height,
-      rect,
-      zoomOriginLeft,
-      zoomOriginTop
-    );
-    zoomTx = clamped.tx;
-    zoomTy = isHorizontal ? clamped.ty : 0;
   }
 
-  function applyLockedResizeAnchor() {
-    if (!scrollEl || !lockedResizeAnchor || loadingInitial || strip.length === 0) return;
+  function updateFocusNow() {
+    frameBatcher.cancel("focus");
+    if (strip.length === 0 || loadingInitial || resizeAnchorActive) return;
+    if (Date.now() < zoomTransitionLockUntil) return;
+
+    if (isHorizontal) {
+      updateHorizontalFocusNow();
+      return;
+    }
+
+    if (!scrollEl) return;
+    const snap = readVerticalFocusSnapshot(scrollEl);
+    applyVerticalFocusSnapshot(snap, activeUrl);
+  }
+
+  type LockedResizeReadSnapshot =
+    | {
+        mode: "horizontal";
+        anchor: ResizeAnchorSnapshot;
+        vpW: number;
+        vpH: number;
+        currentScrollLeft: number;
+        nextHorizontalAtEnd: boolean;
+        nextGroupIdx: number;
+        seamless: SeamlessTrackSnapshot | null;
+        zoom: { rect: RectBox; tx: number; ty: number } | null;
+      }
+    | {
+        mode: "vertical";
+        anchor: ResizeAnchorSnapshot;
+        currentScrollTop: number;
+        targetTop: number;
+        hasPageTarget: boolean;
+        zoom: {
+          originLeft: number;
+          extraBottomPx: number;
+          rect: RectBox;
+          tx: number;
+        } | null;
+      };
+
+  // Strict READ phase for locked resize anchor restoration (zero DOM or reactive writes).
+  function readLockedResizeSnapshot(): LockedResizeReadSnapshot | null {
+    if (!scrollEl || !lockedResizeAnchor || loadingInitial || strip.length === 0) return null;
     const anchor = lockedResizeAnchor;
 
     if (isHorizontal) {
-      const w = scrollEl.clientWidth || window.innerWidth;
-      const h = scrollEl.clientHeight || window.innerHeight;
-      if (w > 0) horizontalVpWidth = w;
-      if (h > 0) horizontalVpHeight = h;
-      scrollEl.scrollLeft = 0;
+      const vpW = scrollEl.clientWidth || window.innerWidth;
+      const vpH = scrollEl.clientHeight || window.innerHeight;
+      const currentScrollLeft = scrollEl.scrollLeft;
+      const nextHorizontalAtEnd = anchor.horizontalAtEnd;
+      const nextGroupIdx = nextHorizontalAtEnd
+        ? activeGroupIdx
+        : computeAnchoredHorizontalGroupIndex(
+            anchor.pageIdx,
+            effectivePagesPerGroup,
+            horizontalGroups.length
+          );
+      const targetSlideIdx = nextHorizontalAtEnd
+        ? horizontalEndSlideIdx
+        : Math.max(0, Math.min(Math.max(0, horizontalGroups.length - 1), nextGroupIdx));
 
-      if (anchor.horizontalAtEnd) {
-        horizontalAtEnd = true;
-      } else {
-        horizontalAtEnd = false;
-        activeGroupIdx = computeAnchoredHorizontalGroupIndex(
-          anchor.pageIdx,
-          effectivePagesPerGroup,
-          horizontalGroups.length
+      const seamless =
+        isHorizontalSeamless && seamlessTrackEl ? readSeamlessTrackMetrics(targetSlideIdx) : null;
+
+      let zoom: { rect: RectBox; tx: number; ty: number } | null = null;
+      if (zoomScale > 1.01 && vpW > 0 && vpH > 0) {
+        const rect: RectBox = horizontalStageEl
+          ? {
+              left: 0,
+              top: 0,
+              width: horizontalStageEl.clientWidth || vpW,
+              height: horizontalStageEl.clientHeight || vpH,
+            }
+          : { left: 0, top: 0, width: vpW, height: vpH };
+        const clamped = clampZoomPan(
+          zoomTx,
+          zoomTy,
+          zoomScale,
+          vpW,
+          vpH,
+          rect,
+          zoomOriginLeft,
+          zoomOriginTop
         );
-        focusedPageIdx = anchor.pageIdx;
+        zoom = { rect, tx: clamped.tx, ty: clamped.ty };
       }
 
-      if (isHorizontalSeamless && seamlessTrackEl) {
-        const activeEl = seamlessTrackEl.querySelector<HTMLElement>(
-          `[data-hslide-idx="${activeHorizontalSlideIdx}"]`
-        );
-        if (activeEl) {
-          suppressTrackTransition = true;
-          seamlessActiveLeft = activeEl.offsetLeft;
-          seamlessActiveWidth = activeEl.offsetWidth;
-        }
-      }
-
-      reclampActiveZoomForResize();
-      return;
+      return {
+        mode: "horizontal",
+        anchor,
+        vpW,
+        vpH,
+        currentScrollLeft,
+        nextHorizontalAtEnd,
+        nextGroupIdx,
+        seamless,
+        zoom,
+      };
     }
 
-    if (zoomScale > 1.01) {
-      reclampActiveZoomForResize();
+    // Vertical READ phase: measure viewport, optional zoomed container, and anchored page together.
+    const vpRect = scrollEl.getBoundingClientRect();
+    const currentScrollTop = scrollEl.scrollTop;
+    const clientH = scrollEl.clientHeight;
+    const scrollH = scrollEl.scrollHeight;
+
+    let zoom: { originLeft: number; extraBottomPx: number; rect: RectBox; tx: number } | null = null;
+    let effectiveMaxScrollTop = Math.max(0, scrollH - clientH);
+    if (zoomScale > 1.01 && vpRect.width > 0 && vpRect.height > 0) {
+      const originLeft = verticalContentEl ? verticalContentEl.offsetLeft : zoomOriginLeft;
+      const baseDocHeight = verticalContentEl?.offsetHeight || vpRect.height;
+      const extraBottomPx = Math.max(0, Math.round(baseDocHeight * (zoomScale - 1)));
+      const rect: RectBox = verticalContentEl
+        ? {
+            left: 0,
+            top: 0,
+            width: verticalContentEl.clientWidth || vpRect.width,
+            height: verticalContentEl.clientHeight || vpRect.height,
+          }
+        : { left: 0, top: 0, width: vpRect.width, height: vpRect.height };
+      const clamped = clampZoomPan(
+        zoomTx,
+        0,
+        zoomScale,
+        vpRect.width,
+        vpRect.height,
+        rect,
+        originLeft,
+        0
+      );
+      zoom = { originLeft, extraBottomPx, rect, tx: clamped.tx };
+      effectiveMaxScrollTop = Math.max(
+        0,
+        scrollH + (extraBottomPx - verticalZoomExtraBottomPx) - clientH
+      );
     }
 
     if (anchor.atVeryTop) {
-      scrollEl.scrollTop = 0;
-      lastScrollOffset = 0;
-      activeUrl = anchor.chapterUrl;
-      focusedPageIdx = anchor.pageIdx;
-      return;
+      return {
+        mode: "vertical",
+        anchor,
+        currentScrollTop,
+        targetTop: 0,
+        hasPageTarget: true,
+        zoom,
+      };
     }
 
     const pageEl = scrollEl.querySelector<HTMLElement>(
       `[data-page-key="${CSS.escape(`${anchor.chapterUrl}:${anchor.pageIdx}`)}"]`
     );
-    if (pageEl) {
-      const sRect = scrollEl.getBoundingClientRect();
-      const pRect = pageEl.getBoundingClientRect();
-      const targetTop = computeAnchoredVerticalScrollTop({
-        currentScrollTop: scrollEl.scrollTop,
-        viewportTop: sRect.top,
-        viewportHeight: scrollEl.clientHeight,
-        maxScrollTop: Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight),
-        pageTop: pRect.top,
-        pageHeight: pRect.height,
-        intraPageRatio: anchor.intraPageRatio,
-        viewportAnchorFraction: anchor.viewportAnchorFraction,
-        atVeryTop: anchor.atVeryTop,
-      });
-      scrollEl.scrollTop = targetTop;
-      lastScrollOffset = targetTop;
-      activeUrl = anchor.chapterUrl;
-      focusedPageIdx = anchor.pageIdx;
+    if (!pageEl) {
+      return {
+        mode: "vertical",
+        anchor,
+        currentScrollTop,
+        targetTop: currentScrollTop,
+        hasPageTarget: false,
+        zoom,
+      };
+    }
+
+    const pRect = pageEl.getBoundingClientRect();
+    const targetTop = computeAnchoredVerticalScrollTop({
+      currentScrollTop,
+      viewportTop: vpRect.top,
+      viewportHeight: clientH,
+      maxScrollTop: effectiveMaxScrollTop,
+      pageTop: pRect.top,
+      pageHeight: pRect.height,
+      intraPageRatio: anchor.intraPageRatio,
+      viewportAnchorFraction: anchor.viewportAnchorFraction,
+      atVeryTop: anchor.atVeryTop,
+    });
+
+    return {
+      mode: "vertical",
+      anchor,
+      currentScrollTop,
+      targetTop,
+      hasPageTarget: true,
+      zoom,
+    };
+  }
+
+  // Strict WRITE phase for locked resize anchor restoration (zero DOM reads).
+  function applyLockedResizeSnapshot(snap: LockedResizeReadSnapshot) {
+    if (!scrollEl) return;
+
+    if (snap.mode === "horizontal") {
+      if (snap.vpW > 0 && snap.vpW !== horizontalVpWidth) horizontalVpWidth = snap.vpW;
+      if (snap.vpH > 0 && snap.vpH !== horizontalVpHeight) horizontalVpHeight = snap.vpH;
+      if (snap.currentScrollLeft !== 0) {
+        scrollEl.scrollLeft = 0;
+      }
+
+      horizontalAtEnd = snap.nextHorizontalAtEnd;
+      if (!snap.nextHorizontalAtEnd) {
+        activeGroupIdx = snap.nextGroupIdx;
+        focusedPageIdx = snap.anchor.pageIdx;
+      }
+
+      if (snap.seamless) {
+        seamlessSlideMetrics = snap.seamless.metrics;
+        if (snap.seamless.activeLeft !== null) {
+          suppressTrackTransition = true;
+          seamlessActiveLeft = snap.seamless.activeLeft;
+          seamlessActiveWidth = snap.seamless.activeWidth;
+        }
+      }
+
+      if (snap.zoom) {
+        zoomContentRect = snap.zoom.rect;
+        zoomTx = snap.zoom.tx;
+        zoomTy = snap.zoom.ty;
+      }
+      return;
+    }
+
+    if (snap.zoom) {
+      zoomOriginLeft = snap.zoom.originLeft;
+      zoomOriginTop = 0;
+      verticalZoomExtraBottomPx = snap.zoom.extraBottomPx;
+      zoomContentRect = snap.zoom.rect;
+      zoomTx = snap.zoom.tx;
+      zoomTy = 0;
+    }
+
+    if (snap.hasPageTarget) {
+      if (Math.abs(snap.currentScrollTop - snap.targetTop) >= 1) {
+        scrollEl.scrollTop = snap.targetTop;
+      }
+      lastScrollOffset = snap.targetTop;
+      activeUrl = snap.anchor.chapterUrl;
+      focusedPageIdx = snap.anchor.pageIdx;
+    }
+  }
+
+  function applyLockedResizeAnchor() {
+    const snap = readLockedResizeSnapshot();
+    if (snap) {
+      applyLockedResizeSnapshot(snap);
     }
   }
 
@@ -1546,25 +1728,60 @@
       window.clearTimeout(resizeSettleTimer);
       resizeSettleTimer = null;
     }
-    if (resizeRestoreRaf !== null) {
-      window.cancelAnimationFrame(resizeRestoreRaf);
-      resizeRestoreRaf = null;
-    }
+    frameBatcher.cancel("resize-anchor");
+    frameBatcher.cancel("post-resize-settle");
     if (!resizeAnchorActive) return;
 
     if (applyFinalFrame) {
-      resizeRestoreRaf = window.requestAnimationFrame(() => {
-        resizeRestoreRaf = null;
-        if (resizeAnchorActive) {
-          applyLockedResizeAnchor();
+      // Frame 1: apply final locked anchor via strict Read->Write.
+      frameBatcher.schedule(
+        "resize-anchor",
+        () => (resizeAnchorActive ? readLockedResizeSnapshot() : null),
+        (snap) => {
+          if (resizeAnchorActive && snap) {
+            applyLockedResizeSnapshot(snap);
+          }
+          resizeAnchorActive = false;
+          lockedResizeAnchor = null;
+          suppressTrackTransition = false;
+          zoomSuppressTransition = false;
+          // Frame 2: settle focus/dim & progress after browser commits final layout (zero Read-after-Write).
+          frameBatcher.schedule(
+            "post-resize-settle",
+            () => {
+              if (strip.length === 0 || loadingInitial || resizeAnchorActive) return null;
+              if (isHorizontal) {
+                return { horizontal: true as const };
+              }
+              if (!scrollEl) return null;
+              const scrollRect = scrollEl.getBoundingClientRect();
+              const scrollTop = scrollEl.scrollTop;
+              const maxScroll = Math.max(1, scrollEl.scrollHeight - scrollEl.clientHeight);
+              const focusSnap =
+                Date.now() >= zoomTransitionLockUntil
+                  ? readVerticalFocusSnapshot(scrollEl, scrollRect, scrollTop)
+                  : null;
+              return {
+                horizontal: false as const,
+                ratio: Math.min(1, Math.max(0, scrollTop / maxScroll)),
+                focusSnap,
+              };
+            },
+            (settle) => {
+              if (!settle || resizeAnchorActive) return;
+              if (settle.horizontal) {
+                updateHorizontalFocusNow();
+                captureCurrentProgressNow();
+              } else {
+                if (settle.focusSnap) {
+                  applyVerticalFocusSnapshot(settle.focusSnap, activeUrl);
+                }
+                captureCurrentProgressNow(!closingReader, settle.ratio);
+              }
+            }
+          );
         }
-        resizeAnchorActive = false;
-        lockedResizeAnchor = null;
-        suppressTrackTransition = false;
-        zoomSuppressTransition = false;
-        updateFocusNow();
-        captureCurrentProgressNow();
-      });
+      );
     } else {
       resizeAnchorActive = false;
       lockedResizeAnchor = null;
@@ -1580,10 +1797,10 @@
     if (!resizeAnchorActive) {
       cancelAllSmoothMotion();
       commitPendingVerticalZoom();
-      if (focusRaf !== null) {
-        window.cancelAnimationFrame(focusRaf);
-        focusRaf = null;
-      }
+      frameBatcher.cancel("focus");
+      frameBatcher.cancel("scroll-frame");
+      frameBatcher.cancel("post-resize-settle");
+      frameBatcher.cancel("seamless-center");
 
       const stableMatchesStrip =
         lastStableAnchor !== null &&
@@ -1593,20 +1810,24 @@
         lockedResizeAnchor = { ...lastStableAnchor };
       } else {
         let fallbackRatio = 0.45;
-        if (!isHorizontal && activeUrl) {
-          const curEl = scrollEl.querySelector<HTMLElement>(
-            `[data-page-key="${CSS.escape(`${activeUrl}:${focusedPageIdx}`)}"]`
-          );
-          if (curEl) {
-            const sRect = scrollEl.getBoundingClientRect();
-            const pRect = curEl.getBoundingClientRect();
-            fallbackRatio = captureIntraPageFocalRatio(
-              sRect.top,
-              sRect.height,
-              pRect.top,
-              pRect.height,
-              0.45
+        let atTop = false;
+        if (!isHorizontal) {
+          atTop = scrollEl.scrollTop <= 2;
+          if (activeUrl) {
+            const curEl = scrollEl.querySelector<HTMLElement>(
+              `[data-page-key="${CSS.escape(`${activeUrl}:${focusedPageIdx}`)}"]`
             );
+            if (curEl) {
+              const sRect = scrollEl.getBoundingClientRect();
+              const pRect = curEl.getBoundingClientRect();
+              fallbackRatio = captureIntraPageFocalRatio(
+                sRect.top,
+                sRect.height,
+                pRect.top,
+                pRect.height,
+                0.45
+              );
+            }
           }
         }
         lockedResizeAnchor = {
@@ -1614,7 +1835,7 @@
           pageIdx: focusedPageIdx,
           intraPageRatio: fallbackRatio,
           viewportAnchorFraction: 0.45,
-          atVeryTop: !isHorizontal && scrollEl.scrollTop <= 2,
+          atVeryTop: atTop,
           horizontalAtEnd: isHorizontal && horizontalAtEnd,
         };
       }
@@ -1629,16 +1850,17 @@
     }
 
     suppressAutoHideUntil = Date.now() + 700;
-    applyLockedResizeAnchor();
 
-    if (resizeRestoreRaf !== null) {
-      window.cancelAnimationFrame(resizeRestoreRaf);
-    }
-    resizeRestoreRaf = window.requestAnimationFrame(() => {
-      resizeRestoreRaf = null;
-      if (!resizeAnchorActive) return;
-      applyLockedResizeAnchor();
-    });
+    // Coalesce multiple window.resize + ResizeObserver events into at most ONE Read->Write rAF pass.
+    frameBatcher.schedule(
+      "resize-anchor",
+      () => (resizeAnchorActive ? readLockedResizeSnapshot() : null),
+      (snap) => {
+        if (resizeAnchorActive && snap) {
+          applyLockedResizeSnapshot(snap);
+        }
+      }
+    );
 
     if (resizeSettleTimer !== null) {
       window.clearTimeout(resizeSettleTimer);
@@ -1650,11 +1872,25 @@
   }
 
   function scheduleFocusUpdate() {
-    if (focusRaf !== null) return;
-    focusRaf = window.requestAnimationFrame(() => {
-      focusRaf = null;
-      updateFocusNow();
-    });
+    if (frameBatcher.hasPending("scroll-frame")) return;
+    frameBatcher.schedule(
+      "focus",
+      () => {
+        if (strip.length === 0 || loadingInitial || resizeAnchorActive) return null;
+        if (Date.now() < zoomTransitionLockUntil) return null;
+        if (isHorizontal) return { horizontal: true as const };
+        if (!scrollEl) return null;
+        return { horizontal: false as const, snap: readVerticalFocusSnapshot(scrollEl) };
+      },
+      (res) => {
+        if (!res || resizeAnchorActive) return;
+        if (res.horizontal) {
+          updateHorizontalFocusNow();
+        } else {
+          applyVerticalFocusSnapshot(res.snap, activeUrl);
+        }
+      }
+    );
   }
 
   function computeCurrentChapterRatio(): number {
@@ -1747,10 +1983,15 @@
     return Promise.resolve();
   }
 
-  function captureCurrentProgressNow(keepSessionActive = !closingReader) {
+  function captureCurrentProgressNow(
+    keepSessionActive = !closingReader,
+    precomputedRatio?: number
+  ) {
     if (!activeChapter || loadingInitial || isChapterAccessLocked(activeChapter)) return;
     let ratio = 0;
-    if (isHorizontal) {
+    if (precomputedRatio !== undefined && Number.isFinite(precomputedRatio)) {
+      ratio = Math.min(1, Math.max(0, precomputedRatio));
+    } else if (isHorizontal) {
       const totalGroups = Math.max(1, horizontalGroups.length);
       ratio = horizontalAtEnd
         ? 1
@@ -1816,14 +2057,19 @@
     aiScrollSettling = false;
     resizeAnchorActive = false;
     lockedResizeAnchor = null;
-    if (resizeRestoreRaf !== null) {
-      window.cancelAnimationFrame(resizeRestoreRaf);
-      resizeRestoreRaf = null;
+    frameBatcher.cancelAll();
+    for (const raf of [
+      trackTransitionRestoreRaf,
+      zoomTransitionRestoreRaf,
+      initialScrollVerifyRaf,
+      appendAdjustRaf,
+    ]) {
+      if (raf !== null) window.cancelAnimationFrame(raf);
     }
-    if (focusRaf !== null) {
-      window.cancelAnimationFrame(focusRaf);
-      focusRaf = null;
-    }
+    trackTransitionRestoreRaf = null;
+    zoomTransitionRestoreRaf = null;
+    initialScrollVerifyRaf = null;
+    appendAdjustRaf = null;
   }
 
   function markChapterReadLocalAndRemote(url: string) {
@@ -2033,7 +2279,11 @@
         scrollToStartOfContainer();
         restoredInitialScroll = true;
         updateFocusNow();
-        window.requestAnimationFrame(() => {
+        if (initialScrollVerifyRaf !== null) {
+          window.cancelAnimationFrame(initialScrollVerifyRaf);
+        }
+        initialScrollVerifyRaf = window.requestAnimationFrame(() => {
+          initialScrollVerifyRaf = null;
           if (seq === loadSeq && scrollEl && scrollRatio <= 0.02 && lastScrollOffset === 0) {
             scrollToStartOfContainer();
             updateFocusNow();
@@ -2194,7 +2444,7 @@
 
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("rtmaga:orientation-changed", onOrientationChanged);
-    window.addEventListener("resize", onWindowResize);
+    window.addEventListener("resize", onWindowResize, { passive: true });
 
     return () => {
       closingReader = true;
@@ -2451,6 +2701,8 @@
     ro.observe(el);
     return () => {
       ro.disconnect();
+      frameBatcher.cancel("resize-anchor");
+      frameBatcher.cancel("post-resize-settle");
     };
   });
 
@@ -2480,10 +2732,15 @@
     const track = seamlessTrackEl;
     if (!isHorizontalSeamless || !track || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
-      recalcSeamlessCenter(true);
+      // Avoid double work while resize-anchor batcher already owns this frame.
+      if (resizeAnchorActive) return;
+      scheduleSeamlessCenterRecalc(true);
     });
     ro.observe(track);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      frameBatcher.cancel("seamless-center");
+    };
   });
 
   async function prefetchNext(nextUrl: string) {
@@ -2549,12 +2806,16 @@
           : anchorScrollTop;
         scrollEl.scrollTop = targetTop;
         lastScrollOffset = targetTop;
-        window.requestAnimationFrame(() => {
+        if (appendAdjustRaf !== null) {
+          window.cancelAnimationFrame(appendAdjustRaf);
+        }
+        appendAdjustRaf = window.requestAnimationFrame(() => {
+          appendAdjustRaf = null;
           if (seq === loadSeq && scrollEl && Math.abs(scrollEl.scrollTop - targetTop) > 120) {
             scrollEl.scrollTop = targetTop;
             lastScrollOffset = targetTop;
           }
-          updateFocusNow();
+          scheduleFocusUpdate();
         });
       }
     } catch (err) {
@@ -3818,24 +4079,44 @@
     });
   }
 
-  function handleScroll() {
-    cancelLongPress();
-    if (isHorizontal || !scrollEl || strip.length === 0 || loadingInitial) return;
-    if (resizeAnchorActive) {
-      lastScrollOffset = scrollEl.scrollTop;
-      return;
-    }
-    verticalScroller.notifyExternalScroll(scrollEl.scrollTop);
+  interface VerticalScrollReadSnapshot {
+    top: number;
+    clientHeight: number;
+    scrollHeight: number;
+    sections: { url: string; offsetTop: number; offsetHeight: number }[];
+    focusSnap: VerticalFocusReadSnapshot | null;
+  }
 
-    wakeFloatingControls();
-    notifyAiScrollActivity();
-    if (Date.now() >= zoomTransitionLockUntil) {
-      scheduleFocusUpdate();
+  // Strict READ phase for coalesced vertical scroll frame (zero DOM or state writes).
+  function readVerticalScrollFrame(): VerticalScrollReadSnapshot | null {
+    if (isHorizontal || !scrollEl || strip.length === 0 || loadingInitial || resizeAnchorActive) {
+      return null;
     }
+    const top = scrollEl.scrollTop;
+    const clientHeight = scrollEl.clientHeight;
+    const scrollHeight = scrollEl.scrollHeight;
+    const sectionEls = scrollEl.querySelectorAll<HTMLElement>("[data-chapter-url]");
+    const sections: { url: string; offsetTop: number; offsetHeight: number }[] = [];
+    for (const sec of sectionEls) {
+      sections.push({
+        url: sec.dataset.chapterUrl ?? activeUrl,
+        offsetTop: sec.offsetTop,
+        offsetHeight: sec.offsetHeight,
+      });
+    }
+    const focusSnap =
+      Date.now() >= zoomTransitionLockUntil
+        ? readVerticalFocusSnapshot(scrollEl, scrollEl.getBoundingClientRect(), top)
+        : null;
+    return { top, clientHeight, scrollHeight, sections, focusSnap };
+  }
+
+  // Strict WRITE phase for coalesced vertical scroll frame (zero DOM reads).
+  function applyVerticalScrollFrame(snap: VerticalScrollReadSnapshot | null) {
+    if (!snap || isHorizontal || strip.length === 0 || loadingInitial || resizeAnchorActive) return;
 
     const suppressHide = scrubbing || Date.now() < suppressAutoHideUntil;
-
-    const top = scrollEl.scrollTop;
+    const { top, clientHeight, scrollHeight, sections, focusSnap } = snap;
     const delta = top - lastScrollOffset;
     showScrollTopBtn = top > 320;
 
@@ -3860,16 +4141,13 @@
     // Scale-correct scroll offset against unscaled `offsetTop`/`offsetHeight` when zoomed.
     const scaleFactor = zoomScale > 1.01 ? zoomScale : 1;
     const unscaledTop = top / scaleFactor;
-    const unscaledVpH = scrollEl.clientHeight / scaleFactor;
+    const unscaledVpH = clientHeight / scaleFactor;
     const viewportMid = unscaledTop + unscaledVpH * 0.35;
 
-    const sections = Array.from(scrollEl.querySelectorAll<HTMLElement>("[data-chapter-url]"));
-    let currentSection: HTMLElement | null = null;
-
+    let currentSection: { url: string; offsetTop: number; offsetHeight: number } | null = null;
     for (const sec of sections) {
-      const secTop = sec.offsetTop;
-      const secBottom = secTop + sec.offsetHeight;
-      if (viewportMid >= secTop && viewportMid <= secBottom) {
+      const secBottom = sec.offsetTop + sec.offsetHeight;
+      if (viewportMid >= sec.offsetTop && viewportMid <= secBottom) {
         currentSection = sec;
         break;
       }
@@ -3879,43 +4157,56 @@
         viewportMid < sections[0].offsetTop ? sections[0] : sections[sections.length - 1];
     }
 
+    let resolvedActiveUrl = activeUrl;
+    let resolvedChap: ChapterView | undefined;
+    let resolvedChapIdx = -1;
+    let resolvedChapLocked = false;
+    let chapterChanged = false;
+
     if (currentSection && restoredInitialScroll) {
-      const chapUrl = currentSection.dataset.chapterUrl ?? activeUrl;
-      const chapIdx = strip.findIndex((c) => normUrl(c.url) === normUrl(chapUrl));
-      const chap = chapIdx >= 0 ? strip[chapIdx] : undefined;
-      if (chap) {
-        const chapLocked = isChapterAccessLocked(chap);
-        const chapterChanged = normUrl(activeUrl) !== normUrl(chap.url);
-        activeUrl = chap.url;
-        if (chapterChanged) {
-          updateFocusNow();
-          if (behavior.autoMarkReadOnOpen && !chapLocked) {
-            markChapterReadLocalAndRemote(chap.url);
-          }
-          // Reclaim disk storage for earlier finished chapters (2+ chapters behind active view).
-          for (let i = 0; i <= chapIdx - 2; i += 1) {
-            const oldChap = strip[i];
-            if (oldChap) purgeFinishedChapterCache(oldChap.url);
-          }
+      resolvedChapIdx = strip.findIndex((c) => normUrl(c.url) === normUrl(currentSection.url));
+      resolvedChap = resolvedChapIdx >= 0 ? strip[resolvedChapIdx] : undefined;
+      if (resolvedChap) {
+        resolvedChapLocked = isChapterAccessLocked(resolvedChap);
+        chapterChanged = normUrl(activeUrl) !== normUrl(resolvedChap.url);
+        resolvedActiveUrl = resolvedChap.url;
+        activeUrl = resolvedChap.url;
+      }
+    }
+
+    // Apply focus + smoothstep dim scrims from the same frame's READ snapshot (zero re-read).
+    if (focusSnap) {
+      applyVerticalFocusSnapshot(focusSnap, resolvedActiveUrl);
+    }
+
+    if (currentSection && restoredInitialScroll && resolvedChap) {
+      if (chapterChanged) {
+        if (behavior.autoMarkReadOnOpen && !resolvedChapLocked) {
+          markChapterReadLocalAndRemote(resolvedChap.url);
         }
-        if (!chapLocked) {
-          const secHeight = Math.max(1, currentSection.offsetHeight - unscaledVpH);
-          const ratio = Math.min(1, Math.max(0, (unscaledTop - currentSection.offsetTop) / secHeight));
+        // Reclaim disk storage for earlier finished chapters (2+ chapters behind active view).
+        for (let i = 0; i <= resolvedChapIdx - 2; i += 1) {
+          const oldChap = strip[i];
+          if (oldChap) purgeFinishedChapterCache(oldChap.url);
+        }
+      }
+      if (!resolvedChapLocked) {
+        const secHeight = Math.max(1, currentSection.offsetHeight - unscaledVpH);
+        const ratio = Math.min(1, Math.max(0, (unscaledTop - currentSection.offsetTop) / secHeight));
 
-          scheduleSaveProgress(chap.url, chap.name, ratio, focusedPageIdx);
+        scheduleSaveProgress(resolvedChap.url, resolvedChap.name, ratio, focusedPageIdx);
 
-          if (ratio >= 0.85) {
-            markChapterReadLocalAndRemote(chap.url);
-          }
+        if (ratio >= 0.85) {
+          markChapterReadLocalAndRemote(resolvedChap.url);
         }
       }
     }
 
     if (!restoredInitialScroll || appendingNext) return;
-    const remaining = scrollEl.scrollHeight - (top + scrollEl.clientHeight);
+    const remaining = scrollHeight - (top + clientHeight);
     const tail = lastChapter;
     if (tail?.next && !isChapterAccessLocked(tail)) {
-      const progressAll = (top + scrollEl.clientHeight) / Math.max(1, scrollEl.scrollHeight);
+      const progressAll = (top + clientHeight) / Math.max(1, scrollHeight);
       if (progressAll >= 0.7) {
         void prefetchNext(tail.next);
       }
@@ -3923,6 +4214,23 @@
         void appendNextChapter();
       }
     }
+  }
+
+  function scheduleScrollFrame() {
+    frameBatcher.cancel("focus");
+    frameBatcher.schedule("scroll-frame", readVerticalScrollFrame, applyVerticalScrollFrame);
+  }
+
+  function handleScroll() {
+    cancelLongPress();
+    if (isHorizontal || !scrollEl || strip.length === 0 || loadingInitial) return;
+    if (resizeAnchorActive) return;
+    if (verticalScroller.isActive()) {
+      verticalScroller.notifyExternalScroll(scrollEl.scrollTop);
+    }
+    wakeFloatingControls();
+    notifyAiScrollActivity();
+    scheduleScrollFrame();
   }
 
   function scheduleSaveProgress(url: string, name: string, ratio: number, pageIndex: number) {
@@ -5428,7 +5736,7 @@
                   style="flex-direction: {isRtl ? 'row-reverse' : 'row'}; gap: 0px; opacity: {slideOpacity}; transition: {horizontalSlideDimTransitionCss};"
                 >
                   {#each group.items as entry (`${activeChapter.url}:${entry.pageIdx}`)}
-                    <div class="relative flex h-full shrink-0 items-center justify-center">
+                    <div class="reader-page-contain relative flex h-full shrink-0 items-center justify-center">
                       <PageImage
                         token={entry.token}
                         index={entry.pageIdx}
@@ -5498,7 +5806,7 @@
                     >
                       {#each slide.group.items as entry (`${activeChapter.url}:${entry.pageIdx}`)}
                         <div
-                          class="relative flex h-full items-center justify-center"
+                          class="reader-page-contain relative flex h-full items-center justify-center"
                           style={slide.group.items.length > 1
                             ? `max-width: calc((100% - ${(slide.group.items.length - 1) * hCfg.pageGapPx}px) / ${slide.group.items.length});`
                             : "width: 100%; max-width: 100%;"}
@@ -5634,24 +5942,26 @@
                 <div class="flex w-full flex-col" style="gap: {effectiveVerticalGapPx}px;">
                   {#each chap.images as token, imgIdx (`${chap.url}:${imgIdx}`)}
                     {@const pKey = `${chap.url}:${imgIdx}`}
-                    <PageImage
-                      {token}
-                      index={imgIdx}
-                      pageKey={pKey}
-                      loadMode={computePageLoadMode(
-                        imgIdx,
-                        focusedPageIdx,
-                        readerSettings.preloadImages,
-                        isActiveChap
-                      )}
-                      dimEnabled={vCfg.dimUnfocused && vCfg.dimLevel > 0}
-                      skipBroken={behavior.skipBrokenImages}
-                      bubbleZoomEnabled={aiBubbleZoom}
-                      translationEnabled={aiTranslateOn}
-                      peekOriginal={aiPeekOriginal}
-                      {activeBubbleKey}
-                      onImageLoaded={(info) => handlePageImageLoaded(chap.url, info)}
-                    />
+                    <div class="reader-page-contain w-full">
+                      <PageImage
+                        {token}
+                        index={imgIdx}
+                        pageKey={pKey}
+                        loadMode={computePageLoadMode(
+                          imgIdx,
+                          focusedPageIdx,
+                          readerSettings.preloadImages,
+                          isActiveChap
+                        )}
+                        dimEnabled={vCfg.dimUnfocused && vCfg.dimLevel > 0}
+                        skipBroken={behavior.skipBrokenImages}
+                        bubbleZoomEnabled={aiBubbleZoom}
+                        translationEnabled={aiTranslateOn}
+                        peekOriginal={aiPeekOriginal}
+                        {activeBubbleKey}
+                        onImageLoaded={(info) => handlePageImageLoaded(chap.url, info)}
+                      />
+                    </div>
                   {/each}
                 </div>
               {/if}

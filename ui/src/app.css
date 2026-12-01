@@ -269,6 +269,11 @@ input[type="radio"] {
   margin-top: -3px;
 }
 
+/* Safe layout/style containment for isolated Reader page wrappers (never paint-clips zoom, HUD, or badges). */
+.reader-page-contain {
+  contain: layout style;
+}
+
 /* GPU-composited interactive feedback (transform & opacity only, zero idle will-change bloat). */
 .gpu-press {
   transition:
