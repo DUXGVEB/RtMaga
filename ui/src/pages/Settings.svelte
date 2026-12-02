@@ -28,7 +28,14 @@
     StorageSubTab,
   } from "../lib/components/settings/types";
   import { LANGUAGE_OPTIONS } from "../lib/i18n";
-  import { adaptiveOverlay, backdropFade, badgePop, popoverPop, viewReveal } from "../lib/motion";
+  import {
+    adaptiveOverlay,
+    backdropFade,
+    badgePop,
+    popoverPop,
+    tabSlide,
+    viewReveal,
+  } from "../lib/motion";
   import { aiTranslateStore } from "../lib/stores/aiTranslate.svelte";
   import { appReleaseStore } from "../lib/stores/appRelease.svelte";
   import { deviceEnv } from "../lib/stores/deviceEnv.svelte";
@@ -64,7 +71,18 @@
     subTarget?: SettingsSubTarget;
   } = $props();
 
+  const SETTINGS_TAB_ORDER: SettingsTabKey[] = [
+    "general",
+    "reader",
+    "floating",
+    "accessibility",
+    "network",
+    "storage",
+    "system",
+  ];
+
   let activeTab = $state<SettingsTabKey>("general");
+  let settingsTabDir = $state<-1 | 0 | 1>(0);
   let mobileScreen = $state<"hub" | SettingsTabKey>("hub");
   let storageSubTab = $state<StorageSubTab>("source");
   let searchQuery = $state("");
@@ -206,15 +224,23 @@
         : t.a11yOneHandedDefault
   );
 
-  const activeAiTierLabel = $derived(
-    aiTranslateStore.activeTier === "qwen3_vl_2b"
-      ? t.a11yModelTier2Badge
-      : t.a11yModelLiteBadge
-  );
+  const activeAiEngineLabel = $derived.by(() => {
+    const engine = s.accessibility.translationEngine ?? aiTranslateStore.activeEngine;
+    if (engine === "ai_local") {
+      return aiTranslateStore.tier2Ready ? t.aiPillLocalBadge : t.aiPillGgFallbackBadge;
+    }
+    return t.aiPillGgBadge;
+  });
 
-  const accessibilitySummaryText = $derived(
-    deviceEnv.isMobile ? `${oneHandedLabel} · ${activeAiTierLabel}` : activeAiTierLabel
-  );
+  const accessibilitySummaryText = $derived.by(() => {
+    const parts: string[] = [];
+    if (deviceEnv.isMobile) parts.push(oneHandedLabel);
+    parts.push(activeAiEngineLabel);
+    if (s.accessibility.aiTranslationOverlay) {
+      parts.push(t.a11yStatusReady);
+    }
+    return parts.join(" · ");
+  });
 
   const networkSummaryText = $derived.by(() => {
     const dnsPart = s.doh.enabled ? `DNS ${s.doh.providerId}` : t.netSystemDns;
@@ -301,6 +327,9 @@
   }
 
   function selectTab(tab: SettingsTabKey) {
+    const prevIdx = SETTINGS_TAB_ORDER.indexOf(activeTab);
+    const nextIdx = SETTINGS_TAB_ORDER.indexOf(tab);
+    settingsTabDir = prevIdx === nextIdx ? 0 : nextIdx > prevIdx ? 1 : -1;
     activeTab = tab;
     mobileScreen = tab;
     searchQuery = "";
@@ -480,7 +509,7 @@
       anchorId: "settings-accessibility",
       title: t.settingsTabAccessibility,
       subtitle: accessibilitySummaryText,
-      keywords: `${t.settingsTabAccessibility} ${t.a11yOneHandedTitle} ${t.a11yBubbleZoomTitle} ${t.a11yAiTranslateTitle} ${t.a11yTargetLangTitle} ${t.a11yNmtPacksTitle} ${t.a11yModelSectionTitle} ${t.a11yModelLiteTitle} ${t.a11yModelTier2Title} accessibility one handed left right bubble zoom ai translate model qwen lite language pack tro nang mot tay phong to khung thoai dich ngon ngu`,
+      keywords: `${t.settingsTabAccessibility} ${t.a11yOneHandedTitle} ${t.a11yTranslationEngineTitle} ${t.a11yGgTranslateToggleTitle} ${t.a11yLocalAiTranslateToggleTitle} ${t.aiEngineGgLabel} ${t.aiEngineLocalLabel} ${t.a11yBubbleZoomTitle} ${t.a11yAiTranslateTitle} ${t.aiNewCharPromptToggle} ${t.a11yTargetLangTitle} ${t.a11yModelSectionTitle} ${t.a11yOcrEngineTitle} ${t.a11yModelTier2Title} accessibility one handed left right gg translate gg dich ai local bubble zoom ocr qwen tro nang mot tay phong to khung thoai dich dong co dich ngon ngu`,
     },
     {
       id: "network",
@@ -976,107 +1005,118 @@
 
       <!-- Standardized Detail Content Pane -->
       <div class="min-w-0 flex-1 max-w-3xl {mobileScreen === 'hub' ? 'hidden md:block' : 'block'}">
-        <!-- Desktop Category Heading -->
-        <div
-          class="mb-5 hidden items-baseline justify-between gap-4 border-b pb-3 md:flex"
-          style="border-color: var(--border);"
-        >
-          <h2 class="text-lg font-semibold tracking-tight" style="color: var(--text);">
-            {tabLabel(activeTab)}
-          </h2>
-          {#if activeCategorySummary}
-            <span class="truncate text-xs" style="color: var(--text-muted);">
-              {activeCategorySummary}
-            </span>
-          {/if}
-        </div>
+        {#key activeTab}
+          <div
+            in:tabSlide|local={{
+              dir: settingsTabDir,
+              axis: "y",
+              duration: 175,
+              distance: 18,
+            }}
+          >
+            <!-- Desktop Category Heading -->
+            <div
+              class="mb-5 hidden items-baseline justify-between gap-4 border-b pb-3 md:flex"
+              style="border-color: var(--border);"
+            >
+              <h2 class="text-lg font-semibold tracking-tight" style="color: var(--text);">
+                {tabLabel(activeTab)}
+              </h2>
+              {#if activeCategorySummary}
+                <span class="truncate text-xs" style="color: var(--text-muted);">
+                  {activeCategorySummary}
+                </span>
+              {/if}
+            </div>
 
-        {#if activeTab === "general"}
-          <SettingsGeneralView
-            settings={s}
-            {t}
-            {notifPerm}
-            {resettingSection}
-            bind:accentOpen
-            bind:navOrderOpen
-            onPatch={patch}
-            onResetSection={handleResetSection}
-            onRequestNotifPermission={requestAndroidNotifPermission}
-          />
-        {:else if activeTab === "reader"}
-          <SettingsReaderView
-            settings={s}
-            {t}
-            {resettingSection}
-            bind:behaviorOpen={readerBehaviorOpen}
-            onPatch={patch}
-            onResetSection={handleResetSection}
-            onOpenAccessibility={() => selectTab("accessibility")}
-          />
-        {:else if activeTab === "floating"}
-          <SettingsFloatingView
-            settings={s}
-            {t}
-            {resettingSection}
-            bind:placementOpen={floatingPlacementOpen}
-            onPatch={patch}
-            onResetSection={handleResetSection}
-          />
-        {:else if activeTab === "accessibility"}
-          <SettingsAccessibilityView
-            settings={s}
-            {t}
-            {activeLanguageLabel}
-            {resettingSection}
-            onPatch={patch}
-            onResetSection={handleResetSection}
-          />
-        {:else if activeTab === "network"}
-          <SettingsNetworkView
-            settings={s}
-            {t}
-            {resettingSection}
-            bind:supplementalOpen
-            onPatch={patch}
-            onResetSection={handleResetSection}
-          />
-        {:else if activeTab === "storage"}
-          <SettingsStorageView
-            settings={s}
-            {t}
-            {cache}
-            {cacheBySource}
-            {cacheByManga}
-            {hiddenManga}
-            bind:storageSubTab
-            {clearingCache}
-            {clearingScopeKey}
-            {resettingSection}
-            onPatch={patch}
-            onResetSection={handleResetSection}
-            onBackupImported={() => {
-              void loadHiddenManga();
-              void loadCacheInfo();
-            }}
-            onClearAllCache={clearAllCache}
-            onClearSourceCache={clearSourceCache}
-            onClearMangaCache={clearMangaCache}
-            onOpenHiddenManga={openHiddenManga}
-            onUnhideManga={unhideManga}
-            onRequestDeleteHidden={(item) => {
-              pendingDeleteHidden = item;
-            }}
-          />
-        {:else}
-          <SettingsSystemView
-            {t}
-            bind:feedbackOpen
-            bind:diagnosticsOpen
-            onRequestResetAll={() => {
-              showResetAllModal = true;
-            }}
-          />
-        {/if}
+            {#if activeTab === "general"}
+              <SettingsGeneralView
+                settings={s}
+                {t}
+                {notifPerm}
+                {resettingSection}
+                bind:accentOpen
+                bind:navOrderOpen
+                onPatch={patch}
+                onResetSection={handleResetSection}
+                onRequestNotifPermission={requestAndroidNotifPermission}
+              />
+            {:else if activeTab === "reader"}
+              <SettingsReaderView
+                settings={s}
+                {t}
+                {resettingSection}
+                bind:behaviorOpen={readerBehaviorOpen}
+                onPatch={patch}
+                onResetSection={handleResetSection}
+                onOpenAccessibility={() => selectTab("accessibility")}
+              />
+            {:else if activeTab === "floating"}
+              <SettingsFloatingView
+                settings={s}
+                {t}
+                {resettingSection}
+                bind:placementOpen={floatingPlacementOpen}
+                onPatch={patch}
+                onResetSection={handleResetSection}
+              />
+            {:else if activeTab === "accessibility"}
+              <SettingsAccessibilityView
+                settings={s}
+                {t}
+                {activeLanguageLabel}
+                {resettingSection}
+                onPatch={patch}
+                onResetSection={handleResetSection}
+              />
+            {:else if activeTab === "network"}
+              <SettingsNetworkView
+                settings={s}
+                {t}
+                {resettingSection}
+                bind:supplementalOpen
+                onPatch={patch}
+                onResetSection={handleResetSection}
+              />
+            {:else if activeTab === "storage"}
+              <SettingsStorageView
+                settings={s}
+                {t}
+                {cache}
+                {cacheBySource}
+                {cacheByManga}
+                {hiddenManga}
+                bind:storageSubTab
+                {clearingCache}
+                {clearingScopeKey}
+                {resettingSection}
+                onPatch={patch}
+                onResetSection={handleResetSection}
+                onBackupImported={() => {
+                  void loadHiddenManga();
+                  void loadCacheInfo();
+                }}
+                onClearAllCache={clearAllCache}
+                onClearSourceCache={clearSourceCache}
+                onClearMangaCache={clearMangaCache}
+                onOpenHiddenManga={openHiddenManga}
+                onUnhideManga={unhideManga}
+                onRequestDeleteHidden={(item) => {
+                  pendingDeleteHidden = item;
+                }}
+              />
+            {:else}
+              <SettingsSystemView
+                {t}
+                bind:feedbackOpen
+                bind:diagnosticsOpen
+                onRequestResetAll={() => {
+                  showResetAllModal = true;
+                }}
+              />
+            {/if}
+          </div>
+        {/key}
       </div>
     </div>
   {/if}

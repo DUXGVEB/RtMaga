@@ -1,7 +1,7 @@
 <script lang="ts">
   import { X } from "lucide-svelte";
   import { imgProxyUrl } from "../api";
-  import { backdropFade, pressable, viewReveal } from "../motion";
+  import { backdropFade, modalScale, pressable } from "../motion";
   import { settingsStore } from "../stores/settings.svelte";
   import LatticeLoader from "./LatticeLoader.svelte";
 
@@ -66,7 +66,7 @@
     </button>
 
     <div
-      transition:viewReveal|local={{ duration: 160, y: 6 }}
+      transition:modalScale|local={{ duration: 185, start: 0.94, y: 8 }}
       class="relative z-10 flex max-h-[88dvh] max-w-[92vw] items-center justify-center"
     >
       <img

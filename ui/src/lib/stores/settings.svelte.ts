@@ -13,6 +13,7 @@ import { toasts } from "./toast.svelte";
 
 const ALL_FLOATING_SCREENS: FloatingScreenKey[] = [
   "home",
+  "sources",
   "browse",
   "bookmarks",
   "history",
@@ -99,6 +100,8 @@ export const DEFAULT_SETTINGS: Settings = {
     oneHandedMode: "default",
     bubbleAutoZoom: false,
     aiTranslationOverlay: false,
+    translationEngine: "gg_translate",
+    newCharacterPromptEnabled: true,
     translationModelTier: "lite",
     translationTargetLang: null,
     firstAiPromptSeen: false,

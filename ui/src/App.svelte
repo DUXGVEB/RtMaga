@@ -382,6 +382,7 @@
             data-route-shell
             in:tabSlide|local={{
               dir: router.lastTabSlideDir,
+              axis: deviceEnv.layoutTier === "compact" ? "x" : "y",
               duration:
                 router.current.name === "manga" && heroTransitionStore.active !== null
                   ? 120

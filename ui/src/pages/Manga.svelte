@@ -1153,7 +1153,8 @@
               <img
                 src={imgProxyUrl(manga.coverToken)}
                 alt={manga.title}
-                decoding="sync"
+                loading="eager"
+                decoding={coverCache.isDecoded(manga.id, manga.coverToken) ? "sync" : "async"}
                 onload={() => {
                   if (manga?.coverToken) coverCache.markDecoded(manga.id, manga.coverToken);
                 }}

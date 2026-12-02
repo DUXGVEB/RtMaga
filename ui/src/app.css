@@ -30,6 +30,8 @@
   --dur-base: 175ms;
   --dur-slow: 200ms;
   --surface-glass-solid: rgba(255, 255, 255, 0.96);
+  --surface-popover: rgba(255, 255, 255, 0.96);
+  --surface-popover-solid: #ffffff;
 
   /* 3D Tactile Button Elevation Tokens (Light) */
   --btn-3d-specular: inset 0 1px 0 rgba(255, 255, 255, 0.28);
@@ -95,6 +97,8 @@
   --surface-subtle: #101016;
   --surface-glass: rgba(19, 19, 25, 0.84);
   --surface-glass-solid: rgba(19, 19, 25, 0.96);
+  --surface-popover: rgba(18, 18, 25, 0.95);
+  --surface-popover-solid: #14141c;
   --border: #252531;
   --border-strong: #353546;
   --text: #f3f3f6;
@@ -230,6 +234,19 @@ input[type="radio"] {
   background-color: var(--surface-glass);
   backdrop-filter: blur(18px) saturate(145%);
   -webkit-backdrop-filter: blur(18px) saturate(145%);
+}
+
+/* High-legibility elevated popover/toast surface over busy manga artwork. */
+.popover-surface {
+  background-color: var(--surface-popover-solid);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+}
+
+:root:not([data-platform="android"]) .popover-surface {
+  background-color: var(--surface-popover);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
 }
 
 /* Modal & sheet scrim: static blur desktop-only, clean opaque tint on Android WebView. */

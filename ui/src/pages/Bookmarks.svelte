@@ -227,11 +227,12 @@
                 class="block h-full w-full cursor-pointer text-left"
               >
                 {#if item.coverToken && !failedCovers[item.mangaId]}
+                  {@const decoded = coverCache.isDecoded(item.mangaId, item.coverToken)}
                   <img
                     src={imgProxyUrl(item.coverToken)}
                     alt={item.title}
-                    loading="lazy"
-                    decoding="async"
+                    loading={decoded ? "eager" : "lazy"}
+                    decoding={decoded ? "sync" : "async"}
                     onload={() => {
                       if (item.coverToken) coverCache.markDecoded(item.mangaId, item.coverToken);
                     }}

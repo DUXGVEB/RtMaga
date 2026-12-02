@@ -1,10 +1,17 @@
 <script lang="ts">
-  import { PanelLeft, PanelRight, RotateCcw, Smartphone } from "lucide-svelte";
+  import { Download, PanelLeft, PanelRight, RotateCcw, Smartphone } from "lucide-svelte";
+  import { onMount } from "svelte";
   import { LANGUAGE_OPTIONS, type FullDictionary } from "../../i18n";
   import { viewReveal } from "../../motion";
   import { aiTranslateStore } from "../../stores/aiTranslate.svelte";
   import { deviceEnv } from "../../stores/deviceEnv.svelte";
-  import type { Language, OneHandedMode, Settings, SettingsSection } from "../../types";
+  import type {
+    Language,
+    OneHandedMode,
+    Settings,
+    SettingsSection,
+    TranslationEngine,
+  } from "../../types";
   import ToggleSwitch from "../ToggleSwitch.svelte";
   import TranslationModelPanel from "../TranslationModelPanel.svelte";
   import SettingGroup from "./SettingGroup.svelte";
@@ -29,11 +36,50 @@
     onResetSection,
   }: Props = $props();
 
+  onMount(() => {
+    void aiTranslateStore.init();
+  });
+
   const oneHandedOptions: { value: OneHandedMode; label: string }[] = $derived([
     { value: "left", label: t.a11yOneHandedLeft },
     { value: "right", label: t.a11yOneHandedRight },
     { value: "default", label: t.a11yOneHandedDefault },
   ]);
+
+  const activeEngine = $derived<TranslationEngine>(
+    s.accessibility.translationEngine ?? aiTranslateStore.activeEngine
+  );
+  const tier2Supported = $derived(aiTranslateStore.tier2Supported);
+  const tier2Ready = $derived(aiTranslateStore.tier2Ready);
+  const isFallbackToGg = $derived(activeEngine === "ai_local" && !tier2Ready);
+  const newCharPromptOn = $derived(s.accessibility.newCharacterPromptEnabled ?? true);
+
+  const runningEngineBadge = $derived(
+    isFallbackToGg
+      ? t.aiPillGgFallbackBadge
+      : activeEngine === "ai_local"
+        ? t.aiPillLocalBadge
+        : t.aiPillGgBadge
+  );
+
+  const translateToggleLabel = $derived(
+    activeEngine === "ai_local"
+      ? t.a11yLocalAiTranslateToggleTitle
+      : t.a11yGgTranslateToggleTitle
+  );
+
+  const translateToggleDesc = $derived(
+    activeEngine === "gg_translate"
+      ? t.a11yTranslationToggleDescGg
+      : isFallbackToGg
+        ? t.a11yTranslationToggleDescLocalFallback
+        : t.a11yTranslationToggleDescLocalReady
+  );
+
+  async function selectEngine(engine: TranslationEngine) {
+    if (engine === activeEngine) return;
+    await aiTranslateStore.setEngine(engine);
+  }
 </script>
 
 <div in:viewReveal|local={{ duration: 165, y: 6 }} class="flex flex-col gap-5">
@@ -83,19 +129,73 @@
       </SettingRow>
     {/if}
 
+    <SettingRow
+      label={t.a11yTranslationEngineTitle}
+      description={t.aiStatusActiveEngine(runningEngineBadge)}
+      layout="responsive"
+    >
+      <div
+        class="inline-grid w-full grid-cols-2 gap-1 rounded-xl border p-1 sm:w-auto sm:min-w-[16rem]"
+        style="border-color: var(--border); background-color: var(--surface-subtle);"
+        role="radiogroup"
+        aria-label={t.a11yTranslationEngineTitle}
+      >
+        <button
+          type="button"
+          role="radio"
+          aria-checked={activeEngine === "gg_translate"}
+          onclick={() => void selectEngine("gg_translate")}
+          class="engine-seg-btn"
+          class:engine-seg-btn-active={activeEngine === "gg_translate"}
+        >
+          <span class="truncate font-semibold">{t.aiEngineGgLabel}</span>
+          <span class="truncate text-[10px] opacity-75">{t.aiEngineGgDesc}</span>
+        </button>
+
+        <button
+          type="button"
+          role="radio"
+          aria-checked={activeEngine === "ai_local"}
+          disabled={!tier2Supported}
+          onclick={() => void selectEngine("ai_local")}
+          class="engine-seg-btn disabled:opacity-45"
+          class:engine-seg-btn-active={activeEngine === "ai_local"}
+        >
+          <span class="inline-flex items-center gap-1 truncate font-semibold">
+            <span>{t.aiEngineLocalLabel}</span>
+            {#if !tier2Ready && tier2Supported}
+              <Download size={10} style="color: var(--accent);" aria-hidden="true" />
+            {/if}
+          </span>
+          <span class="truncate text-[10px] opacity-75">{t.aiEngineLocalDesc}</span>
+        </button>
+      </div>
+    </SettingRow>
+
+    <SettingRow label={translateToggleLabel} description={translateToggleDesc}>
+      <ToggleSwitch
+        checked={s.accessibility.aiTranslationOverlay}
+        ariaLabel={translateToggleLabel}
+        onchange={(checked) => void aiTranslateStore.requestToggleTranslation(checked)}
+      />
+    </SettingRow>
+
     <SettingRow label={t.a11yBubbleZoomTitle}>
       <ToggleSwitch
         checked={s.accessibility.bubbleAutoZoom}
         ariaLabel={t.a11yBubbleZoomTitle}
-        onchange={(checked) => aiTranslateStore.requestToggleBubbleZoom(checked)}
+        onchange={(checked) => void aiTranslateStore.requestToggleBubbleZoom(checked)}
       />
     </SettingRow>
 
-    <SettingRow label={t.a11yAiTranslateTitle}>
+    <SettingRow label={t.aiNewCharPromptToggle}>
       <ToggleSwitch
-        checked={s.accessibility.aiTranslationOverlay}
-        ariaLabel={t.a11yAiTranslateTitle}
-        onchange={(checked) => aiTranslateStore.requestToggleTranslation(checked)}
+        checked={newCharPromptOn}
+        ariaLabel={t.aiNewCharPromptToggle}
+        onchange={(checked) =>
+          onPatch((d) => {
+            d.accessibility.newCharacterPromptEnabled = checked;
+          })}
       />
     </SettingRow>
 
@@ -105,7 +205,7 @@
         value={s.accessibility.translationTargetLang ?? ""}
         onchange={(e) => {
           const val = (e.currentTarget as HTMLSelectElement).value;
-          aiTranslateStore.setTargetLanguage(val ? (val as Language) : null);
+          void aiTranslateStore.setTargetLanguage(val ? (val as Language) : null);
         }}
         class="setting-select w-full sm:w-52"
       >
@@ -135,6 +235,9 @@
     font-size: 0.75rem;
     font-weight: 500;
     cursor: pointer;
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
   }
 
   .seg-btn-active {
@@ -144,8 +247,36 @@
     box-shadow: var(--shadow-sm);
   }
 
+  .engine-seg-btn {
+    display: flex;
+    min-height: 2.75rem;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.1rem;
+    padding: 0.35rem 0.65rem;
+    border: 1px solid transparent;
+    border-radius: 0.6rem;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 0.75rem;
+    line-height: 1.2;
+    cursor: pointer;
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      border-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out);
+  }
+
+  .engine-seg-btn-active {
+    background-color: var(--surface);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+  }
+
   .setting-select {
-    min-height: 2.25rem;
+    min-height: 2.35rem;
     border-radius: 0.65rem;
     border: 1px solid var(--border);
     background-color: var(--surface-subtle);
@@ -161,8 +292,8 @@
 
   .setting-icon-btn {
     display: inline-flex;
-    width: 2.1rem;
-    height: 2.1rem;
+    width: 2.25rem;
+    height: 2.25rem;
     flex-shrink: 0;
     align-items: center;
     justify-content: center;

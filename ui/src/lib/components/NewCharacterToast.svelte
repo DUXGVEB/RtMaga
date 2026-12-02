@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Check, Pencil, UserPlus, X } from "lucide-svelte";
-  import { fly } from "svelte/transition";
+  import { toastSlide } from "../motion";
   import { settingsStore } from "../stores/settings.svelte";
   import type { NewCharacterCandidate } from "../types";
 
@@ -47,6 +47,10 @@
       .replace("{pronouns}", pronouns);
   });
 
+  function stopEvt(e: Event) {
+    e.stopPropagation();
+  }
+
   async function handleConfirm() {
     if (!candidate || saving) return;
     saving = true;
@@ -61,52 +65,59 @@
 </script>
 
 {#if candidate}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
-    transition:fly|local={{ y: 16, duration: 180 }}
+    transition:toastSlide|local={{ duration: 175 }}
     role="status"
     aria-live="polite"
-    class="glass-chrome fixed bottom-18 left-1/2 z-45 flex w-[min(92vw,24rem)] -translate-x-1/2 flex-col gap-2 rounded-2xl border px-3.5 py-2.5 text-xs"
-    style="border-color: var(--border); box-shadow: var(--shadow-lg);"
+    onpointerdown={stopEvt}
+    ontouchstart={stopEvt}
+    onclick={stopEvt}
+    onwheel={stopEvt}
+    class="popover-surface fixed bottom-18 left-1/2 z-45 flex w-[min(92vw,24rem)] -translate-x-1/2 flex-col gap-2.5 rounded-2xl px-3.5 py-3 text-xs"
+    style="color: var(--text);"
   >
     <div class="flex items-start justify-between gap-2">
       <div class="flex items-start gap-2">
-        <UserPlus size={14} class="mt-0.5 shrink-0" style="color: var(--accent);" />
-        <p class="leading-snug" style="color: var(--text-primary);">{promptText}</p>
+        <UserPlus size={15} class="mt-0.5 shrink-0" style="color: var(--accent);" />
+        <p class="leading-snug font-medium" style="color: var(--text);">{promptText}</p>
       </div>
       <button
         type="button"
         onclick={onDismiss}
-        class="gpu-press -mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg opacity-65 hover:opacity-100"
+        class="gpu-press -mt-0.5 -mr-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition-colors"
+        style="color: var(--text-muted); background: var(--surface-subtle);"
         aria-label={t.cancel}
       >
-        <X size={13} />
+        <X size={14} />
       </button>
     </div>
 
     {#if editing}
-      <div class="flex flex-col gap-1.5 pt-0.5">
+      <div class="flex flex-col gap-2 pt-0.5">
         <div class="grid grid-cols-2 gap-1.5">
           <input
             type="text"
             bind:value={draftName}
             placeholder={t.aiNewCharNamePlaceholder}
-            class="w-full rounded-lg border px-2 py-1 text-[11px] outline-none"
-            style="border-color: var(--border); background: var(--bg-subtle); color: var(--text-primary);"
+            class="min-h-[34px] w-full rounded-lg border px-2.5 py-1 text-[11px] outline-none focus:border-[var(--accent)]"
+            style="border-color: var(--border); background: var(--surface-subtle); color: var(--text);"
           />
           <input
             type="text"
             bind:value={draftPronouns}
             placeholder={t.aiNewCharPronounsPlaceholder}
-            class="w-full rounded-lg border px-2 py-1 text-[11px] outline-none"
-            style="border-color: var(--border); background: var(--bg-subtle); color: var(--text-primary);"
+            class="min-h-[34px] w-full rounded-lg border px-2.5 py-1 text-[11px] outline-none focus:border-[var(--accent)]"
+            style="border-color: var(--border); background: var(--surface-subtle); color: var(--text);"
           />
         </div>
         <div class="flex items-center justify-end gap-1.5">
           <button
             type="button"
             onclick={() => (editing = false)}
-            class="gpu-press rounded-lg px-2.5 py-1 text-[11px] font-medium opacity-80 hover:opacity-100"
-            style="background: var(--bg-subtle);"
+            class="gpu-press min-h-[34px] rounded-xl border px-3 py-1 text-[11px] font-medium"
+            style="border-color: var(--border); background: var(--surface-subtle); color: var(--text);"
           >
             {t.cancel}
           </button>
@@ -114,7 +125,7 @@
             type="button"
             disabled={saving}
             onclick={handleConfirm}
-            class="gpu-press flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
+            class="gpu-press flex min-h-[34px] items-center gap-1 rounded-xl px-3 py-1 text-[11px] font-semibold disabled:opacity-50"
             style="background: var(--accent); color: var(--accent-fg);"
           >
             <Check size={12} />
@@ -127,8 +138,8 @@
         <button
           type="button"
           onclick={() => (editing = true)}
-          class="gpu-press flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium"
-          style="background: var(--bg-subtle); color: var(--text-primary);"
+          class="gpu-press flex min-h-[34px] items-center gap-1.5 rounded-xl border px-3 py-1 text-[11px] font-medium"
+          style="border-color: var(--border); background: var(--surface-subtle); color: var(--text);"
         >
           <Pencil size={11} />
           <span>{t.aiNewCharEdit}</span>
@@ -137,7 +148,7 @@
           type="button"
           disabled={saving}
           onclick={handleConfirm}
-          class="gpu-press flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
+          class="gpu-press flex min-h-[34px] items-center gap-1.5 rounded-xl px-3 py-1 text-[11px] font-semibold disabled:opacity-50"
           style="background: var(--accent); color: var(--accent-fg);"
         >
           <Check size={12} />
