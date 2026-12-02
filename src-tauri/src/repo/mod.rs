@@ -1,5 +1,6 @@
 //! SQLite repository layer backed by `sqlx` in WAL mode.
 
+pub(crate) mod ai_context;
 pub(crate) mod bookmark;
 pub(crate) mod diagnostics;
 pub(crate) mod extensions;

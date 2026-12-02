@@ -218,6 +218,7 @@ impl InferenceBackend for Tier2LlamaBackend {
 pub(crate) struct AiEngine {
     data_dir: PathBuf,
     active_tier: RwLock<TranslationModelTier>,
+    active_engine: RwLock<crate::settings::TranslationEngine>,
     tier1: Arc<dyn InferenceBackend>,
     tier2: Arc<dyn InferenceBackend>,
     cache: AiResultCache,
@@ -255,6 +256,7 @@ impl AiEngine {
         Self {
             data_dir: data_dir.to_path_buf(),
             active_tier: RwLock::new(initial_tier),
+            active_engine: RwLock::new(crate::settings::TranslationEngine::default()),
             tier1: Arc::new(Tier1OnnxBackend::new()),
             tier2: Arc::new(Tier2LlamaBackend::new()),
             cache: AiResultCache::new(data_dir),
@@ -374,6 +376,7 @@ impl AiEngine {
             active_jobs: self.active_jobs.load(Ordering::Relaxed),
             models,
             nmt_packs,
+            active_engine: *self.active_engine.read().await,
         }
     }
 
@@ -405,6 +408,11 @@ impl AiEngine {
     /// Synchronizes the active tier from persisted settings without failing when weights are absent.
     pub(crate) async fn sync_active_tier(&self, tier: TranslationModelTier) {
         *self.active_tier.write().await = tier;
+    }
+
+    /// Updates the active translation engine (`gg_translate` or `ai_local`).
+    pub(crate) async fn set_engine(&self, engine: crate::settings::TranslationEngine) {
+        *self.active_engine.write().await = engine;
     }
 
     /// Hot-switches the active AI backend tier without restarting the app, hard-unloading the
@@ -764,6 +772,477 @@ impl AiEngine {
         Ok(self.status(app).await)
     }
 
+    /// Hard-unloads all AI runtimes, purges RAM/disk caches, and purges SQLite Tier 2 & Tier 3
+    /// caches while preserving Tier 1 (`series_ai_context` and `series_glossary`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if purging disk or SQLite caches fails.
+    pub(crate) async fn hard_unload_and_purge_with_db(
+        &self,
+        app: Option<&AppHandle>,
+        db: &crate::repo::Database,
+    ) -> Result<AiStatusView, AppError> {
+        let status = self.hard_unload_and_purge(app).await?;
+        db.purge_ai_tier2_and_tier3_caches().await?;
+        Ok(status)
+    }
+
+    /// v4.1.0 Dual-Engine page translation with 3-Tier Cache, Tier 2 OCR reuse, 3-Stream Context,
+    /// XML protocol, hallucination retry, and Cache Integrity Guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if image decoding or fatal runtime errors occur.
+    #[expect(dead_code, reason = "used by v4.1.0 dual-engine IPC")]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "v4.1.0 page translation entrypoint carries optional series/chapter/layout/engine context"
+    )]
+    pub(crate) async fn translate_page_with_context(
+        &self,
+        app: Option<&AppHandle>,
+        image_bytes: &[u8],
+        page_key: &str,
+        target_lang: &str,
+        mode: AiPageMode,
+        focus_y: Option<u16>,
+        on_region: Option<&tauri::ipc::Channel<TranslatedRegionView>>,
+        series_id: Option<i64>,
+        chapter_id: Option<&str>,
+        page_index: Option<i64>,
+        layout: Option<crate::services::ai::ReadingLayoutMode>,
+        engine_override: Option<crate::settings::TranslationEngine>,
+        db: Option<&crate::repo::Database>,
+        proxy: Option<&mangacore::ProxyConfig>,
+    ) -> Result<PageAiResultView, AppError> {
+        let started = Instant::now();
+        if mode.is_detect_only() {
+            return self
+                .infer_raw_bytes(
+                    app,
+                    page_key.to_owned(),
+                    image_bytes.to_vec(),
+                    target_lang.to_owned(),
+                    mode,
+                    self.job_generation.load(Ordering::Relaxed),
+                    started,
+                    focus_y.unwrap_or(500),
+                    None,
+                )
+                .await;
+        }
+
+        let storage_root = self.storage_root(app);
+        let requested_engine = match engine_override {
+            Some(e) => e,
+            None => *self.active_engine.read().await,
+        };
+        let caps = app.map_or_else(
+            AiRuntimeCapabilities::default,
+            crate::android_env::get_runtime_capabilities,
+        );
+        let tier2_supported = if cfg!(target_os = "android") {
+            caps.llama_jni_ready
+        } else {
+            true
+        };
+        let tier2_installed = tier2_supported && Tier2LlamaBackend::is_installed(&storage_root);
+
+        let effective_engine = match requested_engine {
+            crate::settings::TranslationEngine::AiLocal if !tier2_installed => {
+                crate::settings::TranslationEngine::GgTranslate
+            }
+            other => other,
+        };
+
+        let page_hash = AiResultCache::compute_image_hash(image_bytes);
+        let mut main_context = String::new();
+        let mut glossary_terms = Vec::new();
+        if let (Some(sid), Some(database)) = (series_id, db) {
+            if matches!(
+                effective_engine,
+                crate::settings::TranslationEngine::AiLocal
+            ) && let Ok(Some(ctx)) = database.get_series_ai_context(sid).await
+            {
+                main_context = ctx.main_context;
+            }
+            if let Ok(entries) = database.list_series_glossary(sid, true).await {
+                glossary_terms = entries
+                    .into_iter()
+                    .map(|g| crate::services::ai::protocol::GlossaryTerm {
+                        raw_name: g.raw_name,
+                        translated_name: g.translated_name,
+                        pronouns: g.pronouns,
+                        note: g.note,
+                    })
+                    .collect();
+            }
+        }
+
+        let context_hash = AiResultCache::compute_context_hash(&main_context, &glossary_terms);
+        let tier3_key = AiResultCache::tier3_cache_key(
+            &page_hash,
+            effective_engine,
+            &context_hash,
+            target_lang,
+        );
+
+        if let Some(cached) = self.cache.get(&tier3_key).await {
+            if let Some(ch) = on_region {
+                for r in &cached.regions {
+                    let _ = ch.send(r.clone());
+                }
+            }
+            return Ok(cached);
+        }
+
+        if let Some(database) = db
+            && let Ok(Some(json)) = database
+                .get_ai_translation_cache(
+                    &page_hash,
+                    AiResultCache::engine_id_str(effective_engine),
+                    &context_hash,
+                    target_lang,
+                )
+                .await
+            && let Ok(mut parsed) = serde_json::from_str::<PageAiResultView>(&json)
+        {
+            parsed.from_cache = true;
+            if let Some(ch) = on_region {
+                for r in &parsed.regions {
+                    let _ = ch.send(r.clone());
+                }
+            }
+            return Ok(parsed);
+        }
+
+        let expected_gen = self.job_generation.load(Ordering::Relaxed);
+        let cancel_rx = self.job_cancel_tx.subscribe();
+        let _active_guard = ActiveJobGuard(&self.active_jobs);
+        let _permit = self
+            .inference_gate
+            .acquire()
+            .await
+            .map_err(|e| AppError::Internal {
+                message: format!("AI inference gate closed: {e}"),
+            })?;
+
+        if *cancel_rx.borrow() != expected_gen {
+            return Ok(PageAiResultView {
+                page_key: page_key.to_owned(),
+                tier_used: *self.active_tier.read().await,
+                target_lang: target_lang.to_owned(),
+                detect_only: false,
+                from_cache: false,
+                cancelled: true,
+                aborted: true,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                image_width: 0,
+                image_height: 0,
+                regions: Vec::new(),
+                missing_nmt_packs: Vec::new(),
+                error: None,
+                engine_used: effective_engine,
+                new_characters: Vec::new(),
+            });
+        }
+
+        // Tier 2 OCR Cache lookup or PP-OCRv6_tiny extraction.
+        #[expect(
+            clippy::items_after_statements,
+            reason = "local serialization DTO for Tier 2 OCR cache"
+        )]
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct CachedOcrBox {
+            bbox: [u16; 4],
+            text: String,
+            confidence: f32,
+        }
+        let mut raw_boxes: Option<(u32, u32, Vec<crate::services::ai::clustering::RawOcrBox>)> =
+            None;
+        if let (Some(chap_id), Some(p_idx), Some(database)) = (chapter_id, page_index, db)
+            && let Ok(Some((w, h, b_json))) =
+                database.get_ai_ocr_cache(chap_id, p_idx, &page_hash).await
+            && let Ok(cached_boxes) = serde_json::from_str::<Vec<CachedOcrBox>>(&b_json)
+        {
+            let boxes = cached_boxes
+                .into_iter()
+                .map(|b| crate::services::ai::clustering::RawOcrBox {
+                    bbox: b.bbox,
+                    text: b.text,
+                    confidence: b.confidence,
+                })
+                .collect();
+            raw_boxes = Some((w, h, boxes));
+        }
+
+        let (image_width, image_height, boxes) = if let Some(hit) = raw_boxes {
+            hit
+        } else {
+            let raw_vec = image_bytes.to_vec();
+            let page_owned = tokio::task::spawn_blocking(move || {
+                crate::services::ai::preprocess::preprocess_image_bytes(&raw_vec)
+            })
+            .await
+            .map_err(|e| AppError::Internal {
+                message: format!("preprocess worker failed: {e}"),
+            })??;
+            let req = InferenceRequest {
+                app,
+                storage_root: &storage_root,
+                temp_dir: &self.cache.temp_dir(),
+                page: &page_owned,
+                target_lang,
+                mode: AiPageMode::Translate,
+                focus_y: focus_y.unwrap_or(500),
+                on_partial: None,
+                offload: GpuOffloadMode::CpuFallback,
+            };
+            let ocr_runtime = Tier1OnnxBackend::new();
+            let Some((w, h, extracted)) = ocr_runtime
+                .extract_ocr_boxes(&req, cancel_rx.clone(), expected_gen)
+                .await?
+            else {
+                return Ok(PageAiResultView {
+                    page_key: page_key.to_owned(),
+                    tier_used: *self.active_tier.read().await,
+                    target_lang: target_lang.to_owned(),
+                    detect_only: false,
+                    from_cache: false,
+                    cancelled: true,
+                    aborted: true,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    image_width: page_owned.original_width,
+                    image_height: page_owned.original_height,
+                    regions: Vec::new(),
+                    missing_nmt_packs: Vec::new(),
+                    error: None,
+                    engine_used: effective_engine,
+                    new_characters: Vec::new(),
+                });
+            };
+            if let (Some(chap_id), Some(p_idx), Some(database)) = (chapter_id, page_index, db) {
+                let to_cache: Vec<CachedOcrBox> = extracted
+                    .iter()
+                    .map(|b| CachedOcrBox {
+                        bbox: b.bbox,
+                        text: b.text.clone(),
+                        confidence: b.confidence,
+                    })
+                    .collect();
+                if let Ok(b_json) = serde_json::to_string(&to_cache) {
+                    let _ = database
+                        .put_ai_ocr_cache(chap_id, p_idx, &page_hash, w, h, &b_json)
+                        .await;
+                }
+            }
+            (w, h, extracted)
+        };
+
+        let bubbles = crate::services::ai::clustering::cluster_and_order_bubbles(
+            &boxes,
+            layout.unwrap_or_default(),
+        );
+
+        let mut new_characters = Vec::new();
+        let mut final_engine = effective_engine;
+        let translated_texts: Vec<String> = match effective_engine {
+            crate::settings::TranslationEngine::GgTranslate => {
+                match crate::services::ai::gg_translate::translate_bubbles_gg(
+                    proxy,
+                    &bubbles,
+                    target_lang,
+                    &glossary_terms,
+                    cancel_rx.clone(),
+                    expected_gen,
+                )
+                .await?
+                {
+                    Some(texts) => texts,
+                    None => {
+                        return Ok(PageAiResultView {
+                            page_key: page_key.to_owned(),
+                            tier_used: *self.active_tier.read().await,
+                            target_lang: target_lang.to_owned(),
+                            detect_only: false,
+                            from_cache: false,
+                            cancelled: true,
+                            aborted: true,
+                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                            image_width,
+                            image_height,
+                            regions: Vec::new(),
+                            missing_nmt_packs: Vec::new(),
+                            error: None,
+                            engine_used: effective_engine,
+                            new_characters: Vec::new(),
+                        });
+                    }
+                }
+            }
+            crate::settings::TranslationEngine::AiLocal => {
+                let sys_prompt = crate::services::ai::protocol::build_translation_system_prompt(
+                    target_lang,
+                    &main_context,
+                    &glossary_terms,
+                );
+                let usr_prompt =
+                    crate::services::ai::protocol::build_translation_user_payload(&bubbles);
+                let llm = Tier2LlamaBackend::new();
+                let mut parsed_ok = None;
+                for temp in [0.15_f32, 0.02_f32] {
+                    let Some(raw) = llm
+                        .infer_text_only(
+                            app,
+                            &storage_root,
+                            &sys_prompt,
+                            &usr_prompt,
+                            temp,
+                            cancel_rx.clone(),
+                            expected_gen,
+                        )
+                        .await?
+                    else {
+                        return Ok(PageAiResultView {
+                            page_key: page_key.to_owned(),
+                            tier_used: TranslationModelTier::Qwen3Vl2B,
+                            target_lang: target_lang.to_owned(),
+                            detect_only: false,
+                            from_cache: false,
+                            cancelled: true,
+                            aborted: true,
+                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                            image_width,
+                            image_height,
+                            regions: Vec::new(),
+                            missing_nmt_packs: Vec::new(),
+                            error: None,
+                            engine_used: effective_engine,
+                            new_characters: Vec::new(),
+                        });
+                    };
+                    let parsed =
+                        crate::services::ai::protocol::parse_xml_translation_output(&raw, &bubbles);
+                    let src_all: String = bubbles
+                        .iter()
+                        .map(|b| b.source_text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let out_all: String = bubbles
+                        .iter()
+                        .map(|b| {
+                            parsed
+                                .translations
+                                .get(&b.id)
+                                .map_or(b.source_text.as_str(), String::as_str)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if matches!(
+                        crate::services::ai::protocol::check_hallucination(&src_all, &out_all),
+                        crate::services::ai::protocol::HallucinationVerdict::Ok
+                    ) {
+                        parsed_ok = Some(parsed);
+                        break;
+                    }
+                }
+
+                if let Some(parsed) = parsed_ok {
+                    new_characters = parsed.new_characters;
+                    bubbles
+                        .iter()
+                        .map(|b| {
+                            parsed
+                                .translations
+                                .get(&b.id)
+                                .cloned()
+                                .unwrap_or_else(|| b.source_text.clone())
+                        })
+                        .collect()
+                } else {
+                    final_engine = crate::settings::TranslationEngine::GgTranslate;
+                    crate::services::ai::gg_translate::translate_bubbles_gg(
+                        proxy,
+                        &bubbles,
+                        target_lang,
+                        &glossary_terms,
+                        cancel_rx.clone(),
+                        expected_gen,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| bubbles.iter().map(|b| b.source_text.clone()).collect())
+                }
+            }
+        };
+
+        let regions: Vec<TranslatedRegionView> = bubbles
+            .iter()
+            .zip(translated_texts)
+            .map(|(b, text)| TranslatedRegionView {
+                text,
+                source_text: Some(b.source_text.clone()),
+                bbox: b.bbox,
+                confidence: b.confidence,
+                id: b.id,
+                rect: b.rect,
+                role: b.role,
+            })
+            .collect();
+
+        if let Some(ch) = on_region {
+            for r in &regions {
+                let _ = ch.send(r.clone());
+            }
+        }
+
+        let result = PageAiResultView {
+            page_key: page_key.to_owned(),
+            tier_used: match final_engine {
+                crate::settings::TranslationEngine::GgTranslate => TranslationModelTier::Lite,
+                crate::settings::TranslationEngine::AiLocal => TranslationModelTier::Qwen3Vl2B,
+            },
+            target_lang: target_lang.to_owned(),
+            detect_only: false,
+            from_cache: false,
+            cancelled: false,
+            aborted: false,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            image_width,
+            image_height,
+            regions,
+            missing_nmt_packs: Vec::new(),
+            error: None,
+            engine_used: final_engine,
+            new_characters,
+        };
+
+        // Cache Integrity Guard: NEVER write cancelled/aborted results to Tier 3.
+        if !result.cancelled && !result.aborted {
+            self.cache.put(&tier3_key, &result).await;
+            if let Some(database) = db
+                && let Ok(json) = serde_json::to_string(&result)
+            {
+                let _ = database
+                    .put_ai_translation_cache(
+                        &page_hash,
+                        AiResultCache::engine_id_str(final_engine),
+                        &context_hash,
+                        target_lang,
+                        &json,
+                    )
+                    .await;
+            }
+        }
+
+        Ok(result)
+    }
+
     /// Runs speech-bubble detection (`AiPageMode::DetectOnly`) or progressive viewport-first
     /// on-device manga page translation (`AiPageMode::Translate`) for a signed `img://` `page_token`.
     ///
@@ -932,6 +1411,9 @@ impl AiEngine {
                     regions: page_res.regions,
                     missing_nmt_packs: page_res.missing_nmt_packs,
                     error: page_res.error,
+                    engine_used: crate::settings::TranslationEngine::default(),
+                    aborted: false,
+                    new_characters: Vec::new(),
                 };
                 if cacheable {
                     self.cache.put(&cache_key, &result).await;
@@ -968,6 +1450,7 @@ impl AiEngine {
         storage_root: &Path,
         mode: AiPageMode,
     ) -> TranslationModelTier {
+        let _started = Instant::now();
         if mode.is_detect_only() {
             return TranslationModelTier::Lite;
         }
@@ -1084,6 +1567,9 @@ fn build_partial_regions_callback(
             regions,
             missing_nmt_packs: Vec::new(),
             error: None,
+            engine_used: crate::settings::TranslationEngine::default(),
+            aborted: false,
+            new_characters: Vec::new(),
         });
     });
     Some(cb)
@@ -1109,6 +1595,9 @@ fn cancelled_result(
         regions: Vec::new(),
         missing_nmt_packs: Vec::new(),
         error: None,
+        engine_used: crate::settings::TranslationEngine::default(),
+        aborted: true,
+        new_characters: Vec::new(),
     }
 }
 

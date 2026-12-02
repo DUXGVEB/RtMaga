@@ -608,6 +608,79 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
+#[cfg(target_os = "android")]
+pub(crate) fn recognize_tier1_ocr_only(
+    app: &AppHandle,
+    image_path: &Path,
+    focus_y: Option<u16>,
+) -> Result<Vec<AndroidDetectedLine>, AppError> {
+    detect_tier1_bubble_groups(app, image_path, focus_y)
+}
+
+#[cfg(not(target_os = "android"))]
+#[expect(dead_code, reason = "called on Android target")]
+pub(crate) fn recognize_tier1_ocr_only(
+    _app: &AppHandle,
+    _image_path: &std::path::Path,
+    _focus_y: Option<u16>,
+) -> Result<Vec<()>, AppError> {
+    Err(AppError::Internal {
+        message: "recognize_tier1_ocr_only is only available on Android".to_owned(),
+    })
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn infer_tier2_text(
+    app: &AppHandle,
+    model_path: &Path,
+    system_prompt: &str,
+    user_prompt: &str,
+    temperature: f32,
+    max_tokens: u32,
+) -> Result<String, AppError> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args<'a> {
+        model_path: String,
+        system_prompt: &'a str,
+        user_prompt: &'a str,
+        temperature: f32,
+        max_tokens: u32,
+    }
+    #[derive(serde::Deserialize)]
+    struct Resp {
+        text: String,
+    }
+    let resp: Resp = invoke_ai_runtime(
+        app,
+        "inferTier2Text",
+        Args {
+            model_path: model_path.to_string_lossy().into_owned(),
+            system_prompt,
+            user_prompt,
+            temperature,
+            max_tokens,
+        },
+    )?;
+    Ok(resp.text)
+}
+
+#[cfg(not(target_os = "android"))]
+#[expect(dead_code, reason = "called on Android target")]
+pub(crate) fn infer_tier2_text(
+    _app: &AppHandle,
+    _model_path: &std::path::Path,
+    _system_prompt: &str,
+    _user_prompt: &str,
+    _temperature: f32,
+    _max_tokens: u32,
+) -> Result<String, AppError> {
+    Err(AppError::Internal {
+        message: "infer_tier2_text is only available on Android".to_owned(),
+    })
+}
+
+#[cfg(target_os = "android")]
 pub(crate) use imp::{
     cancel_active_ai_jobs, check_notification_permission, delete_ml_kit_model,
     detect_tier1_bubble_groups, download_ml_kit_model, export_backup_saf, get_ai_storage_dir,

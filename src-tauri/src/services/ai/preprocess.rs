@@ -8,7 +8,7 @@ use image::{DynamicImage, GenericImageView, ImageFormat, RgbImage};
 use serde::Deserialize;
 
 use crate::error::AppError;
-use crate::services::ai::TranslatedRegionView;
+use crate::services::ai::{BubbleRole, NormalizedRect, TranslatedRegionView};
 
 /// Maximum pixel dimension (width or height) sent to any on-device AI model.
 pub(crate) const MAX_AI_IMAGE_DIM: u32 = 1024;
@@ -221,6 +221,9 @@ pub(crate) fn parse_vlm_compact_json(raw: &str) -> Vec<TranslatedRegionView> {
             source_text: None,
             bbox,
             confidence: 0.92,
+            id: 0,
+            rect: NormalizedRect::default(),
+            role: BubbleRole::default(),
         });
     }
     regions
@@ -310,6 +313,32 @@ fn round_positive_u32(value: f64) -> u32 {
     )]
     {
         clamped as u32
+    }
+}
+
+/// Clamps a floating-point coordinate to `[0.0, 1.0]`, returning `0.0` for non-finite values.
+pub(crate) fn clamp_unit_f32(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    v.clamp(0.0, 1.0)
+}
+
+/// Clamps a [`NormalizedRect`] to `[0.0, 1.0]` and rejects degenerate rects where `w <= 0.0` or
+/// `h <= 0.0` (or non-finite).
+#[expect(dead_code, reason = "contract helper")]
+pub(crate) fn validate_normalized_rect(rect: NormalizedRect) -> Option<NormalizedRect> {
+    if !rect.x.is_finite() || !rect.y.is_finite() || !rect.w.is_finite() || !rect.h.is_finite() {
+        return None;
+    }
+    let x = clamp_unit_f32(rect.x);
+    let y = clamp_unit_f32(rect.y);
+    let w = clamp_unit_f32(rect.w).min(1.0 - x);
+    let h = clamp_unit_f32(rect.h).min(1.0 - y);
+    if w > 0.0 && h > 0.0 {
+        Some(NormalizedRect { x, y, w, h })
+    } else {
+        None
     }
 }
 

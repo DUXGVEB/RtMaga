@@ -165,6 +165,84 @@ impl Tier1OnnxBackend {
         }
     }
 
+    /// Runs `PP-OCRv6_tiny` detection + recognition only (without NMT translation) and returns
+    /// raw OCR boxes suitable for Tier 2 caching and spatial clustering.
+    ///
+    /// Returns `Ok(None)` when cancelled before completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] on fatal I/O or unrecoverable platform bridge failures.
+    #[expect(dead_code, reason = "used by v4.1.0 dual-engine pipeline")]
+    pub(crate) async fn extract_ocr_boxes(
+        &self,
+        req: &InferenceRequest<'_>,
+        cancel_rx: watch::Receiver<u64>,
+        expected_gen: u64,
+    ) -> Result<Option<(u32, u32, Vec<crate::services::ai::clustering::RawOcrBox>)>, AppError> {
+        if *cancel_rx.borrow() != expected_gen {
+            return Ok(None);
+        }
+
+        #[cfg(target_os = "android")]
+        {
+            if let Some(handle) = req.app {
+                let tmp_file = write_temp_inference_jpeg(req.temp_dir, req.page).await?;
+                self.loaded.store(true, Ordering::Relaxed);
+                let h = handle.clone();
+                let img_path = tmp_file.path().to_path_buf();
+                let focus_y = req.focus_y;
+
+                let lines = tokio::task::spawn_blocking(move || {
+                    crate::android_env::recognize_tier1_ocr_only(&h, &img_path, focus_y)
+                })
+                .await
+                .map_err(|e| AppError::Internal {
+                    message: format!("Android Tier 1 OCR worker failed: {e}"),
+                })??;
+
+                if *cancel_rx.borrow() != expected_gen {
+                    return Ok(None);
+                }
+
+                let boxes = lines
+                    .into_iter()
+                    .map(|l| crate::services::ai::clustering::RawOcrBox {
+                        bbox: l.bbox,
+                        text: l.text,
+                        confidence: l.confidence,
+                    })
+                    .collect();
+                return Ok(Some((req.page.width, req.page.height, boxes)));
+            }
+        }
+
+        let Some(res) = self.infer_page(req, cancel_rx, expected_gen).await? else {
+            return Ok(None);
+        };
+        let boxes = res
+            .regions
+            .into_iter()
+            .filter_map(|r| {
+                let text = r.source_text.unwrap_or(r.text);
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(crate::services::ai::clustering::RawOcrBox {
+                        bbox: r.bbox,
+                        text,
+                        confidence: r.confidence,
+                    })
+                }
+            })
+            .collect();
+        Ok(Some((
+            req.page.original_width,
+            req.page.original_height,
+            boxes,
+        )))
+    }
+
     #[cfg(target_os = "android")]
     async fn infer_android(
         &self,
@@ -414,6 +492,9 @@ impl Tier1OnnxBackend {
                 source_text: None,
                 bbox: *bbox,
                 confidence: 0.88,
+                id: 0,
+                rect: crate::services::ai::NormalizedRect::default(),
+                role: crate::services::ai::BubbleRole::default(),
             })
             .collect();
 
@@ -949,6 +1030,9 @@ fn fallback_boxes_to_regions(boxes: Vec<[u16; 4]>) -> Vec<TranslatedRegionView> 
             source_text: None,
             bbox,
             confidence: 0.78,
+            id: 0,
+            rect: crate::services::ai::NormalizedRect::default(),
+            role: crate::services::ai::BubbleRole::default(),
         })
         .collect()
 }

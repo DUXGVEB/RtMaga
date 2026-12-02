@@ -43,6 +43,59 @@ impl AiResultCache {
         self.cache_dir.join("tmp")
     }
 
+    /// Computes a stable SHA-256 hex hash of raw image bytes.
+    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
+    pub(crate) fn compute_image_hash(bytes: &[u8]) -> String {
+        hex_lower(&Sha256::digest(bytes))
+    }
+
+    /// Computes a stable SHA-256 hex hash of `main_context` + approved glossary terms.
+    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
+    pub(crate) fn compute_context_hash(
+        main_context: &str,
+        glossary: &[crate::services::ai::protocol::GlossaryTerm],
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(main_context.trim().as_bytes());
+        for term in glossary {
+            hasher.update(b"\n");
+            hasher.update(term.raw_name.as_bytes());
+            hasher.update(b"=");
+            hasher.update(term.translated_name.as_bytes());
+            hasher.update(b"|");
+            hasher.update(term.pronouns.as_bytes());
+        }
+        hex_lower(&hasher.finalize())
+    }
+
+    /// Returns the canonical engine identifier string for Tier 3 cache keys.
+    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
+    pub(crate) const fn engine_id_str(engine: crate::settings::TranslationEngine) -> &'static str {
+        match engine {
+            crate::settings::TranslationEngine::GgTranslate => "gg_translate",
+            crate::settings::TranslationEngine::AiLocal => "ai_local",
+        }
+    }
+
+    /// Computes a stable, filesystem-safe SHA-256 Tier 3 cache key.
+    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
+    pub(crate) fn tier3_cache_key(
+        page_hash: &str,
+        engine: crate::settings::TranslationEngine,
+        context_hash: &str,
+        target_lang: &str,
+    ) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(page_hash.as_bytes());
+        hasher.update(b"|");
+        hasher.update(Self::engine_id_str(engine).as_bytes());
+        hasher.update(b"|");
+        hasher.update(context_hash.as_bytes());
+        hasher.update(b"|");
+        hasher.update(target_lang.trim().to_ascii_lowercase().as_bytes());
+        hex_lower(&hasher.finalize())
+    }
+
     /// Computes a stable, filesystem-safe SHA-256 cache key for a page request.
     pub(crate) fn cache_key(
         page_key: &str,
@@ -80,9 +133,9 @@ impl AiResultCache {
         Some(parsed)
     }
 
-    /// Stores a completed, non-cancelled page result into RAM and disk atomically.
+    /// Stores a completed, non-cancelled, non-aborted page result into RAM and disk atomically.
     pub(crate) async fn put(&self, key: &str, result: &PageAiResultView) {
-        if result.cancelled {
+        if result.cancelled || result.aborted {
             return;
         }
         self.insert_ram_bounded(key.to_owned(), result.clone());
@@ -207,9 +260,15 @@ mod tests {
                 source_text: Some("こんにちは".to_owned()),
                 bbox: [100, 100, 300, 220],
                 confidence: 0.95,
+                id: 0,
+                rect: crate::services::ai::NormalizedRect::default(),
+                role: crate::services::ai::BubbleRole::default(),
             }],
             missing_nmt_packs: Vec::new(),
             error: None,
+            engine_used: crate::settings::TranslationEngine::default(),
+            aborted: false,
+            new_characters: Vec::new(),
         }
     }
 

@@ -1794,38 +1794,37 @@ impl HttpClient {
             .await
     }
 
+    async fn acquire_priority_gate(
+        &self,
+        priority: RequestPriority,
+    ) -> (
+        Option<ForegroundGuard>,
+        Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
+        match priority {
+            RequestPriority::Foreground => (Some(self.enter_foreground()), None),
+            RequestPriority::Prefetch => {
+                self.wait_for_foreground_idle().await;
+                (None, None)
+            }
+            RequestPriority::Background => {
+                self.wait_for_foreground_idle().await;
+                let bg_permit = Arc::clone(&self.inner.bg_gate)
+                    .acquire_owned()
+                    .await
+                    .expect("background request semaphore is never closed");
+                self.wait_for_foreground_idle().await;
+                (None, Some(bg_permit))
+            }
+        }
+    }
+
     async fn acquire_host_permit_with_priority(
         &self,
         url: &Url,
         priority: RequestPriority,
     ) -> PermitBundle {
-        let fg_guard = match priority {
-            RequestPriority::Foreground => Some(self.enter_foreground()),
-            RequestPriority::Prefetch => {
-                if self.inner.foreground_active.load(Ordering::Acquire) > 0 {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        self.wait_for_foreground_idle(),
-                    )
-                    .await;
-                }
-                None
-            }
-            RequestPriority::Background => {
-                self.wait_for_foreground_idle().await;
-                None
-            }
-        };
-        let bg_permit = if priority == RequestPriority::Background {
-            let p = Arc::clone(&self.inner.bg_gate)
-                .acquire_owned()
-                .await
-                .expect("background request semaphore is never closed");
-            self.wait_for_foreground_idle().await;
-            Some(p)
-        } else {
-            None
-        };
+        let (fg_guard, bg_permit) = self.acquire_priority_gate(priority).await;
 
         wait_for_host_cooldown(&self.inner.host_cooldowns, url).await;
         let host = url.host_str().unwrap_or("default").to_ascii_lowercase();
@@ -1866,33 +1865,7 @@ impl HttpClient {
         url: &Url,
         priority: RequestPriority,
     ) -> PermitBundle {
-        let fg_guard = match priority {
-            RequestPriority::Foreground => Some(self.enter_foreground()),
-            RequestPriority::Prefetch => {
-                if self.inner.foreground_active.load(Ordering::Acquire) > 0 {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        self.wait_for_foreground_idle(),
-                    )
-                    .await;
-                }
-                None
-            }
-            RequestPriority::Background => {
-                self.wait_for_foreground_idle().await;
-                None
-            }
-        };
-        let bg_permit = if priority == RequestPriority::Background {
-            let p = Arc::clone(&self.inner.bg_gate)
-                .acquire_owned()
-                .await
-                .expect("background request semaphore is never closed");
-            self.wait_for_foreground_idle().await;
-            Some(p)
-        } else {
-            None
-        };
+        let (fg_guard, bg_permit) = self.acquire_priority_gate(priority).await;
 
         wait_for_host_cooldown(&self.inner.host_cooldowns, url).await;
         let host = url.host_str().unwrap_or("default").to_ascii_lowercase();
@@ -1913,15 +1886,14 @@ impl HttpClient {
             None
         };
 
-        // If foreground traffic is active and only 1 slot remains for this host, give foreground
-        // a brief head-start before prefetch claims the last slot.
-        if priority == RequestPriority::Prefetch
-            && self.inner.foreground_active.load(Ordering::Acquire) > 0
-            && self.inner.img_limiter.available_permits(&host) <= 1
+        // If foreground traffic became active while waiting on cooldowns/429 gates, yield
+        // before claiming an image slot so viewport requests always win.
+        if matches!(
+            priority,
+            RequestPriority::Prefetch | RequestPriority::Background
+        ) && self.inner.foreground_active.load(Ordering::Acquire) > 0
         {
-            let _ =
-                tokio::time::timeout(Duration::from_millis(200), self.wait_for_foreground_idle())
-                    .await;
+            self.wait_for_foreground_idle().await;
         }
         let permit = self.inner.img_limiter.acquire(&host).await;
         wait_for_host_cooldown(&self.inner.host_cooldowns, url).await;
@@ -3882,6 +3854,44 @@ mod tests {
         assert!(
             bg_acquired_at >= release_at,
             "background permit must only be acquired after foreground finishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefetch_priority_waits_until_foreground_requests_finish() {
+        let client = HttpClient::new().expect("default http client");
+        let url = Url::parse("https://priority-prefetch.example.com/img.jpg").expect("valid url");
+
+        let fg_permit = client
+            .acquire_img_permit_with_priority(&url, RequestPriority::Foreground)
+            .await;
+
+        let pf_client = client.clone();
+        let pf_url = url.clone();
+        let pf_task = tokio::spawn(async move {
+            let _pf = pf_client
+                .acquire_img_permit_with_priority(&pf_url, RequestPriority::Prefetch)
+                .await;
+            Instant::now()
+        });
+
+        // Prefetch must stay blocked even beyond the old 250ms timeout while foreground is active.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !pf_task.is_finished(),
+            "prefetch request must yield while a foreground request is active"
+        );
+
+        let release_at = Instant::now();
+        drop(fg_permit);
+
+        let pf_acquired_at = tokio::time::timeout(Duration::from_secs(2), pf_task)
+            .await
+            .expect("prefetch task should unblock after foreground completes")
+            .expect("prefetch task should not panic");
+        assert!(
+            pf_acquired_at >= release_at,
+            "prefetch permit must only be acquired after foreground finishes"
         );
     }
 

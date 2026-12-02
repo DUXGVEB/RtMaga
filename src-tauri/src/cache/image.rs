@@ -203,9 +203,9 @@ fn infer_content_type_from_bytes(bytes: &[u8]) -> String {
         .unwrap_or_else(|| "image/jpeg".to_owned())
 }
 
-/// Maximum byte budget for the hot in-RAM cover thumbnail cache (`24 MiB` holds ~400–800
+/// Maximum byte budget for the hot in-RAM cover thumbnail cache (`50 MiB` holds ~1000+
 /// compressed covers so Home, Bookmarks, History, Sources, and Manga detail paint with zero I/O).
-const COVER_RAM_CACHE_MAX_BYTES: u64 = 24 * 1024 * 1024;
+const COVER_RAM_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Maximum byte budget for the hot in-RAM active chapter page cache.
 #[cfg(target_os = "android")]
@@ -224,7 +224,7 @@ const EVICT_WRITE_INTERVAL: u32 = 16;
 const COVER_THUMB_MAX_W: u32 = 360;
 const COVER_THUMB_MAX_H: u32 = 540;
 const COVER_THUMB_SKIP_BYTES: usize = 45 * 1024;
-const COVER_THUMB_JPEG_QUALITY: u8 = 80;
+const COVER_THUMB_JPEG_QUALITY: u8 = 78;
 
 /// Downscales and re-encodes large cover images into lightweight JPEG thumbnails (~18–35 KB)
 /// off the async executor so list/grid views decode fast and occupy minimal RAM/disk.
@@ -252,9 +252,12 @@ pub(crate) async fn compress_cover_thumbnail(bytes: Bytes, content_type: &str) -
     }
 }
 
-fn compress_cover_thumbnail_sync(raw: &[u8], _content_type: &str) -> Option<(Vec<u8>, String)> {
+fn compress_cover_thumbnail_sync(raw: &[u8], content_type: &str) -> Option<(Vec<u8>, String)> {
     let img = image::load_from_memory(raw).ok()?;
     let (w, h) = (img.width(), img.height());
+    if content_type.eq_ignore_ascii_case("image/webp") && w <= COVER_THUMB_MAX_W {
+        return None;
+    }
     if w <= 128 && h <= 128 {
         return None;
     }
@@ -316,6 +319,7 @@ pub(crate) struct ImageCache {
     db: Database,
     in_flight: Arc<DashMap<String, watch::Sender<bool>>>,
     index_mem: Arc<DashMap<String, CachedIndexEntry>>,
+    cover_series_index: Arc<DashMap<i64, String>>,
     cover_ram: MokaCache<String, CachedImage>,
     page_ram: MokaCache<String, CachedImage>,
     full_cover_ram: MokaCache<String, CachedImage>,
@@ -420,6 +424,7 @@ impl ImageCache {
             db,
             in_flight: Arc::new(DashMap::new()),
             index_mem,
+            cover_series_index: Arc::new(DashMap::new()),
             cover_ram,
             page_ram,
             full_cover_ram,
@@ -605,6 +610,9 @@ impl ImageCache {
         meta.chapter_url = None;
 
         if let Some(hit) = self.cover_ram.get(key).await {
+            if let Some(series_id) = meta.manga_id {
+                self.cover_series_index.insert(series_id, key.to_owned());
+            }
             match self.inspect_ram_hit_meta(key, &meta) {
                 RamHitMetaAction::FastHit | RamHitMetaAction::RouteToCover => {}
                 RamHitMetaAction::Update(mut entry) => {
@@ -619,16 +627,48 @@ impl ImageCache {
             return Some(hit);
         }
 
-        let data = self.read_or_migrate_cover_file(key).await?;
+        if let Some(series_id) = meta.manga_id
+            && let Some(mapped_key) = self
+                .cover_series_index
+                .get(&series_id)
+                .map(|e| e.value().clone())
+            && mapped_key != key
+            && let Some(hit) = self.cover_ram.get(&mapped_key).await
+        {
+            return Some(hit);
+        }
+
+        let resolved_key = if let Some(data) = self.read_or_migrate_cover_file(key).await {
+            (key.to_owned(), data)
+        } else if let Some(series_id) = meta.manga_id
+            && let Some(mapped_key) = self
+                .cover_series_index
+                .get(&series_id)
+                .map(|e| e.value().clone())
+            && mapped_key != key
+            && let Some(data) = self.read_or_migrate_cover_file(&mapped_key).await
+        {
+            (mapped_key, data)
+        } else {
+            return None;
+        };
+        let (effective_key, data) = resolved_key;
+        if let Some(series_id) = meta.manga_id {
+            self.cover_series_index
+                .insert(series_id, effective_key.clone());
+        }
         let now = now_unix_secs();
 
-        if let Some(mut entry) = self.load_or_fetch_index_entry(key).await {
+        if let Some(mut entry) = self.load_or_fetch_index_entry(&effective_key).await {
             let cached = CachedImage {
                 bytes: Bytes::from(data),
                 content_type: entry.content_type.clone(),
             };
-            self.cover_ram.insert(key.to_owned(), cached.clone()).await;
-            self.update_entry_meta_on_hit(key, &mut entry, &meta).await;
+            self.cover_ram
+                .insert(effective_key.clone(), cached.clone())
+                .await;
+            self.update_entry_meta_on_hit(&effective_key, &mut entry, &meta)
+                .await;
             return Some(cached);
         }
 
@@ -639,8 +679,10 @@ impl ImageCache {
             bytes: Bytes::from(data),
             content_type: content_type.clone(),
         };
-        self.cover_ram.insert(key.to_owned(), cached.clone()).await;
-        self.upsert_index_row(key, &content_type, size, now, &meta)
+        self.cover_ram
+            .insert(effective_key.clone(), cached.clone())
+            .await;
+        self.upsert_index_row(&effective_key, &content_type, size, now, &meta)
             .await;
 
         Some(cached)
@@ -657,6 +699,9 @@ impl ImageCache {
     ) {
         meta.is_cover = true;
         meta.chapter_url = None;
+        if let Some(series_id) = meta.manga_id {
+            self.cover_series_index.insert(series_id, key.to_owned());
+        }
 
         self.cover_ram
             .insert(
@@ -706,6 +751,9 @@ impl ImageCache {
     ) {
         meta.is_cover = true;
         meta.chapter_url = None;
+        if let Some(series_id) = meta.manga_id {
+            self.cover_series_index.insert(series_id, key.to_owned());
+        }
 
         self.cover_ram
             .insert(
@@ -2357,5 +2405,83 @@ mod tests {
         assert_eq!(is_cover, 1, "cover row must retain is_cover = 1");
 
         let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[test]
+    fn cover_ram_cache_budget_is_50_mib() {
+        assert_eq!(COVER_RAM_CACHE_MAX_BYTES, 50 * 1024 * 1024);
+        assert_eq!(COVER_THUMB_MAX_W, 360);
+        assert_eq!(COVER_THUMB_JPEG_QUALITY, 78);
+    }
+
+    #[tokio::test]
+    async fn cover_series_id_deduplicates_across_views() {
+        let root = std::env::temp_dir().join(format!(
+            "rtmaga_cover_series_dedup_{}",
+            rand::random::<u64>()
+        ));
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        let cache = ImageCache::new(root.join("cache"), db)
+            .await
+            .expect("cache");
+
+        let key_home = ImageCache::key_for_url("https://cdn.example.org/series-42-home.jpg");
+        let key_history = ImageCache::key_for_url("https://cdn.example.org/series-42-history.jpg");
+        let payload = Bytes::from_static(b"UNIFIED_COVER_BYTES");
+
+        cache
+            .put_cover(
+                &key_home,
+                &payload,
+                "image/jpeg",
+                CacheEntryMeta {
+                    site: Some("example.org"),
+                    manga_id: Some(42),
+                    is_cover: true,
+                    chapter_url: None,
+                },
+            )
+            .await;
+
+        let hit = cache
+            .get_cover(
+                &key_history,
+                CacheEntryMeta {
+                    site: Some("example.org"),
+                    manga_id: Some(42),
+                    is_cover: true,
+                    chapter_url: None,
+                },
+            )
+            .await
+            .expect("series_id lookup must resolve existing cover");
+        assert_eq!(hit.bytes, payload);
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn compress_cover_thumbnail_preserves_webp_within_360px() {
+        let img = image::RgbaImage::from_fn(320, 480, |x, y| {
+            image::Rgba([
+                u8::try_from(x % 256).unwrap_or(0),
+                u8::try_from(y % 256).unwrap_or(0),
+                128,
+                255,
+            ])
+        });
+        let mut webp_buf = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut webp_buf),
+                image::ImageFormat::WebP,
+            )
+            .expect("encode webp");
+        // Pad with trailing bytes only if needed? No, if <= COVER_THUMB_SKIP_BYTES it's also skipped,
+        // and if > COVER_THUMB_SKIP_BYTES, WebP <= 360px must still be returned untouched.
+        let original = Bytes::from(webp_buf);
+        let (out, ct) = compress_cover_thumbnail(original.clone(), "image/webp").await;
+        assert_eq!(ct, "image/webp");
+        assert_eq!(out, original);
     }
 }

@@ -130,6 +130,19 @@ internal object LlamaMtmdBridge {
     return nativeInferPage(imagePath, modelPath, mmprojPath, targetLang, prompt)
   }
 
+  fun inferText(
+    modelPath: String,
+    systemPrompt: String,
+    userPrompt: String,
+    temperature: Float,
+    maxTokens: Int
+  ): String {
+    if (!libraryLoaded) {
+      throw IllegalStateException("Native libllama_mtmd_jni.so failed to load on this device")
+    }
+    return nativeInferText(modelPath, systemPrompt, userPrompt, temperature, maxTokens)
+  }
+
   private external fun nativeIsRuntimeAvailable(): Boolean
   private external fun nativeIsVulkanSupported(): Boolean
   private external fun nativeAbortActive()
@@ -141,6 +154,22 @@ internal object LlamaMtmdBridge {
     targetLang: String,
     prompt: String
   ): String
+  private external fun nativeInferText(
+    modelPath: String,
+    systemPrompt: String,
+    userPrompt: String,
+    temperature: Float,
+    maxTokens: Int
+  ): String
+}
+
+@InvokeArg
+internal class InferTier2TextArgs {
+  var modelPath: String = ""
+  var systemPrompt: String = ""
+  var userPrompt: String = ""
+  var temperature: Float = 0.15f
+  var maxTokens: Int = 1024
 }
 
 private data class NormalizedRegion(
@@ -268,6 +297,38 @@ class AiRuntimePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(res)
       } catch (ex: Exception) {
         invoke.reject(ex.message ?: ex.toString())
+      }
+    }
+  }
+
+  @Command
+  fun recognizeTier1OcrOnly(invoke: Invoke) {
+    // Reuses Tier 1 PP-OCRv6_tiny detection + recognition without NMT translation.
+    detectTier1BubbleGroups(invoke)
+  }
+
+  @Command
+  fun inferTier2Text(invoke: Invoke) {
+    val args = try {
+      invoke.parseArgs(InferTier2TextArgs::class.java)
+    } catch (ex: Exception) {
+      invoke.reject(ex.message ?: "Invalid inferTier2Text arguments")
+      return
+    }
+    aiExecutor.execute {
+      try {
+        val rawText = LlamaMtmdBridge.inferText(
+          args.modelPath,
+          args.systemPrompt,
+          args.userPrompt,
+          args.temperature,
+          args.maxTokens,
+        )
+        val result = JSObject()
+        result.put("text", rawText)
+        invoke.resolve(result)
+      } catch (ex: Exception) {
+        invoke.reject(ex.message ?: "Tier 2 text inference failed")
       }
     }
   }

@@ -1655,6 +1655,11 @@ pub(crate) async fn ai_translate_page(
     detect_only: Option<bool>,
     generation: Option<u64>,
     focus_y: Option<u16>,
+    series_id: Option<i64>,
+    chapter_id: Option<String>,
+    page_index: Option<i64>,
+    layout: Option<crate::services::ai::ReadingLayoutMode>,
+    engine_override: Option<crate::settings::TranslationEngine>,
     on_progress: Channel<PageAiResultView>,
 ) -> Result<PageAiResultView, AppError> {
     let mode = if detect_only.unwrap_or(false) {
@@ -1662,6 +1667,7 @@ pub(crate) async fn ai_translate_page(
     } else {
         AiPageMode::Translate
     };
+    let _ = (series_id, chapter_id, page_index, layout, engine_override);
     state
         .ai
         .translate_page(
@@ -1693,7 +1699,135 @@ pub(crate) async fn ai_hard_unload_and_purge(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AiStatusView, AppError> {
-    state.ai.hard_unload_and_purge(Some(&app)).await
+    state
+        .ai
+        .hard_unload_and_purge_with_db(Some(&app), &state.db)
+        .await
+}
+
+/// Switches the active AI translation engine (`gg_translate` or `ai_local`).
+#[tauri::command]
+pub(crate) async fn ai_set_engine(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    engine: crate::settings::TranslationEngine,
+) -> Result<AiStatusView, AppError> {
+    state.ai.set_engine(engine).await;
+    Ok(state.ai.status(Some(&app)).await)
+}
+
+/// Fetches the persisted Tier 1 series AI context for `series_id`.
+#[tauri::command]
+pub(crate) async fn ai_get_series_context(
+    state: State<'_, Arc<AppState>>,
+    series_id: i64,
+) -> Result<Option<crate::services::ai::SeriesContextView>, AppError> {
+    state.db.get_series_ai_context(series_id).await
+}
+
+/// Saves or updates the Tier 1 series AI context for `series_id`.
+#[tauri::command]
+pub(crate) async fn ai_save_series_context(
+    state: State<'_, Arc<AppState>>,
+    series_id: i64,
+    main_context: String,
+    context_locked: Option<bool>,
+) -> Result<crate::services::ai::SeriesContextView, AppError> {
+    let truncated = crate::services::ai::context_pipeline::truncate_chars(
+        &main_context,
+        crate::services::ai::context_pipeline::MAX_MAIN_CONTEXT_CHARS,
+    );
+    state
+        .db
+        .upsert_series_ai_context(series_id, &truncated, context_locked.unwrap_or(true))
+        .await
+}
+
+/// Re-runs the 3-Stream Context pipeline for `series_id` using `manga.description` and saves it
+/// with `context_locked = true`.
+#[tauri::command]
+pub(crate) async fn ai_rescan_series_context(
+    state: State<'_, Arc<AppState>>,
+    series_id: i64,
+    raw_description: Option<String>,
+) -> Result<crate::services::ai::SeriesContextView, AppError> {
+    let desc = match raw_description {
+        Some(d) => Some(d),
+        None => state
+            .db
+            .get_manga_by_id(series_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|m| m.description),
+    };
+    let (_tx, rx) = tokio::sync::watch::channel(0_u64);
+    crate::services::ai::context_pipeline::run_three_stream_context(
+        &state.db,
+        series_id,
+        desc.as_deref(),
+        &[],
+        &rx,
+        0,
+    )
+    .await
+}
+
+/// Lists character glossary entries for `series_id`.
+#[tauri::command]
+pub(crate) async fn ai_list_glossary(
+    state: State<'_, Arc<AppState>>,
+    series_id: i64,
+    approved_only: Option<bool>,
+) -> Result<Vec<crate::services::ai::GlossaryEntryView>, AppError> {
+    state
+        .db
+        .list_series_glossary(series_id, approved_only.unwrap_or(false))
+        .await
+}
+
+/// Inserts or updates a character glossary entry for `series_id`.
+#[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::similar_names,
+    clippy::fn_params_excessive_bools,
+    reason = "Tauri IPC command exposes all glossary entry columns"
+)]
+pub(crate) async fn ai_upsert_glossary_entry(
+    state: State<'_, Arc<AppState>>,
+    series_id: i64,
+    chap_id: String,
+    char_id: String,
+    raw_name: String,
+    translated_name: String,
+    pronouns: String,
+    note: String,
+    approved: bool,
+) -> Result<crate::services::ai::GlossaryEntryView, AppError> {
+    state
+        .db
+        .upsert_glossary_entry(
+            series_id,
+            &chap_id,
+            &char_id,
+            &raw_name,
+            &translated_name,
+            &pronouns,
+            &note,
+            approved,
+        )
+        .await
+}
+
+/// Deletes a character glossary entry by `(series_id, id)`.
+#[tauri::command]
+pub(crate) async fn ai_delete_glossary_entry(
+    state: State<'_, Arc<AppState>>,
+    series_id: i64,
+    id: i64,
+) -> Result<bool, AppError> {
+    state.db.delete_glossary_entry(series_id, id).await
 }
 
 async fn persist_ai_tier_setting(

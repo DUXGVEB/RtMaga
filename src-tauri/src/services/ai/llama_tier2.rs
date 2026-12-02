@@ -338,6 +338,155 @@ impl Tier2LlamaBackend {
         Ok(out)
     }
 
+    /// Runs text-only chat completion on the already-loaded `Qwen3-VL-2B` runtime
+    /// (System Prompt swap only, zero second model load).
+    ///
+    /// Returns `Ok(None)` when cancelled before completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the runtime is unavailable or inference fails.
+    #[expect(dead_code, reason = "used by v4.1.0 dual-engine pipeline")]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "text-only completion mirrors infer_page parameters and platform branches"
+    )]
+    pub(crate) async fn infer_text_only(
+        &self,
+        app: Option<&AppHandle>,
+        storage_root: &Path,
+        system_prompt: &str,
+        user_prompt: &str,
+        temperature: f32,
+        cancel_rx: watch::Receiver<u64>,
+        expected_gen: u64,
+    ) -> Result<Option<String>, AppError> {
+        if *cancel_rx.borrow() != expected_gen {
+            return Ok(None);
+        }
+
+        if !Self::is_installed(storage_root) {
+            return Err(AppError::Internal {
+                message: "Qwen3-VL-2B weights are not installed".to_owned(),
+            });
+        }
+        let model_path = storage_root.join("qwen3-vl-2b-instruct-iq4_xs.gguf");
+
+        #[cfg(target_os = "android")]
+        {
+            if let Some(handle) = app {
+                self.loaded.store(true, Ordering::Relaxed);
+                let h = handle.clone();
+                let mp = model_path.clone();
+                let sys = system_prompt.to_owned();
+                let usr = user_prompt.to_owned();
+                let raw = tokio::task::spawn_blocking(move || {
+                    crate::android_env::infer_tier2_text(&h, &mp, &sys, &usr, temperature, 1024)
+                })
+                .await
+                .map_err(|e| AppError::Internal {
+                    message: format!("Android Tier 2 text worker failed: {e}"),
+                })??;
+                if *cancel_rx.borrow() != expected_gen {
+                    return Ok(None);
+                }
+                return Ok(Some(raw));
+            }
+            return Err(AppError::Internal {
+                message: "Android AppHandle unavailable for Tier 2 text inference".to_owned(),
+            });
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (app, temperature);
+            // Reuse the warm desktop llama-server (if running) or fall back to llama-cli.
+            let combined_prompt = format!("{system_prompt}\n\n{user_prompt}");
+            let port = {
+                let guard = self.server.lock().await;
+                guard.as_ref().map(|s| s.port)
+            };
+            if let Some(port) = port {
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(45))
+                    .build()
+                    .map_err(|e| AppError::Internal {
+                        message: format!("failed to build llama-server HTTP client: {e}"),
+                    })?;
+                let payload = serde_json::json!({
+                    "messages": [
+                        { "role": "system", "content": system_prompt },
+                        { "role": "user", "content": user_prompt }
+                    ],
+                    "temperature": temperature,
+                    "max_tokens": 1024,
+                    "stream": false
+                });
+                let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+                let mut rx = cancel_rx.clone();
+                let resp = tokio::select! {
+                    res = client.post(url).json(&payload).send() => res,
+                    _ = rx.changed() => {
+                        return Ok(None);
+                    }
+                };
+                if let Ok(r) = resp
+                    && r.status().is_success()
+                    && let Ok(val) = r.json::<serde_json::Value>().await
+                    && let Some(content) = val
+                        .pointer("/choices/0/message/content")
+                        .and_then(serde_json::Value::as_str)
+                {
+                    return Ok(Some(content.to_owned()));
+                }
+            }
+
+            // Fallback: invoke llama-cli without image if server wasn't warm.
+            let cli_name = if cfg!(target_os = "windows") {
+                "llama-cli.exe"
+            } else {
+                "llama-cli"
+            };
+            let cli_path = storage_root.join("bin").join(cli_name);
+            if !cli_path.is_file() {
+                return Err(AppError::Internal {
+                    message: "llama-cli binary not found for Tier 2 text inference".to_owned(),
+                });
+            }
+            let out = tokio::process::Command::new(cli_path)
+                .args([
+                    "-m",
+                    model_path.to_string_lossy().as_ref(),
+                    "-p",
+                    &combined_prompt,
+                    "-n",
+                    "1024",
+                    "--temp",
+                    &format!("{temperature:.2}"),
+                    "--no-display-prompt",
+                ])
+                .output()
+                .await
+                .map_err(|e| AppError::Internal {
+                    message: format!("llama-cli text inference failed: {e}"),
+                })?;
+            if *cancel_rx.borrow() != expected_gen {
+                return Ok(None);
+            }
+            if !out.status.success() {
+                return Err(AppError::Internal {
+                    message: format!(
+                        "llama-cli exited with {}: {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                });
+            }
+            Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+        }
+    }
+
     /// Aborts any running Tier 2 inference request immediately (keeps warm desktop server alive
     /// across page swipes; `hard_unload` kills the server process completely).
     pub(crate) async fn cancel_active(&self, app: Option<&AppHandle>) {

@@ -732,4 +732,138 @@ Java_com_rtmaga_reader_LlamaMtmdBridge_nativeInferPage(
 #endif
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_rtmaga_reader_LlamaMtmdBridge_nativeInferText(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring j_model_path,
+    jstring j_system_prompt,
+    jstring j_user_prompt,
+    jfloat temperature,
+    jint max_tokens
+) {
+    g_abort_flag.store(false, std::memory_order_release);
+
+    const std::string model_path = jstring_to_utf8(env, j_model_path);
+    const std::string system_prompt = jstring_to_utf8(env, j_system_prompt);
+    const std::string user_prompt = jstring_to_utf8(env, j_user_prompt);
+
+#ifdef RTMAGA_HAS_LLAMA_CPP
+    if (g_abort_flag.load(std::memory_order_acquire)) {
+        throw_runtime_exception(env, "Tier-2 text inference cancelled");
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(g_direct_state.mu);
+    std::string error_msg;
+    if (!g_direct_state.ensure_loaded(model_path, "", error_msg)) {
+        log_warn(error_msg.c_str());
+        throw_runtime_exception(env, error_msg);
+        return nullptr;
+    }
+
+    const llama_vocab* vocab = llama_model_get_vocab(g_direct_state.model);
+    if (vocab == nullptr) {
+        throw_runtime_exception(env, "Failed to resolve llama_vocab for text inference");
+        return nullptr;
+    }
+
+    const std::string full_prompt = system_prompt + "\n\n" + user_prompt;
+    const int n_prompt = -llama_tokenize(
+        vocab,
+        full_prompt.c_str(),
+        static_cast<int32_t>(full_prompt.size()),
+        nullptr,
+        0,
+        true,
+        true
+    );
+    if (n_prompt <= 0) {
+        throw_runtime_exception(env, "Failed to tokenize text prompt");
+        return nullptr;
+    }
+
+    std::vector<llama_token> prompt_tokens(static_cast<size_t>(n_prompt));
+    if (llama_tokenize(
+            vocab,
+            full_prompt.c_str(),
+            static_cast<int32_t>(full_prompt.size()),
+            prompt_tokens.data(),
+            n_prompt,
+            true,
+            true) < 0) {
+        throw_runtime_exception(env, "Failed to encode text prompt tokens");
+        return nullptr;
+    }
+
+    llama_memory_clear(llama_get_memory(g_direct_state.ctx), true);
+
+    // Check abort before prefill.
+    if (g_abort_flag.load(std::memory_order_acquire)) {
+        throw_runtime_exception(env, "Tier-2 text inference cancelled before prefill");
+        return nullptr;
+    }
+
+    // Prefill in chunks, checking g_abort_flag across prefill.
+    const int32_t batch_cap = 256;
+    for (int32_t offset = 0; offset < n_prompt; offset += batch_cap) {
+        if (g_abort_flag.load(std::memory_order_acquire)) {
+            throw_runtime_exception(env, "Tier-2 text inference cancelled during prefill");
+            return nullptr;
+        }
+        const int32_t chunk = std::min(batch_cap, n_prompt - offset);
+        llama_batch batch = llama_batch_get_one(prompt_tokens.data() + offset, chunk);
+        if (llama_decode(g_direct_state.ctx, batch) != 0) {
+            throw_runtime_exception(env, "llama_decode failed during text prefill");
+            return nullptr;
+        }
+    }
+
+    auto sparams = llama_sampler_chain_default_params();
+    llama_sampler* smpl = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
+    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+    std::string output;
+    const int32_t limit = max_tokens > 0 ? max_tokens : 1024;
+    for (int32_t step = 0; step < limit; ++step) {
+        if (g_abort_flag.load(std::memory_order_acquire)) {
+            llama_sampler_free(smpl);
+            throw_runtime_exception(env, "Tier-2 text inference cancelled during decode");
+            return nullptr;
+        }
+        const llama_token tok = llama_sampler_sample(smpl, g_direct_state.ctx, -1);
+        if (llama_vocab_is_eog(vocab, tok)) {
+            break;
+        }
+        char buf[256];
+        const int n = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, true);
+        if (n > 0) {
+            output.append(buf, static_cast<size_t>(n));
+        }
+        llama_batch next_batch = llama_batch_get_one(&tok, 1);
+        if (llama_decode(g_direct_state.ctx, next_batch) != 0) {
+            break;
+        }
+    }
+    llama_sampler_free(smpl);
+    return env->NewStringUTF(output.c_str());
+#else
+    (void)model_path;
+    (void)system_prompt;
+    (void)user_prompt;
+    (void)temperature;
+    (void)max_tokens;
+    if (g_abort_flag.load(std::memory_order_acquire)) {
+        throw_runtime_exception(env, "Tier-2 text inference cancelled");
+        return nullptr;
+    }
+    const std::string msg =
+        "Android Tier-2 llama.cpp native runtime is not bundled in this build";
+    log_warn(msg.c_str());
+    throw_runtime_exception(env, msg);
+    return nullptr;
+#endif
+}
+
 }  // extern "C"

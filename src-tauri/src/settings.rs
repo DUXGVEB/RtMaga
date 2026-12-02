@@ -662,9 +662,23 @@ pub(crate) enum TranslationModelTier {
     Qwen3Vl2B,
 }
 
+/// Active AI translation engine selected by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub(crate) enum TranslationEngine {
+    #[default]
+    GgTranslate,
+    AiLocal,
+}
+
 /// Accessibility, one-handed ergonomics, Bubble Auto-Zoom, and AI Translation Overlay preferences.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Accessibility settings DTO serialized directly to the Svelte frontend"
+)]
 pub(crate) struct AccessibilitySettings {
     /// Ergonomic thumb-zone layout alignment (`default`, `left`, or `right`).
     pub one_handed_mode: OneHandedMode,
@@ -674,10 +688,29 @@ pub(crate) struct AccessibilitySettings {
     pub ai_translation_overlay: bool,
     /// Active AI translation engine tier (`lite` or `qwen3_vl_2b`).
     pub translation_model_tier: TranslationModelTier,
+    /// Active AI translation engine (`gg_translate` or `ai_local`).
+    pub translation_engine: TranslationEngine,
+    /// Whether to prompt the user when new characters are discovered during AI translation.
+    pub new_character_prompt_enabled: bool,
     /// Optional explicit AI translation target language (`None` follows app UI language).
     pub translation_target_lang: Option<String>,
     /// Tracks whether the user has acknowledged the first-time AI feature disclosure prompt.
     pub first_ai_prompt_seen: bool,
+}
+
+impl Default for AccessibilitySettings {
+    fn default() -> Self {
+        Self {
+            one_handed_mode: OneHandedMode::default(),
+            bubble_auto_zoom: false,
+            ai_translation_overlay: false,
+            translation_model_tier: TranslationModelTier::default(),
+            translation_engine: TranslationEngine::default(),
+            new_character_prompt_enabled: true,
+            translation_target_lang: None,
+            first_ai_prompt_seen: false,
+        }
+    }
 }
 
 /// Local image disk cache limits.

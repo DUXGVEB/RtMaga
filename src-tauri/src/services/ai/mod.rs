@@ -8,14 +8,18 @@
 //!   `q8_0` KV-cache, `use_mmap=true`, stateless per page).
 
 pub(crate) mod cache;
+pub(crate) mod clustering;
+pub(crate) mod context_pipeline;
 pub(crate) mod downloader;
 pub(crate) mod engine;
+pub(crate) mod gg_translate;
 pub(crate) mod llama_tier2;
 pub(crate) mod manifest;
 #[cfg(any(not(target_os = "android"), test))]
 pub(crate) mod nmt_opus;
 pub(crate) mod onnx_tier1;
 pub(crate) mod preprocess;
+pub(crate) mod protocol;
 
 use serde::{Deserialize, Serialize};
 
@@ -135,6 +139,9 @@ pub(crate) struct AiStatusView {
     pub models: Vec<AiModelEntryView>,
     /// Offline Lite NMT language packs managed in Settings -> Accessibility.
     pub nmt_packs: Vec<AiNmtPackView>,
+    /// Currently active translation engine (`gg_translate` or `ai_local`).
+    #[serde(default)]
+    pub active_engine: crate::settings::TranslationEngine,
 }
 
 /// Lifecycle phase of an active Tier 2 model download.
@@ -166,6 +173,38 @@ pub(crate) struct AiDownloadProgressEvent {
     pub message: Option<String>,
 }
 
+/// Semantic role of a clustered speech bubble.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub(crate) enum BubbleRole {
+    #[default]
+    Dialogue,
+    Thought,
+    Narration,
+    Sfx,
+}
+
+/// Reading layout mode used for natural bubble reading-order sorting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub(crate) enum ReadingLayoutMode {
+    #[default]
+    Manga,
+    Webtoon,
+}
+
+/// Normalized `[0.0, 1.0]` bounding rectangle for a speech bubble.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NormalizedRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
 /// Single speech-bubble bounding box and optional translated text on a manga page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,11 +217,61 @@ pub(crate) struct TranslatedRegionView {
     pub bbox: [u16; 4],
     /// Detection / recognition confidence in `0.0..=1.0`.
     pub confidence: f32,
+    /// Stable bubble identifier within the page.
+    #[serde(default)]
+    pub id: u32,
+    /// Normalized `[0.0, 1.0]` bounding rectangle.
+    #[serde(default)]
+    pub rect: NormalizedRect,
+    /// Semantic bubble role.
+    #[serde(default)]
+    pub role: BubbleRole,
+}
+
+/// Candidate character discovered during AI translation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NewCharacterCandidate {
+    pub char_id: String,
+    pub raw_name: String,
+    pub translated_name: String,
+    pub pronouns: String,
+    pub note: String,
+}
+
+/// Persisted Tier 1 series AI context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SeriesContextView {
+    pub series_id: i64,
+    pub main_context: String,
+    pub context_locked: bool,
+    pub updated_at: i64,
+}
+
+/// Persisted Tier 1 character glossary entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GlossaryEntryView {
+    pub id: i64,
+    pub series_id: i64,
+    pub chap_id: String,
+    pub char_id: String,
+    pub raw_name: String,
+    pub translated_name: String,
+    pub pronouns: String,
+    pub note: String,
+    pub approved: bool,
+    pub updated_at: i64,
 }
 
 /// Complete page-level AI bubble detection / translation result returned to the Reader overlay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "IPC page result DTO serialized directly to the Svelte frontend"
+)]
 pub(crate) struct PageAiResultView {
     /// Stable cache identifier for the requested page.
     pub page_key: String,
@@ -210,4 +299,13 @@ pub(crate) struct PageAiResultView {
     /// Non-fatal user-visible diagnostic message when translation could not complete.
     #[serde(default)]
     pub error: Option<String>,
+    /// Translation engine that produced this result.
+    #[serde(default)]
+    pub engine_used: crate::settings::TranslationEngine,
+    /// `true` when aborted early (mirrors `cancelled` for v4.1.0 contract).
+    #[serde(default)]
+    pub aborted: bool,
+    /// Newly discovered character candidates from AI translation.
+    #[serde(default)]
+    pub new_characters: Vec<NewCharacterCandidate>,
 }
