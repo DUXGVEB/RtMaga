@@ -1,22 +1,9 @@
-<script module lang="ts">
-  const DECODED_COVERS_MAX = 400;
-  const decodedCoverTokens = new Set<string>();
-
-  function markCoverDecoded(token: string) {
-    if (!token) return;
-    if (decodedCoverTokens.size >= DECODED_COVERS_MAX) {
-      const first = decodedCoverTokens.values().next().value;
-      if (first) decodedCoverTokens.delete(first);
-    }
-    decodedCoverTokens.add(token);
-  }
-</script>
-
 <script lang="ts">
-  import { Bookmark, BookOpen, CheckCircle2, Sparkles } from "lucide-svelte";
+  import { Bookmark, BookOpen, CheckCircle2, Sparkles, ZoomIn } from "lucide-svelte";
   import { imgProxyUrl } from "../api";
   import { isMetadataOnlyChapterUrl, isTachibkCatalogSite } from "../comicFormats";
   import { badgePop, pressable } from "../motion";
+  import { coverCache } from "../stores/coverCache.svelte";
   import { heroTransitionStore } from "../stores/heroTransition.svelte";
   import { libraryCache } from "../stores/libraryCache.svelte";
   import { router } from "../stores/router.svelte";
@@ -24,7 +11,15 @@
   import { toasts } from "../stores/toast.svelte";
   import type { HistoryItemView } from "../types";
 
-  let { item, priority = false }: { item: HistoryItemView; priority?: boolean } = $props();
+  let {
+    item,
+    priority = false,
+    onZoom,
+  }: {
+    item: HistoryItemView;
+    priority?: boolean;
+    onZoom?: (coverToken: string, title: string) => void;
+  } = $props();
   let coverError = $state(false);
   let coverLoaded = $state(false);
   let coverBoxEl = $state<HTMLDivElement | null>(null);
@@ -36,7 +31,7 @@
     coverError = false;
     coverLoaded = Boolean(
       tok &&
-        (decodedCoverTokens.has(tok) ||
+        (coverCache.isDecoded(item.mangaId, tok) ||
           (coverImgEl && coverImgEl.complete && coverImgEl.naturalWidth > 0))
     );
   });
@@ -109,7 +104,7 @@
           fetchpriority={priority ? "high" : undefined}
           decoding="async"
           onload={() => {
-            if (item.coverToken) markCoverDecoded(item.coverToken);
+            if (item.coverToken) coverCache.markDecoded(item.mangaId, item.coverToken);
             coverLoaded = true;
           }}
           onerror={() => {
@@ -177,6 +172,22 @@
       >
         <Bookmark size={12} fill="currentColor" />
       </span>
+    {/if}
+
+    {#if item.coverToken && !coverError && onZoom}
+      <button
+        type="button"
+        onclick={(e) => {
+          e.stopPropagation();
+          if (item.coverToken) onZoom(item.coverToken, item.title);
+        }}
+        title={t.viewOriginalCover}
+        aria-label={t.viewOriginalCover}
+        class="btn-3d absolute left-2 bottom-2 inline-flex h-7 w-7 items-center justify-center rounded-xl text-white opacity-95 backdrop-blur-md sm:opacity-0 sm:group-hover:opacity-100"
+        style="background-color: rgba(11, 11, 15, 0.78);"
+      >
+        <ZoomIn size={13} />
+      </button>
     {/if}
 
     <button

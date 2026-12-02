@@ -39,6 +39,7 @@ import type {
   FormattedAppError,
   FormattedFeedbackReport,
   FoundUpdate,
+  GlossaryEntryView,
   HiddenMangaView,
   HideAction,
   HistoryItemView,
@@ -58,6 +59,9 @@ import type {
   OrientationLockReply,
   PageAiResultView,
   ProxyEndpoint,
+  ReadingLayoutMode,
+  SeriesContextView,
+  TranslationEngine,
   ProxyTestResult,
   ReaderModeOverride,
   ReaderSettings,
@@ -761,6 +765,11 @@ export const api = {
       detectOnly?: boolean | null;
       generation?: number | null;
       focusY?: number | null;
+      seriesId?: number | null;
+      chapterId?: string | null;
+      pageIndex?: number | null;
+      layout?: ReadingLayoutMode | null;
+      engineOverride?: TranslationEngine | null;
     },
     onProgress?: (partial: PageAiResultView) => void
   ) => {
@@ -774,11 +783,47 @@ export const api = {
       detectOnly: params.detectOnly ?? null,
       generation: params.generation ?? null,
       focusY: params.focusY ?? null,
+      seriesId: params.seriesId ?? null,
+      chapterId: params.chapterId ?? null,
+      pageIndex: params.pageIndex ?? null,
+      layout: params.layout ?? null,
+      engineOverride: params.engineOverride ?? null,
       onProgress: channel,
     });
   },
   aiCancelJobs: () => invoke<number>("ai_cancel_jobs"),
   aiHardUnloadAndPurge: () => invoke<AiStatusView>("ai_hard_unload_and_purge"),
+  aiSetEngine: (engine: TranslationEngine) => invoke<AiStatusView>("ai_set_engine", { engine }),
+  aiGetSeriesContext: (seriesId: number) =>
+    invoke<SeriesContextView | null>("ai_get_series_context", { seriesId }),
+  aiSaveSeriesContext: (seriesId: number, mainContext: string, contextLocked?: boolean | null) =>
+    invoke<SeriesContextView>("ai_save_series_context", {
+      seriesId,
+      mainContext,
+      contextLocked: contextLocked ?? null,
+    }),
+  aiRescanSeriesContext: (seriesId: number, rawDescription?: string | null) =>
+    invoke<SeriesContextView>("ai_rescan_series_context", {
+      seriesId,
+      rawDescription: rawDescription ?? null,
+    }),
+  aiListGlossary: (seriesId: number, approvedOnly?: boolean | null) =>
+    invoke<GlossaryEntryView[]>("ai_list_glossary", {
+      seriesId,
+      approvedOnly: approvedOnly ?? null,
+    }),
+  aiUpsertGlossaryEntry: (params: {
+    seriesId: number;
+    chapId: string;
+    charId: string;
+    rawName: string;
+    translatedName: string;
+    pronouns: string;
+    note: string;
+    approved: boolean;
+  }) => invoke<GlossaryEntryView>("ai_upsert_glossary_entry", params),
+  aiDeleteGlossaryEntry: (seriesId: number, id: number) =>
+    invoke<boolean>("ai_delete_glossary_entry", { seriesId, id }),
 
   listExtensionRepos: () => invoke<ExtensionRepoView[]>("list_extension_repos"),
   addExtensionRepo: (url: string, name?: string | null) =>

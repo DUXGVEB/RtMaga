@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { BookOpen, CheckCircle2, Clock, Sparkles, Trash2 } from "lucide-svelte";
+  import { BookOpen, CheckCircle2, Clock, Sparkles, Trash2, ZoomIn } from "lucide-svelte";
   import { flip } from "svelte/animate";
   import { api, imgProxyUrl } from "../lib/api";
+  import CoverZoomModal from "../lib/components/CoverZoomModal.svelte";
+  import { coverCache } from "../lib/stores/coverCache.svelte";
   import { isMetadataOnlyChapterUrl, isTachibkCatalogSite } from "../lib/comicFormats";
   import {
     flipDuration,
@@ -23,6 +25,7 @@
   let loading = $state(!libraryCache.historyLoaded);
   let confirmingClear = $state(false);
   let failedCovers = $state<Record<number, boolean>>({});
+  let zoomTarget = $state<{ coverToken: string; title: string } | null>(null);
   let loadSeq = 0;
 
   const items = $derived(libraryCache.history);
@@ -238,21 +241,25 @@
               class:stagger-item={animateStagger}
               style={animateStagger ? `--stagger-delay: ${staggerDelay(idx, 18, 180, group.list.length)}ms;` : undefined}
             >
-              <button
-                type="button"
-                use:pressable
-                data-hero-cover-src
-                onclick={(e) => resumeFromCover(item, e.currentTarget)}
-                title={completedOnly ? t.toastMangaCompletedNoResume : t.coverTapResumeHint}
-                class="gpu-press h-16 w-12 shrink-0 cursor-pointer overflow-hidden rounded-xl hover:scale-[1.03]"
-                style="background-color: var(--surface-subtle);"
-              >
+              <div class="relative h-16 w-12 shrink-0">
+                <button
+                  type="button"
+                  use:pressable
+                  data-hero-cover-src
+                  onclick={(e) => resumeFromCover(item, e.currentTarget)}
+                  title={completedOnly ? t.toastMangaCompletedNoResume : t.coverTapResumeHint}
+                  class="gpu-press h-full w-full cursor-pointer overflow-hidden rounded-xl hover:scale-[1.03]"
+                  style="background-color: var(--surface-subtle);"
+                >
                 {#if item.coverToken && !failedCovers[item.mangaId]}
                   <img
                     src={imgProxyUrl(item.coverToken)}
                     alt={item.title}
                     loading="lazy"
                     decoding="async"
+                    onload={() => {
+                      if (item.coverToken) coverCache.markDecoded(item.mangaId, item.coverToken);
+                    }}
                     onerror={() => {
                       failedCovers = { ...failedCovers, [item.mangaId]: true };
                     }}
@@ -263,7 +270,23 @@
                     <BookOpen size={18} />
                   </div>
                 {/if}
-              </button>
+                </button>
+                {#if item.coverToken && !failedCovers[item.mangaId]}
+                  <button
+                    type="button"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      if (item.coverToken) zoomTarget = { coverToken: item.coverToken, title: item.title };
+                    }}
+                    title={t.viewOriginalCover}
+                    aria-label={t.viewOriginalCover}
+                    class="absolute right-0.5 bottom-0.5 inline-flex h-5 w-5 items-center justify-center rounded-md text-white opacity-80 backdrop-blur-sm transition-opacity hover:opacity-100"
+                    style="background-color: rgba(11, 11, 15, 0.72);"
+                  >
+                    <ZoomIn size={11} />
+                  </button>
+                {/if}
+              </div>
 
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-2">
@@ -343,3 +366,10 @@
     {/each}
   {/if}
 </div>
+
+<CoverZoomModal
+  open={Boolean(zoomTarget)}
+  coverToken={zoomTarget?.coverToken}
+  title={zoomTarget?.title ?? ""}
+  onClose={() => (zoomTarget = null)}
+/>

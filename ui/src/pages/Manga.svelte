@@ -23,6 +23,8 @@
   } from "lucide-svelte";
   import { onMount } from "svelte";
   import { api, formatAppError, imgProxyUrl } from "../lib/api";
+  import CoverZoomModal from "../lib/components/CoverZoomModal.svelte";
+  import { coverCache } from "../lib/stores/coverCache.svelte";
   import {
     isLocalComicSite,
     isMetadataOnlyChapterUrl,
@@ -1152,6 +1154,9 @@
                 src={imgProxyUrl(manga.coverToken)}
                 alt={manga.title}
                 decoding="sync"
+                onload={() => {
+                  if (manga?.coverToken) coverCache.markDecoded(manga.id, manga.coverToken);
+                }}
                 onerror={() => {
                   coverError = true;
                 }}
@@ -2013,71 +2018,12 @@
   </div>
 {/if}
 
-<!-- Full-Resolution Original Cover Lightbox (loads ?full=1 on demand without replacing disk thumbnail) -->
-{#if coverLightboxOpen && manga?.coverToken}
-  <div
-    class="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-8"
-    style="padding-top: max(1rem, var(--safe-top)); padding-bottom: max(1rem, var(--safe-bottom)); padding-left: max(1rem, var(--safe-left)); padding-right: max(1rem, var(--safe-right));"
-    role="dialog"
-    aria-modal="true"
-    aria-label={t.viewOriginalCover}
-  >
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      transition:backdropFade|local
-      onclick={closeCoverLightbox}
-      class="fixed inset-0 bg-black/88 backdrop-blur-sm"
-    ></div>
-
-    <button
-      type="button"
-      use:pressable
-      onclick={closeCoverLightbox}
-      aria-label={t.cancel}
-      class="fixed top-4 right-4 z-20 inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/15 bg-black/65 text-white backdrop-blur-md transition-colors hover:bg-black/85"
-      style="top: max(1rem, var(--safe-top)); right: max(1rem, var(--safe-right));"
-    >
-      <X size={18} />
-    </button>
-
-    <div
-      transition:viewReveal|local={{ duration: 160, y: 6 }}
-      class="relative z-10 flex max-h-[88dvh] max-w-[92vw] items-center justify-center"
-    >
-      <img
-        src={imgProxyUrl(manga.coverToken)}
-        alt={manga.title}
-        class="max-h-[88dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl transition-opacity duration-200 {coverFullLoaded && !coverFullFailed
-          ? 'opacity-0'
-          : 'opacity-100'}"
-      />
-      {#if !coverFullFailed}
-        <img
-          src={imgProxyUrl(manga.coverToken, false, { full: true })}
-          alt={manga.title}
-          onload={() => {
-            coverFullLoaded = true;
-          }}
-          onerror={() => {
-            coverFullFailed = true;
-          }}
-          class="absolute inset-0 m-auto max-h-[88dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl transition-opacity duration-200 {coverFullLoaded
-            ? 'opacity-100'
-            : 'opacity-0'}"
-        />
-      {/if}
-      {#if !coverFullLoaded && !coverFullFailed}
-        <div
-          class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/70 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-md"
-        >
-          <LatticeLoader size="xs" tone="inherit" inline />
-          <span>{t.loadingOriginalCover}</span>
-        </div>
-      {/if}
-    </div>
-  </div>
-{/if}
+<CoverZoomModal
+  open={coverLightboxOpen}
+  coverToken={manga?.coverToken}
+  title={manga?.title ?? ""}
+  onClose={closeCoverLightbox}
+/>
 
 <!-- Synchronized Underlying View Dim Scrim (driven by Flex Share spring progress 0 -> 0.48) -->
 {#if flexShareMounted}

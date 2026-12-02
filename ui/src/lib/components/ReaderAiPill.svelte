@@ -8,6 +8,7 @@
     Globe,
     Languages,
     Loader2,
+    RefreshCw,
     RotateCw,
     ScanSearch,
     Sparkles,
@@ -16,34 +17,40 @@
   import { LANGUAGE_OPTIONS } from "../i18n";
   import { popoverPop } from "../motion";
   import { aiTranslateStore } from "../stores/aiTranslate.svelte";
-  import { deviceEnv } from "../stores/deviceEnv.svelte";
   import { settingsStore } from "../stores/settings.svelte";
-  import type { Language, OneHandedMode } from "../types";
+  import type { Language, OneHandedMode, TranslationEngine } from "../types";
   import SquishSwitch from "./SquishSwitch.svelte";
 
   let {
     oneHandedMode = "default",
-    toolbarVisible = false,
     activePageToken = "",
+    seriesId = 0,
+    chapterId = "",
+    pageIndex = 0,
     open = $bindable(false),
     onOpenAccessibilitySettings,
+    onRetranslateCurrentPage,
   }: {
     oneHandedMode?: OneHandedMode;
-    toolbarVisible?: boolean;
     activePageToken?: string;
+    seriesId?: number;
+    chapterId?: string;
+    pageIndex?: number;
     open?: boolean;
     onOpenAccessibilitySettings?: () => void;
+    onRetranslateCurrentPage?: () => void;
   } = $props();
 
-  let hovered = $state(false);
+  const MAX_CONTEXT_CHARS = 300;
 
   const t = $derived(settingsStore.t);
   const a11y = $derived(settingsStore.value.accessibility);
   const bubbleOn = $derived(a11y.bubbleAutoZoom);
   const translateOn = $derived(a11y.aiTranslationOverlay);
+  const newCharPromptOn = $derived(a11y.newCharacterPromptEnabled ?? true);
   const anyActive = $derived(bubbleOn || translateOn);
   const peekOriginal = $derived(aiTranslateStore.peekOriginal);
-  const activeTier = $derived(aiTranslateStore.activeTier);
+  const activeEngine = $derived(aiTranslateStore.activeEngine);
   const tier2Supported = $derived(aiTranslateStore.tier2Supported);
   const tier2Ready = $derived(aiTranslateStore.tier2Ready);
   const downloading = $derived(aiTranslateStore.downloading);
@@ -54,21 +61,17 @@
     translateOn ? aiTranslateStore.getPageMissingPacks(activePageToken) : []
   );
 
-  const dockEdge = $derived<"left" | "right">(
-    deviceEnv.isMobile && oneHandedMode === "left" ? "left" : "right"
-  );
-  const bottomOffsetCss = $derived(
-    toolbarVisible
-      ? "calc(4.65rem + var(--safe-bottom))"
-      : "calc(1.05rem + var(--safe-bottom))"
-  );
-  const sideOffsetCss = $derived(
-    dockEdge === "left"
-      ? "max(0.85rem, var(--safe-left), var(--gesture-left))"
-      : "max(0.85rem, var(--safe-right), var(--gesture-right))"
-  );
-  const pillOpacity = $derived(
-    open || hovered || busyWorking || downloading || anyActive || Boolean(pageError) ? 1 : 0.65
+  let contextDraft = $state("");
+  let savingContext = $state(false);
+  let rescanning = $state(false);
+
+  $effect(() => {
+    const serverCtx = aiTranslateStore.seriesContext?.mainContext ?? "";
+    contextDraft = serverCtx.slice(0, MAX_CONTEXT_CHARS);
+  });
+
+  const pillLabel = $derived(
+    activeEngine === "ai_local" ? t.aiPillContextBadge : t.aiPillGgBadge
   );
 
   function stopEvt(e: Event) {
@@ -80,19 +83,53 @@
     open = !open;
     if (open) {
       void aiTranslateStore.init();
+      if (seriesId > 0) {
+        void aiTranslateStore.loadSeriesContext(seriesId);
+      }
     }
   }
 
-  async function handleQuickTierSwitch() {
-    if (activeTier === "lite") {
-      if (!tier2Supported) return;
-      if (tier2Ready) {
-        await aiTranslateStore.setTier("qwen3_vl_2b");
-      } else if (!downloading) {
-        void aiTranslateStore.downloadTier2();
+  async function handleEngineSelect(engine: TranslationEngine) {
+    if (engine === activeEngine) return;
+    if (engine === "ai_local" && !tier2Supported) return;
+    if (engine === "ai_local" && !tier2Ready && !downloading) {
+      void aiTranslateStore.downloadTier2();
+      return;
+    }
+    await aiTranslateStore.setEngine(engine);
+  }
+
+  async function handleRescanContext() {
+    if (seriesId <= 0 || rescanning) return;
+    rescanning = true;
+    try {
+      await aiTranslateStore.rescanSeriesContext(seriesId);
+    } finally {
+      rescanning = false;
+    }
+  }
+
+  async function handleSaveAndRetranslate() {
+    if (savingContext) return;
+    savingContext = true;
+    try {
+      if (seriesId > 0) {
+        await aiTranslateStore.saveSeriesContext(
+          seriesId,
+          contextDraft.slice(0, MAX_CONTEXT_CHARS),
+          true
+        );
       }
-    } else {
-      await aiTranslateStore.setTier("lite");
+      if (activePageToken) {
+        await aiTranslateStore.retranslatePage(activePageToken, {
+          seriesId,
+          chapterId,
+          pageIndex,
+        });
+      }
+      onRetranslateCurrentPage?.();
+    } finally {
+      savingContext = false;
     }
   }
 </script>
@@ -100,19 +137,37 @@
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="ai-pill-anchor fixed z-35"
-  style="bottom: {bottomOffsetCss}; {dockEdge}: {sideOffsetCss};"
+  class="relative flex items-center"
   onpointerdown={stopEvt}
   ontouchstart={stopEvt}
   onclick={stopEvt}
   onwheel={stopEvt}
 >
+  <button
+    type="button"
+    onclick={togglePopover}
+    aria-expanded={open}
+    aria-label={t.a11yAiToolsTitle}
+    class="gpu-press flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold transition-colors"
+    style="border-color: {anyActive || open ? 'var(--accent)' : 'var(--border)'}; background: {anyActive || open
+      ? 'color-mix(in srgb, var(--accent) 14%, var(--bg-surface))'
+      : 'var(--bg-subtle)'}; color: {anyActive || open ? 'var(--accent)' : 'var(--text-primary)'};"
+  >
+    {#if busyWorking || downloading || rescanning}
+      <Loader2 size={12} class="animate-spin" style="color: var(--accent);" />
+    {:else}
+      <Sparkles size={12} style="color: {anyActive ? 'var(--accent)' : 'currentColor'};" />
+    {/if}
+    <span class="hidden sm:inline">{pillLabel}</span>
+    <span class="sm:hidden">{activeEngine === "ai_local" ? "AI" : "GG"}</span>
+  </button>
+
   {#if open}
     <div
-      transition:popoverPop|local={{ duration: 155, y: 8 }}
+      transition:popoverPop|local={{ duration: 150, y: -6 }}
       role="dialog"
       aria-label={t.a11yAiToolsTitle}
-      class="glass-chrome absolute bottom-11 z-40 flex w-64 max-w-[calc(100dvw-1.5rem)] flex-col gap-2.5 rounded-2xl border p-3 text-xs {dockEdge === 'left'
+      class="glass-chrome absolute top-10 z-45 flex w-72 max-w-[calc(100dvw-1.5rem)] flex-col gap-2.5 rounded-2xl border p-3 text-xs {oneHandedMode === 'right'
         ? 'left-0'
         : 'right-0'}"
       style="border-color: var(--border); box-shadow: var(--shadow-lg);"
@@ -130,301 +185,202 @@
                 open = false;
                 onOpenAccessibilitySettings();
               }}
-              class="gpu-press flex h-7 w-7 items-center justify-center rounded-lg opacity-75 hover:opacity-100"
+              class="gpu-press flex h-6 w-6 items-center justify-center rounded-lg opacity-75 hover:opacity-100"
               style="color: var(--accent);"
               title={t.settingsTabAccessibility}
               aria-label={t.settingsTabAccessibility}
             >
-              <ExternalLink size={13} />
+              <ExternalLink size={12} />
             </button>
           {/if}
           <button
             type="button"
             onclick={() => (open = false)}
-            class="gpu-press flex h-7 w-7 items-center justify-center rounded-lg opacity-70 hover:opacity-100"
+            class="gpu-press flex h-6 w-6 items-center justify-center rounded-lg opacity-70 hover:opacity-100"
             aria-label={t.cancel}
           >
-            <X size={14} />
+            <X size={13} />
           </button>
         </div>
       </div>
 
-      <!-- Synced Toggle: Bubble Auto-Zoom -->
-      <div
-        class="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2"
-        style="border-color: {bubbleOn
-          ? 'color-mix(in srgb, var(--accent) 45%, var(--border))'
-          : 'var(--border)'}; background-color: var(--surface-subtle);"
-      >
-        <div class="flex min-w-0 items-center gap-1.5 font-medium">
-          <ScanSearch size={14} style="color: {bubbleOn ? 'var(--accent)' : 'var(--text-muted)'};" />
-          <span class="truncate">{t.a11yBubbleZoomTitle}</span>
-        </div>
-        <SquishSwitch
-          size="sm"
-          checked={bubbleOn}
-          ariaLabel={t.a11yBubbleZoomTitle}
-          onchange={(checked) => aiTranslateStore.requestToggleBubbleZoom(checked)}
-        />
-      </div>
-
-      <!-- Synced Toggle: AI Translation Overlay -->
-      <div
-        class="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2"
-        style="border-color: {translateOn
-          ? 'color-mix(in srgb, var(--accent) 45%, var(--border))'
-          : 'var(--border)'}; background-color: var(--surface-subtle);"
-      >
-        <div class="flex min-w-0 items-center gap-1.5 font-medium">
-          <Languages size={14} style="color: {translateOn ? 'var(--accent)' : 'var(--text-muted)'};" />
-          <span class="truncate">{t.a11yAiTranslateTitle}</span>
-        </div>
-        <SquishSwitch
-          size="sm"
-          checked={translateOn}
-          ariaLabel={t.a11yAiTranslateTitle}
-          onchange={(checked) => aiTranslateStore.requestToggleTranslation(checked)}
-        />
-      </div>
-
-      {#if translateOn}
-        <!-- Peek Original Toggle -->
-        <div
-          class="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5"
-          style="border-color: {peekOriginal
-            ? 'color-mix(in srgb, var(--accent) 45%, var(--border))'
-            : 'var(--border)'}; background-color: var(--surface-subtle);"
+      <!-- Engine Toggle: GG Translate vs AI Local -->
+      <div class="grid grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          onclick={() => void handleEngineSelect("gg_translate")}
+          class="gpu-press flex flex-col items-start rounded-xl border px-2.5 py-1.5 text-left transition-colors"
+          style="border-color: {activeEngine === 'gg_translate' ? 'var(--accent)' : 'var(--border)'}; background: {activeEngine === 'gg_translate'
+            ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
+            : 'var(--bg-subtle)'};"
         >
-          <div class="flex min-w-0 items-center gap-1.5 font-medium">
-            {#if peekOriginal}
-              <EyeOff size={13} style="color: var(--accent);" />
-            {:else}
-              <Eye size={13} style="color: var(--text-muted);" />
+          <span class="font-semibold" style="color: var(--text-primary);">{t.aiEngineGgLabel}</span>
+          <span class="text-[10px]" style="color: var(--text-muted);">{t.aiEngineGgDesc}</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={!tier2Supported}
+          onclick={() => void handleEngineSelect("ai_local")}
+          class="gpu-press flex flex-col items-start rounded-xl border px-2.5 py-1.5 text-left transition-colors disabled:opacity-45"
+          style="border-color: {activeEngine === 'ai_local' ? 'var(--accent)' : 'var(--border)'}; background: {activeEngine === 'ai_local'
+            ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
+            : 'var(--bg-subtle)'};"
+        >
+          <span class="flex items-center gap-1 font-semibold" style="color: var(--text-primary);">
+            {t.aiEngineLocalLabel}
+            {#if !tier2Ready && tier2Supported}
+              <Download size={10} style="color: var(--accent);" />
             {/if}
-            <span class="truncate">{t.a11yPeekOriginalLabel}</span>
-          </div>
+          </span>
+          <span class="text-[10px]" style="color: var(--text-muted);">{t.aiEngineLocalDesc}</span>
+        </button>
+      </div>
+
+      <!-- Quick Toggles: AI Overlay, Bubble Auto-Zoom, Peek Original, Target Language -->
+      <div class="flex flex-col gap-1.5 rounded-xl border p-2" style="border-color: var(--border); background: var(--bg-subtle);">
+        <div class="flex items-center justify-between gap-2">
+          <span class="flex items-center gap-1.5 font-medium">
+            <Languages size={12} style="color: var(--accent);" />
+            {t.a11yAiTranslateTitle}
+          </span>
           <SquishSwitch
-            size="sm"
-            checked={peekOriginal}
-            ariaLabel={t.a11yPeekOriginalLabel}
-            onchange={(checked) => aiTranslateStore.setPeekOriginal(checked)}
+            checked={translateOn}
+            onchange={(checked) => void aiTranslateStore.requestToggleTranslation(checked)}
           />
         </div>
-      {/if}
 
-      <!-- Target Language Compact Select (stacked to prevent mobile overflow inside compact popover) -->
-      <div
-        class="flex flex-col gap-1.5 rounded-xl border px-2.5 py-2"
-        style="border-color: var(--border); background-color: var(--surface-subtle);"
-      >
-        <span class="inline-flex min-w-0 items-center gap-1.5 font-medium" style="color: var(--text-muted);">
-          <Globe size={13} class="shrink-0" style="color: var(--accent);" />
-          <span class="truncate">{t.a11yTargetLangTitle}</span>
-        </span>
-        <select
-          aria-label={t.a11yTargetLangTitle}
-          value={a11y.translationTargetLang ?? ""}
-          onchange={(e) => {
-            const val = (e.currentTarget as HTMLSelectElement).value;
-            aiTranslateStore.setTargetLanguage(val ? (val as Language) : null);
-          }}
-          class="w-full min-w-0 truncate rounded-md border px-2 py-1 text-[11px] font-medium outline-none"
-          style="border-color: var(--border); background-color: var(--surface); color: var(--text);"
-        >
-          <option value="">{t.a11yTargetLangAuto}</option>
-          {#each LANGUAGE_OPTIONS as opt (opt.code)}
-            <option value={opt.code}>{opt.label}</option>
-          {/each}
-        </select>
-      </div>
-
-      <!-- Active Tier Badge + 1-Tap Switch -->
-      <div
-        class="flex items-center justify-between gap-2 border-t pt-2"
-        style="border-color: var(--border);"
-      >
-        <span
-          class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-          style="background-color: var(--accent-soft); color: var(--accent);"
-        >
-          {activeTier === "qwen3_vl_2b" ? t.a11yModelTier2Badge : t.a11yModelLiteBadge}
-        </span>
-
-        {#if downloading}
-          <span
-            class="inline-flex items-center gap-1 text-[11px] font-semibold tabular-nums"
-            style="color: var(--accent);"
-          >
-            <Loader2 size={11} class="animate-spin" />
-            <span>{Math.round(progress?.percent ?? 0)}%</span>
+        <div class="flex items-center justify-between gap-2">
+          <span class="flex items-center gap-1.5 font-medium">
+            <ScanSearch size={12} style="color: var(--accent);" />
+            {t.a11yBubbleZoomTitle}
           </span>
-        {:else if tier2Supported || activeTier !== "lite"}
-          <button
-            type="button"
-            disabled={aiTranslateStore.busyAction !== null}
-            onclick={() => void handleQuickTierSwitch()}
-            class="btn-3d btn-3d-surface gpu-press inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold"
-            style="border-color: var(--border); background-color: var(--surface); color: var(--text);"
-          >
-            {#if activeTier === "lite" && !tier2Ready}
-              <Download size={11} style="color: var(--accent);" />
-              <span>{t.a11yModelTier2Badge}</span>
-            {:else}
-              <span>
-                {activeTier === "lite" ? t.a11yModelTier2Badge : t.a11yModelLiteBadge}
-              </span>
-            {/if}
-          </button>
+          <SquishSwitch
+            checked={bubbleOn}
+            onchange={(checked) => void aiTranslateStore.requestToggleBubbleZoom(checked)}
+          />
+        </div>
+
+        {#if translateOn}
+          <div class="flex items-center justify-between gap-2 pt-0.5">
+            <button
+              type="button"
+              onclick={() => aiTranslateStore.setPeekOriginal(!peekOriginal)}
+              class="gpu-press flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium"
+              style="background: {peekOriginal ? 'color-mix(in srgb, var(--accent) 16%, transparent)' : 'var(--bg-surface)'}; color: {peekOriginal ? 'var(--accent)' : 'var(--text-primary)'};"
+            >
+              {#if peekOriginal}
+                <EyeOff size={11} />
+              {:else}
+                <Eye size={11} />
+              {/if}
+              <span>{t.a11yPeekOriginalLabel}</span>
+            </button>
+
+            <label class="flex items-center gap-1 text-[11px]">
+              <Globe size={11} style="color: var(--text-muted);" />
+              <select
+                value={aiTranslateStore.effectiveTargetLang}
+                onchange={(e) => {
+                  const val = (e.currentTarget as HTMLSelectElement).value as Language;
+                  void aiTranslateStore.setTargetLanguage(val);
+                }}
+                class="rounded-lg border px-1.5 py-0.5 text-[11px] outline-none"
+                style="border-color: var(--border); background: var(--bg-surface); color: var(--text-primary);"
+              >
+                {#each LANGUAGE_OPTIONS as opt (opt.code)}
+                  <option value={opt.code}>{opt.label}</option>
+                {/each}
+              </select>
+            </label>
+          </div>
         {/if}
       </div>
+
+      <!-- Series Context Textarea (300 chars max) + Re-scan + New Character Prompt -->
+      <div class="flex flex-col gap-1.5">
+        <div class="flex items-center justify-between text-[11px]">
+          <span class="font-medium" style="color: var(--text-primary);">{t.aiMainContextLabel}</span>
+          <span
+            class="tabular-nums"
+            style="color: {contextDraft.length >= MAX_CONTEXT_CHARS ? 'var(--accent)' : 'var(--text-muted)'};"
+          >
+            {contextDraft.length} / {MAX_CONTEXT_CHARS}
+          </span>
+        </div>
+
+        <textarea
+          bind:value={contextDraft}
+          maxlength={MAX_CONTEXT_CHARS}
+          rows={3}
+          placeholder={t.aiMainContextPlaceholder}
+          class="w-full resize-none rounded-xl border p-2 text-[11px] leading-snug outline-none"
+          style="border-color: var(--border); background: var(--bg-subtle); color: var(--text-primary);"
+        ></textarea>
+
+        <div class="flex items-center justify-between gap-2 pt-0.5">
+          <span class="text-[11px]" style="color: var(--text-muted);">{t.aiNewCharPromptToggle}</span>
+          <SquishSwitch
+            checked={newCharPromptOn}
+            onchange={(checked) =>
+              void settingsStore.update((d) => {
+                d.accessibility.newCharacterPromptEnabled = checked;
+              })}
+          />
+        </div>
+
+        <div class="flex items-center gap-1.5 pt-0.5">
+          <button
+            type="button"
+            disabled={seriesId <= 0 || rescanning}
+            onclick={() => void handleRescanContext()}
+            class="gpu-press flex items-center justify-center gap-1 rounded-xl border px-2.5 py-1.5 text-[11px] font-medium disabled:opacity-45"
+            style="border-color: var(--border); background: var(--bg-subtle); color: var(--text-primary);"
+          >
+            <RefreshCw size={11} class={rescanning ? "animate-spin" : ""} />
+            <span>{t.aiRescanContext}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={savingContext || !activePageToken}
+            onclick={() => void handleSaveAndRetranslate()}
+            class="gpu-press flex flex-1 items-center justify-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-45"
+            style="background: var(--accent); color: var(--accent-fg);"
+          >
+            <RotateCw size={11} class={savingContext ? "animate-spin" : ""} />
+            <span>{t.aiSaveAndRetranslate}</span>
+          </button>
+        </div>
+      </div>
+
+      {#if downloading && progress}
+        <div class="flex flex-col gap-1 text-[10px]" style="color: var(--text-muted);">
+          <div class="flex justify-between">
+            <span>{t.a11yStatusDownloading}</span>
+            <span>{Math.round(progress.percent)}%</span>
+          </div>
+          <div class="h-1.5 w-full overflow-hidden rounded-full" style="background: var(--bg-subtle);">
+            <div
+              class="h-full transition-all duration-200"
+              style="width: {Math.min(100, Math.max(0, progress.percent))}%; background: var(--accent);"
+            ></div>
+          </div>
+        </div>
+      {/if}
+
+      {#if pageError}
+        <div class="flex items-start gap-1.5 rounded-xl border px-2 py-1.5 text-[10px]" style="border-color: rgba(239,68,68,0.35); background: rgba(239,68,68,0.08); color: #ef4444;">
+          <AlertCircle size={12} class="mt-0.5 shrink-0" />
+          <span class="leading-snug">{pageError}</span>
+        </div>
+      {/if}
+
+      {#if missingPacks.length > 0}
+        <div class="text-[10px]" style="color: var(--text-muted);">
+          {t.a11yMissingPackStatus}
+        </div>
+      {/if}
     </div>
   {/if}
-
-  <!-- Pill Row: Status Chip + Quick Peek Button + 34px AI Pill -->
-  <div class="flex items-center gap-1.5 {dockEdge === 'left' ? 'flex-row-reverse' : 'flex-row'}">
-    {#if downloading}
-      <div
-        class="glass-chrome flex h-[30px] items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold tabular-nums"
-        style="border-color: var(--border); color: var(--accent);"
-      >
-        <Loader2 size={12} class="animate-spin" />
-        <span>{Math.max(0, Math.min(100, Math.round(progress?.percent ?? 0)))}%</span>
-      </div>
-    {:else if busyWorking}
-      <div
-        class="glass-chrome flex h-[30px] max-w-[160px] items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium"
-        style="border-color: var(--border); color: var(--text);"
-      >
-        <Loader2 size={12} class="shrink-0 animate-spin" style="color: var(--accent);" />
-        <span class="truncate">
-          {translateOn ? t.a11yTranslatingStatus : t.a11yDetectingBubblesStatus}
-        </span>
-      </div>
-    {:else if missingPacks.length > 0}
-      <button
-        type="button"
-        onclick={() => aiTranslateStore.openMissingNmtPromptForPage(activePageToken)}
-        class="glass-chrome gpu-press flex h-[30px] items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold"
-        style="border-color: var(--accent); color: var(--accent);"
-      >
-        <Download size={12} />
-        <span>{t.a11yMissingPackStatus}</span>
-      </button>
-    {:else if pageError}
-      <div
-        class="glass-chrome flex h-[30px] max-w-[190px] items-center gap-1 rounded-full border px-2.5 text-[11px] font-semibold"
-        style="border-color: color-mix(in srgb, var(--danger) 55%, var(--border)); color: var(--danger);"
-        title={pageError}
-      >
-        <AlertCircle size={12} class="shrink-0" />
-        <span class="truncate">{t.a11yErrorStatus}</span>
-        {#if activePageToken}
-          <button
-            type="button"
-            onclick={() => void aiTranslateStore.retryPage(activePageToken, !translateOn)}
-            class="gpu-press ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full"
-            style="background-color: color-mix(in srgb, var(--danger) 14%, transparent);"
-            title={t.a11yRetryTranslateBtn}
-            aria-label={t.a11yRetryTranslateBtn}
-          >
-            <RotateCw size={11} />
-          </button>
-        {/if}
-      </div>
-    {/if}
-
-    {#if translateOn}
-      <button
-        type="button"
-        onclick={() => aiTranslateStore.togglePeekOriginal()}
-        title={t.a11yPeekOriginalLabel}
-        aria-label={t.a11yPeekOriginalLabel}
-        aria-pressed={peekOriginal}
-        class="pill-3d btn-3d gpu-press flex h-[30px] w-[30px] touch-manipulation items-center justify-center rounded-full border select-none"
-        style="border-color: {peekOriginal
-          ? 'var(--accent)'
-          : 'color-mix(in srgb, var(--border-strong) 85%, transparent)'}; background-color: {peekOriginal
-          ? 'var(--accent-soft)'
-          : 'var(--surface-glass-solid, var(--surface))'}; color: {peekOriginal
-          ? 'var(--accent)'
-          : 'var(--text)'};"
-      >
-        {#if peekOriginal}
-          <EyeOff size={13} />
-        {:else}
-          <Eye size={13} />
-        {/if}
-      </button>
-    {/if}
-
-    <!-- Compact 34px (32–36dp) 3D Floating AI Pill -->
-    <button
-      type="button"
-      onclick={togglePopover}
-      onpointerenter={() => (hovered = true)}
-      onpointerleave={() => (hovered = false)}
-      title={t.a11yAiToolsTitle}
-      aria-label={t.a11yAiToolsTitle}
-      aria-expanded={open}
-      class="pill-3d btn-3d gpu-press ai-pill-btn relative flex h-[34px] w-[34px] touch-manipulation items-center justify-center rounded-full border select-none"
-      style="opacity: {pillOpacity}; border-color: {anyActive || open
-        ? 'var(--accent)'
-        : 'color-mix(in srgb, var(--border-strong) 85%, transparent)'}; background-color: {anyActive
-        ? 'var(--accent)'
-        : 'var(--surface-glass-solid, var(--surface))'}; color: {anyActive
-        ? 'var(--accent-fg)'
-        : 'var(--text)'};"
-    >
-      {#if busyWorking}
-        <span class="ai-pill-ring pointer-events-none absolute -inset-1 rounded-full" aria-hidden="true"></span>
-      {/if}
-      <Sparkles size={15} strokeWidth={2.1} />
-    </button>
-  </div>
 </div>
-
-<style>
-  .ai-pill-anchor {
-    transition:
-      bottom var(--dur-base, 175ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1)),
-      left var(--dur-base, 175ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1)),
-      right var(--dur-base, 175ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1));
-  }
-
-  .ai-pill-btn {
-    box-shadow:
-      0 2px 0 rgba(0, 0, 0, 0.16),
-      0 6px 16px -4px rgba(0, 0, 0, 0.24),
-      inset 0 1px 0 rgba(255, 255, 255, 0.24);
-    transition:
-      opacity var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1)),
-      transform var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1));
-  }
-
-  .ai-pill-ring {
-    border: 2px solid var(--accent);
-    animation: ai-pill-pulse 1.35s cubic-bezier(0.2, 0, 0, 1) infinite;
-  }
-
-  @keyframes ai-pill-pulse {
-    0% {
-      transform: scale(0.92);
-      opacity: 0.85;
-    }
-    70% {
-      transform: scale(1.24);
-      opacity: 0;
-    }
-    100% {
-      transform: scale(1.24);
-      opacity: 0;
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .ai-pill-ring {
-      animation: none;
-      opacity: 0.55;
-    }
-  }
-</style>

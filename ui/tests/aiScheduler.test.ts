@@ -1,0 +1,199 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { AiJobScheduler } from "../src/lib/aiScheduler.ts";
+import type { PageAiResultView } from "../src/lib/types.ts";
+
+function makeResult(pageKey: string, overrides: Partial<PageAiResultView> = {}): PageAiResultView {
+  return {
+    pageKey,
+    tierUsed: "lite",
+    targetLang: "vi",
+    detectOnly: false,
+    fromCache: false,
+    cancelled: false,
+    aborted: false,
+    elapsedMs: 12,
+    imageWidth: 800,
+    imageHeight: 1200,
+    regions: [],
+    ...overrides,
+  };
+}
+
+test("LIFO Viewport-First Priority Queue: P0 before P1/P2, LIFO within same priority", async () => {
+  const executed: string[] = [];
+  const cached = new Map<string, PageAiResultView>();
+
+  // Gate the first job so we can queue multiple jobs while it's running
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  const scheduler = new AiJobScheduler({
+    maxConcurrent: 1,
+    onWriteCache: (key, res) => cached.set(key, res),
+  });
+
+  scheduler.updateViewport("ch1", 0);
+
+  const pGate = scheduler.enqueue({
+    cacheKey: "p0-initial",
+    pageToken: "tok-0",
+    pageIndex: 0,
+    chapterId: "ch1",
+    priority: 0,
+    run: async () => {
+      executed.push("p0-initial");
+      await firstGate;
+      return makeResult("tok-0");
+    },
+  });
+
+  const p2 = scheduler.enqueue({
+    cacheKey: "p2",
+    pageToken: "tok-2",
+    pageIndex: 2,
+    chapterId: "ch1",
+    priority: 2,
+    run: async () => {
+      executed.push("p2");
+      return makeResult("tok-2");
+    },
+  });
+
+  const p1 = scheduler.enqueue({
+    cacheKey: "p1",
+    pageToken: "tok-1",
+    pageIndex: 1,
+    chapterId: "ch1",
+    priority: 1,
+    run: async () => {
+      executed.push("p1");
+      return makeResult("tok-1");
+    },
+  });
+
+  const p0Latest = scheduler.enqueue({
+    cacheKey: "p0-latest",
+    pageToken: "tok-0b",
+    pageIndex: 0,
+    chapterId: "ch1",
+    priority: 0,
+    run: async () => {
+      executed.push("p0-latest");
+      return makeResult("tok-0b");
+    },
+  });
+
+  releaseFirst();
+  await Promise.all([pGate, p2, p1, p0Latest]);
+
+  assert.deepEqual(executed, ["p0-initial", "p0-latest", "p1", "p2"]);
+  assert.equal(cached.size, 4);
+});
+
+test("Abort-on-skip: fast scroll and chapter jump abort skipped jobs and notify backend", async () => {
+  let backendCancels = 0;
+  const cached = new Map<string, PageAiResultView>();
+  const abortedSignals: boolean[] = [];
+
+  const scheduler = new AiJobScheduler({
+    maxConcurrent: 1,
+    onWriteCache: (key, res) => cached.set(key, res),
+    onCancelBackendJobs: () => {
+      backendCancels += 1;
+    },
+  });
+
+  scheduler.updateViewport("ch1", 0);
+
+  const p0 = scheduler.enqueue({
+    cacheKey: "ch1:0",
+    pageToken: "tok-0",
+    pageIndex: 0,
+    chapterId: "ch1",
+    run: (signal) =>
+      new Promise<PageAiResultView | null>((resolve) => {
+        signal.addEventListener("abort", () => {
+          abortedSignals.push(true);
+          resolve(makeResult("tok-0", { aborted: true }));
+        });
+      }),
+  });
+
+  // Fast scroll to page 10 -> page 0 is skipped and must be aborted
+  scheduler.updateViewport("ch1", 10);
+  const res0 = await p0;
+
+  assert.equal(res0, null);
+  assert.equal(abortedSignals.length, 1);
+  assert.equal(backendCancels, 1);
+  assert.equal(cached.has("ch1:0"), false);
+
+  // Returning to skipped page 0 triggers cache miss -> P0 re-queue
+  scheduler.updateViewport("ch1", 0);
+  const res0Retry = await scheduler.enqueue({
+    cacheKey: "ch1:0",
+    pageToken: "tok-0",
+    pageIndex: 0,
+    chapterId: "ch1",
+    run: async () => makeResult("tok-0"),
+  });
+
+  assert.ok(res0Retry);
+  assert.equal(cached.has("ch1:0"), true);
+});
+
+test("Cache Integrity Guard: aborted or cancelled results are NEVER written to cache", async () => {
+  const cached = new Map<string, PageAiResultView>();
+  const scheduler = new AiJobScheduler({
+    maxConcurrent: 1,
+    onWriteCache: (key, res) => cached.set(key, res),
+  });
+
+  scheduler.updateViewport("ch1", 0);
+
+  const r1 = await scheduler.enqueue({
+    cacheKey: "k-aborted",
+    pageToken: "tok-a",
+    pageIndex: 0,
+    chapterId: "ch1",
+    run: async () => makeResult("tok-a", { aborted: true }),
+  });
+
+  const r2 = await scheduler.enqueue({
+    cacheKey: "k-cancelled",
+    pageToken: "tok-c",
+    pageIndex: 0,
+    chapterId: "ch1",
+    run: async () => makeResult("tok-c", { cancelled: true }),
+  });
+
+  assert.equal(r1, null);
+  assert.equal(r2, null);
+  assert.equal(cached.size, 0);
+});
+
+test("Zero unhandled AbortError: thrown AbortError is suppressed cleanly", async () => {
+  const cached = new Map<string, PageAiResultView>();
+  const scheduler = new AiJobScheduler({
+    maxConcurrent: 1,
+    onWriteCache: (key, res) => cached.set(key, res),
+  });
+
+  scheduler.updateViewport("ch1", 0);
+
+  const res = await scheduler.enqueue({
+    cacheKey: "k-throw-abort",
+    pageToken: "tok-err",
+    pageIndex: 0,
+    chapterId: "ch1",
+    run: async () => {
+      throw new DOMException("The operation was aborted", "AbortError");
+    },
+  });
+
+  assert.equal(res, null);
+  assert.equal(cached.size, 0);
+});

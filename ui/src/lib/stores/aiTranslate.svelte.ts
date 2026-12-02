@@ -4,8 +4,13 @@ import type {
   AiModelEntryView,
   AiNmtPackView,
   AiStatusView,
+  GlossaryEntryView,
   Language,
+  NewCharacterCandidate,
   PageAiResultView,
+  ReadingLayoutMode,
+  SeriesContextView,
+  TranslationEngine,
   TranslationModelTier,
 } from "../types";
 import { settingsStore } from "./settings.svelte";
@@ -76,6 +81,12 @@ class AiTranslateStore {
   pageErrors = $state<Record<string, string>>({});
   pageMissingPacks = $state<Record<string, AiNmtPackView[]>>({});
 
+  seriesContext = $state<SeriesContextView | null>(null);
+  glossaryEntries = $state<GlossaryEntryView[]>([]);
+  pendingNewCharacters = $state<NewCharacterCandidate[]>([]);
+  loadingSeriesContext = $state(false);
+  private autoRescannedSeries = new Set<number>();
+
   private initialized = false;
   private inFlightPromises = new Map<string, Promise<PageAiResultView | null>>();
   private completedKeys = new Set<string>();
@@ -85,6 +96,10 @@ class AiTranslateStore {
 
   activeTier = $derived<TranslationModelTier>(
     this.status?.activeTier ?? settingsStore.value.accessibility.translationModelTier ?? "lite"
+  );
+
+  activeEngine = $derived<TranslationEngine>(
+    this.status?.activeEngine ?? settingsStore.value.accessibility.translationEngine ?? "gg_translate"
   );
 
   effectiveTargetLang = $derived<Language>(
@@ -189,10 +204,14 @@ class AiTranslateStore {
     });
   }
 
-  private cacheKey(pageToken: string, detectOnly: boolean): string {
+  private cacheKey(pageToken: string, detectOnly: boolean, engineOverride?: TranslationEngine | null): string {
     const lang = this.effectiveTargetLang;
-    const tier = this.activeTier;
-    return `${pageToken}|${tier}|${lang}|${detectOnly ? "d" : "t"}`;
+    const engine = engineOverride ?? this.activeEngine;
+    const contextHash =
+      engine === "ai_local"
+        ? `${this.seriesContext?.updatedAt ?? 0}:${this.glossaryEntries.length}`
+        : "0";
+    return `${pageToken}|${engine}|${contextHash}|${lang}|${detectOnly ? "d" : "t"}`;
   }
 
   private putCache(key: string, result: PageAiResultView) {
@@ -563,6 +582,159 @@ class AiTranslateStore {
     }
   }
 
+  async setEngine(engine: TranslationEngine): Promise<boolean> {
+    this.lastError = null;
+    settingsStore.update((draft) => {
+      draft.accessibility.translationEngine = engine;
+    });
+    try {
+      const next = await api.aiSetEngine(engine);
+      this.status = next;
+      return true;
+    } catch (err) {
+      const f = formatAppError(err, settingsStore.value.language);
+      this.lastError = f.detail || f.title;
+      return false;
+    }
+  }
+
+  async loadSeriesContext(seriesId: number, autoRescanIfUnlocked = true): Promise<SeriesContextView | null> {
+    this.loadingSeriesContext = true;
+    try {
+      const [ctx, glossary] = await Promise.all([
+        api.aiGetSeriesContext(seriesId),
+        api.aiListGlossary(seriesId, false),
+      ]);
+      this.seriesContext = ctx;
+      this.glossaryEntries = glossary;
+
+      if (
+        autoRescanIfUnlocked &&
+        this.activeEngine === "ai_local" &&
+        (!ctx || !ctx.contextLocked) &&
+        !this.autoRescannedSeries.has(seriesId)
+      ) {
+        this.autoRescannedSeries.add(seriesId);
+        const rescanned = await api.aiRescanSeriesContext(seriesId);
+        this.seriesContext = rescanned;
+        return rescanned;
+      }
+      return ctx;
+    } catch (err) {
+      const f = formatAppError(err, settingsStore.value.language);
+      this.lastError = f.detail || f.title;
+      return null;
+    } finally {
+      this.loadingSeriesContext = false;
+    }
+  }
+
+  async saveSeriesContext(
+    seriesId: number,
+    mainContext: string,
+    contextLocked = true
+  ): Promise<SeriesContextView | null> {
+    try {
+      const saved = await api.aiSaveSeriesContext(seriesId, mainContext, contextLocked);
+      this.seriesContext = saved;
+      return saved;
+    } catch (err) {
+      const f = formatAppError(err, settingsStore.value.language);
+      this.lastError = f.detail || f.title;
+      return null;
+    }
+  }
+
+  async rescanSeriesContext(
+    seriesId: number,
+    rawDescription?: string | null
+  ): Promise<SeriesContextView | null> {
+    this.loadingSeriesContext = true;
+    try {
+      const rescanned = await api.aiRescanSeriesContext(seriesId, rawDescription);
+      this.seriesContext = rescanned;
+      return rescanned;
+    } catch (err) {
+      const f = formatAppError(err, settingsStore.value.language);
+      this.lastError = f.detail || f.title;
+      return null;
+    } finally {
+      this.loadingSeriesContext = false;
+    }
+  }
+
+  async approveNewCharacter(
+    seriesId: number,
+    chapId: string,
+    candidate: NewCharacterCandidate
+  ): Promise<GlossaryEntryView | null> {
+    try {
+      const entry = await api.aiUpsertGlossaryEntry({
+        seriesId,
+        chapId,
+        charId: candidate.charId,
+        rawName: candidate.rawName,
+        translatedName: candidate.translatedName,
+        pronouns: candidate.pronouns,
+        note: candidate.note,
+        approved: true,
+      });
+      this.glossaryEntries = [
+        ...this.glossaryEntries.filter((g) => g.charId !== entry.charId),
+        entry,
+      ];
+      this.dismissNewCharacter(candidate.charId);
+      return entry;
+    } catch (err) {
+      const f = formatAppError(err, settingsStore.value.language);
+      this.lastError = f.detail || f.title;
+      return null;
+    }
+  }
+
+  dismissNewCharacter(charId: string) {
+    this.pendingNewCharacters = this.pendingNewCharacters.filter((c) => c.charId !== charId);
+  }
+
+  async retranslatePage(
+    pageToken: string,
+    opts?: {
+      seriesId?: number | null;
+      chapterId?: string | null;
+      pageIndex?: number | null;
+      layout?: ReadingLayoutMode | null;
+    }
+  ): Promise<PageAiResultView | null> {
+    return this.retranslateCurrentPage(pageToken, opts);
+  }
+
+  async retranslateCurrentPage(
+    pageToken: string,
+    opts?: {
+      seriesId?: number | null;
+      chapterId?: string | null;
+      pageIndex?: number | null;
+      layout?: ReadingLayoutMode | null;
+    }
+  ): Promise<PageAiResultView | null> {
+    if (!pageToken) return null;
+    // Invalidate Tier 3 translation only; keep Tier 2 detectOnly cache intact.
+    const fullKey = this.cacheKey(pageToken, false);
+    const nextCache = { ...this.pageCache };
+    delete nextCache[fullKey];
+    this.completedKeys.delete(fullKey);
+    this.pageCache = nextCache;
+    this.clearPageError(pageToken);
+    this.clearPageMissingPacks(pageToken);
+    return this.processPage(pageToken, {
+      detectOnly: false,
+      seriesId: opts?.seriesId,
+      chapterId: opts?.chapterId,
+      pageIndex: opts?.pageIndex,
+      layout: opts?.layout,
+    });
+  }
+
   async retryPage(pageToken: string, detectOnly: boolean): Promise<PageAiResultView | null> {
     if (!pageToken) return null;
     const fullKey = this.cacheKey(pageToken, false);
@@ -591,7 +763,15 @@ class AiTranslateStore {
 
   async processPage(
     pageToken: string,
-    opts: { detectOnly: boolean; focusY?: number }
+    opts: {
+      detectOnly: boolean;
+      focusY?: number;
+      seriesId?: number | null;
+      chapterId?: string | null;
+      pageIndex?: number | null;
+      layout?: ReadingLayoutMode | null;
+      engineOverride?: TranslationEngine | null;
+    }
   ): Promise<PageAiResultView | null> {
     if (!pageToken) return null;
     const a11y = settingsStore.value.accessibility;
@@ -600,12 +780,12 @@ class AiTranslateStore {
     }
 
     const effectiveDetectOnly = opts.detectOnly || !a11y.aiTranslationOverlay;
-    const fullKey = this.cacheKey(pageToken, false);
+    const fullKey = this.cacheKey(pageToken, false, opts.engineOverride);
     if (this.completedKeys.has(fullKey) && this.pageCache[fullKey]) {
       return this.pageCache[fullKey];
     }
 
-    const key = this.cacheKey(pageToken, effectiveDetectOnly);
+    const key = this.cacheKey(pageToken, effectiveDetectOnly, opts.engineOverride);
     if (this.completedKeys.has(key) && this.pageCache[key]) {
       return this.pageCache[key];
     }
@@ -640,11 +820,17 @@ class AiTranslateStore {
             detectOnly: effectiveDetectOnly,
             generation: gen,
             focusY,
+            seriesId: opts.seriesId ?? null,
+            chapterId: opts.chapterId ?? null,
+            pageIndex: opts.pageIndex ?? null,
+            layout: opts.layout ?? null,
+            engineOverride: opts.engineOverride ?? null,
           },
           (partial) => {
             const cur = settingsStore.value.accessibility;
             if (
               partial.cancelled ||
+              partial.aborted ||
               gen !== this.generation ||
               (!cur.aiTranslationOverlay && !cur.bubbleAutoZoom)
             ) {
@@ -657,6 +843,7 @@ class AiTranslateStore {
         const cur = settingsStore.value.accessibility;
         if (
           res.cancelled ||
+          res.aborted ||
           gen !== this.generation ||
           (!cur.aiTranslationOverlay && !cur.bubbleAutoZoom)
         ) {
@@ -689,6 +876,17 @@ class AiTranslateStore {
 
         this.putCache(key, res);
         this.completedKeys.add(key);
+        if (
+          settingsStore.value.accessibility.newCharacterPromptEnabled &&
+          res.newCharacters &&
+          res.newCharacters.length > 0
+        ) {
+          const existingIds = new Set(this.pendingNewCharacters.map((c) => c.charId));
+          const fresh = res.newCharacters.filter((c) => !existingIds.has(c.charId));
+          if (fresh.length > 0) {
+            this.pendingNewCharacters = [...this.pendingNewCharacters, ...fresh];
+          }
+        }
         return res;
       } catch (err) {
         if (gen === this.generation) {

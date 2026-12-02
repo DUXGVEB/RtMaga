@@ -4,6 +4,7 @@
   import { flip } from "svelte/animate";
   import { api } from "../lib/api";
   import CbzDropZone from "../lib/components/CbzDropZone.svelte";
+  import CoverZoomModal from "../lib/components/CoverZoomModal.svelte";
   import LinkInput from "../lib/components/LinkInput.svelte";
   import MangaCard from "../lib/components/MangaCard.svelte";
   import {
@@ -105,6 +106,10 @@
   const updatedItems = $derived(sortItems(history.filter((h) => h.hasNew)));
   const activeItems = $derived(sortItems(history.filter((h) => !h.hasNew && !h.isCompleted)));
   const completedItems = $derived(sortItems(history.filter((h) => !h.hasNew && h.isCompleted)));
+  const openZoom = (coverToken: string, title: string) => {
+    zoomTarget = { coverToken, title };
+  };
+  let zoomTarget = $state<{ coverToken: string; title: string } | null>(null);
 </script>
 
 <div class="mx-auto flex w-full max-w-6xl flex-col gap-9 px-4 py-6 sm:px-8 sm:py-9">
@@ -224,7 +229,7 @@
             class:stagger-item={animateStagger}
             style={animateStagger ? `--stagger-delay: ${staggerDelay(idx, 18, 180, updatedItems.length)}ms;` : undefined}
           >
-            <MangaCard {item} priority={idx < 8} />
+            <MangaCard {item} priority={idx < 8} onZoom={openZoom} />
           </div>
         {/each}
       </div>
@@ -286,7 +291,7 @@
               class:stagger-item={animateStagger}
               style={animateStagger ? `--stagger-delay: ${staggerDelay(idx, 16, 180, activeItems.length)}ms;` : undefined}
             >
-              <MangaCard {item} priority={idx < 8} />
+              <MangaCard {item} priority={idx < 8} onZoom={openZoom} />
             </div>
           {/each}
         </div>
@@ -332,10 +337,17 @@
             class:stagger-item={animateStagger}
             style={animateStagger ? `--stagger-delay: ${staggerDelay(idx, 16, 180, completedItems.length)}ms;` : undefined}
           >
-            <MangaCard {item} priority={idx < 8} />
+            <MangaCard {item} priority={idx < 8} onZoom={openZoom} />
           </div>
         {/each}
       </div>
     </section>
   {/if}
 </div>
+
+<CoverZoomModal
+  open={Boolean(zoomTarget)}
+  coverToken={zoomTarget?.coverToken}
+  title={zoomTarget?.title ?? ""}
+  onClose={() => (zoomTarget = null)}
+/>

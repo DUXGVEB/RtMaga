@@ -39,6 +39,7 @@
   import ChapterLockState from "../lib/components/ChapterLockState.svelte";
   import FloatingControls from "../lib/components/FloatingControls.svelte";
   import LatticeLoader from "../lib/components/LatticeLoader.svelte";
+  import NewCharacterToast from "../lib/components/NewCharacterToast.svelte";
   import PageImage from "../lib/components/PageImage.svelte";
   import ReaderAiPill from "../lib/components/ReaderAiPill.svelte";
   import SourceDiagnosticCard from "../lib/components/SourceDiagnosticCard.svelte";
@@ -2594,11 +2595,19 @@
     }
 
     const focusY = measureActivePageFocusY(pageIdx);
+    const layoutMode = isAutoWebtoonActive ? "webtoon" : "manga";
     aiPageDispatchTimer = window.setTimeout(() => {
       aiPageDispatchTimer = null;
       if (aiScrollSettling || lastAiFocusKey !== focusKey) return;
-      const runTasks = activeTokens.map((tok) =>
-        aiTranslateStore.processPage(tok, { detectOnly: !translateMode, focusY })
+      const runTasks = activeTokens.map((tok, offset) =>
+        aiTranslateStore.processPage(tok, {
+          detectOnly: !translateMode,
+          focusY,
+          seriesId: mangaId,
+          chapterId: chap.url,
+          pageIndex: pageIdx + offset,
+          layout: layoutMode,
+        })
       );
       if (warmNextToken && !activeTokens.includes(warmNextToken)) {
         void Promise.all(runTasks).then(() => {
@@ -2612,6 +2621,10 @@
           void aiTranslateStore.processPage(warmNextToken, {
             detectOnly: !translateMode,
             focusY: 180,
+            seriesId: mangaId,
+            chapterId: chap.url,
+            pageIndex: pageIdx + activeTokens.length,
+            layout: layoutMode,
           });
         });
       }
@@ -4676,6 +4689,18 @@
     </div>
 
     <div class="flex shrink-0 items-center gap-1 {oneHandedMode === 'right' ? 'flex-row-reverse' : ''}">
+      {#if !loadingInitial && !errorState && !lockedChapterInfo && activeChapter}
+        <ReaderAiPill
+          bind:open={aiPillOpen}
+          {oneHandedMode}
+          activePageToken={activeChapter.images[focusedPageIdx] ?? ""}
+          seriesId={mangaId}
+          chapterId={activeChapter.url}
+          pageIndex={focusedPageIdx}
+          onOpenAccessibilitySettings={() => openFullSettings("accessibility")}
+        />
+      {/if}
+
       {#if zoomScale > 1.01}
         <span transition:badgePop|local class="inline-flex">
           <button
@@ -6333,13 +6358,28 @@
     />
   {/if}
 
-  {#if !loadingInitial && !errorState && !lockedChapterInfo && activeChapter}
-    <ReaderAiPill
-      bind:open={aiPillOpen}
-      {oneHandedMode}
-      {toolbarVisible}
-      activePageToken={activeChapter.images[focusedPageIdx] ?? ""}
-      onOpenAccessibilitySettings={() => openFullSettings("accessibility")}
+  {#if !loadingInitial && !errorState && !lockedChapterInfo && activeChapter && (a11y.newCharacterPromptEnabled ?? true)}
+    <NewCharacterToast
+      candidate={aiTranslateStore.pendingNewCharacters[0] ?? null}
+      onAdd={async (editedName, editedPronouns) => {
+        const current = aiTranslateStore.pendingNewCharacters[0];
+        if (!current) return;
+        await aiTranslateStore.approveNewCharacter(
+          mangaId,
+          activeChapter.url,
+          {
+            ...current,
+            translatedName: editedName,
+            pronouns: editedPronouns,
+          }
+        );
+      }}
+      onDismiss={() => {
+        const current = aiTranslateStore.pendingNewCharacters[0];
+        if (current) {
+          aiTranslateStore.dismissNewCharacter(current.charId);
+        }
+      }}
     />
   {/if}
 

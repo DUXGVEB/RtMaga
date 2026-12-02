@@ -67,11 +67,15 @@ export type OneHandedMode = "default" | "left" | "right";
 
 export type TranslationModelTier = "lite" | "qwen3_vl_2b";
 
+export type TranslationEngine = "gg_translate" | "ai_local";
+
 export interface AccessibilitySettings {
   oneHandedMode: OneHandedMode;
   bubbleAutoZoom: boolean;
   aiTranslationOverlay: boolean;
   translationModelTier: TranslationModelTier;
+  translationEngine?: TranslationEngine;
+  newCharacterPromptEnabled?: boolean;
   translationTargetLang: Language | null;
   firstAiPromptSeen: boolean;
 }
@@ -1202,6 +1206,7 @@ export interface AiStatusView {
   activeJobs: number;
   models: AiModelEntryView[];
   nmtPacks: AiNmtPackView[];
+  activeEngine?: TranslationEngine;
 }
 
 export type AiDownloadStage =
@@ -1225,11 +1230,53 @@ export interface AiDownloadProgressEvent {
   message?: string | null;
 }
 
+export type BubbleRole = "dialogue" | "thought" | "narration" | "sfx";
+
+export type ReadingLayoutMode = "manga" | "webtoon";
+
+export interface NormalizedRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface TranslatedRegionView {
   text: string;
   sourceText?: string | null;
   bbox: [number, number, number, number];
   confidence: number;
+  id?: number;
+  rect?: NormalizedRect;
+  role?: BubbleRole;
+}
+
+export interface NewCharacterCandidate {
+  charId: string;
+  rawName: string;
+  translatedName: string;
+  pronouns: string;
+  note: string;
+}
+
+export interface SeriesContextView {
+  seriesId: number;
+  mainContext: string;
+  contextLocked: boolean;
+  updatedAt: number;
+}
+
+export interface GlossaryEntryView {
+  id: number;
+  seriesId: number;
+  chapId: string;
+  charId: string;
+  rawName: string;
+  translatedName: string;
+  pronouns: string;
+  note: string;
+  approved: boolean;
+  updatedAt: number;
 }
 
 export interface PageAiResultView {
@@ -1245,6 +1292,9 @@ export interface PageAiResultView {
   regions: TranslatedRegionView[];
   missingNmtPacks?: AiNmtPackView[];
   error?: string | null;
+  engineUsed?: TranslationEngine;
+  aborted?: boolean;
+  newCharacters?: NewCharacterCandidate[];
 }
 
 export type ExtensionHostStatus = "supported" | "unsupported_os";
