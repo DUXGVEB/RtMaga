@@ -1,18 +1,130 @@
-//! Shared async GCRA token-bucket rate limiter enforcing a strict global aggregate network
-//! speed ceiling across all concurrent HTML, image, preload, and background update downloads.
+//! Shared async network scheduling primitives:
+//! - [`BandwidthLimiter`]: GCRA token-bucket enforcing a global aggregate speed ceiling.
+//! - [`HostConcurrencyLimiter`]: bounded per-host semaphore registry enforcing upstream-safe
+//!   fetch concurrency without holding map locks across `.await` points.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use dashmap::DashMap;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
+
+use crate::source::jp::is_jp_portal_or_cdn_host;
 
 /// Maximum configurable speed limit in KiB/s (100 MiB/s).
 pub const MAX_SPEED_LIMIT_KBPS: u32 = 102_400;
 
+/// Conservative default maximum concurrent fetches per general external host.
+pub const DEFAULT_MAX_CONCURRENT_PER_HOST: usize = 4;
+
+/// Conservative maximum concurrent fetches per Japanese official manga portal or CDN host.
+pub const JP_PORTAL_MAX_CONCURRENT_PER_HOST: usize = 3;
+
 /// Maximum burst credit window (200ms) so idle connections start responsively without spikes.
 const MAX_BURST_WINDOW: Duration = Duration::from_millis(200);
+
+/// Bounded per-host concurrency gate backed by `DashMap<String, Arc<Semaphore>>`.
+///
+/// All `DashMap` shard guards are dropped strictly before awaiting [`Semaphore::acquire_owned`],
+/// preventing lock contention or deadlock across `.await` points. Japanese official portals and
+/// their image CDNs are automatically clamped to [`JP_PORTAL_MAX_CONCURRENT_PER_HOST`] so rapid
+/// page preloading never triggers upstream rate limiting.
+#[derive(Debug, Clone)]
+pub struct HostConcurrencyLimiter {
+    default_limit: Arc<AtomicUsize>,
+    semaphores: Arc<DashMap<String, Arc<Semaphore>>>,
+}
+
+impl Default for HostConcurrencyLimiter {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_CONCURRENT_PER_HOST)
+    }
+}
+
+impl HostConcurrencyLimiter {
+    /// Creates a new [`HostConcurrencyLimiter`] with the given default per-host concurrency cap.
+    #[must_use]
+    pub fn new(default_limit: usize) -> Self {
+        Self {
+            default_limit: Arc::new(AtomicUsize::new(default_limit.max(1))),
+            semaphores: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Returns the configured default per-host concurrency ceiling.
+    #[must_use]
+    pub fn default_limit(&self) -> usize {
+        self.default_limit.load(Ordering::Acquire)
+    }
+
+    /// Updates the default per-host concurrency cap live and resets cached host semaphores
+    /// whenever the ceiling changes.
+    pub fn set_default_limit(&self, limit: usize) {
+        let clamped = limit.max(1);
+        let prev = self.default_limit.swap(clamped, Ordering::AcqRel);
+        if prev != clamped {
+            self.semaphores.clear();
+        }
+    }
+
+    /// Computes the upstream-safe concurrency cap applied to `host`.
+    #[must_use]
+    pub fn effective_limit_for_host(&self, host: &str) -> usize {
+        let key = normalize_host_key(host);
+        let base = self.default_limit.load(Ordering::Acquire).max(1);
+        if is_jp_portal_or_cdn_host(&key) {
+            base.min(JP_PORTAL_MAX_CONCURRENT_PER_HOST)
+        } else {
+            base
+        }
+    }
+
+    /// Returns the shared [`Semaphore`] for `host`, releasing the `DashMap` guard before returning.
+    #[must_use]
+    pub fn semaphore_for_host(&self, host: &str) -> Arc<Semaphore> {
+        let key = normalize_host_key(host);
+        let limit = self.effective_limit_for_host(&key);
+        Arc::clone(
+            self.semaphores
+                .entry(key)
+                .or_insert_with(|| Arc::new(Semaphore::new(limit)))
+                .value(),
+        )
+    }
+
+    /// Returns currently available permits for `host` (or its effective limit if unseen).
+    #[must_use]
+    pub fn available_permits(&self, host: &str) -> usize {
+        let key = normalize_host_key(host);
+        if let Some(sem) = self.semaphores.get(&key).map(|e| Arc::clone(e.value())) {
+            sem.available_permits()
+        } else {
+            self.effective_limit_for_host(&key)
+        }
+    }
+
+    /// Acquires an owned concurrency permit for `host`, dropping all map guards before `.await`.
+    /// # Panics
+    ///
+    /// Panics if the per-host concurrency semaphore is unexpectedly closed.
+    pub async fn acquire(&self, host: &str) -> OwnedSemaphorePermit {
+        let sem = self.semaphore_for_host(host);
+        sem.acquire_owned()
+            .await
+            .expect("per-host concurrency semaphore is never closed")
+    }
+}
+
+fn normalize_host_key(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        "default".to_owned()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
 
 /// Thread-safe global bandwidth throttle shared across all concurrent [`crate::HttpClient`] streams.
 ///
@@ -120,6 +232,78 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(450),
             "concurrent transfers must obey aggregate speed limit (elapsed: {elapsed:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn per_host_concurrency_limiter_enforces_ceiling_and_isolates_hosts() {
+        let limiter = HostConcurrencyLimiter::new(4);
+        assert_eq!(
+            limiter.effective_limit_for_host("shonenjumpplus.com"),
+            JP_PORTAL_MAX_CONCURRENT_PER_HOST,
+            "JP portals must clamp to conservative 3-permit cap"
+        );
+        assert_eq!(
+            limiter.effective_limit_for_host("cdn-ak-img.shonenjumpplus.com"),
+            JP_PORTAL_MAX_CONCURRENT_PER_HOST,
+            "JP portal image CDNs must inherit conservative 3-permit cap"
+        );
+        assert_eq!(
+            limiter.effective_limit_for_host("example.org"),
+            4,
+            "general external hosts must use configured 4-permit cap"
+        );
+
+        let active_jp = Arc::new(AtomicUsize::new(0));
+        let peak_jp = Arc::new(AtomicUsize::new(0));
+        let mut jp_tasks = Vec::new();
+        for _ in 0..10 {
+            let lim = limiter.clone();
+            let active = Arc::clone(&active_jp);
+            let peak = Arc::clone(&peak_jp);
+            jp_tasks.push(tokio::spawn(async move {
+                let _permit = lim.acquire("SHONENJUMPPLUS.COM").await;
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for handle in jp_tasks {
+            handle.await.expect("jp concurrency task must not panic");
+        }
+        assert!(
+            peak_jp.load(Ordering::SeqCst) <= JP_PORTAL_MAX_CONCURRENT_PER_HOST,
+            "peak concurrent JP portal requests must never exceed cap (got {})",
+            peak_jp.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            limiter.available_permits("shonenjumpplus.com"),
+            JP_PORTAL_MAX_CONCURRENT_PER_HOST,
+            "all permits must be released after tasks complete"
+        );
+
+        // Exhaust host A completely and verify host B still acquires immediately.
+        let p1 = limiter.acquire("host-a.example.org").await;
+        let p2 = limiter.acquire("host-a.example.org").await;
+        let p3 = limiter.acquire("host-a.example.org").await;
+        let p4 = limiter.acquire("host-a.example.org").await;
+        assert_eq!(
+            limiter.available_permits("host-a.example.org"),
+            0,
+            "host A must have 0 free permits at ceiling"
+        );
+        let _host_b_permit = tokio::time::timeout(
+            Duration::from_millis(100),
+            limiter.acquire("host-b.example.org"),
+        )
+        .await
+        .expect("different host must not be blocked by saturated host A");
+        drop((p1, p2, p3, p4));
+        assert_eq!(
+            limiter.available_permits("host-a.example.org"),
+            4,
+            "dropping permits must immediately restore host A capacity"
         );
     }
 }

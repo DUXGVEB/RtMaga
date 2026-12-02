@@ -962,5 +962,4 @@ mod tests {
             "XOR unmasking must recover byte-exact original PNG"
         );
     }
-
 }

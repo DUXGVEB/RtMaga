@@ -607,17 +607,107 @@ pub fn extract_episode_number_jp(label: &str) -> Option<f32> {
     extract_chapter_number(label)
 }
 
-/// Builds per-page custom HTTP headers required by a Japanese image CDN.
+/// CDN / API host suffixes mapped to their canonical Japanese official portal `Referer` URL.
+const JP_CDN_REFERER_RULES: &[(&str, &str)] = &[
+    ("tokyo-cdn.com", "https://mangaplus.shueisha.co.jp/"),
+    ("pximg.net", "https://comic.pixiv.net/"),
+    ("pixiv.net", "https://comic.pixiv.net/"),
+    ("nicomanga.jp", "https://manga.nicovideo.jp/"),
+    ("nicovideo.jp", "https://manga.nicovideo.jp/"),
+    ("st-hatena.com", "https://shonenjumpplus.com/"),
+    ("hatena.ne.jp", "https://shonenjumpplus.com/"),
+    ("comici.jp", "https://championcross.jp/"),
+    ("shonenmagazine.com", "https://pocket.shonenmagazine.com/"),
+    ("ganganonline.com", "https://www.ganganonline.com/"),
+    ("alphapolis.co.jp", "https://www.alphapolis.co.jp/"),
+    ("comic-walker.com", "https://comic-walker.com/"),
+    ("urasunday.com", "https://urasunday.com/"),
+    ("ganma.jp", "https://ganma.jp/"),
+    ("mangaz.com", "https://www.mangaz.com/"),
+];
+
+fn host_matches_suffix(host_lower: &str, suffix: &str) -> bool {
+    host_lower == suffix
+        || (host_lower.len() > suffix.len()
+            && host_lower.ends_with(suffix)
+            && host_lower.as_bytes()[host_lower.len() - suffix.len() - 1] == b'.')
+}
+
+/// Returns the canonical `Referer` URL for any of the 26 built-in Japanese official manga
+/// portals or their image/API CDN subdomains.
+#[must_use]
+pub fn jp_portal_default_referer(host_lower: &str) -> Option<&'static str> {
+    let trimmed = host_lower.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for portal in JP_PORTAL_CATALOG {
+        for &domain in portal.domains {
+            let apex = domain.strip_prefix("www.").unwrap_or(domain);
+            if host_matches_suffix(trimmed, apex) {
+                return Some(portal.base_url);
+            }
+        }
+    }
+    for &(suffix, referer) in JP_CDN_REFERER_RULES {
+        if host_matches_suffix(trimmed, suffix) {
+            return Some(referer);
+        }
+    }
+    None
+}
+
+/// Returns `true` when `host_lower` belongs to any of the 26 Japanese official manga portals
+/// or their known image/API CDNs (subject to conservative upstream concurrency caps).
+#[must_use]
+pub fn is_jp_portal_or_cdn_host(host_lower: &str) -> bool {
+    jp_portal_default_referer(host_lower).is_some()
+}
+
+/// Returns platform-required non-Referer/non-UA headers for a Japanese portal host when missing.
+#[must_use]
+pub fn jp_portal_required_headers(host_lower: &str) -> &'static [(&'static str, &'static str)] {
+    let trimmed = host_lower.trim();
+    if host_matches_suffix(trimmed, "comic.pixiv.net") || host_matches_suffix(trimmed, "pximg.net")
+    {
+        return &[("X-Requested-With", "pixivcomic")];
+    }
+    if host_matches_suffix(trimmed, "ganma.jp") {
+        return &[("X-From", "https://ganma.jp/web")];
+    }
+    &[]
+}
+
+fn has_header_case_insensitive(map: &BTreeMap<String, String>, name: &str) -> bool {
+    map.keys().any(|k| k.eq_ignore_ascii_case(name))
+}
+
+/// Builds per-page custom HTTP headers required by a Japanese image CDN without overwriting any
+/// explicit adapter-supplied `User-Agent`, `Referer`, or `Origin` header.
 #[must_use]
 pub(crate) fn jp_image_headers(referer: &Url, extra: &[(&str, &str)]) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    map.insert("User-Agent".to_owned(), DEFAULT_USER_AGENT.to_owned());
-    if let Some(origin) = origin_string(referer) {
+    for &(k, v) in extra {
+        let key = k.trim();
+        let val = v.trim();
+        if !key.is_empty() && !val.is_empty() {
+            map.insert(key.to_owned(), val.to_owned());
+        }
+    }
+    if !has_header_case_insensitive(&map, "user-agent") {
+        map.insert("User-Agent".to_owned(), DEFAULT_USER_AGENT.to_owned());
+    }
+    if !has_header_case_insensitive(&map, "origin")
+        && let Some(origin) = origin_string(referer)
+    {
         map.insert("Origin".to_owned(), origin);
     }
-    for &(k, v) in extra {
-        if !k.trim().is_empty() && !v.trim().is_empty() {
-            map.insert(k.to_owned(), v.to_owned());
+    if let Some(host) = referer.host_str() {
+        let lower = host.to_ascii_lowercase();
+        for &(k, v) in jp_portal_required_headers(&lower) {
+            if !has_header_case_insensitive(&map, k) {
+                map.insert(k.to_owned(), v.to_owned());
+            }
         }
     }
     map

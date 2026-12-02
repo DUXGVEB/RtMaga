@@ -67,7 +67,28 @@
   let verifying = $state(false);
   let loggingIn = $state(false);
   let loadSeq = 0;
+  let entryOpenSeq = 0;
+  let activeLoadController: AbortController | null = null;
+  let isDestroyed = false;
   let lastAppliedTagKey = "";
+
+  function beginCatalogLoad(): { seq: number; signal: AbortSignal } {
+    activeLoadController?.abort();
+    const controller = new AbortController();
+    activeLoadController = controller;
+    const seq = ++loadSeq;
+    return { seq, signal: controller.signal };
+  }
+
+  function cancelActiveCatalogLoads() {
+    loadSeq += 1;
+    activeLoadController?.abort();
+    activeLoadController = null;
+  }
+
+  function isStaleCatalogLoad(seq: number, signal: AbortSignal): boolean {
+    return isDestroyed || signal.aborted || seq !== loadSeq;
+  }
 
   const t = $derived(settingsStore.t);
 
@@ -150,7 +171,8 @@
     sid: number | undefined,
     tagLabel: string
   ) {
-    const seq = ++loadSeq;
+    const run = beginCatalogLoad();
+    const { seq, signal } = run;
     loading = true;
     errorState = null;
     failedCovers = {};
@@ -162,9 +184,10 @@
         schema = await api.getWebFilterSchema(
           sid !== undefined ? { sourceId: sid } : { url: targetUrl }
         );
-        if (seq !== loadSeq) return;
+        if (isStaleCatalogLoad(seq, signal)) return;
         webFilterStore.setSchema(key, schema);
       } catch {
+        if (isStaleCatalogLoad(seq, signal)) return;
         schema = schema ?? emptyFilterSchema();
       }
     }
@@ -179,14 +202,14 @@
       searchQuery = "";
       activeQuery = null;
       if (sid !== undefined) {
-        await loadFromSavedSource(sid, null, 1, nextFilters, false);
+        await loadFromSavedSource(sid, null, 1, nextFilters, false, run);
         return;
       }
       if (matched.url && !schema.includeTagParam && !schema.filterEndpoint) {
-        await loadCatalogUrl(matched.url, 1, emptyFilterQuery(), false);
+        await loadCatalogUrl(matched.url, 1, emptyFilterQuery(), false, run);
         return;
       }
-      await loadCatalogUrl(targetUrl, 1, nextFilters, false);
+      await loadCatalogUrl(targetUrl, 1, nextFilters, false, run);
       return;
     }
 
@@ -202,11 +225,11 @@
 
     let loadedCat: CatalogPageView | null = null;
     if (sid !== undefined) {
-      loadedCat = await loadFromSavedSource(sid, tagLabel, 1, fallbackFilters, false);
+      loadedCat = await loadFromSavedSource(sid, tagLabel, 1, fallbackFilters, false, run);
     } else {
-      loadedCat = await loadCatalogUrl(targetUrl, 1, fallbackFilters, false);
+      loadedCat = await loadCatalogUrl(targetUrl, 1, fallbackFilters, false, run);
     }
-    if (!loadedCat || seq !== loadSeq) return;
+    if (!loadedCat || isStaleCatalogLoad(seq, signal)) return;
 
     const lateTag = findMatchingTag(loadedCat.filterSchema.tags, tagLabel);
     if (lateTag) {
@@ -218,11 +241,11 @@
       searchQuery = "";
       activeQuery = null;
       if (sid !== undefined) {
-        await loadFromSavedSource(sid, null, 1, refinedFilters, false);
+        await loadFromSavedSource(sid, null, 1, refinedFilters, false, run);
       } else if (lateTag.url && !loadedCat.filterSchema.includeTagParam && !loadedCat.filterSchema.filterEndpoint) {
-        await loadCatalogUrl(lateTag.url, 1, emptyFilterQuery(), false);
+        await loadCatalogUrl(lateTag.url, 1, emptyFilterQuery(), false, run);
       } else {
-        await loadCatalogUrl(loadedCat.url, 1, refinedFilters, false);
+        await loadCatalogUrl(loadedCat.url, 1, refinedFilters, false, run);
       }
       return;
     }
@@ -233,7 +256,7 @@
         webFilterStore.resetQuery(filterKeyFor(sid ?? loadedCat.sourceId, loadedCat.url));
         searchQuery = "";
         activeQuery = null;
-        await loadCatalogUrl(matchedCat.url, 1, emptyFilterQuery(), false);
+        await loadCatalogUrl(matchedCat.url, 1, emptyFilterQuery(), false, run);
       }
     }
   }
@@ -243,9 +266,10 @@
     query: string | null,
     page: number,
     filters: CatalogFilterQuery,
-    forceRefresh = false
+    forceRefresh = false,
+    parentRun?: { seq: number; signal: AbortSignal }
   ): Promise<CatalogPageView | null> {
-    const seq = ++loadSeq;
+    const { seq, signal } = parentRun ?? beginCatalogLoad();
     loading = true;
     errorState = null;
     failedCovers = {};
@@ -261,7 +285,7 @@
         hasActiveFilters(mergedFilters) ? mergedFilters : null,
         forceRefresh
       );
-      if (seq !== loadSeq) return null;
+      if (isStaleCatalogLoad(seq, signal)) return null;
       catalog = cat;
       webFilterStore.setSchema(filterKeyFor(id, cat.url), cat.filterSchema);
       activeQuery = query;
@@ -269,11 +293,11 @@
       searchQuery = cat.query ?? query ?? "";
       return cat;
     } catch (err) {
-      if (seq !== loadSeq) return null;
+      if (isStaleCatalogLoad(seq, signal)) return null;
       errorState = formatAppError(err, settingsStore.value.language);
       return null;
     } finally {
-      if (seq === loadSeq) {
+      if (!isStaleCatalogLoad(seq, signal)) {
         loading = false;
       }
     }
@@ -283,13 +307,14 @@
     targetUrl: string,
     page = 1,
     filters?: CatalogFilterQuery | null,
-    forceRefresh = false
+    forceRefresh = false,
+    parentRun?: { seq: number; signal: AbortSignal }
   ): Promise<CatalogPageView | null> {
     const activeF = filters ?? webFilterStore.getQuery(filterKeyFor(sourceId, targetUrl));
     if (sourceId !== undefined && !targetUrl.includes("/the-loai/") && !targetUrl.includes("/trang-")) {
-      return loadFromSavedSource(sourceId, activeQuery, page, activeF, forceRefresh);
+      return loadFromSavedSource(sourceId, activeQuery, page, activeF, forceRefresh, parentRun);
     }
-    const seq = ++loadSeq;
+    const { seq, signal } = parentRun ?? beginCatalogLoad();
     loading = true;
     errorState = null;
     failedCovers = {};
@@ -300,18 +325,18 @@
         hasActiveFilters(activeF) ? activeF : null,
         forceRefresh
       );
-      if (seq !== loadSeq) return null;
+      if (isStaleCatalogLoad(seq, signal)) return null;
       catalog = cat;
       webFilterStore.setSchema(filterKeyFor(cat.sourceId, cat.url), cat.filterSchema);
       currentPage = cat.pagination.currentPage || page;
       searchQuery = cat.query ?? "";
       return cat;
     } catch (err) {
-      if (seq !== loadSeq) return null;
+      if (isStaleCatalogLoad(seq, signal)) return null;
       errorState = formatAppError(err, settingsStore.value.language);
       return null;
     } finally {
-      if (seq === loadSeq) {
+      if (!isStaleCatalogLoad(seq, signal)) {
         loading = false;
       }
     }
@@ -328,10 +353,13 @@
         lastAppliedTagKey = tagKey;
         void loadWithInitialTag(target, sid, tag);
       }
-      return;
+      return () => {
+        cancelActiveCatalogLoads();
+      };
     }
     lastAppliedTagKey = "";
     if (preloaded && (preloaded.url === target || sid !== undefined)) {
+      cancelActiveCatalogLoads();
       catalog = preloaded;
       webFilterStore.setSchema(filterKeyFor(sid ?? preloaded.sourceId, preloaded.url), preloaded.filterSchema);
       searchQuery = preloaded.query ?? "";
@@ -345,14 +373,19 @@
     } else if (target) {
       void loadCatalogUrl(target, 1, null, false);
     }
+    return () => {
+      cancelActiveCatalogLoads();
+    };
   });
 
   async function openEntry(entry: CatalogEntryView, triggerEl?: HTMLElement | null) {
     if (openingEntryUrl) return;
+    const openSeq = ++entryOpenSeq;
     const coverEl = triggerEl?.querySelector<HTMLElement>("[data-hero-cover-src]") ?? null;
     openingEntryUrl = entry.url;
     try {
       const localHit = await api.lookupMangaByUrl(entry.url).catch(() => null);
+      if (isDestroyed || openSeq !== entryOpenSeq) return;
       if (localHit) {
         libraryCache.setMangaDetail(localHit.manga);
         if (localHit.isStale) {
@@ -379,7 +412,9 @@
       heroTransitionStore.captureFromElement(coverEl, entry.coverToken, tempId);
       router.goManga(tempId);
     } finally {
-      openingEntryUrl = null;
+      if (!isDestroyed && openSeq === entryOpenSeq) {
+        openingEntryUrl = null;
+      }
     }
   }
 
@@ -403,7 +438,9 @@
   }
 
   onDestroy(() => {
-    loadSeq += 1;
+    isDestroyed = true;
+    entryOpenSeq += 1;
+    cancelActiveCatalogLoads();
   });
 
   function handleApplyFilters(nextFilters: CatalogFilterQuery) {

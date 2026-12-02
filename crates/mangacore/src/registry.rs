@@ -264,10 +264,22 @@ impl Registry {
         record_fetched_page_meta(&page, &mut report);
 
         if let Some((resolved, diag)) = self
-            .try_redirected_adapter_resolve(http, raw_url, url, pre, &page, tried_adapter_id, &mut report)
+            .try_redirected_adapter_resolve(
+                http,
+                raw_url,
+                url,
+                pre,
+                &page,
+                tried_adapter_id,
+                &mut report,
+            )
             .await
         {
-            return Ok(ResolveFullOutput { resolved, diagnostic: diag, parsed_chapter: None });
+            return Ok(ResolveFullOutput {
+                resolved,
+                diagnostic: diag,
+                parsed_chapter: None,
+            });
         }
 
         if is_unsupported_api_payload(page.content_type.as_deref(), &page.html) {

@@ -1139,7 +1139,8 @@ pub(crate) async fn search_saved_sources_stream(
     filter: Option<VisibilityFilter>,
     on_event: Channel<SourceSearchStreamEvent>,
 ) -> Result<MultiSourceSearchResponse, AppError> {
-    sources::search_across_sources_stream(&state, &query, filter.unwrap_or_default(), on_event).await
+    sources::search_across_sources_stream(&state, &query, filter.unwrap_or_default(), on_event)
+        .await
 }
 
 /// Opens the native Windows multi-format comic picker when clicked by the user and imports selected files.

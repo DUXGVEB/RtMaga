@@ -62,15 +62,37 @@
   let autoAttempts = $state(0);
   let knownAspect = $state<number | null>(null);
   let retryTimer: number | null = null;
+  let overlayRaf: number | null = null;
+  let imageGen = 0;
+  let abortingLoad = false;
   let lastToken = "";
+
+  function clearPendingRetryAndRaf() {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (overlayRaf !== null) {
+      window.cancelAnimationFrame(overlayRaf);
+      overlayRaf = null;
+    }
+  }
+
+  function abortInFlightImage() {
+    clearPendingRetryAndRaf();
+    if (imgEl && !loaded) {
+      abortingLoad = true;
+      imgEl.removeAttribute("src");
+      imgEl.src = "";
+    }
+  }
 
   $effect(() => {
     const currentToken = token;
     if (lastToken && lastToken !== currentToken) {
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
-        retryTimer = null;
-      }
+      imageGen += 1;
+      clearPendingRetryAndRaf();
+      abortingLoad = false;
       loaded = false;
       failed = false;
       retryCount = 0;
@@ -89,13 +111,17 @@
   $effect(() => {
     const mode = loadMode;
     if (mode === "high" || mode === "preload") {
+      abortingLoad = false;
       if (!shouldLoad) {
         lockedPriority = mode === "preload" ? "prefetch" : "high";
       }
       shouldLoad = true;
     } else if (mode === "unload" && shouldLoad) {
+      imageGen += 1;
+      abortInFlightImage();
       shouldLoad = false;
       loaded = false;
+      failed = false;
     }
   });
 
@@ -121,10 +147,8 @@
 
   $effect(() => {
     return () => {
-      if (retryTimer !== null) {
-        window.clearTimeout(retryTimer);
-        retryTimer = null;
-      }
+      imageGen += 1;
+      abortInFlightImage();
     };
   });
 
@@ -197,11 +221,16 @@
 
   function handleLoad(e: Event) {
     const img = e.currentTarget as HTMLImageElement | null;
-    if (img && img.naturalWidth === 0) {
-      handleError();
+    if (!effectiveShouldLoad || !img || img.getAttribute("src") !== src) {
       return;
     }
-    if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+    if (img.naturalWidth === 0) {
+      handleError(e);
+      return;
+    }
+    const gen = imageGen;
+    abortingLoad = false;
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
       knownAspect = Number((img.naturalWidth / img.naturalHeight).toFixed(4));
       onImageLoaded?.({
         index,
@@ -211,8 +240,13 @@
     }
     loaded = true;
     failed = false;
-    if (img && (bubbleZoomEnabled || translationEnabled)) {
-      window.requestAnimationFrame(() => {
+    if (bubbleZoomEnabled || translationEnabled) {
+      if (overlayRaf !== null) {
+        window.cancelAnimationFrame(overlayRaf);
+      }
+      overlayRaf = window.requestAnimationFrame(() => {
+        overlayRaf = null;
+        if (gen !== imageGen || !loaded) return;
         if (img.offsetWidth > 16 && img.offsetHeight > 16) {
           imgOverlayBox = {
             left: img.offsetLeft,
@@ -225,13 +259,24 @@
     }
   }
 
-  function handleError() {
+  function handleError(e?: Event) {
+    if (abortingLoad || !effectiveShouldLoad) {
+      abortingLoad = false;
+      return;
+    }
+    const img = e?.currentTarget as HTMLImageElement | null;
+    if (img && img.getAttribute("src") !== src) {
+      return;
+    }
     if (autoAttempts < BACKOFF_DELAYS_MS.length) {
       const delay = BACKOFF_DELAYS_MS[autoAttempts];
+      const gen = imageGen;
       autoAttempts += 1;
       loaded = false;
+      clearPendingRetryAndRaf();
       retryTimer = window.setTimeout(() => {
         retryTimer = null;
+        if (gen !== imageGen || !effectiveShouldLoad) return;
         retryCount += 1;
       }, delay);
       return;
@@ -241,10 +286,8 @@
 
   function retry(e?: MouseEvent) {
     e?.stopPropagation();
-    if (retryTimer !== null) {
-      window.clearTimeout(retryTimer);
-      retryTimer = null;
-    }
+    clearPendingRetryAndRaf();
+    abortingLoad = false;
     failed = false;
     loaded = false;
     autoAttempts = 0;

@@ -42,7 +42,7 @@ export const COMIC_DIALOG_FILTERS: DialogFilter[] = [
     extensions: [...ALL_SUPPORTED_COMIC_EXTENSIONS, "tachibk"],
   },
   {
-    name: "Mihon / Tachiyomi Backups (TACHIBK, PROTO.GZ)",
+    name: "External Backups (TACHIBK, PROTO.GZ)",
     extensions: [...BACKUP_EXTENSIONS],
   },
   {

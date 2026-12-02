@@ -155,7 +155,10 @@ pub(crate) async fn run_update_check(
     for row in targets {
         let host = Url::parse(&row.url)
             .ok()
-            .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_ascii_lowercase()))
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_start_matches("www.").to_ascii_lowercase())
+            })
             .unwrap_or_else(|| row.site.clone());
         if !by_host.contains_key(&host) {
             host_order.push(host.clone());

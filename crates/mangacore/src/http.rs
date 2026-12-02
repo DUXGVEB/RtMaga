@@ -26,7 +26,7 @@ use crate::diagnostics::SourceErrorCode;
 use crate::doh::{DohConfig, DohResolver};
 use crate::error::{ClassifiedFailureDetail, ScrapeError};
 use crate::resolver::{ImageValidationError, inspect_image_bytes};
-use crate::throttle::BandwidthLimiter;
+use crate::throttle::{BandwidthLimiter, DEFAULT_MAX_CONCURRENT_PER_HOST, HostConcurrencyLimiter};
 
 /// Realistic desktop browser User-Agent used for page and image requests.
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
@@ -492,6 +492,176 @@ pub struct HttpClient {
     default_priority: RequestPriority,
 }
 
+/// Cloneable error summary shared across single-flight coalesced callers without degrading
+/// structured errors (e.g. HTTP 404, 429, timeout, or paywall) into generic proxy errors.
+#[derive(Debug, Clone)]
+enum SharedFlightError {
+    RateLimited {
+        url: String,
+        retry_after_secs: Option<u64>,
+    },
+    HttpStatus {
+        status: u16,
+        url: Url,
+    },
+    Timeout {
+        url: Url,
+        timeout_secs: u64,
+    },
+    Blocked {
+        host: String,
+        url: Url,
+    },
+    AccessRestricted {
+        host: String,
+        url: String,
+        status: u16,
+        detail: String,
+    },
+    ApiFailure {
+        service: String,
+        url: String,
+        status: Option<u16>,
+        detail: String,
+    },
+    InvalidImageFormat {
+        url: Url,
+        detail: String,
+    },
+    CorruptedData {
+        detail: String,
+    },
+    DisallowedHost(String),
+    DnsFailure {
+        host: String,
+        url: String,
+        detail: String,
+    },
+    TlsFailure {
+        host: String,
+        url: String,
+        detail: String,
+    },
+    Proxy(String),
+    Classified(Box<ClassifiedFailureDetail>),
+    Other(String),
+}
+
+impl SharedFlightError {
+    fn from_scrape_error(err: &ScrapeError) -> Self {
+        match err {
+            ScrapeError::RateLimited {
+                url,
+                retry_after_secs,
+            } => Self::RateLimited {
+                url: url.clone(),
+                retry_after_secs: *retry_after_secs,
+            },
+            ScrapeError::HttpStatus { status, url } => Self::HttpStatus {
+                status: *status,
+                url: url.clone(),
+            },
+            ScrapeError::Timeout { url, timeout_secs } => Self::Timeout {
+                url: url.clone(),
+                timeout_secs: *timeout_secs,
+            },
+            ScrapeError::Blocked { host, url } => Self::Blocked {
+                host: host.clone(),
+                url: url.clone(),
+            },
+            ScrapeError::AccessRestricted {
+                host,
+                url,
+                status,
+                detail,
+            } => Self::AccessRestricted {
+                host: host.clone(),
+                url: url.clone(),
+                status: *status,
+                detail: detail.clone(),
+            },
+            ScrapeError::ApiFailure {
+                service,
+                url,
+                status,
+                detail,
+            } => Self::ApiFailure {
+                service: service.clone(),
+                url: url.clone(),
+                status: *status,
+                detail: detail.clone(),
+            },
+            ScrapeError::InvalidImageFormat { url, detail } => Self::InvalidImageFormat {
+                url: url.clone(),
+                detail: detail.clone(),
+            },
+            ScrapeError::CorruptedData { detail } => Self::CorruptedData {
+                detail: detail.clone(),
+            },
+            ScrapeError::DisallowedHost(host) => Self::DisallowedHost(host.clone()),
+            ScrapeError::DnsFailure { host, url, detail } => Self::DnsFailure {
+                host: host.clone(),
+                url: url.clone(),
+                detail: detail.clone(),
+            },
+            ScrapeError::TlsFailure { host, url, detail } => Self::TlsFailure {
+                host: host.clone(),
+                url: url.clone(),
+                detail: detail.clone(),
+            },
+            ScrapeError::Proxy(msg) => Self::Proxy(msg.clone()),
+            ScrapeError::Classified(detail) => Self::Classified(detail.clone()),
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn into_scrape_error(self) -> ScrapeError {
+        match self {
+            Self::RateLimited {
+                url,
+                retry_after_secs,
+            } => ScrapeError::RateLimited {
+                url,
+                retry_after_secs,
+            },
+            Self::HttpStatus { status, url } => ScrapeError::HttpStatus { status, url },
+            Self::Timeout { url, timeout_secs } => ScrapeError::Timeout { url, timeout_secs },
+            Self::Blocked { host, url } => ScrapeError::Blocked { host, url },
+            Self::AccessRestricted {
+                host,
+                url,
+                status,
+                detail,
+            } => ScrapeError::AccessRestricted {
+                host,
+                url,
+                status,
+                detail,
+            },
+            Self::ApiFailure {
+                service,
+                url,
+                status,
+                detail,
+            } => ScrapeError::ApiFailure {
+                service,
+                url,
+                status,
+                detail,
+            },
+            Self::InvalidImageFormat { url, detail } => {
+                ScrapeError::InvalidImageFormat { url, detail }
+            }
+            Self::CorruptedData { detail } => ScrapeError::CorruptedData { detail },
+            Self::DisallowedHost(host) => ScrapeError::DisallowedHost(host),
+            Self::DnsFailure { host, url, detail } => ScrapeError::DnsFailure { host, url, detail },
+            Self::TlsFailure { host, url, detail } => ScrapeError::TlsFailure { host, url, detail },
+            Self::Proxy(msg) | Self::Other(msg) => ScrapeError::Proxy(msg),
+            Self::Classified(detail) => ScrapeError::Classified(detail),
+        }
+    }
+}
+
 struct InFlightGuard<'a, T> {
     map: &'a InFlightMap<T>,
     key: String,
@@ -506,6 +676,11 @@ impl<T> Drop for InFlightGuard<'_, T> {
     }
 }
 
+/// Coalesces identical concurrent requests into a single upstream execution.
+///
+/// If the leader task is cancelled or panics before publishing a result, [`InFlightGuard`]
+/// removes the stale entry on drop and waiting followers loop back to elect exactly one new
+/// leader rather than stampeding upstream simultaneously.
 async fn dedup_inflight<T, F, Fut>(
     map: &InFlightMap<T>,
     key: String,
@@ -516,25 +691,38 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, ScrapeError>>,
 {
-    let maybe_rx = match map.entry(key.clone()) {
-        dashmap::mapref::entry::Entry::Occupied(entry) => Some(entry.get().subscribe()),
-        dashmap::mapref::entry::Entry::Vacant(entry) => {
-            let (tx, _rx) = tokio::sync::watch::channel(None);
-            entry.insert(tx);
-            None
-        }
-    };
+    let mut leader_drops: u8 = 0;
+    loop {
+        let maybe_rx = match map.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => Some(entry.get().subscribe()),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                let (tx, _rx) = tokio::sync::watch::channel(None);
+                entry.insert(tx);
+                None
+            }
+        };
 
-    if let Some(mut rx) = maybe_rx {
+        let Some(mut rx) = maybe_rx else {
+            break;
+        };
+
+        let leader_cancelled;
         loop {
             if let Some(shared) = rx.borrow().as_ref() {
                 return match shared.as_ref() {
                     Ok(val) => Ok(val.clone()),
-                    Err(msg) => Err(ScrapeError::Proxy(msg.clone())),
+                    Err(err) => Err(err.clone().into_scrape_error()),
                 };
             }
             if rx.changed().await.is_err() {
-                // Leader was dropped/cancelled before publishing a result; fall back to direct fetch.
+                leader_cancelled = true;
+                break;
+            }
+        }
+
+        if leader_cancelled {
+            leader_drops = leader_drops.saturating_add(1);
+            if leader_drops >= 4 {
                 return fetch().await;
             }
         }
@@ -552,14 +740,57 @@ where
     if let Some(tx) = tx {
         let shared = match &result {
             Ok(val) => Ok(val.clone()),
-            Err(err) => Err(err.to_string()),
+            Err(err) => Err(SharedFlightError::from_scrape_error(err)),
         };
         let _ = tx.send(Some(Arc::new(shared)));
     }
     result
 }
 
-type InFlightMap<T> = DashMap<String, tokio::sync::watch::Sender<Option<Arc<Result<T, String>>>>>;
+type InFlightMap<T> =
+    DashMap<String, tokio::sync::watch::Sender<Option<Arc<Result<T, SharedFlightError>>>>>;
+
+#[expect(dead_code, reason = "reserved for inflight bytes deduplication")]
+fn canonical_inflight_key(
+    kind: &str,
+    url: &Url,
+    referer: Option<&Url>,
+    headers: &BTreeMap<String, String>,
+) -> String {
+    let mut normalized_url = url.clone();
+    normalized_url.set_fragment(None);
+
+    let mut key = format!("{kind}|{}", normalized_url.as_str());
+    let mut canonical_headers: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(ref_url) = referer {
+        canonical_headers.insert("referer".to_owned(), ref_url.as_str().to_owned());
+    }
+    for (k, v) in headers {
+        let lower = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if !lower.is_empty() && !val.is_empty() && is_safe_custom_header(&lower) {
+            canonical_headers.insert(lower, val.to_owned());
+        }
+    }
+    for (k, v) in canonical_headers {
+        use std::fmt::Write as _;
+        let _ = write!(&mut key, "|{k}={v}");
+    }
+    key
+}
+
+#[expect(dead_code, reason = "reserved for inflight bytes deduplication")]
+fn headers_slice_to_map(headers: &[(&str, &str)]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for &(k, v) in headers {
+        let key = k.trim();
+        let val = v.trim();
+        if !key.is_empty() && !val.is_empty() {
+            map.insert(key.to_owned(), val.to_owned());
+        }
+    }
+    map
+}
 
 #[derive(Debug)]
 struct HttpClientInner {
@@ -568,8 +799,8 @@ struct HttpClientInner {
     session_domains: DashMap<String, usize>,
     user_agent: String,
     timeout: Duration,
-    nav_semaphores: DashMap<String, Arc<Semaphore>>,
-    img_semaphores: DashMap<String, Arc<Semaphore>>,
+    nav_limiter: HostConcurrencyLimiter,
+    img_limiter: HostConcurrencyLimiter,
     host_cooldowns: DashMap<String, Instant>,
     host_429_until: DashMap<String, Instant>,
     host_429_nav_gates: DashMap<String, Arc<Semaphore>>,
@@ -577,12 +808,13 @@ struct HttpClientInner {
     foreground_active: Arc<AtomicUsize>,
     foreground_idle: Arc<Notify>,
     bg_gate: Arc<Semaphore>,
-    max_conn_per_host: AtomicUsize,
     proxy_config: RwLock<ProxyConfig>,
     doh_config: RwLock<DohConfig>,
     proxy_clients: DashMap<String, Client>,
     limiter: BandwidthLimiter,
     inflight_html: InFlightMap<FetchedPage>,
+    #[expect(dead_code, reason = "reserved for inflight bytes deduplication")]
+    inflight_bytes: InFlightMap<FetchedBytes>,
 }
 
 struct ForegroundGuard {
@@ -641,6 +873,9 @@ impl HttpClient {
             Err(other) => return Err(other),
         };
 
+        let nav_cap = policy.max_conn_per_host.max(1);
+        let img_cap = nav_cap.min(DEFAULT_MAX_CONCURRENT_PER_HOST);
+
         Ok(Self {
             inner: Arc::new(HttpClientInner {
                 direct_client: RwLock::new(direct_client),
@@ -648,8 +883,8 @@ impl HttpClient {
                 session_domains: DashMap::new(),
                 user_agent: policy.user_agent,
                 timeout: policy.timeout,
-                nav_semaphores: DashMap::new(),
-                img_semaphores: DashMap::new(),
+                nav_limiter: HostConcurrencyLimiter::new(nav_cap),
+                img_limiter: HostConcurrencyLimiter::new(img_cap),
                 host_cooldowns: DashMap::new(),
                 host_429_until: DashMap::new(),
                 host_429_nav_gates: DashMap::new(),
@@ -657,12 +892,12 @@ impl HttpClient {
                 foreground_active: Arc::new(AtomicUsize::new(0)),
                 foreground_idle: Arc::new(Notify::new()),
                 bg_gate: Arc::new(Semaphore::new(BG_MAX_CONCURRENT_REQUESTS)),
-                max_conn_per_host: AtomicUsize::new(policy.max_conn_per_host.max(1)),
                 proxy_config: RwLock::new(policy.proxy.sanitized()),
                 doh_config: RwLock::new(clean_doh),
                 proxy_clients: DashMap::new(),
                 limiter: BandwidthLimiter::new(policy.speed_limit_kbps),
                 inflight_html: DashMap::new(),
+                inflight_bytes: DashMap::new(),
             }),
             default_priority: RequestPriority::Foreground,
         })
@@ -759,11 +994,10 @@ impl HttpClient {
     /// Updates the live per-host concurrency limit and resets cached host semaphores if changed.
     pub fn set_max_conn_per_host(&self, max_conn: usize) {
         let clamped = max_conn.clamp(1, 16);
-        let prev = self.inner.max_conn_per_host.swap(clamped, Ordering::AcqRel);
-        if prev != clamped {
-            self.inner.nav_semaphores.clear();
-            self.inner.img_semaphores.clear();
-        }
+        self.inner.nav_limiter.set_default_limit(clamped);
+        self.inner
+            .img_limiter
+            .set_default_limit(clamped.min(DEFAULT_MAX_CONCURRENT_PER_HOST));
     }
 
     /// Updates the live [`ProxyConfig`] and clears cached proxy clients if the config changed.
@@ -1013,11 +1247,9 @@ impl HttpClient {
         url: &Url,
         priority: RequestPriority,
     ) -> Result<FetchedPage, ScrapeError> {
-        dedup_inflight(
-            &self.inner.inflight_html,
-            url.as_str().to_owned(),
-            || self.fetch_html_once_uncached(url, priority),
-        )
+        dedup_inflight(&self.inner.inflight_html, url.as_str().to_owned(), || {
+            self.fetch_html_once_uncached(url, priority)
+        })
         .await
     }
 
@@ -1614,18 +1846,7 @@ impl HttpClient {
             None
         };
 
-        let limit = self.inner.max_conn_per_host.load(Ordering::Acquire).max(1);
-        let sem = Arc::clone(
-            self.inner
-                .nav_semaphores
-                .entry(host)
-                .or_insert_with(|| Arc::new(Semaphore::new(limit)))
-                .value(),
-        );
-        let permit = sem
-            .acquire_owned()
-            .await
-            .expect("host navigation semaphore is never closed");
+        let permit = self.inner.nav_limiter.acquire(&host).await;
         wait_for_host_cooldown(&self.inner.host_cooldowns, url).await;
         PermitBundle {
             _fg: fg_guard,
@@ -1692,33 +1913,17 @@ impl HttpClient {
             None
         };
 
-        let base_limit = self.inner.max_conn_per_host.load(Ordering::Acquire).max(1);
-        let img_limit = if base_limit >= 4 {
-            (base_limit.saturating_mul(2)).min(12)
-        } else {
-            base_limit
-        };
-        let sem = Arc::clone(
-            self.inner
-                .img_semaphores
-                .entry(host)
-                .or_insert_with(|| Arc::new(Semaphore::new(img_limit)))
-                .value(),
-        );
         // If foreground traffic is active and only 1 slot remains for this host, give foreground
         // a brief head-start before prefetch claims the last slot.
         if priority == RequestPriority::Prefetch
             && self.inner.foreground_active.load(Ordering::Acquire) > 0
-            && sem.available_permits() <= 1
+            && self.inner.img_limiter.available_permits(&host) <= 1
         {
             let _ =
                 tokio::time::timeout(Duration::from_millis(200), self.wait_for_foreground_idle())
                     .await;
         }
-        let permit = sem
-            .acquire_owned()
-            .await
-            .expect("host image semaphore is never closed");
+        let permit = self.inner.img_limiter.acquire(&host).await;
         wait_for_host_cooldown(&self.inner.host_cooldowns, url).await;
         PermitBundle {
             _fg: fg_guard,
@@ -3689,11 +3894,15 @@ mod tests {
             let map = &map;
             let hits = Arc::clone(&hits);
             async move {
-                dedup_inflight(map, "https://example.com/catalog".to_owned(), || async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(60)).await;
-                    Ok("catalog-payload".to_owned())
-                })
+                dedup_inflight(
+                    map,
+                    "https://example.com/catalog".to_owned(),
+                    || async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        Ok("catalog-payload".to_owned())
+                    },
+                )
                 .await
             }
         };

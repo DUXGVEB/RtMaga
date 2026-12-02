@@ -3935,7 +3935,7 @@ const V7_EN: V7Dictionary = {
 
   cbzDropTitle: "Import local comics, ebooks, folders, or .tachibk backups",
   cbzDropSubtitle:
-    "Drop archives (.cbz/.cbr/.cb7/.cbt/.epub/.pdf), folders, images, or Mihon/Tachiyomi backups (.tachibk/.proto.gz).",
+    "Drop archives (.cbz/.cbr/.cb7/.cbt/.epub/.pdf), folders, images, or external backups (.tachibk/.proto.gz).",
   cbzPickBtn: "Choose files",
   cbzPickFolderBtn: "Folder",
   cbzImporting: "Importing...",
@@ -3946,7 +3946,7 @@ const V7_EN: V7Dictionary = {
   errEncryptedArchiveTitle: "Encrypted or password-protected file",
   errUnsupportedFormatTitle: "Unsupported file format",
 
-  tachibkModalTitle: "Mihon / Tachiyomi Backup Import",
+  tachibkModalTitle: "External Backup (.tachibk)",
   tachibkMetadataNote:
     ".tachibk backups import library metadata, categories, and reading progress (auto-linking to matching local files in RtMaga) rather than offline page images.",
   tachibkStatTitles: "Titles",
@@ -4087,7 +4087,7 @@ const V7_VI: V7Dictionary = {
 
   cbzDropTitle: "Nhập truyện cục bộ hoặc sao lưu .tachibk",
   cbzDropSubtitle:
-    "Kéo thả file (.cbz/.cbr/.cb7/.cbt/.epub/.pdf), thư mục, ảnh hoặc bản sao lưu Mihon/Tachiyomi (.tachibk/.proto.gz).",
+    "Kéo thả file (.cbz/.cbr/.cb7/.cbt/.epub/.pdf), thư mục, ảnh hoặc bản sao lưu ngoài (.tachibk/.proto.gz).",
   cbzPickBtn: "Chọn file",
   cbzPickFolderBtn: "Thư mục",
   cbzImporting: "Đang nhập...",
@@ -4098,7 +4098,7 @@ const V7_VI: V7Dictionary = {
   errEncryptedArchiveTitle: "File được mã hóa hoặc đặt mật khẩu",
   errUnsupportedFormatTitle: "Định dạng file không được hỗ trợ",
 
-  tachibkModalTitle: "Nhập bản sao lưu Mihon / Tachiyomi",
+  tachibkModalTitle: "Bản sao lưu ngoài (.tachibk)",
   tachibkMetadataNote:
     "File .tachibk nhập thông tin truyện, danh mục và tiến độ đọc (tự liên kết với truyện cục bộ trùng tên trong RtMaga), không chứa ảnh trang truyện offline.",
   tachibkStatTitles: "Tổng truyện",
