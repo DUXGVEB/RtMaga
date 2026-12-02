@@ -517,6 +517,10 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
     fetch_and_cache_image(state, &payload, &cache_key, meta, policy, priority).await
 }
 
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "internal cover fetch helper with bypass_cache flag"
+)]
 async fn fetch_full_cover_image(
     state: &AppState,
     payload: &TokenPayload,

@@ -181,11 +181,7 @@ impl ExtensionRuntimePool {
                     continue;
                 }
                 let path = entry.path();
-                let is_file = entry
-                    .file_type()
-                    .await
-                    .map(|ft| ft.is_file())
-                    .unwrap_or(false);
+                let is_file = entry.file_type().await.is_ok_and(|ft| ft.is_file());
                 if is_file
                     && (max_age.is_zero() || entry_is_older_than(&entry, max_age).await)
                     && tokio::fs::remove_file(&path).await.is_ok()
@@ -353,7 +349,11 @@ impl ExtensionRuntimePool {
     ///
     /// Performs zero lock acquisition, zero Android plugin IPC, and zero directory scans when the
     /// runtime pool is empty and no `<data_dir>/extensions/.tmp` directory exists.
-    pub(crate) async fn reap_idle_tick(&self, max_idle: Duration, app: Option<&AppHandle>) -> usize {
+    pub(crate) async fn reap_idle_tick(
+        &self,
+        max_idle: Duration,
+        app: Option<&AppHandle>,
+    ) -> usize {
         if self.is_empty() && !tokio::fs::try_exists(&self.tmp_root).await.unwrap_or(false) {
             return 0;
         }
@@ -454,6 +454,13 @@ pub(crate) fn spawn_idle_reaper(handle: AppHandle, state: Arc<AppState>) {
     });
 }
 
+#[cfg_attr(
+    not(target_os = "android"),
+    expect(
+        clippy::unused_async,
+        reason = "awaits spawn_blocking Android JNI teardown on target_os = android"
+    )
+)]
 async fn unload_android_extension(app: Option<&AppHandle>, extension_id: i64) {
     #[cfg(target_os = "android")]
     if let Some(handle) = app {
@@ -467,6 +474,13 @@ async fn unload_android_extension(app: Option<&AppHandle>, extension_id: i64) {
     let _ = (app, extension_id);
 }
 
+#[cfg_attr(
+    not(target_os = "android"),
+    expect(
+        clippy::unused_async,
+        reason = "awaits spawn_blocking Android JNI teardown on target_os = android"
+    )
+)]
 async fn unload_android_all(app: Option<&AppHandle>) {
     #[cfg(target_os = "android")]
     if let Some(handle) = app {
@@ -745,7 +759,9 @@ mod tests {
             "constructing ExtensionRuntimePool must not allocate directories eagerly"
         );
 
-        let evicted = pool.reap_idle_tick(DEFAULT_IDLE_UNLOAD_DURATION, None).await;
+        let evicted = pool
+            .reap_idle_tick(DEFAULT_IDLE_UNLOAD_DURATION, None)
+            .await;
         assert_eq!(evicted, 0, "empty pool reaper tick must perform zero work");
         assert!(
             !root.join("extensions").exists(),

@@ -256,40 +256,18 @@ impl Registry {
         mut report: SourceDiagnosticReport,
     ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
         let fetch_start = Instant::now();
-        let page = match http.fetch_html(url).await {
-            Ok(p) => p,
-            Err(err) => {
-                report.http_status = status_from_scrape_error(&err);
-                report.evidence.push(err.to_string());
-                return Err(finalize_resolve_failure(
-                    err,
-                    raw_url,
-                    url,
-                    pre,
-                    "http_fetch",
-                    report,
-                ));
-            }
-        };
+        let page = http.fetch_html(url).await.map_err(|err| {
+            report.http_status = status_from_scrape_error(&err);
+            report.evidence.push(err.to_string());
+            finalize_resolve_failure(err, raw_url, url, pre, "http_fetch", report.clone())
+        })?;
         record_fetched_page_meta(&page, &mut report);
 
         if let Some((resolved, diag)) = self
-            .try_redirected_adapter_resolve(
-                http,
-                raw_url,
-                url,
-                pre,
-                &page,
-                tried_adapter_id,
-                &mut report,
-            )
+            .try_redirected_adapter_resolve(http, raw_url, url, pre, &page, tried_adapter_id, &mut report)
             .await
         {
-            return Ok(ResolveFullOutput {
-                resolved,
-                diagnostic: diag,
-                parsed_chapter: None,
-            });
+            return Ok(ResolveFullOutput { resolved, diagnostic: diag, parsed_chapter: None });
         }
 
         if is_unsupported_api_payload(page.content_type.as_deref(), &page.html) {
@@ -1267,7 +1245,7 @@ enum SyncResolveOutcome {
         strategy: ExtractionStrategyKind,
     },
     Chapter {
-        chapter: Chapter,
+        chapter: Box<Chapter>,
         host: String,
         strategy: ExtractionStrategyKind,
     },
@@ -1337,7 +1315,7 @@ fn resolve_from_fetched_document_sync(
 
     if let Some((chapter, strategy)) = extract_chapter_from_doc(page, doc, analysis, report) {
         return Some(SyncResolveOutcome::Chapter {
-            chapter,
+            chapter: Box::new(chapter),
             host,
             strategy,
         });
@@ -1390,8 +1368,8 @@ async fn finish_sync_resolve(
             host,
             strategy,
         } => {
-            let cached_chapter = chapter.clone();
-            let resolved = resolve_chapter_with_parent(http, chapter, &host, report).await;
+            let cached_chapter = (*chapter).clone();
+            let resolved = resolve_chapter_with_parent(http, *chapter, &host, report).await;
             (resolved, strategy, Some(cached_chapter))
         }
     }

@@ -78,6 +78,7 @@ pub fn run() {
             commands::open_manual_verification,
             commands::open_browser_login_session,
             commands::get_chapter,
+            commands::cancel_chapter_fetch,
             commands::save_progress,
             commands::get_last_reading_destination,
             commands::mark_read,
@@ -274,9 +275,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     let handle = app.handle().clone();
     let handle_for_release = app.handle().clone();
+    let handle_for_ext_reaper = app.handle().clone();
     let state_for_bg = Arc::clone(&app_state);
     let state_for_release = Arc::clone(&app_state);
     let state_for_maintenance = Arc::clone(&app_state);
+    let state_for_ext_reaper = Arc::clone(&app_state);
     let cache_root_for_cleanup = app.path().app_cache_dir().ok();
     app.manage(app_state);
 
@@ -284,7 +287,10 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // never blocks on disk sweeps or SQLite WAL checkpoints.
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        state_for_maintenance.ext_runtime.sweep_stale_temp_dirs();
+        let _ = state_for_maintenance
+            .ext_runtime
+            .purge_stale_temp_dirs(std::time::Duration::from_secs(60))
+            .await;
         state_for_maintenance
             .images
             .clear_stale_chapter_pages_before(startup_ts)
@@ -318,6 +324,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     tauri::async_runtime::spawn(async move {
         updater::restart_background_loop(handle, state_for_bg).await;
     });
+    services::extension_runtime::spawn_idle_reaper(handle_for_ext_reaper, state_for_ext_reaper);
     app_release::spawn_startup_check(handle_for_release, state_for_release);
 
     #[cfg(desktop)]

@@ -1407,6 +1407,46 @@ export function buildFlexCardFilename(
   return `rtmaga_${base}_flex.${format}`;
 }
 
+export const GIF_BINARY_HEADER_BYTES = 16;
+
+export interface AllocatedGifBinaryEnvelope {
+  buffer: ArrayBuffer;
+  envelope: Uint8Array<ArrayBuffer>;
+  frameOffset: number;
+  frameByteLen: number;
+}
+
+/**
+ * Allocates a single pre-sized binary Radiant GIF envelope (`16-byte LE header + RGBA frames`)
+ * so callers can stream rendered `ImageData` frames directly into the transferable `ArrayBuffer`
+ * without allocating a duplicate intermediate frame buffer (halving peak RAM on low-RAM devices).
+ */
+export function allocateGifBinaryEnvelope(
+  width: number,
+  height: number,
+  frameCount: number,
+  delayMs: number
+): AllocatedGifBinaryEnvelope {
+  const safeW = Math.max(1, Math.floor(width)) >>> 0;
+  const safeH = Math.max(1, Math.floor(height)) >>> 0;
+  const safeFrames = Math.max(1, Math.floor(frameCount)) >>> 0;
+  const safeDelay = Math.max(1, Math.floor(delayMs)) >>> 0;
+  const frameByteLen = safeW * safeH * 4;
+  const buffer = new ArrayBuffer(GIF_BINARY_HEADER_BYTES + frameByteLen * safeFrames);
+  const envelope = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  view.setUint32(0, safeW, true);
+  view.setUint32(4, safeH, true);
+  view.setUint32(8, safeFrames, true);
+  view.setUint32(12, safeDelay, true);
+  return {
+    buffer,
+    envelope,
+    frameOffset: GIF_BINARY_HEADER_BYTES,
+    frameByteLen,
+  };
+}
+
 /**
  * Packs raw RGBA Radiant GIF frames with the 16-byte little-endian header expected by Rust's
  * `export_flex_card_gif` binary IPC endpoint.
@@ -1418,14 +1458,14 @@ export function packGifBinaryEnvelope(
   delayMs: number,
   rgbaFrames: Uint8Array
 ): Uint8Array<ArrayBuffer> {
-  const buffer = new ArrayBuffer(16 + rgbaFrames.byteLength);
+  const buffer = new ArrayBuffer(GIF_BINARY_HEADER_BYTES + rgbaFrames.byteLength);
   const out = new Uint8Array(buffer);
   const view = new DataView(buffer);
   view.setUint32(0, width >>> 0, true);
   view.setUint32(4, height >>> 0, true);
   view.setUint32(8, frameCount >>> 0, true);
   view.setUint32(12, delayMs >>> 0, true);
-  out.set(rgbaFrames, 16);
+  out.set(rgbaFrames, GIF_BINARY_HEADER_BYTES);
   return out;
 }
 
@@ -1682,16 +1722,20 @@ function bakeEdgeChromaticAberration(
   const processStrip = (rx: number, ry: number, rw: number, rh: number) => {
     if (rw <= shift * 2 || rh <= 0) return;
     const imgData = ctx.getImageData(rx, ry, rw, rh);
-    const src = new Uint8ClampedArray(imgData.data);
     const dst = imgData.data;
+    const rowBytes = rw * 4;
+    // Reuse a single-row scratch buffer (~8.6 KB at 4K) instead of cloning the whole strip.
+    const rowSrc = new Uint8ClampedArray(rowBytes);
 
     for (let y = 0; y < rh; y += 1) {
-      const rowOff = y * rw * 4;
+      const rowOff = y * rowBytes;
+      rowSrc.set(dst.subarray(rowOff, rowOff + rowBytes));
+      const globalY = ry + y;
+      const distEdgeY = Math.min(globalY, height - 1 - globalY) / bandY;
+
       for (let x = 0; x < rw; x += 1) {
         const globalX = rx + x;
-        const globalY = ry + y;
         const distEdgeX = Math.min(globalX, width - 1 - globalX) / bandX;
-        const distEdgeY = Math.min(globalY, height - 1 - globalY) / bandY;
         const edgeStrength = 1 - Math.min(1, Math.min(distEdgeX, distEdgeY));
         if (edgeStrength <= 0.05) continue;
 
@@ -1699,11 +1743,12 @@ function bakeEdgeChromaticAberration(
         const xR = Math.min(rw - 1, x + shift);
         const xB = Math.max(0, x - shift);
         const dstIdx = rowOff + x * 4;
-        const rIdx = rowOff + xR * 4;
-        const bIdx = rowOff + xB * 4;
+        const srcIdx = x * 4;
+        const rIdx = xR * 4;
+        const bIdx = xB * 4;
 
-        dst[dstIdx] = Math.round(src[dstIdx] * (1 - blend) + src[rIdx] * blend);
-        dst[dstIdx + 2] = Math.round(src[dstIdx + 2] * (1 - blend) + src[bIdx + 2] * blend);
+        dst[dstIdx] = Math.round(rowSrc[srcIdx] * (1 - blend) + rowSrc[rIdx] * blend);
+        dst[dstIdx + 2] = Math.round(rowSrc[srcIdx + 2] * (1 - blend) + rowSrc[bIdx + 2] * blend);
       }
     }
     ctx.putImageData(imgData, rx, ry);

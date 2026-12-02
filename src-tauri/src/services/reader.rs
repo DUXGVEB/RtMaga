@@ -403,6 +403,12 @@ pub(crate) async fn get_chapter(
     Ok(view)
 }
 
+/// Cancels any in-flight primary chapter scrape (e.g. when the reader unmounts or navigates away).
+pub(crate) fn cancel_chapter_fetches(state: &AppState) {
+    let next_seq = state.chapter_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = state.chapter_cancel_tx.send(next_seq);
+}
+
 async fn fetch_chapter_respecting_cancel(
     state: &AppState,
     url: &url::Url,

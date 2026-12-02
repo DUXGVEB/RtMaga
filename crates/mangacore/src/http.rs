@@ -492,6 +492,75 @@ pub struct HttpClient {
     default_priority: RequestPriority,
 }
 
+struct InFlightGuard<'a, T> {
+    map: &'a InFlightMap<T>,
+    key: String,
+    active: bool,
+}
+
+impl<T> Drop for InFlightGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.active {
+            self.map.remove(&self.key);
+        }
+    }
+}
+
+async fn dedup_inflight<T, F, Fut>(
+    map: &InFlightMap<T>,
+    key: String,
+    fetch: F,
+) -> Result<T, ScrapeError>
+where
+    T: Clone,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ScrapeError>>,
+{
+    let maybe_rx = match map.entry(key.clone()) {
+        dashmap::mapref::entry::Entry::Occupied(entry) => Some(entry.get().subscribe()),
+        dashmap::mapref::entry::Entry::Vacant(entry) => {
+            let (tx, _rx) = tokio::sync::watch::channel(None);
+            entry.insert(tx);
+            None
+        }
+    };
+
+    if let Some(mut rx) = maybe_rx {
+        loop {
+            if let Some(shared) = rx.borrow().as_ref() {
+                return match shared.as_ref() {
+                    Ok(val) => Ok(val.clone()),
+                    Err(msg) => Err(ScrapeError::Proxy(msg.clone())),
+                };
+            }
+            if rx.changed().await.is_err() {
+                // Leader was dropped/cancelled before publishing a result; fall back to direct fetch.
+                return fetch().await;
+            }
+        }
+    }
+
+    let mut guard = InFlightGuard {
+        map,
+        key: key.clone(),
+        active: true,
+    };
+    let result = fetch().await;
+    guard.active = false;
+
+    let tx = map.remove(&key).map(|(_, tx)| tx);
+    if let Some(tx) = tx {
+        let shared = match &result {
+            Ok(val) => Ok(val.clone()),
+            Err(err) => Err(err.to_string()),
+        };
+        let _ = tx.send(Some(Arc::new(shared)));
+    }
+    result
+}
+
+type InFlightMap<T> = DashMap<String, tokio::sync::watch::Sender<Option<Arc<Result<T, String>>>>>;
+
 #[derive(Debug)]
 struct HttpClientInner {
     direct_client: RwLock<Result<Client, String>>,
@@ -513,6 +582,7 @@ struct HttpClientInner {
     doh_config: RwLock<DohConfig>,
     proxy_clients: DashMap<String, Client>,
     limiter: BandwidthLimiter,
+    inflight_html: InFlightMap<FetchedPage>,
 }
 
 struct ForegroundGuard {
@@ -592,6 +662,7 @@ impl HttpClient {
                 doh_config: RwLock::new(clean_doh),
                 proxy_clients: DashMap::new(),
                 limiter: BandwidthLimiter::new(policy.speed_limit_kbps),
+                inflight_html: DashMap::new(),
             }),
             default_priority: RequestPriority::Foreground,
         })
@@ -942,6 +1013,19 @@ impl HttpClient {
         url: &Url,
         priority: RequestPriority,
     ) -> Result<FetchedPage, ScrapeError> {
+        dedup_inflight(
+            &self.inner.inflight_html,
+            url.as_str().to_owned(),
+            || self.fetch_html_once_uncached(url, priority),
+        )
+        .await
+    }
+
+    async fn fetch_html_once_uncached(
+        &self,
+        url: &Url,
+        priority: RequestPriority,
+    ) -> Result<FetchedPage, ScrapeError> {
         validate_public_http_url(url)?;
         let _permit = self.acquire_host_permit_with_priority(url, priority).await;
         let ctx = self.fetch_ctx();
@@ -999,6 +1083,20 @@ impl HttpClient {
     /// [`ScrapeError::TlsFailure`], [`ScrapeError::RateLimited`],
     /// [`ScrapeError::AccessRestricted`], [`ScrapeError::ApiFailure`], or [`ScrapeError::Proxy`].
     pub async fn fetch_json_with_priority(
+        &self,
+        url: &Url,
+        service: &'static str,
+        user_agent_override: Option<&str>,
+        priority: RequestPriority,
+    ) -> Result<FetchedPage, ScrapeError> {
+        let key = format!("json:{}:{url}", user_agent_override.unwrap_or(""));
+        dedup_inflight(&self.inner.inflight_html, key, || {
+            self.fetch_json_with_priority_uncached(url, service, user_agent_override, priority)
+        })
+        .await
+    }
+
+    async fn fetch_json_with_priority_uncached(
         &self,
         url: &Url,
         service: &'static str,
@@ -3579,6 +3677,35 @@ mod tests {
         assert!(
             bg_acquired_at >= release_at,
             "background permit must only be acquired after foreground finishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn dedup_inflight_shares_single_execution_for_concurrent_callers() {
+        let map: InFlightMap<String> = DashMap::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+
+        let run = || {
+            let map = &map;
+            let hits = Arc::clone(&hits);
+            async move {
+                dedup_inflight(map, "https://example.com/catalog".to_owned(), || async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Ok("catalog-payload".to_owned())
+                })
+                .await
+            }
+        };
+
+        let (r1, r2, r3) = tokio::join!(run(), run(), run());
+        assert_eq!(r1.unwrap(), "catalog-payload");
+        assert_eq!(r2.unwrap(), "catalog-payload");
+        assert_eq!(r3.unwrap(), "catalog-payload");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "concurrent identical fetches must share one upstream execution"
         );
     }
 }

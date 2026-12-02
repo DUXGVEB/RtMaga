@@ -404,6 +404,7 @@ export const api = {
     invoke<BrowserAuthOutcome>("open_browser_login_session", { url }),
   getChapter: (url: string, mangaId?: number | null, priority?: ChapterLoadPriority) =>
     invoke<ChapterView>("get_chapter", { url, mangaId: mangaId ?? null, priority: priority ?? "primary" }),
+  cancelChapterFetch: () => invoke<void>("cancel_chapter_fetch"),
   saveProgress: (
     mangaId: number,
     chapterUrl: string,

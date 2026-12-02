@@ -113,6 +113,13 @@ struct CachedIndexEntry {
     last_touch_secs: i64,
 }
 
+enum RamHitMetaAction {
+    FastHit,
+    RouteToCover,
+    Update(CachedIndexEntry),
+    LookupDb,
+}
+
 impl CachedIndexEntry {
     const fn is_cover(&self) -> bool {
         (self.flags & FLAG_COVER) != 0
@@ -598,6 +605,17 @@ impl ImageCache {
         meta.chapter_url = None;
 
         if let Some(hit) = self.cover_ram.get(key).await {
+            match self.inspect_ram_hit_meta(key, &meta) {
+                RamHitMetaAction::FastHit | RamHitMetaAction::RouteToCover => {}
+                RamHitMetaAction::Update(mut entry) => {
+                    self.update_entry_meta_on_hit(key, &mut entry, &meta).await;
+                }
+                RamHitMetaAction::LookupDb => {
+                    if let Some(mut entry) = self.load_or_fetch_index_entry(key).await {
+                        self.update_entry_meta_on_hit(key, &mut entry, &meta).await;
+                    }
+                }
+            }
             return Some(hit);
         }
 
@@ -610,32 +628,7 @@ impl ImageCache {
                 content_type: entry.content_type.clone(),
             };
             self.cover_ram.insert(key.to_owned(), cached.clone()).await;
-
-            if entry.needs_db_update(&meta, now) {
-                entry.apply_meta(&meta, now);
-                self.index_mem.insert(key.to_owned(), entry);
-                let db = self.db.clone();
-                let key_owned = key.to_owned();
-                let site_owned = meta.site.map(str::to_owned);
-                let manga_id = meta.manga_id;
-                tokio::spawn(async move {
-                    let _ = sqlx::query(
-                        "UPDATE image_cache
-                         SET last_access = ?,
-                             site = COALESCE(site, ?),
-                             manga_id = COALESCE(manga_id, ?),
-                             is_cover = 1,
-                             chapter_url = NULL
-                         WHERE key = ?",
-                    )
-                    .bind(now)
-                    .bind(site_owned)
-                    .bind(manga_id)
-                    .bind(key_owned)
-                    .execute(db.pool())
-                    .await;
-                });
-            }
+            self.update_entry_meta_on_hit(key, &mut entry, &meta).await;
             return Some(cached);
         }
 
@@ -752,6 +745,20 @@ impl ImageCache {
         });
     }
 
+    fn inspect_ram_hit_meta(&self, key: &str, meta: &CacheEntryMeta<'_>) -> RamHitMetaAction {
+        let now = now_unix_secs();
+        let Some(entry) = self.index_mem.get(key) else {
+            return RamHitMetaAction::LookupDb;
+        };
+        if !meta.is_cover && entry.is_cover() {
+            return RamHitMetaAction::RouteToCover;
+        }
+        if entry.needs_db_update(meta, now) {
+            return RamHitMetaAction::Update(entry.clone());
+        }
+        RamHitMetaAction::FastHit
+    }
+
     async fn update_entry_meta_on_hit(
         &self,
         key: &str,
@@ -778,12 +785,16 @@ impl ImageCache {
                      site = COALESCE(site, ?),
                      manga_id = COALESCE(manga_id, ?),
                      is_cover = MAX(is_cover, ?),
-                     chapter_url = COALESCE(chapter_url, ?)
+                     chapter_url = CASE
+                         WHEN MAX(is_cover, ?) = 1 THEN NULL
+                         ELSE COALESCE(chapter_url, ?)
+                     END
                  WHERE key = ?",
             )
             .bind(now)
             .bind(site_owned)
             .bind(manga_id)
+            .bind(is_cover_i64)
             .bind(is_cover_i64)
             .bind(chapter_owned)
             .bind(key_owned)
@@ -805,11 +816,22 @@ impl ImageCache {
         }
 
         if let Some(hit) = self.page_ram.get(key).await {
-            if let Some(mut entry) = self.load_or_fetch_index_entry(key).await {
-                if entry.is_cover() {
+            match self.inspect_ram_hit_meta(key, &meta) {
+                RamHitMetaAction::FastHit => {}
+                RamHitMetaAction::RouteToCover => {
                     return self.get_cover(key, meta).await;
                 }
-                self.update_entry_meta_on_hit(key, &mut entry, &meta).await;
+                RamHitMetaAction::Update(mut entry) => {
+                    self.update_entry_meta_on_hit(key, &mut entry, &meta).await;
+                }
+                RamHitMetaAction::LookupDb => {
+                    if let Some(mut entry) = self.load_or_fetch_index_entry(key).await {
+                        if entry.is_cover() {
+                            return self.get_cover(key, meta).await;
+                        }
+                        self.update_entry_meta_on_hit(key, &mut entry, &meta).await;
+                    }
+                }
             }
             return Some(hit);
         }
@@ -1367,13 +1389,12 @@ impl ImageCache {
     /// cutoff_unix_secs`) in the background after startup without racing with chapters opened in
     /// the current session. Persistent covers in `<data_dir>/covers/` are never touched.
     pub(crate) async fn clear_stale_chapter_pages_before(&self, cutoff_unix_secs: i64) {
-        let stale_keys: Vec<(String,)> = sqlx::query_as(
-            "SELECT key FROM image_cache WHERE is_cover = 0 AND last_access < ?",
-        )
-        .bind(cutoff_unix_secs)
-        .fetch_all(self.db.pool())
-        .await
-        .unwrap_or_default();
+        let stale_keys: Vec<(String,)> =
+            sqlx::query_as("SELECT key FROM image_cache WHERE is_cover = 0 AND last_access < ?")
+                .bind(cutoff_unix_secs)
+                .fetch_all(self.db.pool())
+                .await
+                .unwrap_or_default();
 
         for (key,) in &stale_keys {
             self.index_mem.remove(key);
@@ -1382,12 +1403,10 @@ impl ImageCache {
 
         let mut removed_any = !stale_keys.is_empty();
         if removed_any {
-            let _ = sqlx::query(
-                "DELETE FROM image_cache WHERE is_cover = 0 AND last_access < ?",
-            )
-            .bind(cutoff_unix_secs)
-            .execute(self.db.pool())
-            .await;
+            let _ = sqlx::query("DELETE FROM image_cache WHERE is_cover = 0 AND last_access < ?")
+                .bind(cutoff_unix_secs)
+                .execute(self.db.pool())
+                .await;
         }
 
         // Sweep orphaned files inside `<cache_dir>/pages/<shard>/` that are older than startup
@@ -1565,13 +1584,7 @@ impl ImageCache {
         Some(hydrated)
     }
 
-    fn record_index_mem(
-        &self,
-        key: &str,
-        content_type: &str,
-        now: i64,
-        meta: &CacheEntryMeta<'_>,
-    ) {
+    fn record_index_mem(&self, key: &str, content_type: &str, now: i64, meta: &CacheEntryMeta<'_>) {
         self.index_mem
             .entry(key.to_owned())
             .and_modify(|e| {
@@ -2197,8 +2210,7 @@ mod tests {
             .await
             .expect("init cache");
 
-        let (manga_id, cover_key, ch1_key, ch2_key) =
-            seed_manga_and_cache(&db, &cache, "{}").await;
+        let (manga_id, cover_key, ch1_key, ch2_key) = seed_manga_and_cache(&db, &cache, "{}").await;
 
         // Backdate ch1 to look like a previous session page; keep ch2 in current session.
         let cutoff = now_unix_secs();
@@ -2239,7 +2251,10 @@ mod tests {
             "persistent cover must survive startup sweep"
         );
 
-        let _ = cache.clear_manga_pages(manga_id).await.expect("clear manga");
+        let _ = cache
+            .clear_manga_pages(manga_id)
+            .await
+            .expect("clear manga");
         assert!(
             cache
                 .get(&ch2_key, CacheEntryMeta::default())
@@ -2247,6 +2262,99 @@ mod tests {
                 .is_none(),
             "clearing manga pages must invalidate page_ram too"
         );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn ram_cache_hits_backfill_missing_attribution_for_pages_and_covers() {
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        let root = std::env::temp_dir().join(format!(
+            "rtmaga_ram_backfill_test_{}",
+            rand::random::<u64>()
+        ));
+        let cache = ImageCache::new(root.join("cache").join("img"), db.clone())
+            .await
+            .expect("init cache");
+
+        let manga = Manga::minimal(
+            Url::parse("https://example.org/manga/ram-backfill").expect("valid url"),
+            SiteId::generic("example.org"),
+            "RAM Backfill".to_owned(),
+            None,
+            vec![],
+        );
+        let manga_id = db.upsert_manga(&manga).await.expect("upsert manga");
+
+        // 1. Page RAM hit must backfill NULL site/manga_id/chapter_url immediately.
+        let page_key = ImageCache::key_for_url("https://cdn.example.org/ram-page.png");
+        cache
+            .put(
+                &page_key,
+                &Bytes::from_static(b"PAGE_PAYLOAD"),
+                "image/png",
+                128,
+                CacheEntryMeta::default(),
+            )
+            .await;
+        let page_hit = cache
+            .get(
+                &page_key,
+                CacheEntryMeta {
+                    site: Some("example.org"),
+                    manga_id: Some(manga_id),
+                    is_cover: false,
+                    chapter_url: Some("https://example.org/manga/ram-backfill/ch-1"),
+                },
+            )
+            .await;
+        assert!(page_hit.is_some(), "warm page_ram hit must succeed");
+        assert_eq!(
+            cache.list_by_manga().await.expect("list_by_manga").len(),
+            1,
+            "page_ram hit must backfill manga attribution into SQLite"
+        );
+
+        // 2. Cover RAM hit must backfill NULL site/manga_id without losing cover flag.
+        let cover_key = ImageCache::key_for_url("https://cdn.example.org/ram-cover.jpg");
+        cache
+            .put_cover(
+                &cover_key,
+                &Bytes::from_static(b"COVER_PAYLOAD"),
+                "image/jpeg",
+                CacheEntryMeta::default(),
+            )
+            .await;
+        let cover_hit = cache
+            .get_cover(
+                &cover_key,
+                CacheEntryMeta {
+                    site: Some("example.org"),
+                    manga_id: Some(manga_id),
+                    is_cover: true,
+                    chapter_url: None,
+                },
+            )
+            .await;
+        assert!(cover_hit.is_some(), "warm cover_ram hit must succeed");
+
+        let (site, db_manga_id, is_cover): (Option<String>, Option<i64>, i64) =
+            sqlx::query_as("SELECT site, manga_id, is_cover FROM image_cache WHERE key = ?")
+                .bind(&cover_key)
+                .fetch_one(db.pool())
+                .await
+                .expect("fetch cover row");
+        assert_eq!(
+            site.as_deref(),
+            Some("example.org"),
+            "cover_ram hit must backfill site"
+        );
+        assert_eq!(
+            db_manga_id,
+            Some(manga_id),
+            "cover_ram hit must backfill manga_id"
+        );
+        assert_eq!(is_cover, 1, "cover row must retain is_cover = 1");
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

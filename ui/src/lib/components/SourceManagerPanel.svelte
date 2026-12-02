@@ -277,10 +277,12 @@
     try {
       if (typedLink) {
         const cat = await api.browseCatalogUrl(typedLink, 1, nextQuery, false);
+        webFilterStore.setQuery(filterKeyFor(cat.sourceId ?? undefined, cat.url), nextQuery);
         router.goBrowse(cat.url, cat, false, cat.sourceId ?? undefined);
       } else if (selectedSourceForFilter) {
         const sid = selectedSourceForFilter.id;
         const cat = await api.browseSavedSource(sid, nextQuery.query ?? null, 1, nextQuery, false);
+        webFilterStore.setQuery(filterKeyFor(sid, cat.url), nextQuery);
         router.goBrowse(cat.url, cat, false, sid);
       }
     } catch (err) {

@@ -7,6 +7,7 @@
 
 #[cfg(not(target_os = "android"))]
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::Path;
 #[cfg(target_os = "android")]
@@ -39,6 +40,9 @@ pub(crate) const MAX_GIF_DELAY_MS: u32 = 500;
 
 /// Hard ceiling for raw uncompressed RGBA frame payloads (96 MiB).
 const MAX_GIF_RAW_INPUT_BYTES: usize = 96 * 1024 * 1024;
+
+/// Hard ceiling for pixels in a single Radiant GIF frame (`1080 * 1080`).
+const MAX_GIF_PIXELS_PER_FRAME: usize = 1080 * 1080;
 
 /// Hard ceiling for encoded PNG/GIF media payloads saved or copied to clipboard (64 MiB).
 const MAX_MEDIA_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -94,7 +98,19 @@ impl FlexMediaKind {
     }
 }
 
-/// Validated input for encoding an animated Radiant Flex Card GIF.
+/// Validated Radiant GIF geometry and exact byte bounds computed strictly before allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GifHeaderSpec {
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: usize,
+    pub delay_ms: u32,
+    pub frame_bytes: usize,
+    pub total_rgba_bytes: usize,
+}
+
+/// Validated input for encoding an animated Radiant Flex Card GIF from a flat RGBA buffer.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct GifEncodeInput {
     pub width: u32,
@@ -102,6 +118,14 @@ pub(crate) struct GifEncodeInput {
     pub frame_count: usize,
     pub delay_ms: u32,
     pub rgba_frames: Vec<u8>,
+}
+
+/// Frame-chunked Radiant GIF input allowing the encoder to consume and `drop()` each RGBA frame
+/// immediately after encoding without holding a redundant clone or full contiguous buffer.
+#[derive(Debug)]
+pub(crate) struct GifFrameStreamInput {
+    pub spec: GifHeaderSpec,
+    pub frames: VecDeque<Vec<u8>>,
 }
 
 /// Validated binary media payload for native Save or Copy-to-Clipboard.
@@ -185,14 +209,88 @@ impl Drop for TempMediaGuard {
     }
 }
 
-/// Parses a raw binary GIF frame envelope:
-/// `[width: u32_le, height: u32_le, frame_count: u32_le, delay_ms: u32_le, rgba_bytes...]`.
+/// Validates GIF header dimensions, per-frame pixel ceiling, frame count, timing delay, and exact
+/// total RGBA byte size strictly before any heap allocation occurs.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::InvalidImageFormat`] if the header is truncated or dimensions/byte counts
-/// fail validation.
-pub(crate) fn parse_gif_binary_envelope(raw: &[u8]) -> Result<GifEncodeInput, AppError> {
+/// Returns [`AppError::InvalidImageFormat`] if any constraint overflows or exceeds limits.
+pub(crate) fn validate_gif_header_bounds(
+    width: u32,
+    height: u32,
+    frame_count: usize,
+    delay_ms: u32,
+) -> Result<GifHeaderSpec, AppError> {
+    if !(MIN_GIF_DIMENSION..=MAX_GIF_DIMENSION).contains(&width)
+        || !(MIN_GIF_DIMENSION..=MAX_GIF_DIMENSION).contains(&height)
+    {
+        return Err(AppError::InvalidImageFormat {
+            message: format!(
+                "GIF dimensions {width}x{height} are outside supported range ({MIN_GIF_DIMENSION}..={MAX_GIF_DIMENSION})"
+            ),
+        });
+    }
+    if frame_count == 0 || frame_count > MAX_GIF_FRAMES {
+        return Err(AppError::InvalidImageFormat {
+            message: format!(
+                "GIF frame count {frame_count} is outside supported range (1..={MAX_GIF_FRAMES})"
+            ),
+        });
+    }
+    if !(MIN_GIF_DELAY_MS..=MAX_GIF_DELAY_MS).contains(&delay_ms) {
+        return Err(AppError::InvalidImageFormat {
+            message: format!(
+                "GIF frame delay {delay_ms}ms is outside supported range ({MIN_GIF_DELAY_MS}..={MAX_GIF_DELAY_MS}ms)"
+            ),
+        });
+    }
+
+    let width_usize = usize::try_from(width).map_err(|_| AppError::InvalidImageFormat {
+        message: "GIF width overflow".to_owned(),
+    })?;
+    let height_usize = usize::try_from(height).map_err(|_| AppError::InvalidImageFormat {
+        message: "GIF height overflow".to_owned(),
+    })?;
+    let pixels_per_frame =
+        width_usize
+            .checked_mul(height_usize)
+            .ok_or_else(|| AppError::InvalidImageFormat {
+                message: "GIF pixel count overflow".to_owned(),
+            })?;
+    if pixels_per_frame > MAX_GIF_PIXELS_PER_FRAME {
+        return Err(AppError::InvalidImageFormat {
+            message: "GIF frame pixel count exceeds maximum bound".to_owned(),
+        });
+    }
+    let frame_bytes =
+        pixels_per_frame
+            .checked_mul(4)
+            .ok_or_else(|| AppError::InvalidImageFormat {
+                message: "GIF frame byte stride overflow".to_owned(),
+            })?;
+    let total_rgba_bytes =
+        frame_bytes
+            .checked_mul(frame_count)
+            .ok_or_else(|| AppError::InvalidImageFormat {
+                message: "GIF frame buffer size overflow".to_owned(),
+            })?;
+    if total_rgba_bytes > MAX_GIF_RAW_INPUT_BYTES {
+        return Err(AppError::InvalidImageFormat {
+            message: "GIF frame buffer exceeds 96 MiB limit".to_owned(),
+        });
+    }
+
+    Ok(GifHeaderSpec {
+        width,
+        height,
+        frame_count,
+        delay_ms,
+        frame_bytes,
+        total_rgba_bytes,
+    })
+}
+
+fn parse_gif_binary_header_and_slice(raw: &[u8]) -> Result<(GifHeaderSpec, &[u8]), AppError> {
     if raw.len() < GIF_BINARY_HEADER_BYTES {
         return Err(AppError::InvalidImageFormat {
             message: "GIF frame payload is shorter than 16-byte header".to_owned(),
@@ -213,15 +311,57 @@ pub(crate) fn parse_gif_binary_envelope(raw: &[u8]) -> Result<GifEncodeInput, Ap
             message: "GIF frame count exceeds platform address space".to_owned(),
         })?;
 
-    let input = GifEncodeInput {
-        width,
-        height,
-        frame_count,
-        delay_ms,
-        rgba_frames: raw[GIF_BINARY_HEADER_BYTES..].to_vec(),
-    };
-    validate_gif_input(&input)?;
-    Ok(input)
+    // Strict pre-allocation bounds check: malformed headers are rejected with zero heap allocation.
+    let spec = validate_gif_header_bounds(width, height, frame_count, delay_ms)?;
+    let payload = &raw[GIF_BINARY_HEADER_BYTES..];
+    if payload.len() != spec.total_rgba_bytes {
+        return Err(AppError::InvalidImageFormat {
+            message: format!(
+                "GIF RGBA buffer length mismatch: expected {} bytes, got {}",
+                spec.total_rgba_bytes,
+                payload.len()
+            ),
+        });
+    }
+    Ok((spec, payload))
+}
+
+/// Parses a raw binary GIF frame envelope:
+/// `[width: u32_le, height: u32_le, frame_count: u32_le, delay_ms: u32_le, rgba_bytes...]`.
+///
+/// Validates all pixel, frame, delay, and total-byte bounds strictly before allocating.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidImageFormat`] if the header is truncated or dimensions/byte counts
+/// fail validation.
+#[cfg(test)]
+pub(crate) fn parse_gif_binary_envelope(raw: &[u8]) -> Result<GifEncodeInput, AppError> {
+    let (spec, payload) = parse_gif_binary_header_and_slice(raw)?;
+    Ok(GifEncodeInput {
+        width: spec.width,
+        height: spec.height,
+        frame_count: spec.frame_count,
+        delay_ms: spec.delay_ms,
+        rgba_frames: payload.to_vec(),
+    })
+}
+
+/// Parses a raw binary GIF frame envelope into independent per-frame owned buffers so the
+/// background encoder can encode and immediately `drop()` each frame one by one.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidImageFormat`] if header bounds or exact byte length fail validation.
+pub(crate) fn parse_gif_binary_envelope_streamed(
+    raw: &[u8],
+) -> Result<GifFrameStreamInput, AppError> {
+    let (spec, payload) = parse_gif_binary_header_and_slice(raw)?;
+    let mut frames = VecDeque::with_capacity(spec.frame_count);
+    for chunk in payload.chunks_exact(spec.frame_bytes) {
+        frames.push_back(chunk.to_vec());
+    }
+    Ok(GifFrameStreamInput { spec, frames })
 }
 
 /// Validates dimensions, frame count, timing delay, and exact RGBA buffer size for GIF encoding.
@@ -229,57 +369,15 @@ pub(crate) fn parse_gif_binary_envelope(raw: &[u8]) -> Result<GifEncodeInput, Ap
 /// # Errors
 ///
 /// Returns [`AppError::InvalidImageFormat`] if any constraint is violated.
+#[cfg(test)]
 pub(crate) fn validate_gif_input(input: &GifEncodeInput) -> Result<(), AppError> {
-    if !(MIN_GIF_DIMENSION..=MAX_GIF_DIMENSION).contains(&input.width)
-        || !(MIN_GIF_DIMENSION..=MAX_GIF_DIMENSION).contains(&input.height)
-    {
+    let spec =
+        validate_gif_header_bounds(input.width, input.height, input.frame_count, input.delay_ms)?;
+    if input.rgba_frames.len() != spec.total_rgba_bytes {
         return Err(AppError::InvalidImageFormat {
             message: format!(
-                "GIF dimensions {}x{} are outside supported range ({MIN_GIF_DIMENSION}..={MAX_GIF_DIMENSION})",
-                input.width, input.height
-            ),
-        });
-    }
-    if input.frame_count == 0 || input.frame_count > MAX_GIF_FRAMES {
-        return Err(AppError::InvalidImageFormat {
-            message: format!(
-                "GIF frame count {} is outside supported range (1..={MAX_GIF_FRAMES})",
-                input.frame_count
-            ),
-        });
-    }
-    if !(MIN_GIF_DELAY_MS..=MAX_GIF_DELAY_MS).contains(&input.delay_ms) {
-        return Err(AppError::InvalidImageFormat {
-            message: format!(
-                "GIF frame delay {}ms is outside supported range ({MIN_GIF_DELAY_MS}..={MAX_GIF_DELAY_MS}ms)",
-                input.delay_ms
-            ),
-        });
-    }
-
-    let width_usize = usize::try_from(input.width).map_err(|_| AppError::InvalidImageFormat {
-        message: "GIF width overflow".to_owned(),
-    })?;
-    let height_usize = usize::try_from(input.height).map_err(|_| AppError::InvalidImageFormat {
-        message: "GIF height overflow".to_owned(),
-    })?;
-    let expected_bytes = width_usize
-        .checked_mul(height_usize)
-        .and_then(|px| px.checked_mul(4))
-        .and_then(|frame_bytes| frame_bytes.checked_mul(input.frame_count))
-        .ok_or_else(|| AppError::InvalidImageFormat {
-            message: "GIF frame buffer size overflow".to_owned(),
-        })?;
-
-    if expected_bytes > MAX_GIF_RAW_INPUT_BYTES {
-        return Err(AppError::InvalidImageFormat {
-            message: "GIF frame buffer exceeds 96 MiB limit".to_owned(),
-        });
-    }
-    if input.rgba_frames.len() != expected_bytes {
-        return Err(AppError::InvalidImageFormat {
-            message: format!(
-                "GIF RGBA buffer length mismatch: expected {expected_bytes} bytes, got {}",
+                "GIF RGBA buffer length mismatch: expected {} bytes, got {}",
+                spec.total_rgba_bytes,
                 input.rgba_frames.len()
             ),
         });
@@ -317,28 +415,61 @@ pub(crate) fn apply_light_ordered_dither(rgba: &mut [u8], width: u32, height: u3
     }
 }
 
-/// Encodes validated RGBA frames into an infinite-loop `GIF89a` byte stream using `image`'s
-/// `GifEncoder` with tuned `NeuQuant` speed and light ordered dithering.
+/// Encodes a single owned RGBA frame buffer in-place (ordered dither -> GIF frame) and immediately
+/// drops the consumed frame allocation once written to the encoder.
+fn encode_owned_gif_frame(
+    gif_encoder: &mut GifEncoder<&mut Cursor<&mut Vec<u8>>>,
+    mut frame_rgba: Vec<u8>,
+    spec: GifHeaderSpec,
+    delay: Delay,
+    frame_idx: usize,
+) -> Result<(), AppError> {
+    if frame_rgba.len() != spec.frame_bytes {
+        return Err(AppError::InvalidImageFormat {
+            message: format!(
+                "GIF frame {frame_idx} byte length mismatch: expected {}, got {}",
+                spec.frame_bytes,
+                frame_rgba.len()
+            ),
+        });
+    }
+    apply_light_ordered_dither(&mut frame_rgba, spec.width, spec.height);
+    let img = RgbaImage::from_raw(spec.width, spec.height, frame_rgba).ok_or_else(|| {
+        AppError::InvalidImageFormat {
+            message: "failed to construct RGBA image from GIF frame buffer".to_owned(),
+        }
+    })?;
+    let frame = Frame::from_parts(img, 0, 0, delay);
+    gif_encoder
+        .encode_frame(frame)
+        .map_err(|err| AppError::Internal {
+            message: format!("failed to encode GIF frame {frame_idx}: {err}"),
+        })?;
+    // `frame` (and its owned RGBA buffer) is consumed and dropped right here before the next frame.
+    Ok(())
+}
+
+/// Streams frame-chunked RGBA buffers into an infinite-loop `GIF89a` byte stream, popping and
+/// immediately dropping each frame buffer after encoding to minimize peak RSS inside
+/// `spawn_blocking`.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::InvalidImageFormat`] if frame dimensions/buffers are invalid or
+/// Returns [`AppError::InvalidImageFormat`] if bounds or frame counts are invalid or
 /// [`AppError::Internal`] if GIF encoding fails.
-pub(crate) fn encode_radiant_gif_sync(input: &GifEncodeInput) -> Result<Vec<u8>, AppError> {
-    validate_gif_input(input)?;
-
-    let width_usize = usize::try_from(input.width).map_err(|_| AppError::InvalidImageFormat {
-        message: "GIF width overflow".to_owned(),
-    })?;
-    let height_usize = usize::try_from(input.height).map_err(|_| AppError::InvalidImageFormat {
-        message: "GIF height overflow".to_owned(),
-    })?;
-    let frame_len = width_usize
-        .checked_mul(height_usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| AppError::InvalidImageFormat {
-            message: "GIF frame stride overflow".to_owned(),
-        })?;
+pub(crate) fn encode_radiant_gif_streamed(input: GifFrameStreamInput) -> Result<Vec<u8>, AppError> {
+    let GifFrameStreamInput { spec, mut frames } = input;
+    let verified =
+        validate_gif_header_bounds(spec.width, spec.height, spec.frame_count, spec.delay_ms)?;
+    if frames.len() != verified.frame_count {
+        return Err(AppError::InvalidImageFormat {
+            message: format!(
+                "GIF frame queue count mismatch: expected {}, got {}",
+                verified.frame_count,
+                frames.len()
+            ),
+        });
+    }
 
     let mut gif_bytes = Vec::with_capacity(256 * 1024);
     {
@@ -350,26 +481,69 @@ pub(crate) fn encode_radiant_gif_sync(input: &GifEncodeInput) -> Result<Vec<u8>,
                 message: format!("failed to configure infinite GIF repeat loop: {err}"),
             })?;
 
-        let delay = Delay::from_numer_denom_ms(input.delay_ms, 1);
+        let delay = Delay::from_numer_denom_ms(verified.delay_ms, 1);
 
-        for frame_idx in 0..input.frame_count {
-            let start = frame_idx * frame_len;
-            let end = start + frame_len;
-            let mut frame_rgba = input.rgba_frames[start..end].to_vec();
-            apply_light_ordered_dither(&mut frame_rgba, input.width, input.height);
+        for frame_idx in 0..verified.frame_count {
+            let frame_rgba = frames
+                .pop_front()
+                .ok_or_else(|| AppError::InvalidImageFormat {
+                    message: format!("missing GIF frame {frame_idx} in frame queue"),
+                })?;
+            encode_owned_gif_frame(&mut gif_encoder, frame_rgba, verified, delay, frame_idx)?;
+        }
+    }
+    drop(frames);
 
-            let img =
-                RgbaImage::from_raw(input.width, input.height, frame_rgba).ok_or_else(|| {
-                    AppError::InvalidImageFormat {
-                        message: "failed to construct RGBA image from GIF frame buffer".to_owned(),
-                    }
-                })?;
-            let frame = Frame::from_parts(img, 0, 0, delay);
-            gif_encoder
-                .encode_frame(frame)
-                .map_err(|err| AppError::Internal {
-                    message: format!("failed to encode GIF frame {frame_idx}: {err}"),
-                })?;
+    if gif_bytes.len() < 6 || (&gif_bytes[..6] != b"GIF89a" && &gif_bytes[..6] != b"GIF87a") {
+        return Err(AppError::Internal {
+            message: "GIF encoder produced invalid GIF header".to_owned(),
+        });
+    }
+    if gif_bytes.len() > MAX_MEDIA_PAYLOAD_BYTES {
+        return Err(AppError::InvalidImageFormat {
+            message: "encoded Radiant GIF exceeds 64 MiB limit".to_owned(),
+        });
+    }
+
+    gif_bytes.shrink_to_fit();
+    Ok(gif_bytes)
+}
+
+/// Encodes validated RGBA frames into an infinite-loop `GIF89a` byte stream using `image`'s
+/// `GifEncoder` with tuned `NeuQuant` speed and light ordered dithering.
+///
+/// # Errors
+///
+/// Returns [`AppError::InvalidImageFormat`] if frame dimensions/buffers are invalid or
+/// [`AppError::Internal`] if GIF encoding fails.
+#[cfg(test)]
+pub(crate) fn encode_radiant_gif_sync(input: &GifEncodeInput) -> Result<Vec<u8>, AppError> {
+    let spec =
+        validate_gif_header_bounds(input.width, input.height, input.frame_count, input.delay_ms)?;
+    if input.rgba_frames.len() != spec.total_rgba_bytes {
+        return Err(AppError::InvalidImageFormat {
+            message: format!(
+                "GIF RGBA buffer length mismatch: expected {} bytes, got {}",
+                spec.total_rgba_bytes,
+                input.rgba_frames.len()
+            ),
+        });
+    }
+
+    let mut gif_bytes = Vec::with_capacity(256 * 1024);
+    {
+        let mut cursor = Cursor::new(&mut gif_bytes);
+        let mut gif_encoder = GifEncoder::new_with_speed(&mut cursor, RADIANT_GIF_QUANT_SPEED);
+        gif_encoder
+            .set_repeat(Repeat::Infinite)
+            .map_err(|err| AppError::Internal {
+                message: format!("failed to configure infinite GIF repeat loop: {err}"),
+            })?;
+
+        let delay = Delay::from_numer_denom_ms(spec.delay_ms, 1);
+
+        for (frame_idx, chunk) in input.rgba_frames.chunks_exact(spec.frame_bytes).enumerate() {
+            encode_owned_gif_frame(&mut gif_encoder, chunk.to_vec(), spec, delay, frame_idx)?;
         }
     }
 
@@ -378,7 +552,13 @@ pub(crate) fn encode_radiant_gif_sync(input: &GifEncodeInput) -> Result<Vec<u8>,
             message: "GIF encoder produced invalid GIF header".to_owned(),
         });
     }
+    if gif_bytes.len() > MAX_MEDIA_PAYLOAD_BYTES {
+        return Err(AppError::InvalidImageFormat {
+            message: "encoded Radiant GIF exceeds 64 MiB limit".to_owned(),
+        });
+    }
 
+    gif_bytes.shrink_to_fit();
     Ok(gif_bytes)
 }
 
@@ -501,30 +681,64 @@ pub(crate) fn parse_media_binary_envelope(raw: &[u8]) -> Result<FlexMediaInput, 
     })
 }
 
-fn parse_gif_request(request: &Request<'_>) -> Result<GifEncodeInput, AppError> {
+/// Maximum encoded base64 character length for a given decoded byte ceiling.
+const fn max_base64_encoded_len(max_decoded_bytes: usize) -> usize {
+    max_decoded_bytes.div_ceil(3).saturating_mul(4)
+}
+
+fn parse_gif_request_streamed(request: &Request<'_>) -> Result<GifFrameStreamInput, AppError> {
     match request.body() {
-        InvokeBody::Raw(bytes) => parse_gif_binary_envelope(bytes),
+        InvokeBody::Raw(bytes) => parse_gif_binary_envelope_streamed(bytes),
         InvokeBody::Json(value) => {
-            let parsed: GifEncodeJsonPayload =
-                serde_json::from_value(value.clone()).map_err(|err| {
-                    AppError::InvalidImageFormat {
-                        message: format!("invalid GIF JSON payload: {err}"),
-                    }
-                })?;
-            let rgba_frames = BASE64_STANDARD
-                .decode(parsed.rgba_base64.trim())
+            // Deserialize directly from borrowed `Value` (avoids cloning up to 128 MiB JSON).
+            let parsed = GifEncodeJsonPayload::deserialize(value).map_err(|err| {
+                AppError::InvalidImageFormat {
+                    message: format!("invalid GIF JSON payload: {err}"),
+                }
+            })?;
+            let spec = validate_gif_header_bounds(
+                parsed.width,
+                parsed.height,
+                parsed.frame_count,
+                parsed.delay_ms,
+            )?;
+            let trimmed = parsed.rgba_base64.trim();
+            let max_b64 = max_base64_encoded_len(spec.total_rgba_bytes);
+            if trimmed.len() > max_b64 {
+                return Err(AppError::InvalidImageFormat {
+                    message: format!(
+                        "GIF base64 payload length {} exceeds maximum allowed {max_b64}",
+                        trimmed.len()
+                    ),
+                });
+            }
+
+            let mut raw_rgba = Vec::with_capacity(spec.total_rgba_bytes);
+            BASE64_STANDARD
+                .decode_vec(trimmed, &mut raw_rgba)
                 .map_err(|err| AppError::InvalidImageFormat {
                     message: format!("invalid base64 RGBA frames: {err}"),
                 })?;
-            let input = GifEncodeInput {
-                width: parsed.width,
-                height: parsed.height,
-                frame_count: parsed.frame_count,
-                delay_ms: parsed.delay_ms,
-                rgba_frames,
-            };
-            validate_gif_input(&input)?;
-            Ok(input)
+            // Release base64 string immediately before splitting into per-frame buffers.
+            drop(parsed);
+
+            if raw_rgba.len() != spec.total_rgba_bytes {
+                return Err(AppError::InvalidImageFormat {
+                    message: format!(
+                        "GIF RGBA buffer length mismatch: expected {} bytes, got {}",
+                        spec.total_rgba_bytes,
+                        raw_rgba.len()
+                    ),
+                });
+            }
+
+            let mut frames = VecDeque::with_capacity(spec.frame_count);
+            for chunk in raw_rgba.chunks_exact(spec.frame_bytes) {
+                frames.push_back(chunk.to_vec());
+            }
+            drop(raw_rgba);
+
+            Ok(GifFrameStreamInput { spec, frames })
         }
     }
 }
@@ -533,19 +747,37 @@ fn parse_media_request(request: &Request<'_>) -> Result<FlexMediaInput, AppError
     match request.body() {
         InvokeBody::Raw(bytes) => parse_media_binary_envelope(bytes),
         InvokeBody::Json(value) => {
-            let parsed: FlexMediaJsonPayload =
-                serde_json::from_value(value.clone()).map_err(|err| {
-                    AppError::InvalidImageFormat {
-                        message: format!("invalid Flex media JSON payload: {err}"),
-                    }
-                })?;
-            let bytes = BASE64_STANDARD
-                .decode(parsed.data_base64.trim())
+            let parsed = FlexMediaJsonPayload::deserialize(value).map_err(|err| {
+                AppError::InvalidImageFormat {
+                    message: format!("invalid Flex media JSON payload: {err}"),
+                }
+            })?;
+            let trimmed = parsed.data_base64.trim();
+            let max_b64 = max_base64_encoded_len(MAX_MEDIA_PAYLOAD_BYTES);
+            if trimmed.is_empty() {
+                return Err(AppError::InvalidImageFormat {
+                    message: "Flex Card media payload is empty".to_owned(),
+                });
+            }
+            if trimmed.len() > max_b64 {
+                return Err(AppError::InvalidImageFormat {
+                    message: "Flex Card media payload exceeds 64 MiB limit".to_owned(),
+                });
+            }
+
+            let estimated_bytes = (trimmed.len() / 4).saturating_mul(3);
+            let mut bytes = Vec::with_capacity(estimated_bytes.min(MAX_MEDIA_PAYLOAD_BYTES));
+            BASE64_STANDARD
+                .decode_vec(trimmed, &mut bytes)
                 .map_err(|err| AppError::InvalidImageFormat {
                     message: format!("invalid base64 media payload: {err}"),
                 })?;
-            let kind = validate_flex_media_bytes(&bytes, &parsed.mime_type)?;
-            let file_name = sanitize_flex_filename(&parsed.file_name, kind);
+            let file_name_raw = parsed.file_name;
+            let mime_type = parsed.mime_type;
+            drop(parsed.data_base64);
+
+            let kind = validate_flex_media_bytes(&bytes, &mime_type)?;
+            let file_name = sanitize_flex_filename(&file_name_raw, kind);
             Ok(FlexMediaInput {
                 file_name,
                 kind,
@@ -574,8 +806,8 @@ fn read_u32_le(buf: &[u8], offset: usize) -> Result<u32, AppError> {
 ///
 /// Returns [`AppError`] if input framing/validation fails or background GIF encoding fails.
 pub(crate) async fn export_flex_card_gif(request: &Request<'_>) -> Result<Response, AppError> {
-    let input = parse_gif_request(request)?;
-    let gif_bytes = tokio::task::spawn_blocking(move || encode_radiant_gif_sync(&input))
+    let input = parse_gif_request_streamed(request)?;
+    let gif_bytes = tokio::task::spawn_blocking(move || encode_radiant_gif_streamed(input))
         .await
         .map_err(|err| AppError::Internal {
             message: format!("Radiant GIF encoder worker failed: {err}"),
@@ -761,14 +993,17 @@ async fn save_media_desktop(
 #[cfg(not(target_os = "android"))]
 fn set_rgba_clipboard(
     clipboard: &mut arboard::Clipboard,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     format: image::ImageFormat,
 ) -> Result<String, AppError> {
-    let decoded = image::load_from_memory_with_format(bytes, format)
+    let decoded = image::load_from_memory_with_format(&bytes, format)
         .map_err(|err| AppError::InvalidImageFormat {
             message: format!("failed to decode Flex Card image for clipboard: {err}"),
         })?
         .into_rgba8();
+    // Free compressed PNG/GIF buffer immediately before allocating OS clipboard bitmap memory.
+    drop(bytes);
+
     let width = usize::try_from(decoded.width()).map_err(|_| AppError::Internal {
         message: "clipboard image width overflow".to_owned(),
     })?;
@@ -809,7 +1044,7 @@ async fn copy_clipboard_desktop(
 
         match media.kind {
             FlexMediaKind::Png => {
-                set_rgba_clipboard(&mut clipboard, &media.bytes, image::ImageFormat::Png)
+                set_rgba_clipboard(&mut clipboard, media.bytes, image::ImageFormat::Png)
             }
             FlexMediaKind::Gif => {
                 let share_dir = cache_dir.join("flex_share");
@@ -824,9 +1059,10 @@ async fn copy_clipboard_desktop(
                 })?;
 
                 if clipboard.set().file_list(&[&target_path]).is_ok() {
+                    drop(media.bytes);
                     return Ok("file_drop".to_owned());
                 }
-                set_rgba_clipboard(&mut clipboard, &media.bytes, image::ImageFormat::Gif)
+                set_rgba_clipboard(&mut clipboard, media.bytes, image::ImageFormat::Gif)
             }
         }
     })
@@ -1047,9 +1283,10 @@ mod tests {
     use image::codecs::gif::GifDecoder;
 
     use super::{
-        FlexMediaKind, GifEncodeInput, PNG_MAGIC, apply_light_ordered_dither,
-        encode_radiant_gif_sync, parse_gif_binary_envelope, parse_media_binary_envelope,
-        sanitize_flex_filename, validate_flex_media_bytes, validate_gif_input,
+        FlexMediaKind, GifEncodeInput, GifFrameStreamInput, PNG_MAGIC, apply_light_ordered_dither,
+        encode_radiant_gif_streamed, encode_radiant_gif_sync, parse_gif_binary_envelope,
+        parse_gif_binary_envelope_streamed, parse_media_binary_envelope, sanitize_flex_filename,
+        validate_flex_media_bytes, validate_gif_header_bounds, validate_gif_input,
     };
 
     fn make_radiant_gradient_frames(width: u32, height: u32, frame_count: usize) -> Vec<u8> {
@@ -1256,5 +1493,103 @@ mod tests {
             "alpha channel at (0,1) must not be altered"
         );
         assert_eq!(pixels[15], 0, "alpha channel at (1,1) must not be altered");
+    }
+
+    #[test]
+    fn streamed_gif_encoder_matches_sync_output_and_chunks_frames() {
+        let width = 36_u32;
+        let height = 44_u32;
+        let frame_count = 4_usize;
+        let delay_ms = 60_u32;
+        let raw_frames = make_radiant_gradient_frames(width, height, frame_count);
+
+        let mut env = Vec::with_capacity(16 + raw_frames.len());
+        env.extend_from_slice(&width.to_le_bytes());
+        env.extend_from_slice(&height.to_le_bytes());
+        env.extend_from_slice(&(u32::try_from(frame_count).expect("fits u32")).to_le_bytes());
+        env.extend_from_slice(&delay_ms.to_le_bytes());
+        env.extend_from_slice(&raw_frames);
+
+        let streamed = parse_gif_binary_envelope_streamed(&env)
+            .expect("valid binary envelope must parse into streamed frames");
+        assert_eq!(
+            streamed.frames.len(),
+            frame_count,
+            "streamed queue must contain exactly one buffer per frame"
+        );
+        assert!(
+            streamed
+                .frames
+                .iter()
+                .all(|f| f.len() == streamed.spec.frame_bytes),
+            "each streamed frame must match exact per-frame RGBA byte length"
+        );
+
+        let streamed_gif =
+            encode_radiant_gif_streamed(streamed).expect("streamed GIF encoding must succeed");
+        let sync_gif = encode_radiant_gif_sync(&GifEncodeInput {
+            width,
+            height,
+            frame_count,
+            delay_ms,
+            rgba_frames: raw_frames,
+        })
+        .expect("sync GIF encoding must succeed");
+
+        assert_eq!(
+            streamed_gif, sync_gif,
+            "streamed encoder must produce byte-for-byte identical GIF89a output"
+        );
+    }
+
+    #[test]
+    fn rejects_oom_triggering_gif_headers_strictly_before_allocation() {
+        // 1080x1080x25 passes individual field checks (16..=1080, 1..=60) yet totals 116.64 MiB > 96 MiB!
+        assert!(
+            validate_gif_header_bounds(1080, 1080, 25, 60).is_err(),
+            "header exceeding 96 MiB raw RGBA ceiling must be rejected before allocation"
+        );
+        assert!(
+            validate_gif_header_bounds(u32::MAX, u32::MAX, 1, 60).is_err(),
+            "extreme u32::MAX dimensions must be rejected without arithmetic overflow"
+        );
+
+        // Header-only 16-byte envelope claiming 1080x1080x25 must fail cleanly with zero large allocation.
+        let mut oom_header = Vec::with_capacity(16);
+        oom_header.extend_from_slice(&1080_u32.to_le_bytes());
+        oom_header.extend_from_slice(&1080_u32.to_le_bytes());
+        oom_header.extend_from_slice(&25_u32.to_le_bytes());
+        oom_header.extend_from_slice(&60_u32.to_le_bytes());
+        assert!(
+            parse_gif_binary_envelope_streamed(&oom_header).is_err(),
+            "oversized header-only binary envelope must be rejected"
+        );
+        assert!(
+            parse_gif_binary_envelope(&oom_header).is_err(),
+            "oversized header-only flat binary envelope must be rejected"
+        );
+
+        // Streamed encoder must also reject mismatched queue counts or corrupted frame lengths.
+        let valid_spec = validate_gif_header_bounds(16, 16, 2, 60).expect("16x16x2 is valid");
+        let short_queue = GifFrameStreamInput {
+            spec: valid_spec,
+            frames: std::collections::VecDeque::from(vec![vec![0_u8; valid_spec.frame_bytes]]),
+        };
+        assert!(
+            encode_radiant_gif_streamed(short_queue).is_err(),
+            "missing frame in queue must be rejected"
+        );
+
+        let bad_frame_len = GifFrameStreamInput {
+            spec: valid_spec,
+            frames: std::collections::VecDeque::from(vec![
+                vec![0_u8; valid_spec.frame_bytes],
+                vec![0_u8; valid_spec.frame_bytes - 4],
+            ]),
+        };
+        assert!(
+            encode_radiant_gif_streamed(bad_frame_len).is_err(),
+            "truncated per-frame RGBA buffer must be rejected"
+        );
     }
 }

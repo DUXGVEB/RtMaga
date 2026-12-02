@@ -26,6 +26,7 @@
     FLEX_TEXT_SCALE_STEP,
     RADIANT_GIF_FRAME_COUNT,
     RADIANT_GIF_FRAME_DELAY_MS,
+    allocateGifBinaryEnvelope,
     buildFlexCardFilename,
     buildRadiantPaletteStops,
     canExportRadiantGif,
@@ -40,7 +41,6 @@
     hexToRgb,
     hsvToHex,
     isReadingCompleted,
-    packGifBinaryEnvelope,
     packMediaBinaryEnvelope,
     renderFlexCardToContext,
     resolveFlexCardRenderState,
@@ -173,9 +173,14 @@
   let exportingAction = $state<"save" | "copy" | null>(null);
   let exportStatusLabel = $state<string>("");
 
-  // Active Worker & request tracking (strictly terminated on close)
+  // Active Worker & request tracking (strictly terminated on heavy export, idle timeout, error, or close)
+  const WORKER_IDLE_TIMEOUT_MS = 5000;
   let activeWorker: Worker | null = null;
   let workerSeq = 0;
+  let workerIdleTimer: number | null = null;
+  let pendingWorkerCancel: ((reason: string) => void) | null = null;
+  let coverFetchAbort: AbortController | null = null;
+  let resizeMeasureRaf: number | null = null;
   let destroyed = false;
 
   // Phase 4.2 & 4.3 Motion DOM refs & reactive gates (direct GPU compositor writes during rAF)
@@ -442,16 +447,29 @@
     }
   }
 
+  function abortCoverFetch() {
+    if (coverFetchAbort) {
+      coverFetchAbort.abort();
+      coverFetchAbort = null;
+    }
+  }
+
   async function loadOriginalCover(token: string) {
+    abortCoverFetch();
+    const controller = new AbortController();
+    coverFetchAbort = controller;
     coverLoading = true;
     try {
-      let res = await fetch(imgProxyUrl(token, false, { full: true })).catch(() => null);
+      let res = await fetch(imgProxyUrl(token, false, { full: true }), {
+        signal: controller.signal,
+      }).catch(() => null);
+      if (destroyed || controller.signal.aborted) return;
       if (!res || !res.ok) {
-        res = await fetch(imgProxyUrl(token)).catch(() => null);
+        res = await fetch(imgProxyUrl(token), { signal: controller.signal }).catch(() => null);
       }
-      if (!res || !res.ok || destroyed) return;
+      if (!res || !res.ok || destroyed || controller.signal.aborted) return;
       const blob = await res.blob();
-      if (destroyed || blob.size === 0) return;
+      if (destroyed || controller.signal.aborted || blob.size === 0) return;
 
       if (originalCoverBlobUrl) {
         URL.revokeObjectURL(originalCoverBlobUrl);
@@ -460,6 +478,9 @@
       originalCoverBlobUrl = URL.createObjectURL(blob);
       await extractPaletteFromBlob(blob, true);
     } finally {
+      if (coverFetchAbort === controller) {
+        coverFetchAbort = null;
+      }
       if (!destroyed) {
         coverLoading = false;
       }
@@ -559,7 +580,35 @@
     };
   }
 
+  function closeBitmapSafely(bitmap: ImageBitmap | null) {
+    if (!bitmap) return;
+    try {
+      bitmap.close();
+    } catch {
+      // Ignore already-closed ImageBitmap.
+    }
+  }
+
+  function clearWorkerIdleTimer() {
+    if (workerIdleTimer !== null) {
+      window.clearTimeout(workerIdleTimer);
+      workerIdleTimer = null;
+    }
+  }
+
+  function scheduleIdleWorkerTermination() {
+    clearWorkerIdleTimer();
+    if (!activeWorker || destroyed) return;
+    workerIdleTimer = window.setTimeout(() => {
+      workerIdleTimer = null;
+      if (exportingAction === null) {
+        terminateActiveWorker();
+      }
+    }, WORKER_IDLE_TIMEOUT_MS);
+  }
+
   function getOrCreateWorker(): Worker | null {
+    clearWorkerIdleTimer();
     if (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined") {
       return null;
     }
@@ -576,7 +625,13 @@
     return activeWorker;
   }
 
-  function terminateActiveWorker() {
+  function terminateActiveWorker(reason = "Flex Card export cancelled") {
+    clearWorkerIdleTimer();
+    if (pendingWorkerCancel) {
+      const cancelPending = pendingWorkerCancel;
+      pendingWorkerCancel = null;
+      cancelPending(reason);
+    }
     if (activeWorker) {
       try {
         activeWorker.terminate();
@@ -592,60 +647,96 @@
     payload: FlexCardRenderPayload,
     coverBlob: Blob | null
   ): Promise<FlexWorkerResponse> {
+    if (destroyed || !effectiveOpen) {
+      throw new Error("Flex Card export cancelled");
+    }
+
     const worker = getOrCreateWorker();
     if (!worker) {
       return runMainThreadFallback(kind, payload, coverBlob);
     }
 
-    let bitmap: ImageBitmap | null = null;
+    let coverBytes: ArrayBuffer | null = null;
     try {
       if (coverBlob) {
-        bitmap = await createImageBitmap(coverBlob);
+        coverBytes = await coverBlob.arrayBuffer();
       }
+      if (destroyed || !effectiveOpen) {
+        coverBytes = null;
+        throw new Error("Flex Card export cancelled");
+      }
+
       const id = ++workerSeq;
+      const transfer: Transferable[] = coverBytes ? [coverBytes] : [];
       const req: FlexWorkerRequest =
         kind === "render-static"
-          ? { id, kind, payload, coverBitmap: bitmap }
+          ? {
+              id,
+              kind,
+              payload,
+              coverBytes,
+              coverMimeType: coverBlob?.type || null,
+            }
           : {
               id,
               kind,
               payload,
-              coverBitmap: bitmap,
+              coverBytes,
+              coverMimeType: coverBlob?.type || null,
               frameCount: RADIANT_GIF_FRAME_COUNT,
               delayMs: RADIANT_GIF_FRAME_DELAY_MS,
             };
 
-      const transfer: Transferable[] = bitmap ? [bitmap] : [];
-      bitmap = null; // Ownership transferred to worker (worker closes in finally).
+      // Release main-thread reference immediately; ownership transfers zero-copy to worker.
+      coverBytes = null;
 
       return await new Promise<FlexWorkerResponse>((resolve, reject) => {
+        let settled = false;
+        const cleanup = () => {
+          worker.removeEventListener("message", onMsg);
+          worker.removeEventListener("error", onErr);
+          worker.removeEventListener("messageerror", onMsgErr);
+          if (pendingWorkerCancel === cancelRequest) {
+            pendingWorkerCancel = null;
+          }
+        };
         const onMsg = (ev: MessageEvent<FlexWorkerResponse>) => {
-          if (ev.data.id !== id) return;
+          if (settled || ev.data.id !== id) return;
+          settled = true;
           cleanup();
           resolve(ev.data);
         };
         const onErr = (ev: ErrorEvent) => {
+          if (settled) return;
+          settled = true;
           cleanup();
           reject(new Error(ev.message || "Flex Card worker crashed"));
         };
-        const cleanup = () => {
-          worker.removeEventListener("message", onMsg);
-          worker.removeEventListener("error", onErr);
+        const onMsgErr = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error("Flex Card worker message deserialization failed"));
         };
+        const cancelRequest = (reason: string) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(reason));
+        };
+
+        pendingWorkerCancel = cancelRequest;
         worker.addEventListener("message", onMsg);
         worker.addEventListener("error", onErr);
+        worker.addEventListener("messageerror", onMsgErr);
         worker.postMessage(req, transfer);
       });
-    } catch {
-      if (bitmap) {
-        try {
-          bitmap.close();
-        } catch {
-          // Ignore.
-        }
-        bitmap = null;
-      }
+    } catch (err) {
+      coverBytes = null;
       terminateActiveWorker();
+      if (destroyed || !effectiveOpen) {
+        throw err instanceof Error ? err : new Error("Flex Card export cancelled");
+      }
       return runMainThreadFallback(kind, payload, coverBlob);
     }
   }
@@ -657,52 +748,74 @@
   ): Promise<FlexWorkerResponse> {
     let bitmap: ImageBitmap | null = null;
     let canvas: HTMLCanvasElement | null = null;
+    let ctx: CanvasRenderingContext2D | null = null;
     try {
+      if (destroyed || !effectiveOpen) {
+        return { id: 0, ok: false, error: "Flex Card export cancelled" };
+      }
       if (coverBlob) {
         bitmap = await createImageBitmap(coverBlob);
+      }
+      if (destroyed || !effectiveOpen) {
+        return { id: 0, ok: false, error: "Flex Card export cancelled" };
       }
       canvas = document.createElement("canvas");
       canvas.width = payload.width;
       canvas.height = payload.height;
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      ctx = canvas.getContext("2d", { willReadFrequently: kind === "render-gif-frames" });
       if (!ctx) {
         return { id: 0, ok: false, error: "Canvas 2D context unavailable" };
       }
 
       if (kind === "render-static") {
         renderFlexCardToContext(ctx, bitmap, payload, 0);
-        const pngBlob = await new Promise<Blob | null>((resolve) =>
+        // Release decoded cover bitmap before PNG encoding to minimize peak RAM.
+        closeBitmapSafely(bitmap);
+        bitmap = null;
+
+        let pngBlob: Blob | null = await new Promise<Blob | null>((resolve) =>
           canvas?.toBlob(resolve, "image/png")
         );
+        // Zero-size fallback canvas immediately BEFORE allocating the output PNG ArrayBuffer.
+        ctx = null;
+        canvas.width = 0;
+        canvas.height = 0;
+        canvas = null;
+
         if (!pngBlob) {
           return { id: 0, ok: false, error: "Failed to encode static PNG canvas" };
         }
         const pngBuffer = await pngBlob.arrayBuffer();
+        pngBlob = null;
         return { id: 0, ok: true, kind: "render-static", pngBuffer };
       }
 
       const frameCount = RADIANT_GIF_FRAME_COUNT;
       const delayMs = RADIANT_GIF_FRAME_DELAY_MS;
-      const frameByteLen = payload.width * payload.height * 4;
-      const allFrames = new Uint8Array(frameByteLen * frameCount);
+      let allocated: ReturnType<typeof allocateGifBinaryEnvelope> | null =
+        allocateGifBinaryEnvelope(payload.width, payload.height, frameCount, delayMs);
+
       for (let i = 0; i < frameCount; i += 1) {
         const phase = (i / frameCount) * Math.PI * 2;
         renderFlexCardToContext(ctx, bitmap, payload, phase);
         const imgData = ctx.getImageData(0, 0, payload.width, payload.height);
-        allFrames.set(imgData.data, i * frameByteLen);
+        allocated.envelope.set(imgData.data, allocated.frameOffset + i * allocated.frameByteLen);
       }
-      const env = packGifBinaryEnvelope(
-        payload.width,
-        payload.height,
-        frameCount,
-        delayMs,
-        allFrames
-      );
+
+      closeBitmapSafely(bitmap);
+      bitmap = null;
+      ctx = null;
+      canvas.width = 0;
+      canvas.height = 0;
+      canvas = null;
+
+      const packedGifEnvelope = allocated.buffer;
+      allocated = null;
       return {
         id: 0,
         ok: true,
         kind: "render-gif-frames",
-        packedGifEnvelope: env.buffer,
+        packedGifEnvelope,
         frameCount,
         delayMs,
       };
@@ -713,13 +826,9 @@
         error: err instanceof Error ? err.message : String(err),
       };
     } finally {
-      if (bitmap) {
-        try {
-          bitmap.close();
-        } catch {
-          // Ignore.
-        }
-      }
+      closeBitmapSafely(bitmap);
+      bitmap = null;
+      ctx = null;
       if (canvas) {
         canvas.width = 0;
         canvas.height = 0;
@@ -732,6 +841,7 @@
     bytes: Uint8Array;
     mimeType: "image/png" | "image/gif";
     fileName: string;
+    isHeavyExport: boolean;
   }> {
     const composer = buildComposerState();
     const labels = {
@@ -750,22 +860,29 @@
         height: dims.height,
         labels,
       };
-      const workerRes = await runWorkerRender(
+      let workerRes: FlexWorkerResponse | null = await runWorkerRender(
         "render-gif-frames",
         payload,
         activeCoverBlob
       );
       if (!workerRes.ok || workerRes.kind !== "render-gif-frames") {
-        throw new Error(workerRes.ok ? "Unexpected worker reply" : workerRes.error);
+        const message = workerRes.ok ? "Unexpected worker reply" : workerRes.error;
+        workerRes = null;
+        throw new Error(message);
       }
 
       let packedEnvelope: Uint8Array | null = new Uint8Array(workerRes.packedGifEnvelope);
+      workerRes = null; // Drop worker reply reference before IPC transfer.
       try {
+        if (destroyed || !effectiveOpen) {
+          throw new Error("Flex Card export cancelled");
+        }
         const encodedBuf = await api.exportFlexCardGif(packedEnvelope);
         return {
           bytes: new Uint8Array(encodedBuf),
           mimeType: "image/gif",
           fileName: buildFlexCardFilename(title, "gif"),
+          isHeavyExport: true,
         };
       } finally {
         packedEnvelope = null;
@@ -775,61 +892,88 @@
     exportStatusLabel = ft.flexCardExportingStatic;
     const resolved = resolveFlexCardRenderState(composer, "static");
     const dims = resolveStaticDimensions(aspectRatio, staticPreset);
+    const isHeavyStatic = staticPreset === "2K" || staticPreset === "4K";
     const payload: FlexCardRenderPayload = {
       resolved,
       width: dims.width,
       height: dims.height,
       labels,
     };
-    const workerRes = await runWorkerRender(
+    let workerRes: FlexWorkerResponse | null = await runWorkerRender(
       "render-static",
       payload,
       activeCoverBlob
     );
     if (!workerRes.ok || workerRes.kind !== "render-static") {
-      throw new Error(workerRes.ok ? "Unexpected worker reply" : workerRes.error);
+      const message = workerRes.ok ? "Unexpected worker reply" : workerRes.error;
+      workerRes = null;
+      throw new Error(message);
     }
+    const pngBytes = new Uint8Array(workerRes.pngBuffer);
+    workerRes = null;
     return {
-      bytes: new Uint8Array(workerRes.pngBuffer),
+      bytes: pngBytes,
       mimeType: "image/png",
       fileName: buildFlexCardFilename(title, "png"),
+      isHeavyExport: isHeavyStatic,
     };
   }
 
   async function handleExportAction(action: "save" | "copy") {
-    if (exportingAction !== null) return;
+    if (exportingAction !== null || destroyed || !effectiveOpen) return;
     exportingAction = action;
     let mediaBytes: Uint8Array | null = null;
     let envelope: Uint8Array | null = null;
+    let shouldTerminateWorkerNow = false;
     try {
-      const rendered = await renderSelectedMediaBytes();
-      mediaBytes = rendered.bytes;
-      envelope = packMediaBinaryEnvelope(
-        rendered.fileName,
-        rendered.mimeType,
-        mediaBytes
-      );
-      mediaBytes = null; // Drop raw reference before IPC handoff.
+      const { bytes, mimeType, fileName, isHeavyExport } = await renderSelectedMediaBytes();
+      mediaBytes = bytes;
+      shouldTerminateWorkerNow = isHeavyExport;
+
+      if (destroyed || !effectiveOpen) {
+        shouldTerminateWorkerNow = true;
+        return;
+      }
+
+      envelope = packMediaBinaryEnvelope(fileName, mimeType, mediaBytes);
+      mediaBytes = null; // Drop raw bytes immediately before IPC handoff.
+
+      // Reclaim heavy 2K/4K/GIF worker heap before waiting on native save dialog or clipboard I/O.
+      if (shouldTerminateWorkerNow) {
+        terminateActiveWorker();
+      }
 
       if (action === "save") {
         const res = await api.saveFlexCardMedia(envelope);
-        if (!res.cancelled && res.saved) {
+        envelope = null;
+        if (!destroyed && !res.cancelled && res.saved) {
           toasts.push(ft.flexCardSavedToast(res.fileName), "success", 2800);
         }
       } else {
         const res = await api.copyFlexCardToClipboard(envelope);
-        if (res.copied) {
+        envelope = null;
+        if (!destroyed && res.copied) {
           toasts.push(ft.flexCardCopiedToast, "success", 2400);
         }
       }
     } catch (err) {
-      const formatted = formatAppError(err, settingsStore.value.language);
-      toasts.push(formatted.detail || ft.flexCardExportErrorToast, "error", 3600);
+      shouldTerminateWorkerNow = true;
+      if (!destroyed && effectiveOpen) {
+        const formatted = formatAppError(err, settingsStore.value.language);
+        toasts.push(formatted.detail || ft.flexCardExportErrorToast, "error", 3600);
+      }
     } finally {
       mediaBytes = null;
       envelope = null;
-      exportingAction = null;
-      exportStatusLabel = "";
+      if (!destroyed) {
+        exportingAction = null;
+        exportStatusLabel = "";
+      }
+      if (shouldTerminateWorkerNow || destroyed || !effectiveOpen) {
+        terminateActiveWorker();
+      } else {
+        scheduleIdleWorkerTermination();
+      }
     }
   }
 
@@ -1149,6 +1293,8 @@
   function finishCloseIfNeeded() {
     if (closedNotified) return;
     closedNotified = true;
+    abortCoverFetch();
+    terminateActiveWorker("Flex Card modal closed");
     if (onClosed) {
       onClosed();
     } else {
@@ -1210,9 +1356,10 @@
     const target = effectiveOpen ? 1 : 0;
     if (!morphMounted) return;
     if (target === 0) {
-      // Smoothly flatten tilt when closing
+      // Smoothly flatten tilt and immediately dispose any lingering worker heap on close
       pointerHoveringCard = false;
       setTiltTarget(0, 0, reducedMotion);
+      terminateActiveWorker("Flex Card modal closed");
     }
     driveMorphTarget(target);
   });
@@ -1225,8 +1372,17 @@
     }
   });
 
+  function cancelResizeMeasureRaf() {
+    if (resizeMeasureRaf !== null) {
+      cancelAnimationFrame(resizeMeasureRaf);
+      resizeMeasureRaf = null;
+    }
+  }
+
   function disposeResources() {
     destroyed = true;
+    abortCoverFetch();
+    cancelResizeMeasureRaf();
     cancelMorphRaf();
     cancelTiltRaf();
     clearTiltLayerWillChange();
@@ -1234,7 +1390,7 @@
     if (modalBackdropEl) modalBackdropEl.style.willChange = "";
     if (controlsPaneEl) controlsPaneEl.style.willChange = "";
     onMorphProgress?.(0);
-    terminateActiveWorker();
+    terminateActiveWorker("Flex Card modal unmounted");
     if (originalCoverBlobUrl) {
       URL.revokeObjectURL(originalCoverBlobUrl);
       originalCoverBlobUrl = null;
@@ -1292,7 +1448,12 @@
 
     const onResize = () => {
       if (destroyed || morphRafId !== null || morphTarget !== 1) return;
-      measureModalTarget();
+      if (resizeMeasureRaf !== null) return;
+      resizeMeasureRaf = requestAnimationFrame(() => {
+        resizeMeasureRaf = null;
+        if (destroyed || morphRafId !== null || morphTarget !== 1) return;
+        measureModalTarget();
+      });
     };
     const onVisibilityChange = () => {
       pageVisible = !document.hidden;

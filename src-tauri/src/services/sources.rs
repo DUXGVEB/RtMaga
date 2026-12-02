@@ -77,7 +77,7 @@ pub(crate) enum SourceSearchStreamEvent {
     Started { query: String, total: usize },
     /// Emitted as soon as an individual source finishes (or times out/errors).
     Group {
-        group: SourceSearchGroupView,
+        group: Box<SourceSearchGroupView>,
         done: usize,
         total: usize,
     },
@@ -523,7 +523,7 @@ async fn search_across_sources_inner(
             done += 1;
             if let Some(ref ch) = on_event {
                 let _ = ch.send(SourceSearchStreamEvent::Group {
-                    group: group.clone(),
+                    group: Box::new(group.clone()),
                     done,
                     total,
                 });

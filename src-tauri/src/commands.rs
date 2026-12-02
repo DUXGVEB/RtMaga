@@ -159,6 +159,13 @@ pub(crate) async fn get_chapter(
     reader::get_chapter(&state, &url, manga_id, priority.unwrap_or_default()).await
 }
 
+/// Cancels any in-flight primary chapter fetch when navigating away or unmounting the reader.
+#[tauri::command]
+pub(crate) async fn cancel_chapter_fetch(state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
+    reader::cancel_chapter_fetches(&state);
+    Ok(())
+}
+
 /// Saves the user's current reading position (including exact `page_index`) into `history`.
 #[tauri::command]
 pub(crate) async fn save_progress(

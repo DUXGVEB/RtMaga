@@ -678,9 +678,9 @@ pub fn build_filtered_catalog_url(
         updated_within: filters.updated_within != UpdatedWithinFilter::Any,
     };
 
-    // Single-tag direct URL shortcut when the site has no `include_tag_param` form endpoint
+    // Single-tag or multi-tag direct URL shortcut when the site has no `include_tag_param` form endpoint
     if schema.include_tag_param.is_none()
-        && filters.include_tags.len() == 1
+        && !filters.include_tags.is_empty()
         && clean_q.is_none()
         && let Some(tag_opt) = schema
             .tags
@@ -689,7 +689,9 @@ pub fn build_filtered_catalog_url(
         && let Some(tag_url_str) = tag_opt.url.as_deref()
         && let Ok(mut tag_url) = Url::parse(tag_url_str)
     {
-        unhandled.include_tags = false;
+        if filters.include_tags.len() == 1 {
+            unhandled.include_tags = false;
+        }
         if page_num > 1 {
             append_generic_page(&mut tag_url, kind, page_num);
         }
@@ -826,7 +828,10 @@ pub fn filter_entries_client_side(
     let max_age_hours = filters.updated_within.max_hours();
 
     entries.retain(|entry| {
-        if !inc_labels.is_empty() && !entry.genres.is_empty() {
+        if !inc_labels.is_empty() {
+            if entry.genres.is_empty() {
+                return false;
+            }
             let entry_genres: Vec<String> = entry
                 .genres
                 .iter()
@@ -995,4 +1000,105 @@ fn civil_to_days(year: i32, month: u32, day: u32) -> Option<u64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     u64::try_from(days.max(0)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(title: &str, genres: Vec<&str>) -> CatalogEntry {
+        CatalogEntry {
+            title: title.to_string(),
+            alt_titles: Vec::new(),
+            url: Url::parse(&format!("https://example.com/manga/{title}")).unwrap(),
+            cover: None,
+            latest_chapter: None,
+            chapter_count: None,
+            updated_at: None,
+            status: None,
+            genres: genres.into_iter().map(String::from).collect(),
+            source_id: None,
+        }
+    }
+
+    fn sample_schema() -> SiteFilterSchema {
+        SiteFilterSchema {
+            tags: vec![
+                FilterTagOption {
+                    id: "action".to_string(),
+                    label: "Action".to_string(),
+                    url: Some("https://example.com/genre/action".to_string()),
+                },
+                FilterTagOption {
+                    id: "comedy".to_string(),
+                    label: "Comedy".to_string(),
+                    url: Some("https://example.com/genre/comedy".to_string()),
+                },
+            ],
+            ..SiteFilterSchema::default()
+        }
+    }
+
+    #[test]
+    fn client_side_include_tags_rejects_entries_with_empty_genres() {
+        let schema = sample_schema();
+        let filters = CatalogFilterQuery {
+            include_tags: vec!["action".to_string()],
+            ..CatalogFilterQuery::default()
+        };
+        let unhandled = UnhandledFilterMask {
+            include_tags: true,
+            ..UnhandledFilterMask::default()
+        };
+        let mut entries = vec![
+            sample_entry("no-genres", vec![]),
+            sample_entry("has-action", vec!["Action", "Fantasy"]),
+            sample_entry("only-drama", vec!["Drama"]),
+        ];
+        filter_entries_client_side(&mut entries, &schema, &filters, unhandled);
+        let titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, vec!["has-action"]);
+    }
+
+    #[test]
+    fn build_filtered_url_routes_single_and_multi_tag_without_param() {
+        let schema = sample_schema();
+        let base = Url::parse("https://example.com/").unwrap();
+
+        let single = CatalogFilterQuery {
+            include_tags: vec!["action".to_string()],
+            ..CatalogFilterQuery::default()
+        };
+        let (u1, mask1) = build_filtered_catalog_url(
+            &base,
+            None,
+            CmsKind::default(),
+            None,
+            None,
+            &schema,
+            &single,
+            1,
+        )
+        .unwrap();
+        assert_eq!(u1.as_str(), "https://example.com/genre/action");
+        assert!(!mask1.include_tags);
+
+        let multi = CatalogFilterQuery {
+            include_tags: vec!["action".to_string(), "comedy".to_string()],
+            ..CatalogFilterQuery::default()
+        };
+        let (u2, mask2) = build_filtered_catalog_url(
+            &base,
+            None,
+            CmsKind::default(),
+            None,
+            None,
+            &schema,
+            &multi,
+            1,
+        )
+        .unwrap();
+        assert_eq!(u2.as_str(), "https://example.com/genre/action");
+        assert!(mask2.include_tags);
+    }
 }

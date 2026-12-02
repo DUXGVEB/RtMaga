@@ -570,7 +570,6 @@ pub(crate) async fn remove_installed_extension(
     app: Option<&AppHandle>,
     id: i64,
 ) -> Result<(), ExtensionError> {
-    let _ = state.ext_runtime.unload_extension(id, app).await;
     let removed = state.db.delete_installed_extension(id).await?;
     let Some(row) = removed else {
         return Err(ExtensionError::NotFound {
@@ -578,6 +577,9 @@ pub(crate) async fn remove_installed_extension(
         });
     };
 
+    // Unload after deleting the DB row so no concurrent query can reload it, and before removing
+    // the managed package file so no active runtime or Android DexClassLoader holds open handles.
+    let _ = state.ext_runtime.unload_extension(id, app).await;
     if let Some(pkg_path) = row.package_path {
         cleanup_managed_package_file(&state.data_dir, Path::new(&pkg_path)).await;
     }
@@ -742,6 +744,8 @@ async fn install_validated_bytes(
         }
     };
 
+    // If this install updated an existing extension ID, immediately evict any prior warm runtime.
+    let _ = state.ext_runtime.unload_extension(row.id, None).await;
     staging.cleanup_now();
     Ok(map_installed_extension_view(row, host_os))
 }
@@ -2079,7 +2083,7 @@ mod tests {
         ));
         let pool = ExtensionRuntimePool::new(&pool_root);
         assert_eq!(
-            pool.loaded_count().await,
+            pool.loaded_count(),
             0,
             "pool must start completely empty with zero eager runtimes"
         );
@@ -2102,7 +2106,7 @@ mod tests {
             .get_or_load_with_transport(&row, None, MockHttpTransport::new(&[]))
             .await
             .expect("lazy load must succeed");
-        assert_eq!(pool.loaded_count().await, 1, "runtime should now be warm");
+        assert_eq!(pool.loaded_count(), 1, "runtime should now be warm");
 
         let cat = provider
             .catalog(1)
@@ -2113,11 +2117,133 @@ mod tests {
         let evicted = pool.unload_idle_runtimes(Duration::ZERO, None).await;
         assert_eq!(evicted, 1, "idle runtime must be evicted when max_idle=0");
         assert_eq!(
-            pool.loaded_count().await,
+            pool.loaded_count(),
             0,
             "pool should be empty after eviction"
         );
 
         let _ = std::fs::remove_dir_all(&pool_root);
+    }
+
+    async fn build_lifecycle_test_state(root: &Path) -> Arc<AppState> {
+        let db = crate::repo::Database::open_in_memory()
+            .await
+            .expect("open in-memory db");
+        let http = mangacore::HttpClient::new().expect("init http client");
+        let registry = mangacore::Registry::with_http(http);
+        let images = crate::cache::ImageCache::new(root.join("cache").join("img"), db.clone())
+            .await
+            .expect("init image cache");
+        AppState::new(
+            root.to_path_buf(),
+            db,
+            registry,
+            images,
+            crate::settings::Settings::default(),
+            [0_u8; 32],
+        )
+    }
+
+    #[tokio::test]
+    async fn disable_and_remove_extension_immediately_unload_runtime_and_temp_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "rtmaga_ext_lifecycle_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let state = build_lifecycle_test_state(&root).await;
+        assert_eq!(
+            state.ext_runtime.loaded_count(),
+            0,
+            "AppState must start with zero eagerly loaded extension runtimes"
+        );
+
+        let manifest = br#"{"id":"org.example.lifecycle","name":"Lifecycle Feed","version":"1.0.0","resources":["catalog"],"types":["manga"],"catalogs":[{"type":"manga","id":"top"}],"items":[{"id":"m1","title":"Lazy Manga"}]}"#;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(manifest);
+        let installed =
+            import_extension_from_file(&state, None, Some("manifest.json"), Some(&encoded))
+                .await
+                .expect("install inline declarative extension");
+        assert_eq!(
+            state.ext_runtime.loaded_count(),
+            0,
+            "installing an extension must not eagerly allocate its runtime"
+        );
+
+        let cat = extension_catalog(&state, None, installed.id, 1)
+            .await
+            .expect("first catalog query must lazily initialize runtime");
+        assert_eq!(cat.items.len(), 1, "catalog must return 1 item");
+        assert_eq!(state.ext_runtime.loaded_count(), 1, "runtime warm on query");
+
+        let rt_tmp = root
+            .join("extensions")
+            .join(".tmp")
+            .join(format!("rt_{}", installed.id));
+        tokio::fs::create_dir_all(&rt_tmp)
+            .await
+            .expect("create per-runtime temp cache");
+        tokio::fs::write(rt_tmp.join("scratch.bin"), b"cache")
+            .await
+            .expect("write runtime scratch file");
+
+        let disabled = set_extension_enabled(&state, None, installed.id, false)
+            .await
+            .expect("disable extension");
+        assert!(!disabled.enabled, "extension view must report disabled");
+        assert_eq!(
+            state.ext_runtime.loaded_count(),
+            0,
+            "disabling extension must immediately unload its runtime"
+        );
+        assert!(
+            !rt_tmp.exists(),
+            "disabling extension must immediately remove its temp cache directory"
+        );
+
+        let blocked = extension_catalog(&state, None, installed.id, 1)
+            .await
+            .expect_err("disabled extension must refuse queries");
+        assert!(
+            matches!(blocked, ExtensionError::InvalidOrUnsupported { .. }),
+            "disabled extension query must return InvalidOrUnsupported, got: {blocked:?}"
+        );
+
+        let _ = set_extension_enabled(&state, None, installed.id, true)
+            .await
+            .expect("re-enable extension");
+        let _ = extension_catalog(&state, None, installed.id, 1)
+            .await
+            .expect("re-enabled extension must lazily load again");
+        assert_eq!(
+            state.ext_runtime.loaded_count(),
+            1,
+            "re-enabled extension should be warm after query"
+        );
+
+        tokio::fs::create_dir_all(&rt_tmp)
+            .await
+            .expect("recreate per-runtime temp cache");
+        remove_installed_extension(&state, None, installed.id)
+            .await
+            .expect("remove installed extension");
+        assert_eq!(
+            state.ext_runtime.loaded_count(),
+            0,
+            "removing extension must immediately unload its runtime"
+        );
+        assert!(
+            !rt_tmp.exists(),
+            "removing extension must immediately purge its temp cache directory"
+        );
+        assert!(
+            list_installed_extensions(&state)
+                .await
+                .expect("list extensions")
+                .is_empty(),
+            "removed extension must be deleted from SQLite"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }

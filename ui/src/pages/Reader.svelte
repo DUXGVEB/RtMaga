@@ -2590,6 +2590,7 @@
 
     if (movedPage) {
       aiTranslateStore.cancelJobs();
+      api.cancelChapterFetch().catch(() => {});
     }
 
     const focusY = measureActivePageFocusY(pageIdx);

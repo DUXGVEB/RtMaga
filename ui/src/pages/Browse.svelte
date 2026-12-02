@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import {
     ArrowLeft,
     BookOpen,
@@ -400,6 +401,10 @@
     }
     void loadCatalogUrl(catalog?.url ?? url, 1, nextFilters, false);
   }
+
+  onDestroy(() => {
+    loadSeq += 1;
+  });
 
   function handleApplyFilters(nextFilters: CatalogFilterQuery) {
     const withSearch: CatalogFilterQuery = {

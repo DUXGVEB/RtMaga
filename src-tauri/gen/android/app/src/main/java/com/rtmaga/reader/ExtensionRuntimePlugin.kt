@@ -1,8 +1,10 @@
 package com.rtmaga.reader
 
 import android.app.Activity
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.annotation.Keep
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -15,15 +17,19 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
 
+@Keep
 @InvokeArg
 class LoadExtensionArgs {
   var extensionId: String = ""
   var packagePath: String = ""
 }
 
+@Keep
 @InvokeArg
 class InvokeExtensionArgs {
   var extensionId: String = ""
@@ -31,21 +37,41 @@ class InvokeExtensionArgs {
   var payloadJson: String = "{}"
 }
 
+@Keep
 @InvokeArg
 class UnloadExtensionArgs {
   var extensionId: String = ""
 }
 
-private data class LoadedDexExtension(
+private class LoadedDexExtension(
   val extensionId: String,
   val workDir: File,
-  val classLoader: DexClassLoader,
+  var classLoader: DexClassLoader?,
   val entryClassName: String?,
-  val instance: Any?,
-)
+  var instance: Any?,
+) {
+  fun release() {
+    val target = instance
+    instance = null
+    classLoader = null
+    if (target != null) {
+      runCatching {
+        when (target) {
+          is AutoCloseable -> target.close()
+          else -> {
+            val cleanup = runCatching { target.javaClass.getMethod("close") }.getOrNull()
+              ?: runCatching { target.javaClass.getMethod("unload") }.getOrNull()
+            cleanup?.invoke(target)
+          }
+        }
+      }
+    }
+  }
+}
 
+@Keep
 @TauriPlugin
-class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) {
+class ExtensionRuntimePlugin(activity: Activity) : Plugin(activity) {
   companion object {
     private const val DEX_CACHE_SUBDIR = "ext-dex"
     private const val MAX_PACKAGE_BYTES = 32L * 1024L * 1024L
@@ -53,8 +79,19 @@ class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) 
     private val DEX_PREFIX = byteArrayOf(0x64, 0x65, 0x78, 0x0A)
   }
 
-  private val ioExecutor = Executors.newSingleThreadExecutor()
+  // Retain only process-scoped Application Context so background DEX tasks and loaded
+  // ClassLoaders can never leak an Activity reference across lifecycle/config changes.
+  private val appContext: Context = activity.applicationContext
+  private val executorStarted = AtomicBoolean(false)
+  private val ioExecutor: ExecutorService by lazy {
+    executorStarted.set(true)
+    Executors.newSingleThreadExecutor { runnable ->
+      Thread(runnable, "rtmaga-ext-dex").apply { isDaemon = true }
+    }
+  }
   private val loadedExtensions = ConcurrentHashMap<String, LoadedDexExtension>()
+
+  private fun dexCacheRoot(): File = File(appContext.codeCacheDir, DEX_CACHE_SUBDIR)
 
   private fun sanitizeExtensionId(raw: String): String {
     val clean = raw.replace(Regex("[^A-Za-z0-9_-]"), "").take(48)
@@ -65,14 +102,28 @@ class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) 
   private fun isInsideAppPrivateStorage(file: File): Boolean {
     val canonical = file.canonicalFile
     val allowedRoots = listOfNotNull(
-      runCatching { activity.filesDir.canonicalFile }.getOrNull(),
-      runCatching { activity.cacheDir.canonicalFile }.getOrNull(),
-      runCatching { activity.codeCacheDir.canonicalFile }.getOrNull(),
-      runCatching { activity.dataDir.canonicalFile }.getOrNull(),
+      runCatching { appContext.filesDir.canonicalFile }.getOrNull(),
+      runCatching { appContext.cacheDir.canonicalFile }.getOrNull(),
+      runCatching { appContext.codeCacheDir.canonicalFile }.getOrNull(),
+      runCatching { appContext.dataDir.canonicalFile }.getOrNull(),
     )
     return allowedRoots.any { root ->
       canonical.path == root.path || canonical.path.startsWith(root.path + File.separator)
     }
+  }
+
+  private fun isInsideDexCacheRoot(target: File): Boolean {
+    val rootCanon = runCatching { dexCacheRoot().canonicalFile }.getOrNull() ?: return false
+    val targetCanon = runCatching { target.canonicalFile }.getOrNull() ?: return false
+    return targetCanon.path == rootCanon.path ||
+      targetCanon.path.startsWith(rootCanon.path + File.separator)
+  }
+
+  private fun isSymbolicLink(file: File): Boolean {
+    val parent = file.parentFile ?: return false
+    val resolved = runCatching { File(parent.canonicalFile, file.name) }.getOrNull() ?: return false
+    val canonical = runCatching { resolved.canonicalFile }.getOrNull() ?: return false
+    return canonical.path != resolved.absolutePath
   }
 
   private fun verifyPackageMagic(file: File): String {
@@ -120,7 +171,7 @@ class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) 
 
     // 2. Inspect APK PackageInfo meta-data when available.
     return runCatching {
-      val pm = activity.packageManager
+      val pm = appContext.packageManager
       val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         pm.getPackageArchiveInfo(
           stagedFile.absolutePath,
@@ -157,15 +208,32 @@ class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) 
     }.getOrNull()
   }
 
-  private fun deleteRecursivelySafe(target: File) {
-    if (!target.exists()) return
-    runCatching {
-      target.walkBottomUp().forEach { entry ->
-        if (!entry.canWrite()) {
-          runCatching { entry.setWritable(true) }
-        }
-        runCatching { entry.delete() }
+  private fun deleteTreeNoSymlinkFollow(entry: File) {
+    if (!entry.exists() && !isSymbolicLink(entry)) return
+    if (entry.isDirectory && !isSymbolicLink(entry)) {
+      if (!entry.canWrite()) {
+        runCatching { entry.setWritable(true) }
       }
+      entry.listFiles()?.forEach { child ->
+        deleteTreeNoSymlinkFollow(child)
+      }
+    }
+    if (!entry.canWrite()) {
+      runCatching { entry.setWritable(true) }
+    }
+    runCatching { entry.delete() }
+  }
+
+  private fun deleteRecursivelySafe(target: File) {
+    if (!target.exists() && !isSymbolicLink(target)) return
+    if (!isInsideDexCacheRoot(target)) return
+    runCatching { deleteTreeNoSymlinkFollow(target) }
+  }
+
+  private fun pruneEmptyDexCacheRoot() {
+    val root = dexCacheRoot()
+    if (root.isDirectory && root.list()?.isEmpty() == true) {
+      runCatching { root.delete() }
     }
   }
 
@@ -181,14 +249,14 @@ class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) 
       }
 
       ioExecutor.execute {
+        val dexRoot = dexCacheRoot()
+        val extWorkDir = File(dexRoot, extId)
         try {
           val format = verifyPackageMagic(srcFile)
-          val dexRoot = File(activity.codeCacheDir, DEX_CACHE_SUBDIR)
-          val extWorkDir = File(dexRoot, extId)
           val optDir = File(extWorkDir, "oat")
 
           // Evict any prior loaded instance & stale cache for this extension ID first.
-          loadedExtensions.remove(extId)
+          loadedExtensions.remove(extId)?.release()
           deleteRecursivelySafe(extWorkDir)
           optDir.mkdirs()
 
@@ -207,7 +275,7 @@ class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) 
             stagedFile.absolutePath,
             optDir.absolutePath,
             null,
-            activity.classLoader,
+            appContext.classLoader,
           )
           val entryClassName = inspectEntryClass(stagedFile, format)
           val instance = instantiateEntryClass(loader, entryClassName)
@@ -227,6 +295,9 @@ class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) 
           }
           invoke.resolve(res)
         } catch (ex: Exception) {
+          loadedExtensions.remove(extId)?.release()
+          deleteRecursivelySafe(extWorkDir)
+          pruneEmptyDexCacheRoot()
           val errRes = JSObject()
           errRes.put("loaded", false)
           errRes.put("error", ex.message ?: "Failed to load extension bytecode package")
@@ -243,8 +314,7 @@ class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) 
     try {
       val args = invoke.parseArgs(InvokeExtensionArgs::class.java)
       val extId = sanitizeExtensionId(args.extensionId)
-      val loaded = loadedExtensions[extId]
-      if (loaded == null) {
+      if (!loadedExtensions.containsKey(extId)) {
         val err = JSObject()
         err.put("ok", false)
         err.put("error", "Extension runtime is not loaded")
@@ -254,6 +324,15 @@ class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) 
 
       ioExecutor.execute {
         try {
+          val loaded = loadedExtensions[extId]
+          if (loaded == null) {
+            val err = JSObject()
+            err.put("ok", false)
+            err.put("error", "Extension runtime is not loaded")
+            invoke.resolve(err)
+            return@execute
+          }
+
           val target = loaded.instance
           if (target == null) {
             val err = JSObject()
@@ -331,11 +410,20 @@ class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) 
     try {
       val args = invoke.parseArgs(UnloadExtensionArgs::class.java)
       val extId = sanitizeExtensionId(args.extensionId)
+      val defaultWorkDir = File(dexCacheRoot(), extId)
+      if (!executorStarted.get() && loadedExtensions.isEmpty() && !defaultWorkDir.exists()) {
+        val res = JSObject()
+        res.put("unloaded", true)
+        invoke.resolve(res)
+        return
+      }
+
       ioExecutor.execute {
         val removed = loadedExtensions.remove(extId)
-        val extWorkDir = removed?.workDir
-          ?: File(File(activity.codeCacheDir, DEX_CACHE_SUBDIR), extId)
+        val extWorkDir = removed?.workDir ?: defaultWorkDir
+        removed?.release()
         deleteRecursivelySafe(extWorkDir)
+        pruneEmptyDexCacheRoot()
 
         val res = JSObject()
         res.put("unloaded", true)
@@ -348,9 +436,20 @@ class ExtensionRuntimePlugin(private val activity: Activity) : Plugin(activity) 
 
   @Command
   fun unloadAll(invoke: Invoke) {
+    val dexRoot = dexCacheRoot()
+    if (!executorStarted.get() && loadedExtensions.isEmpty() && !dexRoot.exists()) {
+      val res = JSObject()
+      res.put("unloaded", true)
+      invoke.resolve(res)
+      return
+    }
+
     ioExecutor.execute {
+      val snapshot = loadedExtensions.keys.toList()
+      for (extId in snapshot) {
+        loadedExtensions.remove(extId)?.release()
+      }
       loadedExtensions.clear()
-      val dexRoot = File(activity.codeCacheDir, DEX_CACHE_SUBDIR)
       deleteRecursivelySafe(dexRoot)
 
       val res = JSObject()
