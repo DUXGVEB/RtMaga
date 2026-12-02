@@ -208,7 +208,7 @@ pub(crate) fn cluster_and_order_bubbles(
 
 fn is_cjk_or_kana(ch: char) -> bool {
     matches!(
-        ch as u32,
+        u32::from(ch),
         0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF
     )
 }

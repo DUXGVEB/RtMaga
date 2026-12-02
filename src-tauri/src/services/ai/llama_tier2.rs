@@ -371,7 +371,6 @@ impl Tier2LlamaBackend {
             });
         }
         let model_path = asset_destination(storage_root, &TIER2_VLM_GGUF);
-        let mmproj_path = asset_destination(storage_root, &TIER2_VLM_MMPROJ);
 
         #[cfg(target_os = "android")]
         {
@@ -400,6 +399,7 @@ impl Tier2LlamaBackend {
 
         #[cfg(not(target_os = "android"))]
         {
+            let mmproj_path = asset_destination(storage_root, &TIER2_VLM_MMPROJ);
             let server_path = win_llama_server_path(storage_root);
             if server_path.is_file() {
                 let offload = if app.is_some_and(|h| {

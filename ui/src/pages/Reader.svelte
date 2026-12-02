@@ -4414,22 +4414,19 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (
+    if (e.defaultPrevented) return;
+
+    const isEditableTarget =
       e.target instanceof HTMLInputElement ||
       e.target instanceof HTMLSelectElement ||
-      e.target instanceof HTMLTextAreaElement
-    ) {
-      return;
-    }
-
-    if (e.key === "F11" || e.key === "f" || e.key === "F") {
-      e.preventDefault();
-      void toggleFullscreen();
-      return;
-    }
+      e.target instanceof HTMLTextAreaElement ||
+      (e.target instanceof HTMLElement && e.target.isContentEditable);
 
     if (e.key === "Escape") {
       e.preventDefault();
+      if (isEditableTarget && e.target instanceof HTMLElement) {
+        e.target.blur();
+      }
       if (aiTranslateStore.firstUseModalOpen) {
         aiTranslateStore.dismissFirstUseModal();
       } else if (aiTranslateStore.missingNmtPrompt) {
@@ -4439,15 +4436,34 @@
         activeBubbleKey = null;
       } else if (imageMenuTarget !== null) {
         if (!imageActionBusy) imageMenuTarget = null;
-      } else if (aiPillOpen) aiPillOpen = false;
-      else if (chapterJumpOpen) chapterJumpOpen = false;
-      else if (quickFloatConfig !== null) quickFloatConfig = null;
-      else if (quickSettingsOpen) {
+      } else if (aiPillOpen) {
+        aiPillOpen = false;
+      } else if (aiTranslateStore.pendingNewCharacters.length > 0) {
+        aiTranslateStore.dismissNewCharacter(aiTranslateStore.pendingNewCharacters[0].rawName);
+      } else if (chapterJumpOpen) {
+        chapterJumpOpen = false;
+      } else if (quickFloatConfig !== null) {
+        quickFloatConfig = null;
+      } else if (quickSettingsOpen) {
         quickSettingsOpen = false;
         openQuickCat = null;
-      } else if (zoomScale > 1.01) resetZoom();
-      else if (!toolbarVisible) toolbarVisible = true;
-      else void exitReader();
+      } else if (zoomScale > 1.01) {
+        resetZoom();
+      } else if (!toolbarVisible) {
+        toolbarVisible = true;
+      } else {
+        void exitReader();
+      }
+      return;
+    }
+
+    if (isEditableTarget) {
+      return;
+    }
+
+    if (e.key === "F11" || e.key === "f" || e.key === "F") {
+      e.preventDefault();
+      void toggleFullscreen();
       return;
     }
 
@@ -6366,7 +6382,7 @@
         const reg = activeBubbleCalloutRegions[nextIdx];
         activeBubbleCallout = { ...activeBubbleCallout, regionIndex: nextIdx };
         activeBubbleKey = reg
-          ? `${activeBubbleCallout.token}:${nextIdx}:${reg.bbox[0]},${reg.bbox[1]},${reg.bbox[2]},${reg.bbox[3]}`
+          ? `${activeBubbleCallout.token}:${reg.id ?? nextIdx}:${reg.bbox[0]},${reg.bbox[1]},${reg.bbox[2]},${reg.bbox[3]}`
           : null;
       }}
       onClose={() => {

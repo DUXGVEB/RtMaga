@@ -1087,7 +1087,7 @@ impl AiEngine {
         } else {
             match effective_engine {
                 crate::settings::TranslationEngine::GgTranslate => {
-                    match crate::services::ai::gg_translate::translate_bubbles_gg(
+                    if let Some(texts) = crate::services::ai::gg_translate::translate_bubbles_gg(
                         proxy,
                         &bubbles,
                         target_lang,
@@ -1097,11 +1097,10 @@ impl AiEngine {
                     )
                     .await?
                     {
-                        Some(texts) => texts,
-                        None => {
-                            let tier = *self.active_tier.read().await;
-                            return Ok(make_cancelled(image_width, image_height, tier));
-                        }
+                        texts
+                    } else {
+                        let tier = *self.active_tier.read().await;
+                        return Ok(make_cancelled(image_width, image_height, tier));
                     }
                 }
                 crate::settings::TranslationEngine::AiLocal => {

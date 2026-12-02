@@ -32,13 +32,24 @@
   $effect(() => {
     if (!notificationsStore.drawerOpen) return;
     drawerGuard.lock(140);
-    return router.registerBackInterceptor(() => {
+    const unregisterBack = router.registerBackInterceptor(() => {
       if (notificationsStore.drawerOpen) {
         notificationsStore.closeDrawer();
         return true;
       }
       return false;
     });
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      closeDrawerSafely();
+    };
+    window.addEventListener("keydown", onKeydown, { capture: true });
+    return () => {
+      unregisterBack();
+      window.removeEventListener("keydown", onKeydown, { capture: true });
+    };
   });
 
   function formatTime(unixSecs: number): string {

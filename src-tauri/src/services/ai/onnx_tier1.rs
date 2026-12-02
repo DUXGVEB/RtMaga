@@ -173,6 +173,10 @@ impl Tier1OnnxBackend {
     /// # Errors
     ///
     /// Returns [`AppError`] on fatal I/O or unrecoverable platform bridge failures.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles Android JNI bridge, desktop ONNX inference, and cancellation guards"
+    )]
     pub(crate) async fn extract_ocr_boxes(
         &self,
         req: &InferenceRequest<'_>,

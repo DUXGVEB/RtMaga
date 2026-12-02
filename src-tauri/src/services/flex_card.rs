@@ -18,8 +18,10 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, RgbaImage};
 use serde::{Deserialize, Serialize};
+use tauri::AppHandle;
+#[cfg(not(target_os = "android"))]
+use tauri::Manager;
 use tauri::ipc::{InvokeBody, Request, Response};
-use tauri::{AppHandle, Manager};
 
 use crate::error::AppError;
 

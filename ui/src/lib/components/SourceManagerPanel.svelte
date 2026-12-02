@@ -114,6 +114,38 @@
   let confirmDeleteId = $state<number | null>(null);
   const modalGuard = createOverlayGuard(180);
 
+  $effect(() => {
+    if (!addModalOpen && !editTarget) return;
+    const unregisterBack = router.registerBackInterceptor(() => {
+      if (editTarget && !savingEdit) {
+        editTarget = null;
+        return true;
+      }
+      if (addModalOpen && !addingSource) {
+        addModalOpen = false;
+        return true;
+      }
+      return false;
+    });
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (editTarget && !savingEdit) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        editTarget = null;
+      } else if (addModalOpen && !addingSource) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        addModalOpen = false;
+      }
+    };
+    window.addEventListener("keydown", onKeydown, { capture: true });
+    return () => {
+      unregisterBack();
+      window.removeEventListener("keydown", onKeydown, { capture: true });
+    };
+  });
+
   // Collapsible Japanese Official Portals section (collapsed by default)
   let jpPortalsExpanded = $state(false);
   let jpPortalSearch = $state("");

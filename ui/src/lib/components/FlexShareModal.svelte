@@ -17,6 +17,7 @@
   } from "lucide-svelte";
   import { onDestroy, onMount } from "svelte";
   import { api, formatAppError, imgProxyUrl } from "../api";
+  import { router } from "../stores/router.svelte";
   import {
     FIXED_DROP_SHADOW_PRESET,
     FLEX_GIF_PRESETS,
@@ -1470,12 +1471,30 @@
       }
     };
 
+    const unregisterBack = router.registerBackInterceptor(() => {
+      if (effectiveOpen && exportingAction === null) {
+        handleRequestClose();
+        return true;
+      }
+      return false;
+    });
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || !effectiveOpen) return;
+      if (exportingAction !== null) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      handleRequestClose();
+    };
+
     window.addEventListener("resize", onResize, { passive: true });
+    window.addEventListener("keydown", onKeydown, { capture: true });
     document.addEventListener("visibilitychange", onVisibilityChange);
     reducedMql?.addEventListener("change", onReducedMotionChange);
 
     return () => {
+      unregisterBack();
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("keydown", onKeydown, { capture: true });
       document.removeEventListener("visibilitychange", onVisibilityChange);
       reducedMql?.removeEventListener("change", onReducedMotionChange);
       if (gyroListenerAttached) {

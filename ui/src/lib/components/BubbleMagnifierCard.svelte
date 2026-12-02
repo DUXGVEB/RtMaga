@@ -29,6 +29,17 @@
   );
   const region = $derived<TranslatedRegionView | null>(regions[safeIndex] ?? null);
 
+  $effect(() => {
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeydown, { capture: true });
+    return () => window.removeEventListener("keydown", onKeydown, { capture: true });
+  });
+
   const primaryText = $derived(() => {
     if (!region) return "";
     const translated = region.text.trim();

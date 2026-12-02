@@ -2,6 +2,7 @@
   import { X } from "lucide-svelte";
   import { imgProxyUrl } from "../api";
   import { backdropFade, modalScale, pressable } from "../motion";
+  import { router } from "../stores/router.svelte";
   import { settingsStore } from "../stores/settings.svelte";
   import LatticeLoader from "./LatticeLoader.svelte";
 
@@ -28,15 +29,28 @@
     }
   });
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (open && e.key === "Escape") {
+  $effect(() => {
+    if (!open || !coverToken) return;
+    const unregisterBack = router.registerBackInterceptor(() => {
+      if (open) {
+        onClose();
+        return true;
+      }
+      return false;
+    });
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
       e.preventDefault();
+      e.stopImmediatePropagation();
       onClose();
-    }
-  }
+    };
+    window.addEventListener("keydown", onKeydown, { capture: true });
+    return () => {
+      unregisterBack();
+      window.removeEventListener("keydown", onKeydown, { capture: true });
+    };
+  });
 </script>
-
-<svelte:window onkeydown={handleKeydown} />
 
 {#if open && coverToken}
   <div

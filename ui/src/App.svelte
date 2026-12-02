@@ -126,7 +126,7 @@
 
     const onGlobalKeydown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || deviceEnv.isAndroid) return;
-      if (e.key === "F11") {
+      if (e.key === "F11" && router.current.name !== "reader") {
         e.preventDefault();
         void deviceEnv.toggleDesktopFullscreen();
       }

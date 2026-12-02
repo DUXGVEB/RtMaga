@@ -69,7 +69,19 @@
       }
       return false;
     });
-    return () => unregisterBack();
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (preview && !importing) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        void closePreview();
+      }
+    };
+    window.addEventListener("keydown", onKeydown, { capture: true });
+    return () => {
+      unregisterBack();
+      window.removeEventListener("keydown", onKeydown, { capture: true });
+    };
   });
 
   function formatBytes(bytes: number): string {
