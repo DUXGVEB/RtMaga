@@ -2553,6 +2553,8 @@
     const horiz = isHorizontal;
     const grp = currentHorizontalGroup;
     const tier = aiTranslateStore.activeTier;
+    const engine = aiTranslateStore.activeEngine;
+    const paused = aiTranslateStore.translationPaused;
     const lang = aiTranslateStore.effectiveTargetLang;
     const loading = loadingInitial;
     const scrolling = aiScrollSettling;
@@ -2564,7 +2566,7 @@
       aiPageDispatchTimer = null;
     }
 
-    if (!enabled) {
+    if (!enabled || paused) {
       activeBubbleCallout = null;
       activeBubbleKey = null;
       lastAiFocusKey = "";
@@ -2583,7 +2585,7 @@
     const warmNextToken =
       !horiz && pageIdx + 1 < chap.images.length ? chap.images[pageIdx + 1] : null;
 
-    const focusKey = `${chap.url}|${activeTokens.join(",")}|${translateMode ? "t" : "d"}|${tier}|${lang}|${gen}`;
+    const focusKey = `${chap.url}|${activeTokens.join(",")}|${translateMode ? "t" : "d"}|${engine}|${tier}|${lang}|${gen}`;
     if (focusKey === lastAiFocusKey) return;
 
     const movedPage = lastAiFocusKey !== "";
@@ -2598,15 +2600,17 @@
     const layoutMode = isAutoWebtoonActive ? "webtoon" : "manga";
     aiPageDispatchTimer = window.setTimeout(() => {
       aiPageDispatchTimer = null;
-      if (aiScrollSettling || lastAiFocusKey !== focusKey) return;
+      if (aiScrollSettling || lastAiFocusKey !== focusKey || aiTranslateStore.translationPaused) return;
+      aiTranslateStore.updateViewport(chap.url, pageIdx);
       const runTasks = activeTokens.map((tok, offset) =>
-        aiTranslateStore.processPage(tok, {
+        aiTranslateStore.schedulePage(tok, {
           detectOnly: !translateMode,
           focusY,
           seriesId: mangaId,
           chapterId: chap.url,
           pageIndex: pageIdx + offset,
           layout: layoutMode,
+          priority: 0,
         })
       );
       if (warmNextToken && !activeTokens.includes(warmNextToken)) {
@@ -2614,17 +2618,19 @@
           if (
             lastAiFocusKey !== focusKey ||
             aiScrollSettling ||
+            aiTranslateStore.translationPaused ||
             aiTranslateStore.isPageDone(warmNextToken, !translateMode)
           ) {
             return;
           }
-          void aiTranslateStore.processPage(warmNextToken, {
+          void aiTranslateStore.schedulePage(warmNextToken, {
             detectOnly: !translateMode,
             focusY: 180,
             seriesId: mangaId,
             chapterId: chap.url,
             pageIndex: pageIdx + activeTokens.length,
             layout: layoutMode,
+            priority: 1,
           });
         });
       }
@@ -4416,7 +4422,11 @@
 
     if (e.key === "Escape") {
       e.preventDefault();
-      if (activeBubbleCallout !== null) {
+      if (aiTranslateStore.firstUseModalOpen) {
+        aiTranslateStore.dismissFirstUseModal();
+      } else if (aiTranslateStore.missingNmtPrompt) {
+        aiTranslateStore.dismissMissingNmtPrompt();
+      } else if (activeBubbleCallout !== null) {
         activeBubbleCallout = null;
         activeBubbleKey = null;
       } else if (imageMenuTarget !== null) {

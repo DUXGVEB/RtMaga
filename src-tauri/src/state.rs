@@ -68,7 +68,11 @@ impl AppState {
         proxy_key: [u8; 32],
     ) -> Arc<Self> {
         let (chapter_cancel_tx, _rx) = watch::channel(0_u64);
-        let ai = AiEngine::new(&data_dir, settings.accessibility.translation_model_tier);
+        let ai = AiEngine::new_with_engine(
+            &data_dir,
+            settings.accessibility.translation_model_tier,
+            settings.accessibility.translation_engine,
+        );
         let ext_runtime = ExtensionRuntimePool::new(&data_dir);
 
         let max_cache_mb = AtomicU32::new(settings.cache.max_mb);

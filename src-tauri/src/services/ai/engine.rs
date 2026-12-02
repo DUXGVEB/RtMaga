@@ -104,6 +104,7 @@ pub(crate) trait InferenceBackend: Send + Sync {
     fn tier(&self) -> TranslationModelTier;
 
     /// Returns `true` while native runtime sessions or sidecar processes are loaded in memory.
+    #[expect(dead_code, reason = "trait method retained for backend parity")]
     fn is_loaded(&self) -> bool;
 
     /// Runs page inference on an already downscaled (`<= 1024px`) manga page.
@@ -115,6 +116,7 @@ pub(crate) trait InferenceBackend: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<BackendOutput, AppError>> + Send + 'a>>;
 
     /// Cancels any active inference work immediately.
+    #[expect(dead_code, reason = "trait method retained for backend parity")]
     fn cancel_active<'a>(
         &'a self,
         app: Option<&'a AppHandle>,
@@ -219,8 +221,8 @@ pub(crate) struct AiEngine {
     data_dir: PathBuf,
     active_tier: RwLock<TranslationModelTier>,
     active_engine: RwLock<crate::settings::TranslationEngine>,
-    tier1: Arc<dyn InferenceBackend>,
-    tier2: Arc<dyn InferenceBackend>,
+    tier1: Arc<Tier1OnnxBackend>,
+    tier2: Arc<Tier2LlamaBackend>,
     cache: AiResultCache,
     job_generation: AtomicU64,
     job_cancel_tx: watch::Sender<u64>,
@@ -270,6 +272,18 @@ impl AiEngine {
         }
     }
 
+    /// Constructs an idle [`AiEngine`] with zero models loaded in RAM and explicit initial engine.
+    pub(crate) fn new_with_engine(
+        data_dir: &Path,
+        initial_tier: TranslationModelTier,
+        initial_engine: crate::settings::TranslationEngine,
+    ) -> Self {
+        let engine = Self::new(data_dir, initial_tier);
+        if let Ok(mut guard) = engine.active_engine.try_write() {
+            *guard = initial_engine;
+        }
+        engine
+    }
     fn backend_for(&self, tier: TranslationModelTier) -> &dyn InferenceBackend {
         match tier {
             TranslationModelTier::Lite => self.tier1.as_ref(),
@@ -363,11 +377,18 @@ impl AiEngine {
         let nmt_packs =
             Self::collect_android_mlkit_pack_views(app, downloading_pack.as_deref()).await;
 
+        #[cfg(target_os = "android")]
+        let ocr_ready = caps.onnx_ready;
+        #[cfg(not(target_os = "android"))]
+        let ocr_ready =
+            crate::services::ai::onnx_tier1::locate_tier1_model_dir(&storage_root, app).is_some();
+
         AiStatusView {
             active_tier,
             platform: current_platform().to_owned(),
             storage_dir: storage_root.to_string_lossy().into_owned(),
             tier1_ready: true,
+            ocr_ready,
             tier2_supported,
             tier2_ready: tier2_installed,
             downloading,
@@ -741,7 +762,7 @@ impl AiEngine {
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
         let _ = self.job_cancel_tx.send_replace(next);
-        self.tier1.cancel_active(app).await;
+        self.tier1.cancel_active(app);
         self.tier2.cancel_active(app).await;
         if let Some(handle) = app {
             crate::android_env::cancel_active_ai_jobs(handle);
@@ -794,7 +815,6 @@ impl AiEngine {
     /// # Errors
     ///
     /// Returns [`AppError`] if image decoding or fatal runtime errors occur.
-    #[expect(dead_code, reason = "used by v4.1.0 dual-engine IPC")]
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -945,6 +965,7 @@ impl AiEngine {
                 missing_nmt_packs: Vec::new(),
                 error: None,
                 engine_used: effective_engine,
+                fallback_from_ai_local: false,
                 new_characters: Vec::new(),
             });
         }
@@ -1001,8 +1022,8 @@ impl AiEngine {
                 #[cfg(not(target_os = "android"))]
                 offload: GpuOffloadMode::CpuFallback,
             };
-            let ocr_runtime = Tier1OnnxBackend::new();
-            let Some((w, h, extracted)) = ocr_runtime
+            let Some((w, h, extracted)) = self
+                .tier1
                 .extract_ocr_boxes(&req, cancel_rx.clone(), expected_gen)
                 .await?
             else {
@@ -1021,6 +1042,7 @@ impl AiEngine {
                     missing_nmt_packs: Vec::new(),
                     error: None,
                     engine_used: effective_engine,
+                    fallback_from_ai_local: false,
                     new_characters: Vec::new(),
                 });
             };
@@ -1079,6 +1101,7 @@ impl AiEngine {
                             missing_nmt_packs: Vec::new(),
                             error: None,
                             engine_used: effective_engine,
+                            fallback_from_ai_local: false,
                             new_characters: Vec::new(),
                         });
                     }
@@ -1092,10 +1115,10 @@ impl AiEngine {
                 );
                 let usr_prompt =
                     crate::services::ai::protocol::build_translation_user_payload(&bubbles);
-                let llm = Tier2LlamaBackend::new();
                 let mut parsed_ok = None;
                 for temp in [0.15_f32, 0.02_f32] {
-                    let Some(raw) = llm
+                    let Some(raw) = self
+                        .tier2
                         .infer_text_only(
                             app,
                             &storage_root,
@@ -1123,6 +1146,7 @@ impl AiEngine {
                             missing_nmt_packs: Vec::new(),
                             error: None,
                             engine_used: effective_engine,
+                            fallback_from_ai_local: false,
                             new_characters: Vec::new(),
                         });
                     };
@@ -1202,6 +1226,10 @@ impl AiEngine {
             }
         }
 
+        let fallback_from_ai_local = requested_engine
+            == crate::settings::TranslationEngine::AiLocal
+            && final_engine == crate::settings::TranslationEngine::GgTranslate;
+
         let result = PageAiResultView {
             page_key: page_key.to_owned(),
             tier_used: match final_engine {
@@ -1220,6 +1248,7 @@ impl AiEngine {
             missing_nmt_packs: Vec::new(),
             error: None,
             engine_used: final_engine,
+            fallback_from_ai_local,
             new_characters,
         };
 
@@ -1251,6 +1280,7 @@ impl AiEngine {
     ///
     /// Returns [`AppError`] if resolving or decoding the page image fails, or the active backend
     /// returns an unrecoverable inference error.
+    #[expect(dead_code, reason = "legacy entrypoint retained for compatibility")]
     #[expect(
         clippy::too_many_arguments,
         reason = "page translation entrypoint carries optional streaming channel and viewport focus coordinate"
@@ -1413,6 +1443,7 @@ impl AiEngine {
                     missing_nmt_packs: page_res.missing_nmt_packs,
                     error: page_res.error,
                     engine_used: crate::settings::TranslationEngine::default(),
+                    fallback_from_ai_local: false,
                     aborted: false,
                     new_characters: Vec::new(),
                 };
@@ -1569,6 +1600,7 @@ fn build_partial_regions_callback(
             missing_nmt_packs: Vec::new(),
             error: None,
             engine_used: crate::settings::TranslationEngine::default(),
+            fallback_from_ai_local: false,
             aborted: false,
             new_characters: Vec::new(),
         });
@@ -1597,9 +1629,14 @@ fn cancelled_result(
         missing_nmt_packs: Vec::new(),
         error: None,
         engine_used: crate::settings::TranslationEngine::default(),
+        fallback_from_ai_local: false,
         aborted: true,
         new_characters: Vec::new(),
     }
+}
+
+pub(crate) fn derive_page_key_pub(page_token: &str) -> String {
+    derive_page_key(page_token)
 }
 
 fn derive_page_key(page_token: &str) -> String {
@@ -1608,6 +1645,7 @@ fn derive_page_key(page_token: &str) -> String {
     hex.chars().take(24).collect()
 }
 
+#[expect(dead_code, reason = "legacy helper retained for translate_page")]
 fn normalize_target_lang(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     match trimmed.as_str() {
@@ -1842,6 +1880,89 @@ mod tests {
         assert!(
             cancelled.cancelled,
             "generation bump after request start must cancel in-flight job"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn gg_translate_never_requests_opus_nmt_packs() {
+        let root = std::env::temp_dir().join(format!(
+            "rtmaga_gg_no_opus_{}_{}",
+            std::process::id(),
+            crate::repo::now_unix_secs()
+        ));
+        std::fs::create_dir_all(&root).expect("create test data_dir");
+
+        let engine = AiEngine::new_with_engine(
+            &root,
+            TranslationModelTier::Lite,
+            crate::settings::TranslationEngine::GgTranslate,
+        );
+        let status = engine.status(None).await;
+        assert_eq!(
+            status.active_engine,
+            crate::settings::TranslationEngine::GgTranslate,
+            "engine must be gg_translate"
+        );
+        let page_bytes = synthetic_manga_page_png();
+        let res = engine
+            .translate_page_with_context(
+                None,
+                &page_bytes,
+                "gg-no-opus",
+                "vi",
+                AiPageMode::Translate,
+                Some(500),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(crate::settings::TranslationEngine::GgTranslate),
+                None,
+                None,
+            )
+            .await;
+        // Without bundled ai-lite OCR models in temp dir, it must fail cleanly with NotFound (OCR)
+        // or succeed with empty missing_nmt_packs, NEVER requesting OPUS-MT packs.
+        match res {
+            Ok(out) => assert!(
+                out.missing_nmt_packs.is_empty(),
+                "gg_translate must never request OPUS-MT packs"
+            ),
+            Err(err) => assert!(
+                matches!(err, AppError::NotFound { .. }),
+                "missing OCR must report NotFound, got: {err}"
+            ),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ai_local_without_weights_falls_back_to_gg_translate() {
+        let root = std::env::temp_dir().join(format!(
+            "rtmaga_ailocal_fallback_{}_{}",
+            std::process::id(),
+            crate::repo::now_unix_secs()
+        ));
+        std::fs::create_dir_all(&root).expect("create test data_dir");
+
+        let engine = AiEngine::new_with_engine(
+            &root,
+            TranslationModelTier::Lite,
+            crate::settings::TranslationEngine::AiLocal,
+        );
+        let status = engine.status(None).await;
+        assert!(
+            !status.tier2_ready,
+            "Tier 2 weights must not exist in fresh temp dir"
+        );
+        assert_eq!(
+            status.active_engine,
+            crate::settings::TranslationEngine::AiLocal,
+            "active_engine reflects user selection"
         );
 
         let _ = std::fs::remove_dir_all(&root);

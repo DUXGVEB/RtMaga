@@ -1,4 +1,12 @@
-import type { PageAiResultView } from "./types";
+import type { PageAiResultView, TranslationEngine } from "./types";
+
+export function shouldTriggerOfflineNmtPrompt(
+  _engine: TranslationEngine,
+  _missingPacks: unknown[] | null | undefined
+): boolean {
+  // v4.1.0 Dual-Engine (gg_translate & ai_local) NEVER requires legacy OPUS-MT language packs.
+  return false;
+}
 
 export type AiJobPriority = 0 | 1 | 2;
 

@@ -1,4 +1,5 @@
 import { api, formatAppError } from "../api";
+import { AiJobScheduler, shouldTriggerOfflineNmtPrompt, type AiJobPriority } from "../aiScheduler";
 import type {
   AiDownloadProgressEvent,
   AiModelEntryView,
@@ -73,6 +74,9 @@ class AiTranslateStore {
   firstUseModalOpen = $state(false);
   pendingEnableMode = $state<"translate" | "bubble" | null>(null);
   missingNmtPrompt = $state<{ packs: AiNmtPackView[]; retryToken: string } | null>(null);
+  translationPaused = $state(false);
+  lastEffectiveEngine = $state<TranslationEngine | null>(null);
+  lastFallbackFromAiLocal = $state(false);
 
   peekOriginal = $state(false);
   generation = $state(0);
@@ -93,6 +97,12 @@ class AiTranslateStore {
   private cacheOrder: string[] = [];
   private purgePromise: Promise<void> | null = null;
   private dismissedNmtPromptSig = "";
+  private scheduler = new AiJobScheduler({
+    maxConcurrent: 1,
+    onCancelBackendJobs: () => {
+      void api.aiCancelJobs().catch(() => {});
+    },
+  });
 
   activeTier = $derived<TranslationModelTier>(
     this.status?.activeTier ?? settingsStore.value.accessibility.translationModelTier ?? "lite"
@@ -107,8 +117,17 @@ class AiTranslateStore {
   );
 
   tier1Ready = $derived(this.status?.tier1Ready ?? true);
+  ocrReady = $derived(this.status?.ocrReady ?? this.tier1Ready);
   tier2Supported = $derived(this.status?.tier2Supported ?? true);
   tier2Ready = $derived(this.status?.tier2Ready ?? false);
+  effectiveEngine = $derived<TranslationEngine>(
+    this.activeEngine === "ai_local" && !this.tier2Ready
+      ? "gg_translate"
+      : (this.lastEffectiveEngine ?? this.activeEngine)
+  );
+  isFallbackToGg = $derived(
+    (this.activeEngine === "ai_local" && !this.tier2Ready) || this.lastFallbackFromAiLocal
+  );
   nmtPacks = $derived<AiNmtPackView[]>(this.status?.nmtPacks ?? []);
 
   downloading = $derived(
@@ -277,6 +296,7 @@ class AiTranslateStore {
 
   requestToggleTranslation(next: boolean) {
     if (next) {
+      this.translationPaused = false;
       this.dismissedNmtPromptSig = "";
       this.lastError = null;
       if (!settingsStore.value.accessibility.firstAiPromptSeen) {
@@ -312,12 +332,12 @@ class AiTranslateStore {
   dismissFirstUseModal() {
     this.firstUseModalOpen = false;
     this.pendingEnableMode = null;
+    this.translationPaused = true;
+    this.cancelJobs();
   }
 
-  openMissingNmtPromptForPage(pageToken: string) {
-    const packs = this.pageMissingPacks[pageToken];
-    if (!packs || packs.length === 0) return;
-    this.missingNmtPrompt = { packs, retryToken: pageToken };
+  openMissingNmtPromptForPage(_pageToken: string) {
+    // Legacy OPUS-MT prompt disabled in v4.1.0 Dual-Engine mode.
   }
 
   dismissMissingNmtPrompt() {
@@ -325,6 +345,13 @@ class AiTranslateStore {
       this.dismissedNmtPromptSig = this.missingNmtPrompt.packs.map((p) => p.id).sort().join(",");
     }
     this.missingNmtPrompt = null;
+    this.translationPaused = true;
+    this.cancelJobs();
+  }
+
+  resumeTranslation() {
+    this.translationPaused = false;
+    this.generation += 1;
   }
 
   async confirmDownloadMissingNmtPacks(): Promise<boolean> {
@@ -584,6 +611,13 @@ class AiTranslateStore {
 
   async setEngine(engine: TranslationEngine): Promise<boolean> {
     this.lastError = null;
+    this.translationPaused = false;
+    this.missingNmtPrompt = null;
+    this.pageErrors = {};
+    this.pageMissingPacks = {};
+    this.lastEffectiveEngine = null;
+    this.lastFallbackFromAiLocal = false;
+    this.generation += 1;
     settingsStore.update((draft) => {
       draft.accessibility.translationEngine = engine;
     });
@@ -761,6 +795,34 @@ class AiTranslateStore {
     return false;
   }
 
+  updateViewport(chapterId: string, pageIndex: number) {
+    this.scheduler.updateViewport(chapterId, pageIndex);
+  }
+
+  schedulePage(
+    pageToken: string,
+    opts: {
+      detectOnly: boolean;
+      focusY?: number;
+      seriesId?: number | null;
+      chapterId: string;
+      pageIndex: number;
+      layout?: ReadingLayoutMode | null;
+      priority?: AiJobPriority;
+    }
+  ): Promise<PageAiResultView | null> {
+    if (!pageToken || this.translationPaused) return Promise.resolve(null);
+    const cacheKey = this.cacheKey(pageToken, opts.detectOnly);
+    return this.scheduler.enqueue({
+      cacheKey,
+      pageToken,
+      pageIndex: opts.pageIndex,
+      chapterId: opts.chapterId,
+      priority: opts.priority,
+      run: () => this.processPage(pageToken, opts),
+    });
+  }
+
   async processPage(
     pageToken: string,
     opts: {
@@ -773,7 +835,7 @@ class AiTranslateStore {
       engineOverride?: TranslationEngine | null;
     }
   ): Promise<PageAiResultView | null> {
-    if (!pageToken) return null;
+    if (!pageToken || this.translationPaused) return null;
     const a11y = settingsStore.value.accessibility;
     if (!a11y.aiTranslationOverlay && !a11y.bubbleAutoZoom) {
       return null;
@@ -851,19 +913,18 @@ class AiTranslateStore {
         }
 
         const missing = res.missingNmtPacks ?? [];
-        if (missing.length > 0) {
-          // Cache detected bubble bounding boxes under detectOnly so Bubble Magnifier works
-          // immediately without claiming translation succeeded.
+        if (missing.length > 0 && shouldTriggerOfflineNmtPrompt(this.activeEngine, missing)) {
           const detKey = this.cacheKey(pageToken, true);
           this.putCache(detKey, { ...res, detectOnly: true });
           this.completedKeys.add(detKey);
           this.pageMissingPacks = { ...this.pageMissingPacks, [pageToken]: missing };
-          const sig = missing.map((p) => p.id).sort().join(",");
-          if (!effectiveDetectOnly && !this.downloading && sig !== this.dismissedNmtPromptSig) {
-            this.missingNmtPrompt = { packs: missing, retryToken: pageToken };
-          }
           return res;
         }
+
+        if (res.engineUsed) {
+          this.lastEffectiveEngine = res.engineUsed;
+        }
+        this.lastFallbackFromAiLocal = Boolean(res.fallbackFromAiLocal);
 
         if (res.error) {
           this.pageErrors = { ...this.pageErrors, [pageToken]: res.error };
@@ -914,7 +975,7 @@ class AiTranslateStore {
     this.generation += 1;
     this.inFlightPages = {};
     this.inFlightPromises.clear();
-    void api.aiCancelJobs().catch(() => {});
+    this.scheduler.cancelAll();
   }
 
   async disableAndPurge() {

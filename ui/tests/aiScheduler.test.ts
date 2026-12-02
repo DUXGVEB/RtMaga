@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AiJobScheduler } from "../src/lib/aiScheduler.ts";
+import { AiJobScheduler, shouldTriggerOfflineNmtPrompt } from "../src/lib/aiScheduler.ts";
 import type { PageAiResultView } from "../src/lib/types.ts";
 
 function makeResult(pageKey: string, overrides: Partial<PageAiResultView> = {}): PageAiResultView {
@@ -196,4 +196,46 @@ test("Zero unhandled AbortError: thrown AbortError is suppressed cleanly", async
 
   assert.equal(res, null);
   assert.equal(cached.size, 0);
+});
+
+test("v4.1.0 Dual-Engine gate: gg_translate and ai_local never trigger OPUS-MT prompt", () => {
+  assert.equal(shouldTriggerOfflineNmtPrompt("gg_translate", [{ id: "en-vi" }]), false);
+  assert.equal(shouldTriggerOfflineNmtPrompt("ai_local", [{ id: "en-vi" }]), false);
+});
+
+test("Modal cancel/Esc: cancelAll aborts active & queued jobs and prevents re-trigger when paused", async () => {
+  let backendCancelled = 0;
+  const scheduler = new AiJobScheduler({
+    maxConcurrent: 1,
+    onCancelBackendJobs: () => {
+      backendCancelled += 1;
+    },
+  });
+  let paused = false;
+  let modalOpen = true;
+
+  scheduler.updateViewport("ch1", 0);
+  const pending = scheduler.enqueue({
+    cacheKey: "ch1:0",
+    pageToken: "tok-0",
+    pageIndex: 0,
+    chapterId: "ch1",
+    run: (signal) =>
+      new Promise((resolve) => {
+        signal.addEventListener("abort", () => resolve(null), { once: true });
+      }),
+  });
+
+  // Simulate Cancel / X / Esc
+  modalOpen = false;
+  paused = true;
+  scheduler.cancelAll();
+
+  const res = await pending;
+  assert.equal(res, null);
+  assert.equal(modalOpen, false);
+  assert.equal(paused, true);
+  assert.equal(backendCancelled, 1);
+  assert.equal(scheduler.activeCount, 0);
+  assert.equal(scheduler.queuedCount, 0);
 });

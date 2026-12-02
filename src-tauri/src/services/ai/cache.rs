@@ -44,13 +44,11 @@ impl AiResultCache {
     }
 
     /// Computes a stable SHA-256 hex hash of raw image bytes.
-    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
     pub(crate) fn compute_image_hash(bytes: &[u8]) -> String {
         hex_lower(&Sha256::digest(bytes))
     }
 
     /// Computes a stable SHA-256 hex hash of `main_context` + approved glossary terms.
-    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
     pub(crate) fn compute_context_hash(
         main_context: &str,
         glossary: &[crate::services::ai::protocol::GlossaryTerm],
@@ -69,7 +67,6 @@ impl AiResultCache {
     }
 
     /// Returns the canonical engine identifier string for Tier 3 cache keys.
-    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
     pub(crate) const fn engine_id_str(engine: crate::settings::TranslationEngine) -> &'static str {
         match engine {
             crate::settings::TranslationEngine::GgTranslate => "gg_translate",
@@ -78,7 +75,6 @@ impl AiResultCache {
     }
 
     /// Computes a stable, filesystem-safe SHA-256 Tier 3 cache key.
-    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
     pub(crate) fn tier3_cache_key(
         page_hash: &str,
         engine: crate::settings::TranslationEngine,
@@ -267,6 +263,7 @@ mod tests {
             missing_nmt_packs: Vec::new(),
             error: None,
             engine_used: crate::settings::TranslationEngine::default(),
+            fallback_from_ai_local: false,
             aborted: false,
             new_characters: Vec::new(),
         }

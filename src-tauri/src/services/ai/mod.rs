@@ -123,6 +123,9 @@ pub(crate) struct AiStatusView {
     pub storage_dir: String,
     /// `true` when Tier 1 (`Lite`) is available.
     pub tier1_ready: bool,
+    /// `true` when built-in OCR (`PP-OCRv6_tiny`) is ready on this device.
+    #[serde(default)]
+    pub ocr_ready: bool,
     /// `true` when Tier 2 (`Qwen3-VL-2B`) native runtime is supported on this build/device.
     pub tier2_supported: bool,
     /// `true` when Tier 2 (`Qwen3-VL-2B`) weights (and Windows sidecar if on Windows) are verified on disk.
@@ -302,6 +305,9 @@ pub(crate) struct PageAiResultView {
     /// Translation engine that produced this result.
     #[serde(default)]
     pub engine_used: crate::settings::TranslationEngine,
+    /// `true` when `ai_local` was requested but fell back to `gg_translate`.
+    #[serde(default)]
+    pub fallback_from_ai_local: bool,
     /// `true` when aborted early (mirrors `cancelled` for v4.1.0 contract).
     #[serde(default)]
     pub aborted: bool,

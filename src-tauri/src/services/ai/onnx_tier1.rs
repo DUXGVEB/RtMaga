@@ -173,7 +173,6 @@ impl Tier1OnnxBackend {
     /// # Errors
     ///
     /// Returns [`AppError`] on fatal I/O or unrecoverable platform bridge failures.
-    #[expect(dead_code, reason = "used by v4.1.0 dual-engine pipeline")]
     pub(crate) async fn extract_ocr_boxes(
         &self,
         req: &InferenceRequest<'_>,
@@ -217,30 +216,61 @@ impl Tier1OnnxBackend {
             }
         }
 
-        let Some(res) = self.infer_page(req, cancel_rx, expected_gen).await? else {
-            return Ok(None);
-        };
-        let boxes = res
-            .regions
-            .into_iter()
-            .filter_map(|r| {
-                let text = r.source_text.unwrap_or(r.text);
-                if text.trim().is_empty() {
-                    None
-                } else {
-                    Some(crate::services::ai::clustering::RawOcrBox {
-                        bbox: r.bbox,
-                        text,
-                        confidence: r.confidence,
-                    })
-                }
+        #[cfg(not(target_os = "android"))]
+        {
+            let Some(model_dir) = locate_tier1_model_dir(req.storage_root, req.app) else {
+                return Err(AppError::NotFound {
+                    message: "OCR model files (ai-lite/det.onnx) are not installed".to_owned(),
+                });
+            };
+            let rt_arc = Arc::clone(&self.runtime);
+            let rgb = req.page.rgb.clone();
+            let focus_y = req.focus_y;
+            let raw_boxes = tokio::task::spawn_blocking(move || {
+                desktop_extract_ocr_boxes(&rt_arc, &model_dir, &rgb, focus_y)
             })
-            .collect();
-        Ok(Some((
-            req.page.original_width,
-            req.page.original_height,
-            boxes,
-        )))
+            .await
+            .map_err(|e| AppError::Internal {
+                message: format!("Tier 1 OCR worker failed: {e}"),
+            })??;
+            if *cancel_rx.borrow() != expected_gen {
+                return Ok(None);
+            }
+            self.loaded.store(true, Ordering::Relaxed);
+            Ok(Some((
+                req.page.original_width,
+                req.page.original_height,
+                raw_boxes,
+            )))
+        }
+
+        #[cfg(target_os = "android")]
+        {
+            let Some(res) = self.infer_page(req, cancel_rx, expected_gen).await? else {
+                return Ok(None);
+            };
+            let boxes = res
+                .regions
+                .into_iter()
+                .filter_map(|r| {
+                    let text = r.source_text.unwrap_or(r.text);
+                    if text.trim().is_empty() {
+                        None
+                    } else {
+                        Some(crate::services::ai::clustering::RawOcrBox {
+                            bbox: r.bbox,
+                            text,
+                            confidence: r.confidence,
+                        })
+                    }
+                })
+                .collect();
+            Ok(Some((
+                req.page.original_width,
+                req.page.original_height,
+                boxes,
+            )))
+        }
     }
 
     #[cfg(target_os = "android")]
@@ -688,6 +718,38 @@ struct DesktopBubbleStep {
     confidence: f32,
     missing_packs: Vec<AiNmtPackView>,
     error: Option<String>,
+}
+
+#[cfg(not(target_os = "android"))]
+fn desktop_extract_ocr_boxes(
+    runtime: &StdMutex<Option<OrtTier1Runtime>>,
+    model_dir: &Path,
+    rgb: &RgbImage,
+    focus_y: u16,
+) -> Result<Vec<crate::services::ai::clustering::RawOcrBox>, AppError> {
+    let mut guard = runtime.lock().map_err(|_| AppError::Internal {
+        message: "Tier 1 ONNX runtime mutex poisoned".to_owned(),
+    })?;
+    if guard.is_none() {
+        *guard = Some(try_init_ort_runtime(model_dir)?);
+    }
+    let Some(rt) = guard.as_mut() else {
+        return Ok(Vec::new());
+    };
+    let line_boxes = run_ort_dbnet_det(&mut rt.det_session, rgb)?;
+    let groups = group_line_boxes_into_bubble_groups(&line_boxes, focus_y);
+    let mut out = Vec::with_capacity(groups.len());
+    for (bbox, member_lines) in groups {
+        let (joined, confidence) = recognize_ordered_bubble_lines(rt, rgb, &member_lines);
+        if !joined.trim().is_empty() {
+            out.push(crate::services::ai::clustering::RawOcrBox {
+                bbox,
+                text: joined,
+                confidence,
+            });
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1423,7 +1485,10 @@ fn sort_manga_reading_order(boxes: &mut [[u16; 4]]) {
 }
 
 #[cfg(not(target_os = "android"))]
-fn locate_tier1_model_dir(storage_root: &Path, app: Option<&AppHandle>) -> Option<PathBuf> {
+pub(crate) fn locate_tier1_model_dir(
+    storage_root: &Path,
+    app: Option<&AppHandle>,
+) -> Option<PathBuf> {
     let mut candidates = vec![storage_root.join("tier1")];
     if let Some(handle) = app
         && let Ok(res_dir) = handle.path().resource_dir()

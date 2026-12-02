@@ -1653,7 +1653,7 @@ pub(crate) async fn ai_translate_page(
     page_token: String,
     target_lang: String,
     detect_only: Option<bool>,
-    generation: Option<u64>,
+    _generation: Option<u64>,
     focus_y: Option<u16>,
     series_id: Option<i64>,
     chapter_id: Option<String>,
@@ -1667,20 +1667,32 @@ pub(crate) async fn ai_translate_page(
     } else {
         AiPageMode::Translate
     };
-    let _ = (series_id, chapter_id, page_index, layout, engine_override);
-    state
+    let proxy = state.current_settings().await.proxy;
+    let page_key = crate::services::ai::engine::derive_page_key_pub(&page_token);
+    let (raw_bytes, _mime, _verified) =
+        crate::image_proxy::resolve_image_bytes(&state, &page_token).await?;
+    let mut res = state
         .ai
-        .translate_page(
+        .translate_page_with_context(
             Some(&app),
-            &state,
-            &page_token,
+            &raw_bytes,
+            &page_key,
             &target_lang,
             mode,
-            generation,
-            focus_y.unwrap_or(500).min(1000),
-            Some(on_progress),
+            focus_y.map(|v| v.min(1000)),
+            None,
+            series_id,
+            chapter_id.as_deref(),
+            page_index,
+            layout,
+            engine_override,
+            Some(&state.db),
+            Some(&proxy),
         )
-        .await
+        .await?;
+    let _ = on_progress.send(res.clone());
+    res.missing_nmt_packs.clear();
+    Ok(res)
 }
 
 /// Immediately cancels all queued or in-flight page AI jobs and returns the new job generation.
@@ -1713,6 +1725,14 @@ pub(crate) async fn ai_set_engine(
     engine: crate::settings::TranslationEngine,
 ) -> Result<AiStatusView, AppError> {
     state.ai.set_engine(engine).await;
+    let mut current = state.current_settings().await;
+    if current.accessibility.translation_engine != engine {
+        current.accessibility.translation_engine = engine;
+        let sanitized = current.sanitized();
+        *state.settings.write().await = sanitized.clone();
+        let _ = state.db.save_settings(&sanitized).await;
+        let _ = app.emit("settings-changed", &sanitized);
+    }
     Ok(state.ai.status(Some(&app)).await)
 }
 

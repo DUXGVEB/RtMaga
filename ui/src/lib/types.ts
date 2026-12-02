@@ -1198,6 +1198,7 @@ export interface AiStatusView {
   platform: string;
   storageDir: string;
   tier1Ready: boolean;
+  ocrReady?: boolean;
   tier2Supported: boolean;
   tier2Ready: boolean;
   downloading: boolean;
@@ -1293,6 +1294,7 @@ export interface PageAiResultView {
   missingNmtPacks?: AiNmtPackView[];
   error?: string | null;
   engineUsed?: TranslationEngine;
+  fallbackFromAiLocal?: boolean;
   aborted?: boolean;
   newCharacters?: NewCharacterCandidate[];
 }

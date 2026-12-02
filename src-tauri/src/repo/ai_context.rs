@@ -250,7 +250,6 @@ impl Database {
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on SQLite query failure.
-    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
     pub(crate) async fn get_ai_ocr_cache(
         &self,
         chapter_id: &str,
@@ -282,7 +281,6 @@ impl Database {
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on SQLite write failure.
-    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
     pub(crate) async fn put_ai_ocr_cache(
         &self,
         chapter_id: &str,
@@ -321,7 +319,6 @@ impl Database {
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on SQLite query failure.
-    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
     pub(crate) async fn get_ai_translation_cache(
         &self,
         page_hash: &str,
@@ -349,7 +346,6 @@ impl Database {
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on SQLite write failure.
-    #[expect(dead_code, reason = "used by v4.1.0 3-tier cache")]
     pub(crate) async fn put_ai_translation_cache(
         &self,
         page_hash: &str,

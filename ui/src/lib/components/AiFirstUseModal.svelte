@@ -42,23 +42,45 @@
       }
       return false;
     });
-    return () => unregister();
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (aiTranslateStore.firstUseModalOpen) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        aiTranslateStore.dismissFirstUseModal();
+      } else if (aiTranslateStore.missingNmtPrompt) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        aiTranslateStore.dismissMissingNmtPrompt();
+      }
+    };
+    window.addEventListener("keydown", onKeydown, { capture: true });
+    return () => {
+      unregister();
+      window.removeEventListener("keydown", onKeydown, { capture: true });
+    };
   });
 </script>
 
 {#if open}
   <div
-    class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
+    class="fixed inset-0 z-[90] flex items-end justify-center p-0 sm:items-center sm:p-4"
     style="padding-top: max(1rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
     role="dialog"
+    tabindex="-1"
     aria-modal="true"
     aria-labelledby="ai-first-use-title"
+    onpointerdown={(e) => e.stopPropagation()}
+    ontouchstart={(e) => e.stopPropagation()}
   >
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       transition:backdropFade|local
-      onclick={() => aiTranslateStore.dismissFirstUseModal()}
+      onclick={(e) => {
+        e.stopPropagation();
+        aiTranslateStore.dismissFirstUseModal();
+      }}
       class="modal-backdrop fixed inset-0"
     ></div>
 
@@ -131,17 +153,23 @@
   </div>
 {:else if missingPrompt}
   <div
-    class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
+    class="fixed inset-0 z-[90] flex items-end justify-center p-0 sm:items-center sm:p-4"
     style="padding-top: max(1rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
     role="dialog"
+    tabindex="-1"
     aria-modal="true"
     aria-labelledby="ai-missing-nmt-title"
+    onpointerdown={(e) => e.stopPropagation()}
+    ontouchstart={(e) => e.stopPropagation()}
   >
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       transition:backdropFade|local
-      onclick={() => aiTranslateStore.dismissMissingNmtPrompt()}
+      onclick={(e) => {
+        e.stopPropagation();
+        aiTranslateStore.dismissMissingNmtPrompt();
+      }}
       class="modal-backdrop fixed inset-0"
     ></div>
 
@@ -169,7 +197,10 @@
         </div>
         <button
           type="button"
-          onclick={() => aiTranslateStore.dismissMissingNmtPrompt()}
+          onclick={(e) => {
+            e.stopPropagation();
+            aiTranslateStore.dismissMissingNmtPrompt();
+          }}
           class="gpu-press flex h-8 w-8 shrink-0 items-center justify-center rounded-xl opacity-75 hover:opacity-100"
           aria-label={t.cancel}
         >
@@ -180,7 +211,10 @@
       <div class="flex items-center justify-end gap-2">
         <button
           type="button"
-          onclick={() => aiTranslateStore.dismissMissingNmtPrompt()}
+          onclick={(e) => {
+            e.stopPropagation();
+            aiTranslateStore.dismissMissingNmtPrompt();
+          }}
           class="btn-3d btn-3d-surface gpu-press min-h-[42px] rounded-xl border px-4 py-2 text-xs font-semibold"
           style="border-color: var(--border); background-color: var(--surface-subtle); color: var(--text);"
         >

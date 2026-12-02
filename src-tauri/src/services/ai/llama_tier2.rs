@@ -346,7 +346,6 @@ impl Tier2LlamaBackend {
     /// # Errors
     ///
     /// Returns [`AppError`] if the runtime is unavailable or inference fails.
-    #[expect(dead_code, reason = "used by v4.1.0 dual-engine pipeline")]
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -371,7 +370,8 @@ impl Tier2LlamaBackend {
                 message: "Qwen3-VL-2B weights are not installed".to_owned(),
             });
         }
-        let model_path = storage_root.join("qwen3-vl-2b-instruct-iq4_xs.gguf");
+        let model_path = asset_destination(storage_root, &TIER2_VLM_GGUF);
+        let mmproj_path = asset_destination(storage_root, &TIER2_VLM_MMPROJ);
 
         #[cfg(target_os = "android")]
         {
@@ -400,49 +400,61 @@ impl Tier2LlamaBackend {
 
         #[cfg(not(target_os = "android"))]
         {
-            let _ = (app, temperature);
-            // Reuse the warm desktop llama-server (if running) or fall back to llama-cli.
-            let combined_prompt = format!("{system_prompt}\n\n{user_prompt}");
-            let port = {
-                let guard = self.server.lock().await;
-                guard.as_ref().map(|s| s.port)
-            };
-            if let Some(port) = port {
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(45))
-                    .build()
-                    .map_err(|e| AppError::Internal {
-                        message: format!("failed to build llama-server HTTP client: {e}"),
-                    })?;
-                let payload = serde_json::json!({
-                    "messages": [
-                        { "role": "system", "content": system_prompt },
-                        { "role": "user", "content": user_prompt }
-                    ],
-                    "temperature": temperature,
-                    "max_tokens": 1024,
-                    "stream": false
-                });
-                let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-                let mut rx = cancel_rx.clone();
-                let resp = tokio::select! {
-                    res = client.post(url).json(&payload).send() => res,
-                    _ = rx.changed() => {
-                        return Ok(None);
-                    }
+            let server_path = win_llama_server_path(storage_root);
+            if server_path.is_file() {
+                let offload = if app.is_some_and(|h| {
+                    crate::android_env::get_runtime_capabilities(h).vulkan_supported
+                }) {
+                    GpuOffloadMode::VulkanFull
+                } else {
+                    GpuOffloadMode::CpuFallback
                 };
-                if let Ok(r) = resp
-                    && r.status().is_success()
-                    && let Ok(val) = r.json::<serde_json::Value>().await
-                    && let Some(content) = val
-                        .pointer("/choices/0/message/content")
-                        .and_then(serde_json::Value::as_str)
+                if let Some(port) = self
+                    .ensure_server_ready(
+                        &server_path,
+                        &model_path,
+                        &mmproj_path,
+                        offload,
+                        cancel_rx.clone(),
+                        expected_gen,
+                    )
+                    .await?
                 {
-                    return Ok(Some(content.to_owned()));
+                    let client = build_loopback_client()?;
+                    let payload = serde_json::json!({
+                        "model": "qwen3-vl-2b",
+                        "temperature": temperature,
+                        "max_tokens": 1024,
+                        "chat_template_kwargs": { "enable_thinking": false },
+                        "messages": [
+                            { "role": "system", "content": system_prompt },
+                            { "role": "user", "content": user_prompt }
+                        ],
+                        "stream": false
+                    });
+                    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+                    let mut rx = cancel_rx.clone();
+                    let resp = tokio::select! {
+                        res = client.post(url).json(&payload).send() => Some(res),
+                        () = wait_for_cancel(&mut rx, expected_gen) => None,
+                    };
+                    let Some(resp) = resp else {
+                        return Ok(None);
+                    };
+                    if let Ok(r) = resp
+                        && r.status().is_success()
+                        && let Ok(val) = r.json::<serde_json::Value>().await
+                        && let Some(content) = val
+                            .pointer("/choices/0/message/content")
+                            .and_then(serde_json::Value::as_str)
+                    {
+                        return Ok(Some(content.to_owned()));
+                    }
                 }
             }
 
             // Fallback: invoke llama-cli without image if server wasn't warm.
+            let combined_prompt = format!("{system_prompt}\n\n{user_prompt}");
             let cli_name = if cfg!(target_os = "windows") {
                 "llama-cli.exe"
             } else {

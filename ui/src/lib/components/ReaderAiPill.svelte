@@ -51,6 +51,10 @@
   const anyActive = $derived(bubbleOn || translateOn);
   const peekOriginal = $derived(aiTranslateStore.peekOriginal);
   const activeEngine = $derived(aiTranslateStore.activeEngine);
+  const effectiveEngine = $derived(aiTranslateStore.effectiveEngine);
+  const isFallbackToGg = $derived(aiTranslateStore.isFallbackToGg);
+  const ocrReady = $derived(aiTranslateStore.ocrReady);
+  const translationPaused = $derived(aiTranslateStore.translationPaused);
   const tier2Supported = $derived(aiTranslateStore.tier2Supported);
   const tier2Ready = $derived(aiTranslateStore.tier2Ready);
   const downloading = $derived(aiTranslateStore.downloading);
@@ -71,7 +75,19 @@
   });
 
   const pillLabel = $derived(
-    activeEngine === "ai_local" ? t.aiPillContextBadge : t.aiPillGgBadge
+    isFallbackToGg
+      ? t.aiPillGgFallbackBadge
+      : effectiveEngine === "ai_local"
+        ? t.aiPillLocalBadge
+        : t.aiPillGgBadge
+  );
+
+  const activeEngineDisplay = $derived(
+    isFallbackToGg
+      ? t.aiPillGgFallbackBadge
+      : effectiveEngine === "ai_local"
+        ? t.aiPillLocalBadge
+        : t.aiPillGgBadge
   );
 
   function stopEvt(e: Event) {
@@ -91,11 +107,6 @@
 
   async function handleEngineSelect(engine: TranslationEngine) {
     if (engine === activeEngine) return;
-    if (engine === "ai_local" && !tier2Supported) return;
-    if (engine === "ai_local" && !tier2Ready && !downloading) {
-      void aiTranslateStore.downloadTier2();
-      return;
-    }
     await aiTranslateStore.setEngine(engine);
   }
 
@@ -236,6 +247,47 @@
           <span class="text-[10px]" style="color: var(--text-muted);">{t.aiEngineLocalDesc}</span>
         </button>
       </div>
+
+      <!-- Engine Status Strip: Actual Running Engine + OCR + Local AI Readiness -->
+      <div
+        class="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border px-2.5 py-1.5 text-[10px]"
+        style="border-color: var(--border); background: var(--bg-subtle); color: var(--text-muted);"
+      >
+        <span class="font-semibold" style="color: {isFallbackToGg ? 'var(--accent)' : 'var(--text-primary)'};">
+          {t.aiStatusActiveEngine(activeEngineDisplay)}
+        </span>
+        <div class="flex items-center gap-2">
+          <span>{ocrReady ? t.aiStatusOcrReady : t.aiStatusOcrMissing}</span>
+          <span>·</span>
+          {#if tier2Ready}
+            <span>{t.aiStatusLocalModelReady}</span>
+          {:else if tier2Supported && !downloading}
+            <button
+              type="button"
+              onclick={() => void aiTranslateStore.downloadTier2()}
+              class="inline-flex items-center gap-1 font-medium underline"
+              style="color: var(--accent);"
+            >
+              <Download size={10} />
+              <span>{t.aiStatusLocalModelMissing}</span>
+            </button>
+          {:else}
+            <span>{t.aiStatusLocalModelMissing}</span>
+          {/if}
+        </div>
+      </div>
+
+      {#if translationPaused}
+        <button
+          type="button"
+          onclick={() => aiTranslateStore.resumeTranslation()}
+          class="gpu-press flex items-center justify-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold"
+          style="border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent);"
+        >
+          <RotateCw size={11} />
+          <span>{t.aiResumeTranslation}</span>
+        </button>
+      {/if}
 
       <!-- Quick Toggles: AI Overlay, Bubble Auto-Zoom, Peek Original, Target Language -->
       <div class="flex flex-col gap-1.5 rounded-xl border p-2" style="border-color: var(--border); background: var(--bg-subtle);">
