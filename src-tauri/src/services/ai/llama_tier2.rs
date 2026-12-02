@@ -441,16 +441,34 @@ impl Tier2LlamaBackend {
                     let Some(resp) = resp else {
                         return Ok(None);
                     };
-                    if let Ok(r) = resp
-                        && r.status().is_success()
-                        && let Ok(val) = r.json::<serde_json::Value>().await
-                        && let Some(content) = val
-                            .pointer("/choices/0/message/content")
-                            .and_then(serde_json::Value::as_str)
+                    let r = resp.map_err(|e| AppError::Internal {
+                        message: format!("failed contacting local llama-server: {e}"),
+                    })?;
+                    if !r.status().is_success() {
+                        let status = r.status().as_u16();
+                        let err_body = r.text().await.unwrap_or_default();
+                        return Err(AppError::Internal {
+                            message: format!(
+                                "local llama-server returned HTTP {status}: {}",
+                                err_body.chars().take(240).collect::<String>()
+                            ),
+                        });
+                    }
+                    let val: serde_json::Value =
+                        r.json().await.map_err(|e| AppError::Internal {
+                            message: format!("invalid JSON from local llama-server: {e}"),
+                        })?;
+                    if let Some(content) = val
+                        .pointer("/choices/0/message/content")
+                        .and_then(serde_json::Value::as_str)
                     {
                         return Ok(Some(content.to_owned()));
                     }
+                    return Err(AppError::Internal {
+                        message: "local llama-server response missing message content".to_owned(),
+                    });
                 }
+                return Ok(None);
             }
 
             // Fallback: invoke llama-cli without image if server wasn't warm.

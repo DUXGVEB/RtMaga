@@ -876,6 +876,9 @@ impl AiEngine {
             }
             other => other,
         };
+        let pre_fallback_from_ai_local = requested_engine
+            == crate::settings::TranslationEngine::AiLocal
+            && effective_engine == crate::settings::TranslationEngine::GgTranslate;
 
         let page_hash = AiResultCache::compute_image_hash(image_bytes);
         let mut main_context = String::new();
@@ -909,7 +912,10 @@ impl AiEngine {
             target_lang,
         );
 
-        if let Some(cached) = self.cache.get(&tier3_key).await {
+        if let Some(mut cached) = self.cache.get(&tier3_key).await {
+            cached.from_cache = true;
+            cached.engine_used = effective_engine;
+            cached.fallback_from_ai_local = pre_fallback_from_ai_local;
             if let Some(ch) = on_region {
                 for r in &cached.regions {
                     let _ = ch.send(r.clone());
@@ -930,6 +936,8 @@ impl AiEngine {
             && let Ok(mut parsed) = serde_json::from_str::<PageAiResultView>(&json)
         {
             parsed.from_cache = true;
+            parsed.engine_used = effective_engine;
+            parsed.fallback_from_ai_local = pre_fallback_from_ai_local;
             if let Some(ch) = on_region {
                 for r in &parsed.regions {
                     let _ = ch.send(r.clone());
@@ -938,36 +946,39 @@ impl AiEngine {
             return Ok(parsed);
         }
 
-        let expected_gen = self.job_generation.load(Ordering::Relaxed);
+        let expected_gen = self.job_generation.load(Ordering::Acquire);
         let cancel_rx = self.job_cancel_tx.subscribe();
-        let _active_guard = ActiveJobGuard(&self.active_jobs);
-        let _permit = self
-            .inference_gate
-            .acquire()
-            .await
-            .map_err(|e| AppError::Internal {
-                message: format!("AI inference gate closed: {e}"),
-            })?;
-
-        if *cancel_rx.borrow() != expected_gen {
-            return Ok(PageAiResultView {
+        let make_cancelled =
+            |img_w: u32, img_h: u32, tier: TranslationModelTier| PageAiResultView {
                 page_key: page_key.to_owned(),
-                tier_used: *self.active_tier.read().await,
+                tier_used: tier,
                 target_lang: target_lang.to_owned(),
                 detect_only: false,
                 from_cache: false,
                 cancelled: true,
                 aborted: true,
                 elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                image_width: 0,
-                image_height: 0,
+                image_width: img_w,
+                image_height: img_h,
                 regions: Vec::new(),
                 missing_nmt_packs: Vec::new(),
                 error: None,
                 engine_used: effective_engine,
-                fallback_from_ai_local: false,
+                fallback_from_ai_local: pre_fallback_from_ai_local,
                 new_characters: Vec::new(),
-            });
+            };
+
+        let Some(_permit) = self.acquire_inference_permit(expected_gen).await? else {
+            let tier = *self.active_tier.read().await;
+            return Ok(make_cancelled(0, 0, tier));
+        };
+
+        self.active_jobs.fetch_add(1, Ordering::AcqRel);
+        let _active_guard = ActiveJobGuard(&self.active_jobs);
+
+        if *cancel_rx.borrow() != expected_gen {
+            let tier = *self.active_tier.read().await;
+            return Ok(make_cancelled(0, 0, tier));
         }
 
         // Tier 2 OCR Cache lookup or PP-OCRv6_tiny extraction.
@@ -1010,6 +1021,14 @@ impl AiEngine {
             .map_err(|e| AppError::Internal {
                 message: format!("preprocess worker failed: {e}"),
             })??;
+            if *cancel_rx.borrow() != expected_gen {
+                let tier = *self.active_tier.read().await;
+                return Ok(make_cancelled(
+                    page_owned.original_width,
+                    page_owned.original_height,
+                    tier,
+                ));
+            }
             let req = InferenceRequest {
                 app,
                 storage_root: &storage_root,
@@ -1027,25 +1046,17 @@ impl AiEngine {
                 .extract_ocr_boxes(&req, cancel_rx.clone(), expected_gen)
                 .await?
             else {
-                return Ok(PageAiResultView {
-                    page_key: page_key.to_owned(),
-                    tier_used: *self.active_tier.read().await,
-                    target_lang: target_lang.to_owned(),
-                    detect_only: false,
-                    from_cache: false,
-                    cancelled: true,
-                    aborted: true,
-                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    image_width: page_owned.original_width,
-                    image_height: page_owned.original_height,
-                    regions: Vec::new(),
-                    missing_nmt_packs: Vec::new(),
-                    error: None,
-                    engine_used: effective_engine,
-                    fallback_from_ai_local: false,
-                    new_characters: Vec::new(),
-                });
+                let tier = *self.active_tier.read().await;
+                return Ok(make_cancelled(
+                    page_owned.original_width,
+                    page_owned.original_height,
+                    tier,
+                ));
             };
+            if *cancel_rx.borrow() != expected_gen {
+                let tier = *self.active_tier.read().await;
+                return Ok(make_cancelled(w, h, tier));
+            }
             if let (Some(chap_id), Some(p_idx), Some(database)) = (chapter_id, page_index, db) {
                 let to_cache: Vec<CachedOcrBox> = extracted
                     .iter()
@@ -1071,126 +1082,12 @@ impl AiEngine {
 
         let mut new_characters = Vec::new();
         let mut final_engine = effective_engine;
-        let translated_texts: Vec<String> = match effective_engine {
-            crate::settings::TranslationEngine::GgTranslate => {
-                match crate::services::ai::gg_translate::translate_bubbles_gg(
-                    proxy,
-                    &bubbles,
-                    target_lang,
-                    &glossary_terms,
-                    cancel_rx.clone(),
-                    expected_gen,
-                )
-                .await?
-                {
-                    Some(texts) => texts,
-                    None => {
-                        return Ok(PageAiResultView {
-                            page_key: page_key.to_owned(),
-                            tier_used: *self.active_tier.read().await,
-                            target_lang: target_lang.to_owned(),
-                            detect_only: false,
-                            from_cache: false,
-                            cancelled: true,
-                            aborted: true,
-                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
-                                .unwrap_or(u64::MAX),
-                            image_width,
-                            image_height,
-                            regions: Vec::new(),
-                            missing_nmt_packs: Vec::new(),
-                            error: None,
-                            engine_used: effective_engine,
-                            fallback_from_ai_local: false,
-                            new_characters: Vec::new(),
-                        });
-                    }
-                }
-            }
-            crate::settings::TranslationEngine::AiLocal => {
-                let sys_prompt = crate::services::ai::protocol::build_translation_system_prompt(
-                    target_lang,
-                    &main_context,
-                    &glossary_terms,
-                );
-                let usr_prompt =
-                    crate::services::ai::protocol::build_translation_user_payload(&bubbles);
-                let mut parsed_ok = None;
-                for temp in [0.15_f32, 0.02_f32] {
-                    let Some(raw) = self
-                        .tier2
-                        .infer_text_only(
-                            app,
-                            &storage_root,
-                            &sys_prompt,
-                            &usr_prompt,
-                            temp,
-                            cancel_rx.clone(),
-                            expected_gen,
-                        )
-                        .await?
-                    else {
-                        return Ok(PageAiResultView {
-                            page_key: page_key.to_owned(),
-                            tier_used: TranslationModelTier::Qwen3Vl2B,
-                            target_lang: target_lang.to_owned(),
-                            detect_only: false,
-                            from_cache: false,
-                            cancelled: true,
-                            aborted: true,
-                            elapsed_ms: u64::try_from(started.elapsed().as_millis())
-                                .unwrap_or(u64::MAX),
-                            image_width,
-                            image_height,
-                            regions: Vec::new(),
-                            missing_nmt_packs: Vec::new(),
-                            error: None,
-                            engine_used: effective_engine,
-                            fallback_from_ai_local: false,
-                            new_characters: Vec::new(),
-                        });
-                    };
-                    let parsed =
-                        crate::services::ai::protocol::parse_xml_translation_output(&raw, &bubbles);
-                    let src_all: String = bubbles
-                        .iter()
-                        .map(|b| b.source_text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let out_all: String = bubbles
-                        .iter()
-                        .map(|b| {
-                            parsed
-                                .translations
-                                .get(&b.id)
-                                .map_or(b.source_text.as_str(), String::as_str)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if matches!(
-                        crate::services::ai::protocol::check_hallucination(&src_all, &out_all),
-                        crate::services::ai::protocol::HallucinationVerdict::Ok
-                    ) {
-                        parsed_ok = Some(parsed);
-                        break;
-                    }
-                }
-
-                if let Some(parsed) = parsed_ok {
-                    new_characters = parsed.new_characters;
-                    bubbles
-                        .iter()
-                        .map(|b| {
-                            parsed
-                                .translations
-                                .get(&b.id)
-                                .cloned()
-                                .unwrap_or_else(|| b.source_text.clone())
-                        })
-                        .collect()
-                } else {
-                    final_engine = crate::settings::TranslationEngine::GgTranslate;
-                    crate::services::ai::gg_translate::translate_bubbles_gg(
+        let translated_texts: Vec<String> = if bubbles.is_empty() {
+            Vec::new()
+        } else {
+            match effective_engine {
+                crate::settings::TranslationEngine::GgTranslate => {
+                    match crate::services::ai::gg_translate::translate_bubbles_gg(
                         proxy,
                         &bubbles,
                         target_lang,
@@ -1198,13 +1095,117 @@ impl AiEngine {
                         cancel_rx.clone(),
                         expected_gen,
                     )
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| bubbles.iter().map(|b| b.source_text.clone()).collect())
+                    .await?
+                    {
+                        Some(texts) => texts,
+                        None => {
+                            let tier = *self.active_tier.read().await;
+                            return Ok(make_cancelled(image_width, image_height, tier));
+                        }
+                    }
+                }
+                crate::settings::TranslationEngine::AiLocal => {
+                    let sys_prompt = crate::services::ai::protocol::build_translation_system_prompt(
+                        target_lang,
+                        &main_context,
+                        &glossary_terms,
+                    );
+                    let usr_prompt =
+                        crate::services::ai::protocol::build_translation_user_payload(&bubbles);
+                    let mut parsed_ok = None;
+                    for temp in [0.15_f32, 0.02_f32] {
+                        let Some(raw) = self
+                            .tier2
+                            .infer_text_only(
+                                app,
+                                &storage_root,
+                                &sys_prompt,
+                                &usr_prompt,
+                                temp,
+                                cancel_rx.clone(),
+                                expected_gen,
+                            )
+                            .await?
+                        else {
+                            return Ok(make_cancelled(
+                                image_width,
+                                image_height,
+                                TranslationModelTier::Qwen3Vl2B,
+                            ));
+                        };
+                        let parsed = crate::services::ai::protocol::parse_xml_translation_output(
+                            &raw, &bubbles,
+                        );
+                        let src_all: String = bubbles
+                            .iter()
+                            .map(|b| b.source_text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let out_all: String = bubbles
+                            .iter()
+                            .map(|b| {
+                                parsed
+                                    .translations
+                                    .get(&b.id)
+                                    .map_or(b.source_text.as_str(), String::as_str)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if matches!(
+                            crate::services::ai::protocol::check_hallucination(&src_all, &out_all),
+                            crate::services::ai::protocol::HallucinationVerdict::Ok
+                        ) {
+                            parsed_ok = Some(parsed);
+                            break;
+                        }
+                    }
+
+                    if let Some(parsed) = parsed_ok {
+                        new_characters = parsed.new_characters;
+                        bubbles
+                            .iter()
+                            .map(|b| {
+                                parsed
+                                    .translations
+                                    .get(&b.id)
+                                    .cloned()
+                                    .unwrap_or_else(|| b.source_text.clone())
+                            })
+                            .collect()
+                    } else {
+                        final_engine = crate::settings::TranslationEngine::GgTranslate;
+                        match crate::services::ai::gg_translate::translate_bubbles_gg(
+                            proxy,
+                            &bubbles,
+                            target_lang,
+                            &glossary_terms,
+                            cancel_rx.clone(),
+                            expected_gen,
+                        )
+                        .await
+                        {
+                            Ok(Some(texts)) => texts,
+                            Ok(None) => {
+                                return Ok(make_cancelled(
+                                    image_width,
+                                    image_height,
+                                    TranslationModelTier::Lite,
+                                ));
+                            }
+                            Err(_) => bubbles.iter().map(|b| b.source_text.clone()).collect(),
+                        }
+                    }
                 }
             }
         };
+
+        if *cancel_rx.borrow() != expected_gen {
+            let tier = match final_engine {
+                crate::settings::TranslationEngine::GgTranslate => TranslationModelTier::Lite,
+                crate::settings::TranslationEngine::AiLocal => TranslationModelTier::Qwen3Vl2B,
+            };
+            return Ok(make_cancelled(image_width, image_height, tier));
+        }
 
         let regions: Vec<TranslatedRegionView> = bubbles
             .iter()
@@ -1252,9 +1253,25 @@ impl AiEngine {
             new_characters,
         };
 
-        // Cache Integrity Guard: NEVER write cancelled/aborted results to Tier 3.
-        if !result.cancelled && !result.aborted {
-            self.cache.put(&tier3_key, &result).await;
+        // Cache Integrity Guard: NEVER write cancelled/aborted results, and always partition
+        // Tier 3 RAM/disk + SQLite keys by `final_engine` so fallback results never pollute
+        // the `ai_local` cache slot.
+        if !result.cancelled && !result.aborted && *cancel_rx.borrow() == expected_gen {
+            let final_context_hash = if matches!(
+                final_engine,
+                crate::settings::TranslationEngine::GgTranslate
+            ) {
+                AiResultCache::compute_context_hash("", &glossary_terms)
+            } else {
+                context_hash.clone()
+            };
+            let final_tier3_key = AiResultCache::tier3_cache_key(
+                &page_hash,
+                final_engine,
+                &final_context_hash,
+                target_lang,
+            );
+            self.cache.put(&final_tier3_key, &result).await;
             if let Some(database) = db
                 && let Ok(json) = serde_json::to_string(&result)
             {
@@ -1262,7 +1279,7 @@ impl AiEngine {
                     .put_ai_translation_cache(
                         &page_hash,
                         AiResultCache::engine_id_str(final_engine),
-                        &context_hash,
+                        &final_context_hash,
                         target_lang,
                         &json,
                     )
@@ -1963,6 +1980,103 @@ mod tests {
             status.active_engine,
             crate::settings::TranslationEngine::AiLocal,
             "active_engine reflects user selection"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn translate_page_with_context_never_underflows_active_jobs_and_preserves_sqlite_tier2_tier3()
+     {
+        let root = std::env::temp_dir().join(format!(
+            "rtmaga_active_jobs_test_{}_{}",
+            std::process::id(),
+            crate::repo::now_unix_secs()
+        ));
+        std::fs::create_dir_all(&root).expect("create test data_dir");
+
+        let db = crate::repo::Database::open_in_memory()
+            .await
+            .expect("open in-memory db");
+        let engine = AiEngine::new_with_engine(
+            &root,
+            TranslationModelTier::Lite,
+            crate::settings::TranslationEngine::GgTranslate,
+        );
+
+        let page_bytes = synthetic_manga_page_png();
+        let page_hash = AiResultCache::compute_image_hash(&page_bytes);
+        // Seed Tier 2 OCR with an empty bubble list so translation completes offline deterministically.
+        db.put_ai_ocr_cache("chap://1", 0, &page_hash, 400, 600, "[]")
+            .await
+            .expect("seed tier 2 ocr");
+
+        let res = engine
+            .translate_page_with_context(
+                None,
+                &page_bytes,
+                "active-jobs-check",
+                "vi",
+                AiPageMode::Translate,
+                Some(500),
+                None,
+                None,
+                Some("chap://1"),
+                Some(0),
+                None,
+                Some(crate::settings::TranslationEngine::AiLocal),
+                Some(&db),
+                None,
+            )
+            .await
+            .expect("empty-bubble translation succeeds offline");
+        assert!(
+            res.fallback_from_ai_local,
+            "ai_local without weights flags fallback_from_ai_local"
+        );
+        assert_eq!(
+            engine.active_jobs.load(Ordering::Acquire),
+            0,
+            "active_jobs must return to 0 and never underflow to u32::MAX"
+        );
+
+        // Unloading RAM/tmp cache must preserve SQLite Tier 2 & Tier 3 for 0ms re-open (Choice 3A).
+        let _ = engine
+            .hard_unload_and_purge(None)
+            .await
+            .expect("hard_unload_and_purge succeeds");
+        let cached_ocr = db
+            .get_ai_ocr_cache("chap://1", 0, &page_hash)
+            .await
+            .expect("query tier 2");
+        assert!(
+            cached_ocr.is_some(),
+            "SQLite Tier 2 OCR must survive unload"
+        );
+
+        let cached_res = engine
+            .translate_page_with_context(
+                None,
+                &page_bytes,
+                "active-jobs-check",
+                "vi",
+                AiPageMode::Translate,
+                Some(500),
+                None,
+                None,
+                Some("chap://1"),
+                Some(0),
+                None,
+                Some(crate::settings::TranslationEngine::AiLocal),
+                Some(&db),
+                None,
+            )
+            .await
+            .expect("SQLite Tier 3 cache hit succeeds");
+        assert!(cached_res.from_cache, "served from preserved SQLite Tier 3");
+        assert!(
+            cached_res.fallback_from_ai_local,
+            "cache hit must preserve fallback_from_ai_local flag"
         );
 
         let _ = std::fs::remove_dir_all(&root);

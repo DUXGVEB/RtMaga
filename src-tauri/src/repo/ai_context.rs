@@ -4,6 +4,11 @@ use crate::error::AppError;
 use crate::repo::Database;
 use crate::services::ai::{GlossaryEntryView, SeriesContextView};
 
+/// Maximum number of persisted Tier 2 OCR page rows kept in SQLite (LRU by `updated_at`).
+const MAX_AI_OCR_CACHE_ROWS: i64 = 500;
+/// Maximum number of persisted Tier 3 translation rows kept in SQLite (LRU by `updated_at`).
+const MAX_AI_TRANSLATION_CACHE_ROWS: i64 = 500;
+
 fn now_unix_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -311,7 +316,42 @@ impl Database {
         .bind(now)
         .execute(&self.pool)
         .await?;
+        let _ = sqlx::query(
+            "DELETE FROM ai_ocr_cache
+             WHERE rowid NOT IN (
+                 SELECT rowid FROM ai_ocr_cache ORDER BY updated_at DESC LIMIT ?1
+             )",
+        )
+        .bind(MAX_AI_OCR_CACHE_ROWS)
+        .execute(&self.pool)
+        .await;
         Ok(())
+    }
+
+    /// Reads recent cached Tier 2 OCR `bubbles_json` blobs belonging to chapters of `series_id`
+    /// so Stream 2 context rescanning can summarize existing dialogue without re-running OCR.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on SQLite query failure.
+    pub(crate) async fn get_recent_ocr_json_for_series(
+        &self,
+        series_id: i64,
+        limit_pages: i64,
+    ) -> Result<Vec<String>, AppError> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT o.bubbles_json
+             FROM ai_ocr_cache o
+             INNER JOIN chapter c ON c.url = o.chapter_id
+             WHERE c.manga_id = ?1
+             ORDER BY c.idx ASC, o.page_index ASC
+             LIMIT ?2",
+        )
+        .bind(series_id)
+        .bind(limit_pages.max(1))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|(json,)| json).collect())
     }
 
     /// Reads a Tier 3 translation cache entry.
@@ -371,6 +411,15 @@ impl Database {
         .bind(now)
         .execute(&self.pool)
         .await?;
+        let _ = sqlx::query(
+            "DELETE FROM ai_translation_cache
+             WHERE rowid NOT IN (
+                 SELECT rowid FROM ai_translation_cache ORDER BY updated_at DESC LIMIT ?1
+             )",
+        )
+        .bind(MAX_AI_TRANSLATION_CACHE_ROWS)
+        .execute(&self.pool)
+        .await;
         Ok(())
     }
 

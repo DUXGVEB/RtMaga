@@ -41,6 +41,25 @@ pub(crate) struct AndroidDetectGroupsReply {
     pub error: Option<String>,
 }
 
+/// Single OCR line box with recognized source text returned by Android `AiRuntimePlugin.recognizeTier1OcrOnly`.
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct AndroidOcrBox {
+    pub bbox: [u16; 4],
+    pub text: String,
+    pub confidence: f32,
+}
+
+/// Response returned by Android `AiRuntimePlugin.recognizeTier1OcrOnly`.
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct AndroidOcrOnlyReply {
+    pub boxes: Vec<AndroidOcrBox>,
+    pub error: Option<String>,
+}
+
 /// Single speech-bubble / translated region returned by Android `AiRuntimePlugin`.
 #[cfg(target_os = "android")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -611,8 +630,27 @@ pub(crate) fn recognize_tier1_ocr_only(
     app: &AppHandle,
     image_path: &std::path::Path,
     focus_y: Option<u16>,
-) -> Result<Vec<AndroidBubbleGroup>, AppError> {
-    detect_tier1_bubble_groups(app, image_path, focus_y.unwrap_or(500)).map(|r| r.groups)
+) -> Result<Vec<AndroidOcrBox>, AppError> {
+    use tauri::Manager;
+    let state = app.state::<imp::AiRuntimeState<tauri::Wry>>();
+    let reply: AndroidOcrOnlyReply = state
+        .0
+        .run_mobile_plugin(
+            "recognizeTier1OcrOnly",
+            serde_json::json!({
+                "imagePath": image_path.to_string_lossy(),
+                "focusY": focus_y.unwrap_or(500),
+            }),
+        )
+        .map_err(|e| AppError::Internal {
+            message: format!("Android Tier 1 OCR-only failed: {e}"),
+        })?;
+    if reply.boxes.is_empty()
+        && let Some(err) = reply.error.filter(|s| !s.trim().is_empty())
+    {
+        return Err(AppError::Internal { message: err });
+    }
+    Ok(reply.boxes)
 }
 
 #[cfg(not(target_os = "android"))]

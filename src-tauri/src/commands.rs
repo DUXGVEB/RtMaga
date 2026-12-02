@@ -384,6 +384,7 @@ async fn apply_settings_side_effects(
         conn_changed,
         speed_changed,
         ai_tier_changed,
+        ai_engine_changed,
         ai_disabled_now,
     ) = {
         let mut guard = state.settings.write().await;
@@ -395,6 +396,8 @@ async fn apply_settings_side_effects(
         let speed = guard.sources.speed_limit_kbps != saved.sources.speed_limit_kbps;
         let tier_ch = guard.accessibility.translation_model_tier
             != saved.accessibility.translation_model_tier;
+        let engine_ch =
+            guard.accessibility.translation_engine != saved.accessibility.translation_engine;
         let was_ai_active =
             guard.accessibility.bubble_auto_zoom || guard.accessibility.ai_translation_overlay;
         let is_ai_active =
@@ -407,6 +410,7 @@ async fn apply_settings_side_effects(
             conn,
             speed,
             tier_ch,
+            engine_ch,
             was_ai_active && !is_ai_active,
         )
     };
@@ -432,6 +436,12 @@ async fn apply_settings_side_effects(
         state
             .ai
             .sync_active_tier(saved.accessibility.translation_model_tier)
+            .await;
+    }
+    if ai_engine_changed {
+        state
+            .ai
+            .set_engine(saved.accessibility.translation_engine)
             .await;
     }
     if ai_disabled_now {
@@ -1005,10 +1015,16 @@ pub(crate) async fn purge_all_page_cache(
 /// Clears both the local disk image cache and the in-memory chapter cache (never touches manga settings).
 #[tauri::command]
 pub(crate) async fn clear_image_cache(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CacheInfo, AppError> {
     state.images.clear().await?;
     state.chapters.invalidate_all();
+    // Explicit user cache clear also purges transient AI Tier 2/3 caches while preserving Tier 1 context/glossary.
+    let _ = state
+        .ai
+        .hard_unload_and_purge_with_db(Some(&app), &state.db)
+        .await;
     state.images.info().await
 }
 
@@ -1704,17 +1720,15 @@ pub(crate) async fn ai_cancel_jobs(
     Ok(state.ai.cancel_jobs(Some(&app)).await)
 }
 
-/// Cancels active AI jobs, hard-unloads all native runtimes/sidecars, clears RAM caches, and purges
-/// all transient AI disk cache files under `<data_dir>/cache/ai/`.
+/// Cancels active AI jobs, hard-unloads all native runtimes/sidecars, and clears transient RAM
+/// and disk AI caches under `<data_dir>/cache/ai/` while preserving bounded SQLite Tier 1/2/3
+/// caches for instant 0ms re-open.
 #[tauri::command]
 pub(crate) async fn ai_hard_unload_and_purge(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AiStatusView, AppError> {
-    state
-        .ai
-        .hard_unload_and_purge_with_db(Some(&app), &state.db)
-        .await
+    state.ai.hard_unload_and_purge(Some(&app)).await
 }
 
 /// Switches the active AI translation engine (`gg_translate` or `ai_local`).
@@ -1731,7 +1745,7 @@ pub(crate) async fn ai_set_engine(
         let sanitized = current.sanitized();
         *state.settings.write().await = sanitized.clone();
         let _ = state.db.save_settings(&sanitized).await;
-        let _ = app.emit("settings-changed", &sanitized);
+        let _ = app.emit("settings://changed", &sanitized);
     }
     Ok(state.ai.status(Some(&app)).await)
 }
@@ -1763,14 +1777,22 @@ pub(crate) async fn ai_save_series_context(
         .await
 }
 
-/// Re-runs the 3-Stream Context pipeline for `series_id` using `manga.description` and saves it
-/// with `context_locked = true`.
+/// Re-runs the 3-Stream Context pipeline for `series_id` using `manga.description` (Stream 1)
+/// and any cached Tier 2 OCR boxes for the series's chapters (Stream 2), saving with
+/// `context_locked = true`.
 #[tauri::command]
 pub(crate) async fn ai_rescan_series_context(
     state: State<'_, Arc<AppState>>,
     series_id: i64,
     raw_description: Option<String>,
 ) -> Result<crate::services::ai::SeriesContextView, AppError> {
+    #[derive(serde::Deserialize)]
+    struct StoredOcrBox {
+        bbox: [u16; 4],
+        text: String,
+        confidence: f32,
+    }
+
     let desc = match raw_description {
         Some(d) => Some(d),
         None => state
@@ -1781,12 +1803,33 @@ pub(crate) async fn ai_rescan_series_context(
             .flatten()
             .and_then(|m| m.description),
     };
+
+    let mut chapter_bubbles = Vec::new();
+    if let Ok(ocr_pages) = state.db.get_recent_ocr_json_for_series(series_id, 6).await {
+        for page_json in ocr_pages {
+            if let Ok(boxes) = serde_json::from_str::<Vec<StoredOcrBox>>(&page_json) {
+                let raw_boxes: Vec<crate::services::ai::clustering::RawOcrBox> = boxes
+                    .into_iter()
+                    .map(|b| crate::services::ai::clustering::RawOcrBox {
+                        bbox: b.bbox,
+                        text: b.text,
+                        confidence: b.confidence,
+                    })
+                    .collect();
+                chapter_bubbles.extend(crate::services::ai::clustering::cluster_and_order_bubbles(
+                    &raw_boxes,
+                    crate::services::ai::ReadingLayoutMode::Manga,
+                ));
+            }
+        }
+    }
+
     let (_tx, rx) = tokio::sync::watch::channel(0_u64);
     crate::services::ai::context_pipeline::run_three_stream_context(
         &state.db,
         series_id,
         desc.as_deref(),
-        &[],
+        &chapter_bubbles,
         &rx,
         0,
     )

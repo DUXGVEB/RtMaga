@@ -225,7 +225,6 @@ bool llama_abort_cb(void* data) {
 }
 
 struct DirectLlamaState {
-    std::mutex mu;
     bool backend_initialized = false;
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
@@ -256,13 +255,11 @@ struct DirectLlamaState {
         }
     }
 
-    bool ensure_loaded(
+    bool ensure_model_loaded(
         const std::string& model_path,
-        const std::string& mmproj_path,
         std::string& error_out
     ) {
-        if (model != nullptr && ctx != nullptr && mtmd != nullptr &&
-            loaded_model_path == model_path && loaded_mmproj_path == mmproj_path) {
+        if (model != nullptr && ctx != nullptr && loaded_model_path == model_path) {
             return true;
         }
 
@@ -274,7 +271,7 @@ struct DirectLlamaState {
         const bool vulkan_available = probe_vulkan_hardware();
         const int32_t threads = optimal_inference_threads();
 
-        auto load_with_gpu_layers = [&](int32_t ngl) -> bool {
+        auto load_core_with_gpu_layers = [&](int32_t ngl) -> bool {
             llama_model_params mparams = llama_model_default_params();
             mparams.n_gpu_layers = ngl;
             mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
@@ -301,39 +298,62 @@ struct DirectLlamaState {
             }
 
             llama_set_abort_callback(ctx, &llama_abort_cb, &g_abort_flag);
-
-            mtmd_context_params mtmd_params = mtmd_context_params_default();
-            mtmd_params.use_gpu = (ngl > 0);
-            mtmd_params.print_timings = false;
-            mtmd_params.n_threads = threads;
-
-            mtmd = mtmd_init_from_file(mmproj_path.c_str(), model, mtmd_params);
-            if (mtmd == nullptr) {
-                llama_free(ctx);
-                ctx = nullptr;
-                llama_model_free(model);
-                model = nullptr;
-                return false;
-            }
-
             using_vulkan = (ngl > 0);
             loaded_model_path = model_path;
-            loaded_mmproj_path = mmproj_path;
             return true;
         };
 
-        if (vulkan_available && load_with_gpu_layers(99)) {
-            log_info("Loaded Tier-2 Qwen3-VL via Vulkan GPU offload (n_ctx=2048, FA=on, KV=q8_0, mmap=on)");
+        if (vulkan_available && load_core_with_gpu_layers(99)) {
+            log_info("Loaded Tier-2 Qwen3-VL core via Vulkan GPU offload (n_ctx=2048, FA=on, KV=q8_0, mmap=on)");
             return true;
         }
-        if (load_with_gpu_layers(0)) {
-            log_info("Loaded Tier-2 Qwen3-VL via CPU fallback (n_ctx=2048, FA=on, KV=q8_0, mmap=on)");
+        if (load_core_with_gpu_layers(0)) {
+            log_info("Loaded Tier-2 Qwen3-VL core via CPU fallback (n_ctx=2048, FA=on, KV=q8_0, mmap=on)");
             return true;
         }
 
         hard_unload();
-        error_out = "Failed to initialize llama.cpp / mtmd context for Tier-2 VLM weights";
+        error_out = "Failed to initialize llama.cpp model/context for Tier-2 weights";
         return false;
+    }
+
+    bool ensure_loaded(
+        const std::string& model_path,
+        const std::string& mmproj_path,
+        std::string& error_out
+    ) {
+        if (!ensure_model_loaded(model_path, error_out)) {
+            return false;
+        }
+        if (mmproj_path.empty()) {
+            return true;
+        }
+        if (mtmd != nullptr && loaded_mmproj_path == mmproj_path) {
+            return true;
+        }
+        if (mtmd != nullptr) {
+            mtmd_free(mtmd);
+            mtmd = nullptr;
+            loaded_mmproj_path.clear();
+        }
+
+        const int32_t threads = optimal_inference_threads();
+        mtmd_context_params mtmd_params = mtmd_context_params_default();
+        mtmd_params.use_gpu = using_vulkan;
+        mtmd_params.print_timings = false;
+        mtmd_params.n_threads = threads;
+
+        mtmd = mtmd_init_from_file(mmproj_path.c_str(), model, mtmd_params);
+        if (mtmd == nullptr && using_vulkan) {
+            mtmd_params.use_gpu = false;
+            mtmd = mtmd_init_from_file(mmproj_path.c_str(), model, mtmd_params);
+        }
+        if (mtmd == nullptr) {
+            error_out = "Failed to initialize mtmd multimodal projector for Tier-2 VLM";
+            return false;
+        }
+        loaded_mmproj_path = mmproj_path;
+        return true;
     }
 
     bool infer_page(
@@ -743,11 +763,17 @@ Java_com_rtmaga_reader_LlamaMtmdBridge_nativeInferText(
     jfloat temperature,
     jint max_tokens
 ) {
-    g_abort_flag.store(false, std::memory_order_release);
-
     const std::string model_path = jstring_to_utf8(env, j_model_path);
     const std::string system_prompt = jstring_to_utf8(env, j_system_prompt);
     const std::string user_prompt = jstring_to_utf8(env, j_user_prompt);
+
+    if (model_path.empty()) {
+        throw_runtime_exception(env, "Missing modelPath for Tier-2 text inference");
+        return nullptr;
+    }
+
+    g_abort_flag.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_runtime_mutex);
 
 #ifdef RTMAGA_HAS_LLAMA_CPP
     if (g_abort_flag.load(std::memory_order_acquire)) {
@@ -755,9 +781,8 @@ Java_com_rtmaga_reader_LlamaMtmdBridge_nativeInferText(
         return nullptr;
     }
 
-    std::lock_guard<std::mutex> lock(g_direct_state.mu);
     std::string error_msg;
-    if (!g_direct_state.ensure_loaded(model_path, "", error_msg)) {
+    if (!g_direct_state.ensure_model_loaded(model_path, error_msg)) {
         log_warn(error_msg.c_str());
         throw_runtime_exception(env, error_msg);
         return nullptr;
@@ -769,7 +794,15 @@ Java_com_rtmaga_reader_LlamaMtmdBridge_nativeInferText(
         return nullptr;
     }
 
-    const std::string full_prompt = system_prompt + "\n\n" + user_prompt;
+    // Format with Qwen3 ChatML + empty <think> block to suppress chain-of-thought reasoning.
+    std::string full_prompt;
+    full_prompt.reserve(system_prompt.size() + user_prompt.size() + 128);
+    full_prompt += "<|im_start|>system\n";
+    full_prompt += system_prompt;
+    full_prompt += "<|im_end|>\n<|im_start|>user\n";
+    full_prompt += user_prompt;
+    full_prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
+
     const int n_prompt = -llama_tokenize(
         vocab,
         full_prompt.c_str(),
@@ -797,57 +830,127 @@ Java_com_rtmaga_reader_LlamaMtmdBridge_nativeInferText(
         return nullptr;
     }
 
-    llama_memory_clear(llama_get_memory(g_direct_state.ctx), true);
+    const int32_t max_prompt_tokens = kContextSize - 64;
+    if (static_cast<int32_t>(prompt_tokens.size()) > max_prompt_tokens) {
+        prompt_tokens.resize(static_cast<size_t>(max_prompt_tokens));
+    }
+    const int32_t total_prompt = static_cast<int32_t>(prompt_tokens.size());
 
-    // Check abort before prefill.
+    reset_kv_cache_stateless(g_direct_state.ctx);
+
     if (g_abort_flag.load(std::memory_order_acquire)) {
+        reset_kv_cache_stateless(g_direct_state.ctx);
         throw_runtime_exception(env, "Tier-2 text inference cancelled before prefill");
         return nullptr;
     }
 
-    // Prefill in chunks, checking g_abort_flag across prefill.
+    llama_batch_ext* batch = llama_batch_ext_init(g_direct_state.ctx);
+    if (batch == nullptr) {
+        reset_kv_cache_stateless(g_direct_state.ctx);
+        throw_runtime_exception(env, "Failed to allocate llama_batch_ext for text inference");
+        return nullptr;
+    }
+
+    // Prefill in chunks, checking g_abort_flag across chunks.
     const int32_t batch_cap = 256;
-    for (int32_t offset = 0; offset < n_prompt; offset += batch_cap) {
+    llama_pos n_past = 0;
+    for (int32_t offset = 0; offset < total_prompt; offset += batch_cap) {
         if (g_abort_flag.load(std::memory_order_acquire)) {
+            llama_batch_ext_free(batch);
+            reset_kv_cache_stateless(g_direct_state.ctx);
             throw_runtime_exception(env, "Tier-2 text inference cancelled during prefill");
             return nullptr;
         }
-        const int32_t chunk = std::min(batch_cap, n_prompt - offset);
-        llama_batch batch = llama_batch_get_one(prompt_tokens.data() + offset, chunk);
-        if (llama_decode(g_direct_state.ctx, batch) != 0) {
-            throw_runtime_exception(env, "llama_decode failed during text prefill");
+        const int32_t chunk = std::min(batch_cap, total_prompt - offset);
+        llama_batch_ext_clear(batch);
+        for (int32_t i = 0; i < chunk; ++i) {
+            const int32_t b_idx = llama_batch_ext_add_token(batch, 0, prompt_tokens[static_cast<size_t>(offset + i)]);
+            if (b_idx < 0) {
+                llama_batch_ext_free(batch);
+                reset_kv_cache_stateless(g_direct_state.ctx);
+                throw_runtime_exception(env, "Failed to add prompt token to batch");
+                return nullptr;
+            }
+            llama_pos pos = n_past + i;
+            llama_batch_ext_set_pos(batch, b_idx, &pos);
+            const bool is_last = (offset + i + 1 == total_prompt);
+            llama_batch_ext_set_output_logits(batch, b_idx, is_last);
+        }
+        if (llama_process(g_direct_state.ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+            llama_batch_ext_free(batch);
+            reset_kv_cache_stateless(g_direct_state.ctx);
+            throw_runtime_exception(env, "llama_process failed during text prefill");
             return nullptr;
         }
+        n_past += chunk;
     }
 
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler* smpl = llama_sampler_chain_init(sparams);
-    llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
-    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    if (temperature <= 0.01f) {
+        llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    } else {
+        llama_sampler_chain_add(smpl, llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    }
 
     std::string output;
-    const int32_t limit = max_tokens > 0 ? max_tokens : 1024;
+    output.reserve(1024);
+    std::vector<char> piece_buf(256);
+    const int32_t limit = max_tokens > 0 ? std::min<int32_t>(max_tokens, 1024) : 1024;
     for (int32_t step = 0; step < limit; ++step) {
         if (g_abort_flag.load(std::memory_order_acquire)) {
             llama_sampler_free(smpl);
+            llama_batch_ext_free(batch);
+            reset_kv_cache_stateless(g_direct_state.ctx);
             throw_runtime_exception(env, "Tier-2 text inference cancelled during decode");
             return nullptr;
         }
-        llama_token tok = llama_sampler_sample(smpl, g_direct_state.ctx, -1);
+        const llama_token tok = llama_sampler_sample(smpl, g_direct_state.ctx, -1);
+        llama_sampler_accept(smpl, tok);
         if (llama_vocab_is_eog(vocab, tok)) {
             break;
         }
-        char buf[256];
-        const int n = llama_token_to_piece(vocab, tok, buf, sizeof(buf), 0, true);
-        if (n > 0) {
-            output.append(buf, static_cast<size_t>(n));
+        int32_t n = llama_token_to_piece(
+            vocab,
+            tok,
+            piece_buf.data(),
+            static_cast<int32_t>(piece_buf.size()),
+            0,
+            false
+        );
+        if (n < 0) {
+            piece_buf.resize(static_cast<size_t>(-n) + 16);
+            n = llama_token_to_piece(
+                vocab,
+                tok,
+                piece_buf.data(),
+                static_cast<int32_t>(piece_buf.size()),
+                0,
+                false
+            );
         }
-        llama_batch next_batch = llama_batch_get_one(&tok, 1);
-        if (llama_decode(g_direct_state.ctx, next_batch) != 0) {
+        if (n > 0) {
+            output.append(piece_buf.data(), static_cast<size_t>(n));
+        }
+        if (n_past + 1 >= kContextSize) {
             break;
         }
+        llama_batch_ext_clear(batch);
+        const int32_t b_idx = llama_batch_ext_add_token(batch, 0, tok);
+        if (b_idx < 0) {
+            break;
+        }
+        llama_batch_ext_set_pos(batch, b_idx, &n_past);
+        llama_batch_ext_set_output_logits(batch, b_idx, true);
+        if (llama_process(g_direct_state.ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
+            break;
+        }
+        ++n_past;
     }
     llama_sampler_free(smpl);
+    llama_batch_ext_free(batch);
+    reset_kv_cache_stateless(g_direct_state.ctx);
     return env->NewStringUTF(output.c_str());
 #else
     (void)model_path;

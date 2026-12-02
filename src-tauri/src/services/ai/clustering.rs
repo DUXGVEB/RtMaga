@@ -1,8 +1,6 @@
 //! Spatial OCR box clustering, reading-order sorting, role classification, and context-scan
 //! text filtering.
 
-use std::cmp::Ordering;
-
 use crate::services::ai::preprocess::{NORMALIZED_COORD_MAX, clamp_unit_f32};
 use crate::services::ai::{BubbleRole, NormalizedRect, ReadingLayoutMode};
 
@@ -161,11 +159,7 @@ pub(crate) fn cluster_and_order_bubbles(
         .into_iter()
         .filter(|g| !g.is_empty())
         .map(|mut group| {
-            group.sort_by(|a, b| {
-                a.bbox[1]
-                    .cmp(&b.bbox[1])
-                    .then_with(|| a.bbox[0].cmp(&b.bbox[0]))
-            });
+            sort_lines_inside_bubble(&mut group, layout);
             let mut min_x = u16::MAX;
             let mut min_y = u16::MAX;
             let mut max_x = 0_u16;
@@ -183,7 +177,7 @@ pub(crate) fn cluster_and_order_bubbles(
             }
 
             let bbox = [min_x, min_y, max_x, max_y];
-            let source_text = texts.join(" ");
+            let source_text = join_bubble_lines(&texts);
             let role = classify_bubble_role(bbox, group.len(), &source_text);
             #[expect(
                 clippy::as_conversions,
@@ -203,13 +197,133 @@ pub(crate) fn cluster_and_order_bubbles(
         })
         .collect();
 
-    bubbles.sort_by(|a, b| compare_reading_order(a.bbox, b.bbox, layout));
+    order_bubbles_in_reading_order(&mut bubbles, layout);
 
     for (idx, bubble) in bubbles.iter_mut().enumerate() {
         bubble.id = u32::try_from(idx + 1).unwrap_or(u32::MAX);
     }
 
     bubbles
+}
+
+fn is_cjk_or_kana(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF
+    )
+}
+
+fn join_bubble_lines(lines: &[&str]) -> String {
+    let mut out = String::new();
+    for &seg in lines {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let (Some(prev), Some(next)) = (out.chars().last(), trimmed.chars().next())
+            && !(is_cjk_or_kana(prev) && is_cjk_or_kana(next))
+        {
+            out.push(' ');
+        }
+        out.push_str(trimmed);
+    }
+    out
+}
+
+/// Orders constituent OCR line boxes inside one speech bubble:
+/// - Vertical manga columns (predominantly tall/narrow boxes in `Manga` layout): right-to-left,
+///   then top-to-bottom.
+/// - Horizontal lines: top-to-bottom, then left-to-right.
+fn sort_lines_inside_bubble(group: &mut [&RawOcrBox], layout: ReadingLayoutMode) {
+    if group.len() <= 1 {
+        return;
+    }
+    let vertical_count = group
+        .iter()
+        .filter(|b| {
+            let w = u32::from(b.bbox[2].saturating_sub(b.bbox[0]));
+            let h = u32::from(b.bbox[3].saturating_sub(b.bbox[1]));
+            h.saturating_mul(4) > w.saturating_mul(5)
+        })
+        .count();
+    let is_vertical_rtl =
+        layout == ReadingLayoutMode::Manga && vertical_count.saturating_mul(2) >= group.len();
+
+    if is_vertical_rtl {
+        group.sort_by(|a, b| {
+            let a_cx = u32::midpoint(u32::from(a.bbox[0]), u32::from(a.bbox[2]));
+            let b_cx = u32::midpoint(u32::from(b.bbox[0]), u32::from(b.bbox[2]));
+            b_cx.cmp(&a_cx)
+                .then_with(|| a.bbox[1].cmp(&b.bbox[1]))
+                .then_with(|| b.bbox[2].cmp(&a.bbox[2]))
+        });
+    } else {
+        group.sort_by(|a, b| {
+            a.bbox[1]
+                .cmp(&b.bbox[1])
+                .then_with(|| a.bbox[0].cmp(&b.bbox[0]))
+        });
+    }
+}
+
+/// Deterministic, strictly total-ordered reading-order sort (`Manga`: banded RTL + TTB;
+/// `Webtoon`: strict TTB + LTR). Avoids non-transitive pairwise overlap comparators.
+fn order_bubbles_in_reading_order(bubbles: &mut Vec<ClusteredBubble>, layout: ReadingLayoutMode) {
+    if bubbles.len() <= 1 {
+        return;
+    }
+    match layout {
+        ReadingLayoutMode::Webtoon => {
+            bubbles.sort_by(|a, b| {
+                a.bbox[1]
+                    .cmp(&b.bbox[1])
+                    .then_with(|| a.bbox[0].cmp(&b.bbox[0]))
+            });
+        }
+        ReadingLayoutMode::Manga => {
+            // 1. Sort strictly top-to-bottom (ties right-to-left).
+            bubbles.sort_by(|a, b| {
+                a.bbox[1]
+                    .cmp(&b.bbox[1])
+                    .then_with(|| b.bbox[2].cmp(&a.bbox[2]))
+                    .then_with(|| b.bbox[0].cmp(&a.bbox[0]))
+            });
+
+            // 2. Partition into vertical reading bands where consecutive bubbles share >=30%
+            //    vertical overlap with the active band, then sort each band strictly RTL.
+            let mut bands: Vec<(u16, u16, Vec<ClusteredBubble>)> = Vec::new();
+            for bubble in bubbles.drain(..) {
+                let b_top = bubble.bbox[1];
+                let b_bot = bubble.bbox[3];
+                let b_h = b_bot.saturating_sub(b_top);
+                if let Some((band_top, band_bot, items)) = bands.last_mut() {
+                    let overlap = (*band_bot)
+                        .min(b_bot)
+                        .saturating_sub((*band_top).max(b_top));
+                    let band_h = band_bot.saturating_sub(*band_top);
+                    let min_h = b_h.min(band_h);
+                    if min_h > 0 && u32::from(overlap) * 10 >= u32::from(min_h) * 3 {
+                        *band_top = (*band_top).min(b_top);
+                        *band_bot = (*band_bot).max(b_bot);
+                        items.push(bubble);
+                        continue;
+                    }
+                }
+                bands.push((b_top, b_bot, vec![bubble]));
+            }
+
+            for (_, _, mut band) in bands {
+                band.sort_by(|a, b| {
+                    let a_cx = u32::midpoint(u32::from(a.bbox[0]), u32::from(a.bbox[2]));
+                    let b_cx = u32::midpoint(u32::from(b.bbox[0]), u32::from(b.bbox[2]));
+                    b_cx.cmp(&a_cx)
+                        .then_with(|| a.bbox[1].cmp(&b.bbox[1]))
+                        .then_with(|| b.bbox[2].cmp(&a.bbox[2]))
+                });
+                bubbles.extend(band);
+            }
+        }
+    }
 }
 
 /// Extracts clean dialogue/narration text from clustered bubbles for context scanning,
@@ -262,23 +376,6 @@ fn union(parent: &mut [usize], a: usize, b: usize) {
     }
 }
 
-fn compare_reading_order(a: [u16; 4], b: [u16; 4], layout: ReadingLayoutMode) -> Ordering {
-    match layout {
-        ReadingLayoutMode::Webtoon => a[1].cmp(&b[1]).then_with(|| a[0].cmp(&b[0])),
-        ReadingLayoutMode::Manga => {
-            let overlap_y = a[3].min(b[3]).saturating_sub(a[1].max(b[1]));
-            let min_h = a[3].saturating_sub(a[1]).min(b[3].saturating_sub(b[1]));
-            if min_h > 0 && u32::from(overlap_y) * 10 >= u32::from(min_h) * 3 {
-                let a_cx = u32::midpoint(u32::from(a[0]), u32::from(a[2]));
-                let b_cx = u32::midpoint(u32::from(b[0]), u32::from(b[2]));
-                b_cx.cmp(&a_cx).then_with(|| a[1].cmp(&b[1]))
-            } else {
-                a[1].cmp(&b[1]).then_with(|| b[2].cmp(&a[2]))
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +409,55 @@ mod tests {
         );
         assert_eq!(bubbles[1].id, 2, "second bubble id is 2");
         assert_eq!(bubbles[1].source_text, "Left bubble", "left lines merged");
+    }
+
+    #[test]
+    fn sorts_vertical_japanese_columns_rtl_without_spurious_spaces() {
+        let lines = vec![
+            RawOcrBox {
+                bbox: [400, 100, 430, 240],
+                text: "世界".to_owned(),
+                confidence: 0.92,
+            },
+            RawOcrBox {
+                bbox: [440, 100, 470, 240],
+                text: "こんにちは".to_owned(),
+                confidence: 0.95,
+            },
+        ];
+        let bubbles = cluster_and_order_bubbles(&lines, ReadingLayoutMode::Manga);
+        assert_eq!(bubbles.len(), 1, "adjacent vertical columns merge");
+        assert_eq!(
+            bubbles[0].source_text, "こんにちは世界",
+            "right column must precede left column with no CJK space"
+        );
+    }
+
+    #[test]
+    fn staircase_overlapping_bubbles_never_violate_total_order() {
+        // Staircase pattern where consecutive bubbles overlap vertically across many rows.
+        let mut lines = Vec::new();
+        for i in 0..24_u16 {
+            let y1 = i.saturating_mul(25);
+            let x1 = ((i % 4) * 240).min(850);
+            lines.push(RawOcrBox {
+                bbox: [x1, y1, x1 + 90, y1 + 45],
+                text: format!("B{i}"),
+                confidence: 0.9,
+            });
+        }
+        let bubbles = cluster_and_order_bubbles(&lines, ReadingLayoutMode::Manga);
+        assert!(
+            !bubbles.is_empty(),
+            "staircase bubbles ordered without panic"
+        );
+        for (idx, b) in bubbles.iter().enumerate() {
+            assert_eq!(
+                b.id,
+                u32::try_from(idx + 1).expect("small index"),
+                "sequential 1-based ids assigned"
+            );
+        }
     }
 
     #[test]

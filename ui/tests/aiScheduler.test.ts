@@ -239,3 +239,72 @@ test("Modal cancel/Esc: cancelAll aborts active & queued jobs and prevents re-tr
   assert.equal(scheduler.activeCount, 0);
   assert.equal(scheduler.queuedCount, 0);
 });
+
+test("Duplicate enqueue coalesces queued and active jobs with identical cacheKey", async () => {
+  let gateRelease!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    gateRelease = resolve;
+  });
+  let runsA = 0;
+  let runsB = 0;
+
+  const scheduler = new AiJobScheduler({ maxConcurrent: 1 });
+  scheduler.updateViewport("ch1", 0);
+
+  const a1 = scheduler.enqueue({
+    cacheKey: "ch1:0",
+    pageToken: "tok-0",
+    pageIndex: 0,
+    chapterId: "ch1",
+    priority: 0,
+    run: async () => {
+      runsA += 1;
+      await gate;
+      return makeResult("tok-0");
+    },
+  });
+  const a2 = scheduler.enqueue({
+    cacheKey: "ch1:0",
+    pageToken: "tok-0",
+    pageIndex: 0,
+    chapterId: "ch1",
+    priority: 0,
+    run: async () => {
+      runsA += 1;
+      return makeResult("tok-0");
+    },
+  });
+
+  const b1 = scheduler.enqueue({
+    cacheKey: "ch1:1",
+    pageToken: "tok-1",
+    pageIndex: 1,
+    chapterId: "ch1",
+    priority: 1,
+    run: async () => {
+      runsB += 1;
+      return makeResult("tok-1");
+    },
+  });
+  const b2 = scheduler.enqueue({
+    cacheKey: "ch1:1",
+    pageToken: "tok-1",
+    pageIndex: 1,
+    chapterId: "ch1",
+    priority: 0,
+    run: async () => {
+      runsB += 1;
+      return makeResult("tok-1");
+    },
+  });
+
+  assert.equal(scheduler.queuedCount, 1, "duplicate queued cacheKey must not push second entry");
+  gateRelease();
+  const [ra1, ra2, rb1, rb2] = await Promise.all([a1, a2, b1, b2]);
+  assert.equal(runsA, 1, "active job runs exactly once");
+  assert.equal(runsB, 1, "coalesced queued job runs exactly once");
+  assert.equal(ra1?.pageKey, "tok-0");
+  assert.equal(ra2?.pageKey, "tok-0");
+  assert.equal(rb1?.pageKey, "tok-1");
+  assert.equal(rb2?.pageKey, "tok-1");
+});

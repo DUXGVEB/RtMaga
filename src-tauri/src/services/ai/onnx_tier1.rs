@@ -206,13 +206,29 @@ impl Tier1OnnxBackend {
 
                 let boxes = lines
                     .into_iter()
-                    .map(|l| crate::services::ai::clustering::RawOcrBox {
-                        bbox: l.bbox,
-                        text: String::new(),
-                        confidence: 0.88,
+                    .filter_map(|l| {
+                        let bbox = validate_normalized_bbox(l.bbox)?;
+                        let text = l.text.trim().to_owned();
+                        if text.is_empty() {
+                            return None;
+                        }
+                        Some(crate::services::ai::clustering::RawOcrBox {
+                            bbox,
+                            text,
+                            confidence: if l.confidence > 0.0 {
+                                l.confidence.clamp(0.0, 1.0)
+                            } else {
+                                0.88
+                            },
+                        })
                     })
                     .collect();
-                return Ok(Some((req.page.rgb.width(), req.page.rgb.height(), boxes)));
+                drop(tmp_file);
+                return Ok(Some((
+                    req.page.original_width,
+                    req.page.original_height,
+                    boxes,
+                )));
             }
         }
 

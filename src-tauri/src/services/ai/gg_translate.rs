@@ -1,9 +1,13 @@
-//! Free Google Translate (`translate_a/single`) batch translator with proxy support,
-//! exponential backoff, instant cancellation, and post-translation glossary substitution.
+//! Free Google Translate (`translate_a/single`) batch translator with pooled HTTP clients,
+//! proxy domain-rule support, POST payload transport, exponential backoff, instant cancellation,
+//! and post-translation glossary substitution.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use mangacore::ProxyConfig;
+use dashmap::DashMap;
+use mangacore::{ProxyConfig, ProxyEndpoint};
+use regex::Regex;
 use reqwest::Client;
 use tokio::sync::watch;
 
@@ -11,11 +15,28 @@ use crate::error::AppError;
 use crate::services::ai::clustering::ClusteredBubble;
 use crate::services::ai::protocol::{GlossaryTerm, apply_glossary_substitution};
 
-/// Delimiter used to batch multiple speech bubbles into a single HTTP GET request.
+/// Delimiter used to batch multiple speech bubbles into a single HTTP request.
 pub(crate) const GG_BATCH_DELIMITER: &str = "\n|||\n";
 
+const GG_ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
 const MAX_ATTEMPTS: u32 = 3;
 const BASE_BACKOFF_MS: u64 = 400;
+const MAX_PROXY_CLIENTS: usize = 8;
+
+static DIRECT_GG_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .user_agent("Mozilla/5.0")
+        .build()
+        .map_err(|e| format!("failed to build direct google translate HTTP client: {e}"))
+});
+
+static PROXY_GG_CLIENTS: LazyLock<DashMap<String, Client>> = LazyLock::new(DashMap::new);
+
+static DELIM_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\s*[|｜](?:\s*[|｜]){1,2}\s*").expect("gg delimiter regex is valid")
+});
 
 /// Translates a slice of [`ClusteredBubble`]s in a single batched Google Translate request.
 ///
@@ -45,19 +66,16 @@ pub(crate) async fn translate_bubbles_gg(
         .collect::<Vec<_>>()
         .join(GG_BATCH_DELIMITER);
 
-    let client = build_gg_client(proxy)?;
-    let mut url =
-        url::Url::parse("https://translate.googleapis.com/translate_a/single").map_err(|e| {
-            AppError::Network {
-                message: format!("invalid google translate url: {e}"),
-            }
-        })?;
+    let mut url = url::Url::parse(GG_ENDPOINT).map_err(|e| AppError::Network {
+        message: format!("invalid google translate url: {e}"),
+    })?;
     url.query_pairs_mut()
         .append_pair("client", "gtx")
         .append_pair("sl", "auto")
         .append_pair("tl", target_lang)
-        .append_pair("dt", "t")
-        .append_pair("q", &joined);
+        .append_pair("dt", "t");
+
+    let client = resolve_gg_client(proxy, &url)?;
 
     let mut last_err = String::new();
     for attempt in 0..MAX_ATTEMPTS {
@@ -73,7 +91,10 @@ pub(crate) async fn translate_bubbles_gg(
                 }
                 continue;
             }
-            res = client.get(url.clone()).send() => res,
+            res = client
+                .post(url.clone())
+                .form(&[("q", joined.as_str())])
+                .send() => res,
         };
 
         match resp_res {
@@ -81,6 +102,9 @@ pub(crate) async fn translate_bubbles_gg(
                 let body = resp.text().await.map_err(|e| AppError::Network {
                     message: format!("failed to read google translate response: {e}"),
                 })?;
+                if *cancel_rx.borrow() != expected_gen {
+                    return Ok(None);
+                }
                 let translated = parse_gg_response(&body);
                 let results = split_and_apply_glossary(&translated, bubbles, glossary);
                 return Ok(Some(results));
@@ -114,34 +138,60 @@ pub(crate) async fn translate_bubbles_gg(
     Err(AppError::Network { message: last_err })
 }
 
-fn build_gg_client(proxy: Option<&ProxyConfig>) -> Result<Client, AppError> {
-    let mut builder = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .user_agent("Mozilla/5.0");
-
+fn resolve_gg_client(proxy: Option<&ProxyConfig>, url: &url::Url) -> Result<Client, AppError> {
     if let Some(cfg) = proxy
-        && cfg.enabled
+        && let Some((ep, _allow_direct_fallback)) = cfg.resolve_for_url(url)
+        && ep.is_configured()
     {
-        let ep = &cfg.default_proxy;
-        let host = ep.host.trim();
-        if !host.is_empty() && ep.port > 0 {
-            let scheme = ep.protocol.as_reqwest_scheme();
-            let proxy_url = format!("{scheme}://{host}:{}", ep.port);
-            let mut req_proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| AppError::Network {
-                message: format!("invalid proxy configuration for google translate: {e}"),
-            })?;
-            if let Some(user) = ep.username.as_deref().filter(|s| !s.is_empty()) {
-                let pass = ep.password.as_deref().unwrap_or("");
-                req_proxy = req_proxy.basic_auth(user, pass);
-            }
-            builder = builder.proxy(req_proxy);
-        }
+        return get_or_build_proxy_client(&ep);
     }
 
-    builder.build().map_err(|e| AppError::Network {
-        message: format!("failed to build google translate HTTP client: {e}"),
-    })
+    DIRECT_GG_CLIENT
+        .as_ref()
+        .cloned()
+        .map_err(|msg| AppError::Network {
+            message: msg.clone(),
+        })
+}
+
+fn get_or_build_proxy_client(ep: &ProxyEndpoint) -> Result<Client, AppError> {
+    let key = format!(
+        "{}://{}:{}|{}|{}",
+        ep.protocol.as_reqwest_scheme(),
+        ep.host.trim().to_ascii_lowercase(),
+        ep.port,
+        ep.username.as_deref().unwrap_or(""),
+        ep.password.as_deref().unwrap_or("")
+    );
+    if let Some(existing) = PROXY_GG_CLIENTS.get(&key) {
+        return Ok(existing.value().clone());
+    }
+
+    let scheme = ep.protocol.as_reqwest_scheme();
+    let proxy_url = format!("{scheme}://{}:{}", ep.host.trim(), ep.port);
+    let mut req_proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| AppError::Network {
+        message: format!("invalid proxy configuration for google translate: {e}"),
+    })?;
+    if let Some(user) = ep.username.as_deref().filter(|s| !s.is_empty()) {
+        let pass = ep.password.as_deref().unwrap_or("");
+        req_proxy = req_proxy.basic_auth(user, pass);
+    }
+
+    let built = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .user_agent("Mozilla/5.0")
+        .proxy(req_proxy)
+        .build()
+        .map_err(|e| AppError::Network {
+            message: format!("failed to build proxied google translate HTTP client: {e}"),
+        })?;
+
+    if PROXY_GG_CLIENTS.len() >= MAX_PROXY_CLIENTS {
+        PROXY_GG_CLIENTS.clear();
+    }
+    PROXY_GG_CLIENTS.insert(key, built.clone());
+    Ok(built)
 }
 
 fn parse_gg_response(body: &str) -> String {
@@ -165,7 +215,7 @@ fn split_and_apply_glossary(
     bubbles: &[ClusteredBubble],
     glossary: &[GlossaryTerm],
 ) -> Vec<String> {
-    let parts: Vec<&str> = translated.split("|||").map(str::trim).collect();
+    let parts: Vec<&str> = DELIM_SPLIT_RE.split(translated).map(str::trim).collect();
     bubbles
         .iter()
         .enumerate()
@@ -214,6 +264,21 @@ mod tests {
             out,
             vec!["Hello", "Akira-kun!"],
             "batch split and glossary applied"
+        );
+    }
+
+    #[test]
+    fn splits_fullwidth_and_spaced_pipe_delimiters_cleanly() {
+        let bubbles = vec![
+            sample_bubble(1, "一"),
+            sample_bubble(2, "二"),
+            sample_bubble(3, "三"),
+        ];
+        let out = split_and_apply_glossary("One ｜ | ｜ Two | | Three", &bubbles, &[]);
+        assert_eq!(
+            out,
+            vec!["One", "Two", "Three"],
+            "fullwidth and spaced pipes split into exact bubble count"
         );
     }
 

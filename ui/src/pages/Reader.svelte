@@ -2542,6 +2542,16 @@
     };
   });
 
+  // Auto-load Tier 1 series AI context & glossary when opening a series with AI enabled.
+  $effect(() => {
+    const sid = mangaId;
+    const active = aiTranslateOn;
+    const eng = aiTranslateStore.activeEngine;
+    if (sid > 0 && active) {
+      void aiTranslateStore.loadSeriesContext(sid, eng === "ai_local");
+    }
+  });
+
   // Reactive progressive AI driver: pauses while actively scrolling so 60/120fps reading stays
   // completely fluid, translates ONLY the visible page first (prioritizing bubbles closest to the
   // viewport center), and gently warms page +1 only after the active page finishes while idle.
@@ -2558,8 +2568,7 @@
     const lang = aiTranslateStore.effectiveTargetLang;
     const loading = loadingInitial;
     const scrolling = aiScrollSettling;
-    const gen = aiTranslateStore.generation;
-    void gen;
+    const cfgVer = aiTranslateStore.configVersion;
 
     if (aiPageDispatchTimer !== null) {
       window.clearTimeout(aiPageDispatchTimer);
@@ -2585,7 +2594,7 @@
     const warmNextToken =
       !horiz && pageIdx + 1 < chap.images.length ? chap.images[pageIdx + 1] : null;
 
-    const focusKey = `${chap.url}|${activeTokens.join(",")}|${translateMode ? "t" : "d"}|${engine}|${tier}|${lang}|${gen}`;
+    const focusKey = `${chap.url}|${activeTokens.join(",")}|${translateMode ? "t" : "d"}|${engine}|${tier}|${lang}|${cfgVer}`;
     if (focusKey === lastAiFocusKey) return;
 
     const movedPage = lastAiFocusKey !== "";
@@ -2593,7 +2602,6 @@
 
     if (movedPage) {
       aiTranslateStore.cancelJobs();
-      api.cancelChapterFetch().catch(() => {});
     }
 
     const focusY = measureActivePageFocusY(pageIdx);

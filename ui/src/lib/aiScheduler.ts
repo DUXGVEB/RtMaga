@@ -20,7 +20,7 @@ export interface AiScheduledJob {
   seq: number;
   controller: AbortController;
   aborted: boolean;
-  resolve: (result: PageAiResultView | null) => void;
+  waiters: Array<(result: PageAiResultView | null) => void>;
   run: (signal: AbortSignal) => Promise<PageAiResultView | null>;
 }
 
@@ -146,12 +146,26 @@ export class AiJobScheduler {
     const priority =
       params.priority ?? this.computePriority(params.chapterId, params.pageIndex) ?? 0;
 
-    // If already queued, bump its priority & seq (LIFO) and resolve the old waiter with null.
+    // Coalesce with an already-active non-aborted job for the exact same cacheKey.
+    const activeJob = this.active.get(params.cacheKey);
+    if (activeJob && !activeJob.aborted && !activeJob.controller.signal.aborted) {
+      activeJob.priority = Math.min(activeJob.priority, priority) as AiJobPriority;
+      return new Promise<PageAiResultView | null>((resolve) => {
+        activeJob.waiters.push(resolve);
+      });
+    }
+
+    // Coalesce with an already-queued non-aborted job: bump priority & LIFO seq without duplicating.
     const existingIdx = this.queue.findIndex((j) => j.cacheKey === params.cacheKey && !j.aborted);
     if (existingIdx !== -1) {
       const existing = this.queue[existingIdx];
       existing.priority = Math.min(existing.priority, priority) as AiJobPriority;
       existing.seq = ++this.seqCounter;
+      existing.run = params.run;
+      return new Promise<PageAiResultView | null>((resolve) => {
+        existing.waiters.push(resolve);
+        this.pump();
+      });
     }
 
     return new Promise<PageAiResultView | null>((resolve) => {
@@ -165,7 +179,7 @@ export class AiJobScheduler {
         seq: ++this.seqCounter,
         controller: new AbortController(),
         aborted: false,
-        resolve,
+        waiters: [resolve],
         run: params.run,
       };
       this.queue.push(job);
@@ -202,6 +216,13 @@ export class AiJobScheduler {
     return null;
   }
 
+  private settleJob(job: AiScheduledJob, result: PageAiResultView | null): void {
+    const waiters = job.waiters.splice(0, job.waiters.length);
+    for (const resolve of waiters) {
+      resolve(result);
+    }
+  }
+
   private abortJob(job: AiScheduledJob): void {
     if (job.aborted) return;
     job.aborted = true;
@@ -210,7 +231,7 @@ export class AiJobScheduler {
     } catch {
       // Ignore abort errors
     }
-    job.resolve(null);
+    this.settleJob(job, null);
   }
 
   private pickNextJob(): AiScheduledJob | undefined {
@@ -235,7 +256,7 @@ export class AiJobScheduler {
       const job = this.pickNextJob();
       if (!job) break;
       if (job.aborted || job.controller.signal.aborted) {
-        job.resolve(null);
+        this.settleJob(job, null);
         continue;
       }
       this.active.set(job.cacheKey, job);
@@ -257,21 +278,21 @@ export class AiJobScheduler {
         result.cancelled
       ) {
         job.aborted = true;
-        job.resolve(null);
+        this.settleJob(job, null);
         return;
       }
 
       if (this.onWriteCache) {
         this.onWriteCache(job.cacheKey, result);
       }
-      job.resolve(result);
+      this.settleJob(job, result);
     } catch (err) {
       if (job.aborted || job.controller.signal.aborted || isAbortError(err)) {
         job.aborted = true;
-        job.resolve(null);
+        this.settleJob(job, null);
         return;
       }
-      job.resolve(null);
+      this.settleJob(job, null);
     } finally {
       const current = this.active.get(job.cacheKey);
       if (current === job) {

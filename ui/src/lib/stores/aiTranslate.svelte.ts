@@ -80,6 +80,8 @@ class AiTranslateStore {
 
   peekOriginal = $state(false);
   generation = $state(0);
+  /** Incremented only on explicit user config changes (engine/tier/lang/resume) to avoid $effect loops with cancelJobs(). */
+  configVersion = $state(0);
   pageCache = $state<Record<string, PageAiResultView>>({});
   inFlightPages = $state<Record<string, boolean>>({});
   pageErrors = $state<Record<string, string>>({});
@@ -171,7 +173,14 @@ class AiTranslateStore {
     try {
       await api.onSettingsChanged((nextSettings) => {
         const nextTier = nextSettings.accessibility.translationModelTier;
-        if (this.status && nextTier !== this.status.activeTier) {
+        const nextEngine = nextSettings.accessibility.translationEngine ?? "gg_translate";
+        if (
+          this.status &&
+          (nextTier !== this.status.activeTier || nextEngine !== this.status.activeEngine)
+        ) {
+          this.lastEffectiveEngine = null;
+          this.lastFallbackFromAiLocal = false;
+          this.configVersion += 1;
           void this.refreshStatus();
         }
       });
@@ -218,6 +227,7 @@ class AiTranslateStore {
     this.pageErrors = {};
     this.pageMissingPacks = {};
     this.generation += 1;
+    this.configVersion += 1;
     settingsStore.update((d) => {
       d.accessibility.translationTargetLang = lang;
     });
@@ -298,16 +308,15 @@ class AiTranslateStore {
     if (next) {
       this.translationPaused = false;
       this.dismissedNmtPromptSig = "";
+      this.missingNmtPrompt = null;
       this.lastError = null;
-      if (!settingsStore.value.accessibility.firstAiPromptSeen) {
-        this.pendingEnableMode = "translate";
-        this.firstUseModalOpen = true;
-        void this.refreshStatus();
-        return;
-      }
+      // v4.1.0 Dual-Engine: enabling GG Translate (or AI Local with automatic GG fallback)
+      // starts immediately without blocking on legacy OPUS-MT / first-use modals.
       settingsStore.update((d) => {
+        d.accessibility.firstAiPromptSeen = true;
         d.accessibility.aiTranslationOverlay = true;
       });
+      this.configVersion += 1;
       void this.refreshStatus();
       return;
     }
@@ -352,6 +361,7 @@ class AiTranslateStore {
   resumeTranslation() {
     this.translationPaused = false;
     this.generation += 1;
+    this.configVersion += 1;
   }
 
   async confirmDownloadMissingNmtPacks(): Promise<boolean> {
@@ -367,17 +377,12 @@ class AiTranslateStore {
     const mode = this.pendingEnableMode ?? "translate";
     this.firstUseModalOpen = false;
     this.pendingEnableMode = null;
-    if (this.status?.activeTier !== "lite") {
-      try {
-        this.status = await api.aiSetTier("lite");
-      } catch {
-        // Non-fatal in preview or already active.
-      }
-    }
+    await this.setEngine("gg_translate");
     this.generation += 1;
-    this.clearRamCache();
+    this.configVersion += 1;
     settingsStore.update((d) => {
       d.accessibility.firstAiPromptSeen = true;
+      d.accessibility.translationEngine = "gg_translate";
       d.accessibility.translationModelTier = "lite";
       if (mode === "translate") {
         d.accessibility.aiTranslationOverlay = true;
@@ -396,11 +401,13 @@ class AiTranslateStore {
     const mode = this.pendingEnableMode ?? "translate";
     this.firstUseModalOpen = false;
     this.pendingEnableMode = null;
+    await this.setEngine("ai_local");
     if (this.tier2Ready) {
       await this.setTier("qwen3_vl_2b");
     }
     settingsStore.update((d) => {
       d.accessibility.firstAiPromptSeen = true;
+      d.accessibility.translationEngine = "ai_local";
       if (mode === "translate") {
         d.accessibility.aiTranslationOverlay = true;
       } else {
@@ -426,6 +433,7 @@ class AiTranslateStore {
         d.accessibility.translationModelTier = next.activeTier;
       });
       this.generation += 1;
+      this.configVersion += 1;
       this.clearRamCache();
       return true;
     } catch (err) {
@@ -469,6 +477,7 @@ class AiTranslateStore {
           d.accessibility.translationModelTier = next.activeTier;
         });
         this.generation += 1;
+        this.configVersion += 1;
         this.clearRamCache();
         toasts.push(settingsStore.t.a11yDownloadCompleteToast, "success", 2800);
         return true;
@@ -596,6 +605,7 @@ class AiTranslateStore {
         d.accessibility.translationModelTier = next.activeTier;
       });
       this.generation += 1;
+      this.configVersion += 1;
       this.clearRamCache();
       toasts.push(settingsStore.t.a11yModelDeletedToast, "info", 2400);
       return true;
@@ -618,6 +628,7 @@ class AiTranslateStore {
     this.lastEffectiveEngine = null;
     this.lastFallbackFromAiLocal = false;
     this.generation += 1;
+    this.configVersion += 1;
     settingsStore.update((draft) => {
       draft.accessibility.translationEngine = engine;
     });
@@ -819,7 +830,7 @@ class AiTranslateStore {
       pageIndex: opts.pageIndex,
       chapterId: opts.chapterId,
       priority: opts.priority,
-      run: () => this.processPage(pageToken, opts),
+      run: (signal) => this.processPage(pageToken, { ...opts, signal }),
     });
   }
 
@@ -833,9 +844,10 @@ class AiTranslateStore {
       pageIndex?: number | null;
       layout?: ReadingLayoutMode | null;
       engineOverride?: TranslationEngine | null;
+      signal?: AbortSignal;
     }
   ): Promise<PageAiResultView | null> {
-    if (!pageToken || this.translationPaused) return null;
+    if (!pageToken || this.translationPaused || opts.signal?.aborted) return null;
     const a11y = settingsStore.value.accessibility;
     if (!a11y.aiTranslationOverlay && !a11y.bubbleAutoZoom) {
       return null;
@@ -870,6 +882,7 @@ class AiTranslateStore {
         }
         const beforeInvoke = settingsStore.value.accessibility;
         if (
+          opts.signal?.aborted ||
           gen !== this.generation ||
           (!beforeInvoke.aiTranslationOverlay && !beforeInvoke.bubbleAutoZoom)
         ) {
@@ -891,6 +904,7 @@ class AiTranslateStore {
           (partial) => {
             const cur = settingsStore.value.accessibility;
             if (
+              opts.signal?.aborted ||
               partial.cancelled ||
               partial.aborted ||
               gen !== this.generation ||
@@ -904,6 +918,7 @@ class AiTranslateStore {
         );
         const cur = settingsStore.value.accessibility;
         if (
+          opts.signal?.aborted ||
           res.cancelled ||
           res.aborted ||
           gen !== this.generation ||

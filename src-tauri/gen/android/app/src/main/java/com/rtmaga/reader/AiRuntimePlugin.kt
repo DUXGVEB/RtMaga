@@ -303,8 +303,110 @@ class AiRuntimePlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun recognizeTier1OcrOnly(invoke: Invoke) {
-    // Reuses Tier 1 PP-OCRv6_tiny detection + recognition without NMT translation.
-    detectTier1BubbleGroups(invoke)
+    val args = try {
+      invoke.parseArgs(DetectGroupsArgs::class.java)
+    } catch (ex: Exception) {
+      invoke.reject(ex.message ?: "Invalid recognizeTier1OcrOnly arguments")
+      return
+    }
+
+    val myGen = jobGeneration.incrementAndGet()
+    cancelFlag.set(false)
+
+    aiExecutor.execute {
+      try {
+        if (isCancelled(myGen)) {
+          invoke.resolve(encodeOcrBoxesReply(emptyList()))
+          return@execute
+        }
+        val imageFile = File(args.imagePath)
+        if (args.imagePath.isBlank() || !imageFile.isFile) {
+          invoke.reject("Input page image does not exist: ${args.imagePath}")
+          return@execute
+        }
+        val bitmap = getOrDecodeCachedBitmap(imageFile, MAX_INFER_SIDE)
+          ?: throw IllegalStateException("Failed to decode image for Tier-1 OCR")
+        if (isCancelled(myGen)) {
+          invoke.resolve(encodeOcrBoxesReply(emptyList()))
+          return@execute
+        }
+
+        val detPair = runCatching { ensureDetSession() }.getOrNull()
+        val lineBoxes = if (detPair != null) {
+          detectTextBoxesOnnx(detPair.first, detPair.second, bitmap, myGen)
+        } else {
+          detectFallbackSpeechBubbles(bitmap, myGen)
+        }
+        if (isCancelled(myGen) || lineBoxes.isEmpty()) {
+          invoke.resolve(encodeOcrBoxesReply(emptyList()))
+          return@execute
+        }
+
+        val recBundle = runCatching { ensureRecSession() }.getOrNull()
+        if (recBundle == null) {
+          invoke.resolve(
+            encodeOcrBoxesReply(
+              emptyList(),
+              error = "Built-in Lite OCR recognition model (rec.onnx) failed to initialize"
+            )
+          )
+          return@execute
+        }
+
+        val (env, recSess, charDict) = recBundle
+        val focusY = args.focusY.coerceIn(0, 1000)
+        val sortedBoxes = lineBoxes
+          .sortedBy { lb ->
+            val cy = (lb[1] + lb[3]) / 2
+            abs(cy - focusY)
+          }
+          .take(MAX_REGIONS_PER_PAGE * 3)
+
+        val recognized = ArrayList<Pair<IntArray, String>>(sortedBoxes.size)
+        for (lb in sortedBoxes) {
+          if (isCancelled(myGen)) {
+            invoke.resolve(encodeOcrBoxesReply(emptyList()))
+            return@execute
+          }
+          val text = recognizeBoxAdaptiveOnnx(env, recSess, charDict, bitmap, lb).trim()
+          if (text.isNotEmpty()) {
+            recognized.add(lb to text)
+          }
+        }
+        invoke.resolve(encodeOcrBoxesReply(recognized))
+      } catch (ex: Exception) {
+        if (isCancelled(myGen)) {
+          invoke.resolve(encodeOcrBoxesReply(emptyList()))
+        } else {
+          invoke.reject(ex.message ?: ex.toString())
+        }
+      }
+    }
+  }
+
+  private fun encodeOcrBoxesReply(
+    items: List<Pair<IntArray, String>>,
+    error: String? = null
+  ): JSObject {
+    val arr = JSArray()
+    for ((box, text) in items) {
+      val bboxArr = JSArray()
+      bboxArr.put(box[0])
+      bboxArr.put(box[1])
+      bboxArr.put(box[2])
+      bboxArr.put(box[3])
+      val obj = JSObject()
+      obj.put("bbox", bboxArr)
+      obj.put("text", text)
+      obj.put("confidence", 0.9)
+      arr.put(obj)
+    }
+    val res = JSObject()
+    res.put("boxes", arr)
+    if (!error.isNullOrBlank()) {
+      res.put("error", error)
+    }
+    return res
   }
 
   @Command
@@ -315,8 +417,16 @@ class AiRuntimePlugin(private val activity: Activity) : Plugin(activity) {
       invoke.reject(ex.message ?: "Invalid inferTier2Text arguments")
       return
     }
+    val myGen = jobGeneration.incrementAndGet()
+    cancelFlag.set(false)
     aiExecutor.execute {
       try {
+        if (isCancelled(myGen)) {
+          val empty = JSObject()
+          empty.put("text", "")
+          invoke.resolve(empty)
+          return@execute
+        }
         val rawText = LlamaMtmdBridge.inferText(
           args.modelPath,
           args.systemPrompt,
@@ -325,10 +435,16 @@ class AiRuntimePlugin(private val activity: Activity) : Plugin(activity) {
           args.maxTokens,
         )
         val result = JSObject()
-        result.put("text", rawText)
+        result.put("text", if (isCancelled(myGen)) "" else rawText)
         invoke.resolve(result)
       } catch (ex: Exception) {
-        invoke.reject(ex.message ?: "Tier 2 text inference failed")
+        if (isCancelled(myGen)) {
+          val empty = JSObject()
+          empty.put("text", "")
+          invoke.resolve(empty)
+        } else {
+          invoke.reject(ex.message ?: "Tier 2 text inference failed")
+        }
       }
     }
   }

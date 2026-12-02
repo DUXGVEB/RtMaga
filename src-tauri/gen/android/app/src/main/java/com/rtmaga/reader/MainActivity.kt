@@ -88,6 +88,10 @@ class MainActivity : TauriActivity() {
 
   override fun onStop() {
     super.onStop()
+    AiRuntimePlugin.cancelActiveInstanceJobs()
+    if (!isChangingConfigurations) {
+      AiRuntimePlugin.hardUnloadActiveInstance()
+    }
     if (isFinishing) {
       StorageCleaner.purgeTransientPageCache(applicationContext)
     }
