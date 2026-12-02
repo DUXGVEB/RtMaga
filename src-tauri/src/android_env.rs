@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
-#[cfg(not(target_os = "android"))]
 use crate::error::AppError;
 
 /// Hardware and native AI runtime capabilities reported by the platform bridge.
@@ -241,7 +240,7 @@ mod imp {
     use crate::error::AppError;
 
     struct DeviceEnvState<R: Runtime>(PluginHandle<R>);
-    struct AiRuntimeState<R: Runtime>(PluginHandle<R>);
+    pub(super) struct AiRuntimeState<R: Runtime>(pub(super) PluginHandle<R>);
 
     #[derive(Debug, Deserialize)]
     struct SendNotifReply {
@@ -608,13 +607,12 @@ mod imp {
 }
 
 #[cfg(target_os = "android")]
-#[cfg(target_os = "android")]
 pub(crate) fn recognize_tier1_ocr_only(
     app: &AppHandle,
-    image_path: &Path,
+    image_path: &std::path::Path,
     focus_y: Option<u16>,
-) -> Result<Vec<AndroidDetectedLine>, AppError> {
-    detect_tier1_bubble_groups(app, image_path, focus_y)
+) -> Result<Vec<AndroidBubbleGroup>, AppError> {
+    detect_tier1_bubble_groups(app, image_path, focus_y.unwrap_or(500)).map(|r| r.groups)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -632,12 +630,13 @@ pub(crate) fn recognize_tier1_ocr_only(
 #[cfg(target_os = "android")]
 pub(crate) fn infer_tier2_text(
     app: &AppHandle,
-    model_path: &Path,
+    model_path: &std::path::Path,
     system_prompt: &str,
     user_prompt: &str,
     temperature: f32,
     max_tokens: u32,
 ) -> Result<String, AppError> {
+    use tauri::Manager;
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Args<'a> {
@@ -651,17 +650,22 @@ pub(crate) fn infer_tier2_text(
     struct Resp {
         text: String,
     }
-    let resp: Resp = invoke_ai_runtime(
-        app,
-        "inferTier2Text",
-        Args {
-            model_path: model_path.to_string_lossy().into_owned(),
-            system_prompt,
-            user_prompt,
-            temperature,
-            max_tokens,
-        },
-    )?;
+    let state = app.state::<imp::AiRuntimeState<tauri::Wry>>();
+    let resp: Resp = state
+        .0
+        .run_mobile_plugin(
+            "inferTier2Text",
+            Args {
+                model_path: model_path.to_string_lossy().into_owned(),
+                system_prompt,
+                user_prompt,
+                temperature,
+                max_tokens,
+            },
+        )
+        .map_err(|e| AppError::Internal {
+            message: format!("Android Tier 2 text inference failed: {e}"),
+        })?;
     Ok(resp.text)
 }
 

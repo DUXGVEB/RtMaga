@@ -225,6 +225,7 @@ bool llama_abort_cb(void* data) {
 }
 
 struct DirectLlamaState {
+    std::mutex mu;
     bool backend_initialized = false;
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
@@ -832,7 +833,7 @@ Java_com_rtmaga_reader_LlamaMtmdBridge_nativeInferText(
             throw_runtime_exception(env, "Tier-2 text inference cancelled during decode");
             return nullptr;
         }
-        const llama_token tok = llama_sampler_sample(smpl, g_direct_state.ctx, -1);
+        llama_token tok = llama_sampler_sample(smpl, g_direct_state.ctx, -1);
         if (llama_vocab_is_eog(vocab, tok)) {
             break;
         }

@@ -998,6 +998,7 @@ impl AiEngine {
                 mode: AiPageMode::Translate,
                 focus_y: focus_y.unwrap_or(500),
                 on_partial: None,
+                #[cfg(not(target_os = "android"))]
                 offload: GpuOffloadMode::CpuFallback,
             };
             let ocr_runtime = Tier1OnnxBackend::new();

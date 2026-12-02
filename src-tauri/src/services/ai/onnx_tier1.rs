@@ -194,7 +194,7 @@ impl Tier1OnnxBackend {
                 let focus_y = req.focus_y;
 
                 let lines = tokio::task::spawn_blocking(move || {
-                    crate::android_env::recognize_tier1_ocr_only(&h, &img_path, focus_y)
+                    crate::android_env::recognize_tier1_ocr_only(&h, &img_path, Some(focus_y))
                 })
                 .await
                 .map_err(|e| AppError::Internal {
@@ -209,11 +209,11 @@ impl Tier1OnnxBackend {
                     .into_iter()
                     .map(|l| crate::services::ai::clustering::RawOcrBox {
                         bbox: l.bbox,
-                        text: l.text,
-                        confidence: l.confidence,
+                        text: String::new(),
+                        confidence: 0.88,
                     })
                     .collect();
-                return Ok(Some((req.page.width, req.page.height, boxes)));
+                return Ok(Some((req.page.rgb.width(), req.page.rgb.height(), boxes)));
             }
         }
 
@@ -284,10 +284,19 @@ impl Tier1OnnxBackend {
                 drop(tmp_file);
                 let regions = valid_groups
                     .into_iter()
-                    .map(|g| TranslatedRegionView {
+                    .enumerate()
+                    .map(|(idx, g)| TranslatedRegionView {
+                        id: u32::try_from(idx).unwrap_or(u32::MAX),
                         text: String::new(),
                         source_text: None,
                         bbox: g.bbox,
+                        rect: crate::services::ai::NormalizedRect {
+                            x: f32::from(g.bbox[0]) / 1000.0,
+                            y: f32::from(g.bbox[1]) / 1000.0,
+                            w: f32::from(g.bbox[2].saturating_sub(g.bbox[0])) / 1000.0,
+                            h: f32::from(g.bbox[3].saturating_sub(g.bbox[1])) / 1000.0,
+                        },
+                        role: crate::services::ai::BubbleRole::Dialogue,
                         confidence: 0.88,
                     })
                     .collect();
@@ -300,10 +309,19 @@ impl Tier1OnnxBackend {
 
             let mut regions: Vec<TranslatedRegionView> = valid_groups
                 .iter()
-                .map(|g| TranslatedRegionView {
+                .enumerate()
+                .map(|(idx, g)| TranslatedRegionView {
+                    id: u32::try_from(idx).unwrap_or(u32::MAX),
                     text: String::new(),
                     source_text: None,
                     bbox: g.bbox,
+                    rect: crate::services::ai::NormalizedRect {
+                        x: f32::from(g.bbox[0]) / 1000.0,
+                        y: f32::from(g.bbox[1]) / 1000.0,
+                        w: f32::from(g.bbox[2].saturating_sub(g.bbox[0])) / 1000.0,
+                        h: f32::from(g.bbox[3].saturating_sub(g.bbox[1])) / 1000.0,
+                    },
+                    role: crate::services::ai::BubbleRole::Dialogue,
                     confidence: 0.88,
                 })
                 .collect();
