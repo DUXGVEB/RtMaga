@@ -679,9 +679,11 @@ async fn browse_builtin_adapter_url(
     clean_query: Option<&str>,
 ) -> Result<CatalogPage, ScrapeError> {
     let adapters = crate::source::default_adapters();
-    if let Some(adapter_id) = parser_ref
-        && let Some(adapter) = adapters.iter().find(|a| a.id() == adapter_id)
-    {
+    let matched = parser_ref
+        .and_then(|id| adapters.iter().find(|a| a.id() == id))
+        .or_else(|| adapters.iter().find(|a| a.matches(target_url)));
+    if let Some(adapter) = matched {
+        let adapter_id = adapter.id();
         let effective_target =
             if adapter_id == "mangadex" && !is_mangadex_host(target_url.host_str().unwrap_or("")) {
                 crate::link_matcher::rewrite_domain_override(target_url, &MANGADEX_CANONICAL_BASE)
@@ -694,7 +696,13 @@ async fn browse_builtin_adapter_url(
                     return Ok(*cat);
                 }
             }
-            Err(err) if is_gate_or_transport_err(&err) || adapter_id == "mangadex" => {
+            Err(err)
+                if is_gate_or_transport_err(&err)
+                    || matches!(
+                        adapter_id,
+                        "mangadex" | "pixiv_comic" | "mangaplus" | "ganma"
+                    ) =>
+            {
                 return Err(err);
             }
             Ok(_) | Err(_) => {}

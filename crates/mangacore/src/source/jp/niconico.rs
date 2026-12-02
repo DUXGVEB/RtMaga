@@ -326,7 +326,7 @@ impl Source for NiconicoMangaSource {
                 let cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
                     p.starts_with("/comic/") || p.starts_with("/manga/")
                 });
-                if cat.entries.is_empty() {
+                if cat.entries.is_empty() && kind != UrlKind::SearchPage {
                     return Err(ScrapeError::NotRecognized {
                         url: page.final_url,
                         reason: "empty_niconico_catalog",

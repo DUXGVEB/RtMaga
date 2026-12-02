@@ -360,10 +360,23 @@ impl Source for MagapokeSource {
             return Ok(Resolved::Manga(Box::new(manga)));
         }
 
-        let cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
+        let mut cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
             p.starts_with("/title/") || p.starts_with("/episode/")
         });
-        if cat.entries.is_empty() {
+        if cat.entries.is_empty()
+            && let Some(next) = extract_script_json_by_id(&doc, "__NEXT_DATA__")
+        {
+            cat.entries = crate::source::jp::extract_jp_catalog_entries_from_json(
+                &next,
+                &page.final_url,
+                "magapoke",
+                &["title_id", "id"],
+                &["title_name", "title", "name"],
+                &["thumbnail_image_url", "cover_url", "image_url"],
+                |id| format!("/title/{id}"),
+            );
+        }
+        if cat.entries.is_empty() && kind != UrlKind::SearchPage {
             return Err(ScrapeError::NotRecognized {
                 url: page.final_url,
                 reason: "empty_magapoke_catalog",

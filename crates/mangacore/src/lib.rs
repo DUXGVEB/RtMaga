@@ -48,8 +48,8 @@ pub use doh::{
 };
 pub use error::{ClassifiedFailureDetail, ScrapeError};
 pub use http::{
-    DomainProxyRule, DomainRuleAction, FetchedBytes, FetchedPage, HttpClient, HttpPolicy,
-    ImageFetchOptions, ImageValidationMode, ProxyConfig, ProxyEndpoint, ProxyProtocol,
+    CancellationToken, DomainProxyRule, DomainRuleAction, FetchedBytes, FetchedPage, HttpClient,
+    HttpPolicy, ImageFetchOptions, ImageValidationMode, ProxyConfig, ProxyEndpoint, ProxyProtocol,
     ProxyTestResult, RequestPriority, normalize_url,
 };
 pub use link_matcher::{

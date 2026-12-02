@@ -333,10 +333,29 @@ impl Source for ComicWalkerSource {
             _ => {
                 let doc = Html::parse_document(&page.html);
                 let portal = portal_by_id("comic_walker").expect("comic_walker portal registered");
-                let cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
+                let mut cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
                     p.starts_with("/detail/")
                 });
-                if cat.entries.is_empty() {
+                if cat.entries.is_empty()
+                    && let Some(next) = extract_script_json_by_id(&doc, "__NEXT_DATA__")
+                {
+                    cat.entries = crate::source::jp::extract_jp_catalog_entries_from_json(
+                        &next,
+                        &page.final_url,
+                        "comic_walker",
+                        &["workCode", "code"],
+                        &["title", "name"],
+                        &[
+                            "coverUrl",
+                            "bookCover",
+                            "originalThumbnail",
+                            "thumbnail",
+                            "imageUrl",
+                        ],
+                        |id| format!("/detail/{id}"),
+                    );
+                }
+                if cat.entries.is_empty() && kind != UrlKind::SearchPage {
                     return Err(ScrapeError::NotRecognized {
                         url: page.final_url,
                         reason: "empty_kadocomi_catalog",

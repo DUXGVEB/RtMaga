@@ -6,8 +6,8 @@ use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
 use mangacore::{
-    ChapterAccessState, RequestPriority, ScrapeError, SourceDiagnosticReport, SourceErrorCode,
-    UrlKind, normalize_url, redact_url_for_diagnostics,
+    CancellationToken, ChapterAccessState, RequestPriority, ScrapeError, SourceDiagnosticReport,
+    SourceErrorCode, UrlKind, normalize_url, redact_url_for_diagnostics,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -431,12 +431,20 @@ async fn fetch_chapter_respecting_cancel(
     let my_seq = state.chapter_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
     let _ = state.chapter_cancel_tx.send(my_seq);
     let mut rx = state.chapter_cancel_tx.subscribe();
+    let cancel_token = CancellationToken::new();
+    let cancel_for_watcher = cancel_token.clone();
 
     tokio::select! {
-        res = state.registry.chapter_with_diagnostics_and_priority(url, policy, RequestPriority::Foreground) => Ok(res),
+        res = state.registry.chapter_with_diagnostics_and_cancel(
+            url,
+            policy,
+            RequestPriority::Foreground,
+            Some(cancel_token),
+        ) => Ok(res),
         () = async move {
             while rx.changed().await.is_ok() {
                 if *rx.borrow() != my_seq {
+                    cancel_for_watcher.cancel();
                     break;
                 }
             }

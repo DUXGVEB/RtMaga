@@ -298,10 +298,23 @@ impl Source for GanganOnlineSource {
                 let doc = Html::parse_document(&page.html);
                 let portal =
                     portal_by_id("gangan_online").expect("gangan_online portal registered");
-                let cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
+                let mut cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
                     p.starts_with("/title/")
                 });
-                if cat.entries.is_empty() {
+                if cat.entries.is_empty()
+                    && let Some(next) = extract_script_json_by_id(&doc, "__NEXT_DATA__")
+                {
+                    cat.entries = crate::source::jp::extract_jp_catalog_entries_from_json(
+                        &next,
+                        &page.final_url,
+                        "gangan_online",
+                        &["titleId", "id"],
+                        &["titleName", "title", "name"],
+                        &["imageUrl", "coverUrl", "thumbnailUrl"],
+                        |id| format!("/title/{id}"),
+                    );
+                }
+                if cat.entries.is_empty() && kind != UrlKind::SearchPage {
                     return Err(ScrapeError::NotRecognized {
                         url: page.final_url,
                         reason: "empty_gangan_catalog",

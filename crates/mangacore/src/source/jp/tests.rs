@@ -873,3 +873,206 @@ fn build_synthetic_mangaplus_viewer_protobuf(
     let success = encode_pb_len_field(10, &viewer);
     encode_pb_len_field(1, &success)
 }
+
+#[test]
+fn all_26_jp_portal_roots_and_pixiv_comic_routes_never_fall_to_generic() {
+    let registry = Registry::new().expect("Registry initializes offline");
+
+    for portal in jp_portal_catalog() {
+        let root_no_slash = portal.base_url.trim_end_matches('/');
+        let root_with_slash = format!("{root_no_slash}/");
+        for candidate in [root_no_slash, root_with_slash.as_str()] {
+            let url = Url::parse(candidate).expect("valid portal root URL");
+            assert_eq!(
+                registry.matching_adapter_id(&url),
+                Some(portal.id),
+                "root URL {candidate} must route directly to built-in adapter {}",
+                portal.id
+            );
+            let host = url.host_str().expect("host").to_ascii_lowercase();
+            assert_eq!(
+                crate::cms::match_builtin_adapter_id(&host),
+                Some(portal.id),
+                "CMS built-in match for {host} must route to {}",
+                portal.id
+            );
+        }
+    }
+
+    for (raw, expected_kind) in [
+        ("https://comic.pixiv.net", UrlKind::WebsiteHome),
+        ("https://comic.pixiv.net/", UrlKind::WebsiteHome),
+        ("https://comic.pixiv.net/rankings", UrlKind::CatalogPage),
+        ("https://comic.pixiv.net/updates", UrlKind::CatalogPage),
+        (
+            "https://comic.pixiv.net/search?q=sample",
+            UrlKind::SearchPage,
+        ),
+        ("https://comic.pixiv.net/search/sample", UrlKind::SearchPage),
+        ("https://comic.pixiv.net/works/100001", UrlKind::MangaDetail),
+        (
+            "https://comic.pixiv.net/viewer/stories/900001",
+            UrlKind::ChapterPage,
+        ),
+    ] {
+        let url = Url::parse(raw).expect("valid pixiv URL");
+        assert_eq!(
+            registry.matching_adapter_id(&url),
+            Some("pixiv_comic"),
+            "{raw} must match pixiv_comic adapter"
+        );
+        let (aid, _, kind) = classify_jp_url(&url).expect("classified as JP portal");
+        assert_eq!(aid, "pixiv_comic");
+        assert_eq!(kind, expected_kind, "URL kind mismatch for {raw}");
+    }
+}
+
+#[test]
+fn pixiv_comic_parses_catalog_rankings_search_and_episodes_v2_synthetic() {
+    let home_url = Url::parse("https://comic.pixiv.net/").expect("valid url");
+    let recent_updates_json = r#"{
+      "data": {
+        "next_page_number": 2,
+        "official_works": [
+          {
+            "id": 100001,
+            "name": "Synthetic Sample Series A",
+            "author": "Synthetic Author",
+            "stories_count": 12,
+            "last_story_read_start_at": 1700000000,
+            "image": {
+              "main_big": "https://cdn.example.invalid/work_100001_big.jpg",
+              "thumbnail": "https://cdn.example.invalid/work_100001_thumb.jpg"
+            },
+            "categories": [{"id": 1, "name": "Fantasy"}],
+            "stories": [{"readable": true, "story": {"id": 900012, "short_name": "第12話"}}]
+          }
+        ]
+      }
+    }"#;
+    let cat = pixiv_comic::parse_catalog_json(recent_updates_json, &home_url, UrlKind::WebsiteHome)
+        .expect("recent_updates/v2 JSON parses");
+    assert_eq!(cat.site, crate::model::SiteId::known("pixiv_comic"));
+    assert_eq!(cat.entries.len(), 1);
+    assert_eq!(cat.entries[0].title, "Synthetic Sample Series A");
+    assert_eq!(
+        cat.entries[0].url.as_str(),
+        "https://comic.pixiv.net/works/100001"
+    );
+    assert_eq!(cat.entries[0].latest_chapter.as_deref(), Some("第12話"));
+    assert_eq!(cat.entries[0].chapter_count, Some(12));
+    assert_eq!(cat.entries[0].genres, vec!["Fantasy".to_owned()]);
+    assert_eq!(
+        cat.pagination.next_url.as_ref().map(Url::as_str),
+        Some("https://comic.pixiv.net/?page=2")
+    );
+
+    let rank_url = Url::parse("https://comic.pixiv.net/rankings").expect("valid url");
+    let ranking_json = r#"{
+      "data": {
+        "ranking": [
+          {
+            "id": 100002,
+            "title": "Synthetic Ranked Series",
+            "thumbnail_image_url": "https://cdn.example.invalid/work_100002.jpg",
+            "stories_count": 5
+          }
+        ]
+      }
+    }"#;
+    let rank_cat = pixiv_comic::parse_catalog_json(ranking_json, &rank_url, UrlKind::CatalogPage)
+        .expect("rankings/weekly/v3 JSON parses");
+    assert_eq!(rank_cat.entries.len(), 1);
+    assert_eq!(rank_cat.entries[0].title, "Synthetic Ranked Series");
+
+    let empty_search_url = Url::parse("https://comic.pixiv.net/search?q=nonexistent").unwrap();
+    let empty_search = pixiv_comic::parse_catalog_json(
+        r#"{"data":{"official_works":[]}}"#,
+        &empty_search_url,
+        UrlKind::SearchPage,
+    )
+    .expect("empty search must return empty CatalogPage instead of SOURCE_DETECTION_FAILED");
+    assert_eq!(empty_search.entries.len(), 0);
+    assert_eq!(empty_search.query.as_deref(), Some("nonexistent"));
+}
+
+#[test]
+fn pixiv_comic_parses_episodes_v2_synthetic() {
+    let work_url = Url::parse("https://comic.pixiv.net/works/100001").unwrap();
+    let episodes_v2_json = r#"{
+      "data": {
+        "episodes": [
+          {
+            "state": "not_readable",
+            "episode": {
+              "id": 900003,
+              "numbering_title": "第3話",
+              "sub_title": "Synthetic Ep 3",
+              "viewer_path": "/viewer/stories/900003",
+              "sales_type": "paid",
+              "is_purchased": false,
+              "state": "not_readable"
+            }
+          },
+          {
+            "state": "wait_free",
+            "episode": {
+              "id": 900002,
+              "numbering_title": "第2話",
+              "sub_title": "",
+              "viewer_path": "/viewer/stories/900002",
+              "sales_type": "wait_free",
+              "is_purchased": false,
+              "state": "wait_free"
+            }
+          },
+          {
+            "state": "readable",
+            "episode": {
+              "id": 900001,
+              "numbering_title": "第1話",
+              "sub_title": "Prologue",
+              "viewer_path": "/viewer/stories/900001",
+              "sales_type": "free",
+              "is_purchased": false,
+              "state": "readable"
+            }
+          }
+        ]
+      }
+    }"#;
+    let eps = pixiv_comic::parse_episodes_json(episodes_v2_json, &work_url)
+        .expect("episodes/v2 JSON parses");
+    assert_eq!(eps.len(), 3);
+    assert_eq!(eps[0].access_state, ChapterAccessState::Free);
+    assert_eq!(eps[0].name, "第1話 Prologue");
+    assert_eq!(eps[1].access_state, ChapterAccessState::WaitFree);
+    assert_eq!(eps[2].access_state, ChapterAccessState::Locked);
+}
+
+#[test]
+fn ganma_catalog_json_parses_and_filters_search_synthetic() {
+    let search_url = Url::parse("https://ganma.jp/web/search?word=alpha").unwrap();
+    let payload = r#"{
+      "root": [
+        {
+          "alias": "synthetic_alpha",
+          "title": "Synthetic Alpha Story",
+          "rectangleImage": {"url": "https://cdn.example.invalid/ganma_a.jpg"}
+        },
+        {
+          "alias": "synthetic_beta",
+          "title": "Synthetic Beta Story",
+          "rectangleImage": {"url": "https://cdn.example.invalid/ganma_b.jpg"}
+        }
+      ]
+    }"#;
+    let cat = ganma::parse_catalog_json(payload, &search_url, UrlKind::SearchPage)
+        .expect("GANMA catalog JSON parses");
+    assert_eq!(cat.entries.len(), 1);
+    assert_eq!(cat.entries[0].title, "Synthetic Alpha Story");
+    assert_eq!(
+        cat.entries[0].url.as_str(),
+        "https://ganma.jp/web/magazine/synthetic_alpha"
+    );
+}

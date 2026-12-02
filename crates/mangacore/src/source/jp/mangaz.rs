@@ -366,7 +366,7 @@ impl Source for MangaZSource {
                 let cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
                     p.starts_with("/series/detail/") || p.starts_with("/book/detail/")
                 });
-                if cat.entries.is_empty() {
+                if cat.entries.is_empty() && kind != UrlKind::SearchPage {
                     return Err(ScrapeError::NotRecognized {
                         url: page.final_url,
                         reason: "empty_mangaz_catalog",

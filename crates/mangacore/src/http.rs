@@ -484,12 +484,84 @@ pub struct ImageFetchOptions {
     pub timeout: Option<Duration>,
 }
 
+/// Lightweight cooperative cancellation handle backed by a `tokio::sync::watch` channel.
+///
+/// Cloning shares the same cancellation signal; calling [`Self::cancel`] wakes all pending
+/// waiters and immediately aborts in-flight HTTP fetches, retry sleeps, and semaphore waits
+/// attached to an [`HttpClient`] created via [`HttpClient::with_cancellation`].
+#[derive(Debug, Clone)]
+pub struct CancellationToken {
+    tx: Arc<tokio::sync::watch::Sender<bool>>,
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancellationToken {
+    /// Creates an active (uncancelled) [`CancellationToken`].
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        Self {
+            tx: Arc::new(tx),
+            rx,
+        }
+    }
+
+    /// Signals cancellation to all clones and waiters.
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// Returns `true` once [`Self::cancel`] has been invoked.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    /// Resolves immediately if already cancelled, or waits until [`Self::cancel`] is called.
+    pub async fn cancelled(&self) {
+        let mut rx = self.rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+async fn race_cancel<T, Fut>(cancel: Option<&CancellationToken>, fut: Fut) -> Result<T, ScrapeError>
+where
+    Fut: std::future::Future<Output = Result<T, ScrapeError>>,
+{
+    let Some(token) = cancel else {
+        return fut.await;
+    };
+    if token.is_cancelled() {
+        return Err(ScrapeError::Cancelled);
+    }
+    tokio::select! {
+        biased;
+        () = token.cancelled() => Err(ScrapeError::Cancelled),
+        res = fut => res,
+    }
+}
+
 /// Shared HTTP client with cookie jar, per-host concurrency limiting, priority scheduling,
-/// adaptive HTTP 429 throttling, and optional proxy routing.
+/// adaptive HTTP 429 throttling, in-flight deduplication, cooperative cancellation, and
+/// optional proxy routing.
 #[derive(Debug, Clone)]
 pub struct HttpClient {
     inner: Arc<HttpClientInner>,
     default_priority: RequestPriority,
+    cancel: Option<CancellationToken>,
 }
 
 /// Cloneable error summary shared across single-flight coalesced callers without degrading
@@ -543,6 +615,7 @@ enum SharedFlightError {
         detail: String,
     },
     Proxy(String),
+    Cancelled,
     Classified(Box<ClassifiedFailureDetail>),
     Other(String),
 }
@@ -610,6 +683,7 @@ impl SharedFlightError {
                 detail: detail.clone(),
             },
             ScrapeError::Proxy(msg) => Self::Proxy(msg.clone()),
+            ScrapeError::Cancelled => Self::Cancelled,
             ScrapeError::Classified(detail) => Self::Classified(detail.clone()),
             other => Self::Other(other.to_string()),
         }
@@ -657,6 +731,7 @@ impl SharedFlightError {
             Self::DnsFailure { host, url, detail } => ScrapeError::DnsFailure { host, url, detail },
             Self::TlsFailure { host, url, detail } => ScrapeError::TlsFailure { host, url, detail },
             Self::Proxy(msg) | Self::Other(msg) => ScrapeError::Proxy(msg),
+            Self::Cancelled => ScrapeError::Cancelled,
             Self::Classified(detail) => ScrapeError::Classified(detail),
         }
     }
@@ -684,6 +759,7 @@ impl<T> Drop for InFlightGuard<'_, T> {
 async fn dedup_inflight<T, F, Fut>(
     map: &InFlightMap<T>,
     key: String,
+    cancel: Option<&CancellationToken>,
     fetch: F,
 ) -> Result<T, ScrapeError>
 where
@@ -691,8 +767,16 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, ScrapeError>>,
 {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(ScrapeError::Cancelled);
+    }
+
     let mut leader_drops: u8 = 0;
     loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ScrapeError::Cancelled);
+        }
+
         let maybe_rx = match map.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(entry) => Some(entry.get().subscribe()),
             dashmap::mapref::entry::Entry::Vacant(entry) => {
@@ -714,7 +798,15 @@ where
                     Err(err) => Err(err.clone().into_scrape_error()),
                 };
             }
-            if rx.changed().await.is_err() {
+            let wait_res = match cancel {
+                Some(token) => tokio::select! {
+                    biased;
+                    () = token.cancelled() => return Err(ScrapeError::Cancelled),
+                    changed = rx.changed() => changed,
+                },
+                None => rx.changed().await,
+            };
+            if wait_res.is_err() {
                 leader_cancelled = true;
                 break;
             }
@@ -723,7 +815,7 @@ where
         if leader_cancelled {
             leader_drops = leader_drops.saturating_add(1);
             if leader_drops >= 4 {
-                return fetch().await;
+                return race_cancel(cancel, fetch()).await;
             }
         }
     }
@@ -733,7 +825,13 @@ where
         key: key.clone(),
         active: true,
     };
-    let result = fetch().await;
+    // If THIS leader's CancellationToken fires, return early so `guard` drops and removes the
+    // map entry cleanly, waking uncancelled followers to elect a fresh leader without poisoning
+    // them with `ScrapeError::Cancelled`.
+    let result = race_cancel(cancel, fetch()).await;
+    if matches!(result, Err(ScrapeError::Cancelled)) {
+        return result;
+    }
     guard.active = false;
 
     let tx = map.remove(&key).map(|(_, tx)| tx);
@@ -750,7 +848,6 @@ where
 type InFlightMap<T> =
     DashMap<String, tokio::sync::watch::Sender<Option<Arc<Result<T, SharedFlightError>>>>>;
 
-#[expect(dead_code, reason = "reserved for inflight bytes deduplication")]
 fn canonical_inflight_key(
     kind: &str,
     url: &Url,
@@ -779,7 +876,6 @@ fn canonical_inflight_key(
     key
 }
 
-#[expect(dead_code, reason = "reserved for inflight bytes deduplication")]
 fn headers_slice_to_map(headers: &[(&str, &str)]) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for &(k, v) in headers {
@@ -813,7 +909,6 @@ struct HttpClientInner {
     proxy_clients: DashMap<String, Client>,
     limiter: BandwidthLimiter,
     inflight_html: InFlightMap<FetchedPage>,
-    #[expect(dead_code, reason = "reserved for inflight bytes deduplication")]
     inflight_bytes: InFlightMap<FetchedBytes>,
 }
 
@@ -900,6 +995,7 @@ impl HttpClient {
                 inflight_bytes: DashMap::new(),
             }),
             default_priority: RequestPriority::Foreground,
+            cancel: None,
         })
     }
 
@@ -910,7 +1006,38 @@ impl HttpClient {
         Self {
             inner: Arc::clone(&self.inner),
             default_priority: priority,
+            cancel: self.cancel.clone(),
         }
+    }
+
+    /// Returns a lightweight clone of this client bound to `token` so any in-flight request,
+    /// semaphore wait, or retry backoff aborts immediately with [`ScrapeError::Cancelled`] once
+    /// `token.cancel()` is called.
+    #[must_use]
+    pub fn with_cancellation(&self, token: CancellationToken) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            default_priority: self.default_priority,
+            cancel: Some(token),
+        }
+    }
+
+    /// Attaches an optional [`CancellationToken`] to a lightweight clone of this client.
+    #[must_use]
+    pub fn with_optional_cancellation(&self, token: Option<CancellationToken>) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            default_priority: self.default_priority,
+            cancel: token,
+        }
+    }
+
+    /// Returns `true` if a [`CancellationToken`] attached to this client has been cancelled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 
     /// Updates the global aggregate network download speed ceiling live (`0` = unlimited).
@@ -1177,35 +1304,38 @@ impl HttpClient {
         referer: Option<&Url>,
     ) -> Result<FetchedPage, ScrapeError> {
         validate_public_http_url(url)?;
-        let _permit = self.acquire_host_permit(url).await;
-        let ctx = self.fetch_ctx();
+        race_cancel(self.cancel.as_ref(), async {
+            let _permit = self.acquire_host_permit(url).await;
+            let ctx = self.fetch_ctx();
 
-        if let Some((endpoint, allow_fallback)) = self.proxy_config().resolve_for_url(url) {
-            let proxy_client = match self.client_for_proxy(&endpoint) {
-                Ok(c) => c,
-                Err(err) if allow_fallback => {
-                    warn!(%err, "proxy unavailable for form POST; falling back to direct mode");
-                    let direct = self.direct_client()?;
-                    return post_form_with_client(&direct, url, form, referer, None, ctx).await;
-                }
-                Err(err) => return Err(err),
-            };
+            if let Some((endpoint, allow_fallback)) = self.proxy_config().resolve_for_url(url) {
+                let proxy_client = match self.client_for_proxy(&endpoint) {
+                    Ok(c) => c,
+                    Err(err) if allow_fallback => {
+                        warn!(%err, "proxy unavailable for form POST; falling back to direct mode");
+                        let direct = self.direct_client()?;
+                        return post_form_with_client(&direct, url, form, referer, None, ctx).await;
+                    }
+                    Err(err) => return Err(err),
+                };
 
-            match post_form_with_client(&proxy_client, url, form, referer, Some(&endpoint), ctx)
-                .await
-            {
-                Ok(page) => return Ok(page),
-                Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
-                    warn!(%err, "proxied form POST failed; falling back to direct mode");
-                    let direct = self.direct_client()?;
-                    return post_form_with_client(&direct, url, form, referer, None, ctx).await;
+                match post_form_with_client(&proxy_client, url, form, referer, Some(&endpoint), ctx)
+                    .await
+                {
+                    Ok(page) => return Ok(page),
+                    Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
+                        warn!(%err, "proxied form POST failed; falling back to direct mode");
+                        let direct = self.direct_client()?;
+                        return post_form_with_client(&direct, url, form, referer, None, ctx).await;
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             }
-        }
 
-        let direct = self.direct_client()?;
-        post_form_with_client(&direct, url, form, referer, None, ctx).await
+            let direct = self.direct_client()?;
+            post_form_with_client(&direct, url, form, referer, None, ctx).await
+        })
+        .await
     }
 
     /// Fetches an HTML page using this client's default [`RequestPriority`] while enforcing
@@ -1247,9 +1377,12 @@ impl HttpClient {
         url: &Url,
         priority: RequestPriority,
     ) -> Result<FetchedPage, ScrapeError> {
-        dedup_inflight(&self.inner.inflight_html, url.as_str().to_owned(), || {
-            self.fetch_html_once_uncached(url, priority)
-        })
+        dedup_inflight(
+            &self.inner.inflight_html,
+            url.as_str().to_owned(),
+            self.cancel.as_ref(),
+            || self.fetch_html_once_uncached(url, priority),
+        )
         .await
     }
 
@@ -1322,7 +1455,7 @@ impl HttpClient {
         priority: RequestPriority,
     ) -> Result<FetchedPage, ScrapeError> {
         let key = format!("json:{}:{url}", user_agent_override.unwrap_or(""));
-        dedup_inflight(&self.inner.inflight_html, key, || {
+        dedup_inflight(&self.inner.inflight_html, key, self.cancel.as_ref(), || {
             self.fetch_json_with_priority_uncached(url, service, user_agent_override, priority)
         })
         .await
@@ -1404,6 +1537,20 @@ impl HttpClient {
         service: &'static str,
     ) -> Result<FetchedPage, ScrapeError> {
         validate_public_http_url(url)?;
+        let header_map = headers_slice_to_map(headers);
+        let key = canonical_inflight_key("text", url, None, &header_map);
+        dedup_inflight(&self.inner.inflight_html, key, self.cancel.as_ref(), || {
+            self.fetch_text_with_headers_uncached(url, headers, service)
+        })
+        .await
+    }
+
+    async fn fetch_text_with_headers_uncached(
+        &self,
+        url: &Url,
+        headers: &[(&str, &str)],
+        service: &'static str,
+    ) -> Result<FetchedPage, ScrapeError> {
         let _permit = self
             .acquire_host_permit_with_priority(url, self.default_priority)
             .await;
@@ -1462,6 +1609,23 @@ impl HttpClient {
         service: &'static str,
     ) -> Result<FetchedBytes, ScrapeError> {
         validate_public_http_url(url)?;
+        let header_map = headers_slice_to_map(headers);
+        let key = canonical_inflight_key("api_bytes", url, None, &header_map);
+        dedup_inflight(
+            &self.inner.inflight_bytes,
+            key,
+            self.cancel.as_ref(),
+            || self.fetch_api_bytes_uncached(url, headers, service),
+        )
+        .await
+    }
+
+    async fn fetch_api_bytes_uncached(
+        &self,
+        url: &Url,
+        headers: &[(&str, &str)],
+        service: &'static str,
+    ) -> Result<FetchedBytes, ScrapeError> {
         let _permit = self
             .acquire_host_permit_with_priority(url, self.default_priority)
             .await;
@@ -1540,6 +1704,23 @@ impl HttpClient {
         options: ImageFetchOptions,
     ) -> Result<FetchedBytes, ScrapeError> {
         validate_public_http_url(url)?;
+        let empty = BTreeMap::new();
+        let key = canonical_inflight_key("img_strict", url, referer, &empty);
+        dedup_inflight(
+            &self.inner.inflight_bytes,
+            key,
+            self.cancel.as_ref(),
+            || self.fetch_image_with_options_uncached(url, referer, options),
+        )
+        .await
+    }
+
+    async fn fetch_image_with_options_uncached(
+        &self,
+        url: &Url,
+        referer: Option<&Url>,
+        options: ImageFetchOptions,
+    ) -> Result<FetchedBytes, ScrapeError> {
         let _permit = self
             .acquire_img_permit_with_priority(url, options.priority)
             .await;
@@ -1606,6 +1787,28 @@ impl HttpClient {
             return self.fetch_image_with_options(url, referer, options).await;
         }
         validate_public_http_url(url)?;
+        let kind = match validation {
+            ImageValidationMode::StrictMagicBytes => "img_strict",
+            ImageValidationMode::DeferredForDescramble => "img_deferred",
+        };
+        let key = canonical_inflight_key(kind, url, referer, headers);
+        dedup_inflight(
+            &self.inner.inflight_bytes,
+            key,
+            self.cancel.as_ref(),
+            || self.fetch_image_with_headers_uncached(url, referer, headers, validation, options),
+        )
+        .await
+    }
+
+    async fn fetch_image_with_headers_uncached(
+        &self,
+        url: &Url,
+        referer: Option<&Url>,
+        headers: &BTreeMap<String, String>,
+        validation: ImageValidationMode,
+        options: ImageFetchOptions,
+    ) -> Result<FetchedBytes, ScrapeError> {
         let _permit = self
             .acquire_img_permit_with_priority(url, options.priority)
             .await;
@@ -1672,63 +1875,66 @@ impl HttpClient {
         max_bytes: usize,
     ) -> Result<Vec<u8>, ScrapeError> {
         validate_public_http_url(url)?;
-        let cap = max_bytes.clamp(1024, 256 * 1024);
-        let _permit = self.acquire_img_permit(url).await;
-        let route = self.proxy_config().resolve_for_image(url, referer);
+        race_cancel(self.cancel.as_ref(), async {
+            let cap = max_bytes.clamp(1024, 256 * 1024);
+            let _permit = self.acquire_img_permit(url).await;
+            let route = self.proxy_config().resolve_for_image(url, referer);
 
-        let client = if let Some((endpoint, allow_fallback)) = route {
-            match self.client_for_proxy(&endpoint) {
-                Ok(c) => c,
-                Err(_err) if allow_fallback => self.direct_client()?,
-                Err(err) => return Err(err),
+            let client = if let Some((endpoint, allow_fallback)) = route {
+                match self.client_for_proxy(&endpoint) {
+                    Ok(c) => c,
+                    Err(_err) if allow_fallback => self.direct_client()?,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                self.direct_client()?
+            };
+
+            let mut req = client
+                .get(url.as_str())
+                .timeout(Duration::from_secs(4))
+                .header(
+                    reqwest::header::ACCEPT,
+                    "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                )
+                .header(reqwest::header::RANGE, format!("bytes=0-{}", cap - 1));
+            if let Some(ref_url) = referer {
+                req = req.header(reqwest::header::REFERER, ref_url.as_str());
             }
-        } else {
-            self.direct_client()?
-        };
 
-        let mut req = client
-            .get(url.as_str())
-            .timeout(Duration::from_secs(4))
-            .header(
-                reqwest::header::ACCEPT,
-                "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-            )
-            .header(reqwest::header::RANGE, format!("bytes=0-{}", cap - 1));
-        if let Some(ref_url) = referer {
-            req = req.header(reqwest::header::REFERER, ref_url.as_str());
-        }
+            let mut resp = req.send().await.map_err(ScrapeError::Network)?;
+            let status = resp.status();
+            if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(ScrapeError::HttpStatus {
+                    status: status.as_u16(),
+                    url: url.clone(),
+                });
+            }
 
-        let mut resp = req.send().await.map_err(ScrapeError::Network)?;
-        let status = resp.status();
-        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(ScrapeError::HttpStatus {
-                status: status.as_u16(),
-                url: url.clone(),
-            });
-        }
-
-        let mut buf = Vec::with_capacity(cap.min(64 * 1024));
-        while buf.len() < cap {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    let remaining = cap - buf.len();
-                    let take = chunk.len().min(remaining);
-                    buf.extend_from_slice(&chunk[..take]);
-                    if take < chunk.len() {
-                        break;
+            let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+            while buf.len() < cap {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remaining = cap - buf.len();
+                        let take = chunk.len().min(remaining);
+                        buf.extend_from_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        if buf.len() >= 1024 {
+                            break;
+                        }
+                        return Err(ScrapeError::Network(err));
                     }
                 }
-                Ok(None) => break,
-                Err(err) => {
-                    if buf.len() >= 1024 {
-                        break;
-                    }
-                    return Err(ScrapeError::Network(err));
-                }
             }
-        }
 
-        Ok(buf)
+            Ok(buf)
+        })
+        .await
     }
 
     fn fetch_ctx(&self) -> FetchCtx<'_> {
@@ -3907,6 +4113,7 @@ mod tests {
                 dedup_inflight(
                     map,
                     "https://example.com/catalog".to_owned(),
+                    None,
                     || async move {
                         hits.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -3926,5 +4133,128 @@ mod tests {
             1,
             "concurrent identical fetches must share one upstream execution"
         );
+    }
+
+    #[tokio::test]
+    async fn dedup_inflight_leader_cancellation_does_not_poison_uncancelled_follower() {
+        let map: InFlightMap<String> = DashMap::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let leader_token = CancellationToken::new();
+
+        let leader_cancel = leader_token.clone();
+        let leader_hits = Arc::clone(&hits);
+        let leader = dedup_inflight(
+            &map,
+            "img_strict|https://example.com/p1.png".to_owned(),
+            Some(&leader_cancel),
+            || async move {
+                leader_hits.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok("slow".to_owned())
+            },
+        );
+
+        let follower_hits = Arc::clone(&hits);
+        let follower = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            dedup_inflight(
+                &map,
+                "img_strict|https://example.com/p1.png".to_owned(),
+                None,
+                || async move {
+                    follower_hits.fetch_add(1, Ordering::SeqCst);
+                    Ok("recovered-by-follower".to_owned())
+                },
+            )
+            .await
+        };
+
+        let canceller = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            leader_token.cancel();
+        };
+
+        let (leader_res, follower_res, ()) = tokio::join!(leader, follower, canceller);
+        assert!(
+            matches!(leader_res, Err(ScrapeError::Cancelled)),
+            "cancelled leader must abort immediately with ScrapeError::Cancelled"
+        );
+        assert_eq!(
+            follower_res.expect("uncancelled follower must elect itself and succeed"),
+            "recovered-by-follower"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn image_fetch_deduplicates_concurrent_identical_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&upstream_hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let hits = Arc::clone(&server_hits);
+                    tokio::spawn(async move {
+                        let mut buf = [0_u8; 2048];
+                        let _ = sock.read(&mut buf).await;
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 33\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\x20\x00\x00\x04\xb0\x08\x02\x00\x00\x00\x00\x00\x00\x00";
+                        let _ = sock.write_all(resp).await;
+                    });
+                }
+            }
+        });
+
+        let ep = ProxyEndpoint {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            username: None,
+            password: None,
+        };
+        let client = HttpClient::with_policy(HttpPolicy {
+            proxy: ProxyConfig {
+                enabled: true,
+                default_proxy: ep,
+                allow_direct_fallback: false,
+                domain_rules: Vec::new(),
+            },
+            ..HttpPolicy::default()
+        })
+        .unwrap();
+
+        let img_url = Url::parse("http://dedup-img.example.com/page-01.png").unwrap();
+        let (a, b, c) = tokio::join!(
+            client.fetch_image(&img_url, None),
+            client.fetch_image(&img_url, None),
+            client.fetch_image(&img_url, None),
+        );
+        assert_eq!(a.unwrap().content_type, "image/png");
+        assert_eq!(b.unwrap().content_type, "image/png");
+        assert_eq!(c.unwrap().content_type, "image/png");
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent image requests for the same URL must hit upstream exactly once"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_client_with_cancellation_aborts_inflight_fetch_promptly() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let client = HttpClient::new().unwrap().with_cancellation(token);
+        let url = Url::parse("https://cancel-test.example.com/chapter/1").unwrap();
+        let err = client
+            .fetch_html(&url)
+            .await
+            .expect_err("pre-cancelled client must abort before touching network");
+        assert!(matches!(err, ScrapeError::Cancelled));
     }
 }

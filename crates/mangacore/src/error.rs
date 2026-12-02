@@ -195,6 +195,10 @@ pub enum ScrapeError {
     #[error("proxy error: {0}")]
     Proxy(String),
 
+    /// Request was explicitly cancelled by the caller (e.g. rapid page/chapter switch or unmount).
+    #[error("request cancelled")]
+    Cancelled,
+
     /// Precision-classified source resolution, extraction, format, or access failure.
     #[error("{0}")]
     Classified(Box<ClassifiedFailureDetail>),
@@ -220,9 +224,10 @@ impl ScrapeError {
             Self::InvalidUrl(_) | Self::DisallowedHost(_) => SourceErrorCode::InvalidUrl,
             Self::UnsupportedSource { .. } => SourceErrorCode::UnsupportedWebsite,
             Self::Timeout { .. } => SourceErrorCode::NetworkTimeout,
-            Self::DnsFailure { .. } | Self::TlsFailure { .. } | Self::Network(_) => {
-                SourceErrorCode::UnknownSourceError
-            }
+            Self::DnsFailure { .. }
+            | Self::TlsFailure { .. }
+            | Self::Network(_)
+            | Self::Cancelled => SourceErrorCode::UnknownSourceError,
             Self::Proxy(_) => SourceErrorCode::AccessDenied,
             Self::RateLimited { .. } => SourceErrorCode::RateLimited,
             Self::AccessRestricted { status, .. } => match *status {

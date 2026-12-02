@@ -516,10 +516,24 @@ impl Source for ComiciSource {
             }
             _ => {
                 let doc = Html::parse_document(&page.html);
-                let cat = extract_jp_catalog_page(&doc, &page.final_url, self.portal, kind, |p| {
-                    p.starts_with("/series/")
-                });
-                if cat.entries.is_empty() {
+                let mut cat =
+                    extract_jp_catalog_page(&doc, &page.final_url, self.portal, kind, |p| {
+                        p.starts_with("/series/") || p.starts_with("/episodes/")
+                    });
+                if cat.entries.is_empty()
+                    && let Some(next) = extract_script_json_by_id(&doc, "__NEXT_DATA__")
+                {
+                    cat.entries = crate::source::jp::extract_jp_catalog_entries_from_json(
+                        &next,
+                        &page.final_url,
+                        self.portal.id,
+                        &["seriesHash", "seriesId", "id"],
+                        &["title", "name"],
+                        &["thumbnailUrl", "thumbnail", "coverUrl", "imageUrl"],
+                        |id| format!("/series/{id}"),
+                    );
+                }
+                if cat.entries.is_empty() && kind != UrlKind::SearchPage {
                     return Err(ScrapeError::NotRecognized {
                         url: page.final_url,
                         reason: "empty_comici_catalog",

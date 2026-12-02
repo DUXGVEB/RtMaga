@@ -12,8 +12,12 @@ use url::Url;
 use crate::diagnostics::ExtractionStrategyKind;
 use crate::error::ScrapeError;
 use crate::http::HttpClient;
-use crate::model::{Chapter, ChapterRef, Manga, PageImage, Resolved, SiteId};
+use crate::model::{
+    CatalogEntry, CatalogPage, Chapter, ChapterRef, Manga, NavLink, PageImage, PaginationInfo,
+    Resolved, SiteId,
+};
 use crate::parse::dom::abs_url;
+use crate::parse::filters::SiteFilterSchema;
 use crate::recognize::UrlKind;
 use crate::source::jp::{
     classify_jp_access_state, extract_episode_number_jp, extract_jp_catalog_page,
@@ -254,6 +258,120 @@ pub fn parse_story_json(
     })
 }
 
+/// Parses a `GANMA!` public magazines catalog JSON payload (`/api/1.0/magazines`) into
+/// [`CatalogPage`], optionally filtering by search query when `url_kind == UrlKind::SearchPage`.
+///
+/// # Errors
+///
+/// Returns [`ScrapeError::ApiFailure`] if the JSON cannot be parsed or [`ScrapeError::NotRecognized`]
+/// when a non-search listing contains zero magazine entries.
+pub fn parse_catalog_json(
+    json_text: &str,
+    page_url: &Url,
+    url_kind: UrlKind,
+) -> Result<CatalogPage, ScrapeError> {
+    let val: Value = serde_json::from_str(json_text).map_err(|e| ScrapeError::ApiFailure {
+        service: "ganma".to_owned(),
+        url: page_url.as_str().to_owned(),
+        status: None,
+        detail: format!("invalid GANMA catalog JSON: {e}"),
+    })?;
+
+    let list = val
+        .get("root")
+        .and_then(Value::as_array)
+        .or_else(|| val.pointer("/root/items").and_then(Value::as_array))
+        .or_else(|| val.as_array());
+
+    let query = page_url
+        .query_pairs()
+        .find(|(k, _)| matches!(k.as_ref(), "word" | "q" | "keyword" | "query"))
+        .map(|(_, v)| v.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let query_lower = query.as_deref().map(str::to_ascii_lowercase);
+
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(items) = list {
+        for item in items {
+            let Some(alias) = json_str(item, &["alias", "id"]) else {
+                continue;
+            };
+            let Some(title) = json_str(item, &["title", "name"]) else {
+                continue;
+            };
+            if let Some(ref q) = query_lower
+                && !title.to_ascii_lowercase().contains(q)
+                && !alias.to_ascii_lowercase().contains(q)
+            {
+                continue;
+            }
+            let Some(url) = abs_url(page_url, &format!("/web/magazine/{alias}")) else {
+                continue;
+            };
+            if !seen.insert(url.as_str().to_owned()) {
+                continue;
+            }
+            let cover = item
+                .pointer("/rectangleImage/url")
+                .or_else(|| item.pointer("/squareImage/url"))
+                .and_then(Value::as_str)
+                .or_else(|| json_str(item, &["imageUrl", "thumbnail"]))
+                .and_then(|s| abs_url(page_url, s));
+            entries.push(CatalogEntry {
+                url,
+                title: title.to_owned(),
+                alt_titles: Vec::new(),
+                cover,
+                latest_chapter: None,
+                status: None,
+                genres: Vec::new(),
+                source_id: Some(format!("ganma:{alias}")),
+                chapter_count: None,
+                updated_at: None,
+            });
+            if entries.len() >= 60 {
+                break;
+            }
+        }
+    }
+
+    if entries.is_empty() && url_kind != UrlKind::SearchPage {
+        return Err(ScrapeError::NotRecognized {
+            url: page_url.clone(),
+            reason: "empty_ganma_catalog",
+        });
+    }
+
+    let portal = portal_by_id("ganma");
+    let site_name = portal.map_or("GANMA!", |p| p.name);
+    let base_url = portal.map_or("https://ganma.jp", |p| p.base_url);
+    let search_url_template = portal.and_then(|p| p.search_template).map(str::to_owned);
+    Ok(CatalogPage {
+        url: page_url.clone(),
+        site: SiteId::known("ganma"),
+        site_name: site_name.to_owned(),
+        title: site_name.to_owned(),
+        url_kind,
+        query,
+        search_url_template,
+        entries,
+        categories: vec![NavLink {
+            label: site_name.to_owned(),
+            url: Url::parse(base_url).unwrap_or_else(|_| page_url.clone()),
+            kind: UrlKind::WebsiteHome,
+        }],
+        pagination: PaginationInfo {
+            current_page: 1,
+            total_pages: None,
+            prev_url: None,
+            next_url: None,
+            page_url_template: None,
+        },
+        filter_schema: SiteFilterSchema::default(),
+    })
+}
+
 #[async_trait]
 impl Source for GanmaSource {
     fn id(&self) -> &'static str {
@@ -312,13 +430,31 @@ impl Source for GanmaSource {
             return Ok(Resolved::Manga(Box::new(manga)));
         }
 
+        let api_url = Url::parse("https://ganma.jp/api/1.0/magazines")
+            .map_err(|e| ScrapeError::InvalidUrl(e.to_string()))?;
+        if let Ok(resp) = http
+            .fetch_text_with_headers(
+                &api_url,
+                &[
+                    ("Accept", "application/json"),
+                    ("X-From", "https://ganma.jp/web"),
+                    ("Referer", "https://ganma.jp/web"),
+                ],
+                "ganma",
+            )
+            .await
+            && let Ok(cat) = parse_catalog_json(&resp.html, url, kind)
+        {
+            return Ok(Resolved::Catalog(Box::new(cat)));
+        }
+
         let page = http.fetch_html(url).await?;
         let doc = Html::parse_document(&page.html);
         let portal = portal_by_id("ganma").expect("ganma portal registered");
         let cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
             p.starts_with("/web/magazine/")
         });
-        if cat.entries.is_empty() {
+        if cat.entries.is_empty() && kind != UrlKind::SearchPage {
             return Err(ScrapeError::NotRecognized {
                 url: page.final_url,
                 reason: "empty_ganma_catalog",

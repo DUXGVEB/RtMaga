@@ -689,17 +689,27 @@ impl Source for GigaViewerSource {
                 Ok(Resolved::Manga(Box::new(manga)))
             }
             _ => {
-                let doc = Html::parse_document(&page.html);
-                let cat = extract_jp_catalog_page(&doc, &page.final_url, self.portal, kind, |p| {
-                    p.starts_with("/episode/") || p.starts_with("/series/")
-                });
-                if cat.entries.is_empty() {
-                    return Err(ScrapeError::NotRecognized {
-                        url: page.final_url,
-                        reason: "empty_gigaviewer_catalog",
-                    });
+                let cat = {
+                    let doc = Html::parse_document(&page.html);
+                    extract_jp_catalog_page(&doc, &page.final_url, self.portal, kind, |p| {
+                        p.starts_with("/episode/") || p.starts_with("/series/")
+                    })
+                };
+                if !cat.entries.is_empty() || kind == UrlKind::SearchPage {
+                    return Ok(Resolved::Catalog(Box::new(cat)));
                 }
-                Ok(Resolved::Catalog(Box::new(cat)))
+                let rss_url = format!("{}/rss", self.portal.base_url.trim_end_matches('/'));
+                if let Ok(parsed_rss) = Url::parse(&rss_url)
+                    && let Ok(rss_page) = http.fetch_html(&parsed_rss).await
+                    && let Ok(rss_cat) =
+                        parse_atom_catalog_rss(&rss_page.html, &rss_page.final_url, self.portal)
+                {
+                    return Ok(Resolved::Catalog(Box::new(rss_cat)));
+                }
+                Err(ScrapeError::NotRecognized {
+                    url: page.final_url,
+                    reason: "empty_gigaviewer_catalog",
+                })
             }
         }
     }

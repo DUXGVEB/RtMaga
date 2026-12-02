@@ -24,7 +24,7 @@ use crate::extract::{
     HtmlMinimumPolicy, extract_chapter_html_adaptive, extract_structured_chapter,
     is_unsupported_api_payload,
 };
-use crate::http::{FetchedPage, HttpClient, RequestPriority};
+use crate::http::{CancellationToken, FetchedPage, HttpClient, RequestPriority};
 use crate::model::{Chapter, ChapterRef, Manga, Resolved, SiteId};
 use crate::parse::chapters::extract_chapter_number;
 use crate::parse::classify::{PageKind, classify_page};
@@ -640,7 +640,28 @@ impl Registry {
         headless_policy: HeadlessPolicy,
         priority: RequestPriority,
     ) -> Result<(Chapter, SourceDiagnosticReport), Box<(ScrapeError, SourceDiagnosticReport)>> {
-        let scoped_http = self.http.with_default_priority(priority);
+        self.chapter_with_diagnostics_and_cancel(url, headless_policy, priority, None)
+            .await
+    }
+
+    /// Fetches ordered images and neighbor navigation for a chapter URL with an explicit
+    /// [`RequestPriority`] and optional cooperative [`CancellationToken`] that immediately aborts
+    /// in-flight upstream HTTP calls, semaphore waits, and retry backoffs when cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Box<(ScrapeError, SourceDiagnosticReport)>` on failure or cancellation.
+    pub async fn chapter_with_diagnostics_and_cancel(
+        &self,
+        url: &Url,
+        headless_policy: HeadlessPolicy,
+        priority: RequestPriority,
+        cancel: Option<CancellationToken>,
+    ) -> Result<(Chapter, SourceDiagnosticReport), Box<(ScrapeError, SourceDiagnosticReport)>> {
+        let scoped_http = self
+            .http
+            .with_default_priority(priority)
+            .with_optional_cancellation(cancel);
         let host = url.host_str().unwrap_or("unknown").to_owned();
         let bare_domain = host.trim_start_matches("www.").to_ascii_lowercase();
         let mut report =
@@ -1037,7 +1058,10 @@ async fn run_isolated_adapter_resolve(
             Ok(resolved)
         }
         Ok(Err(err)) => {
-            let allow_fallback = adapter.id() != "mangadex" && !is_terminal_scrape_error(&err);
+            let allow_fallback = !matches!(
+                adapter.id(),
+                "mangadex" | "pixiv_comic" | "mangaplus" | "ganma"
+            ) && !is_terminal_scrape_error(&err);
             report.strategies_attempted.push(StrategyAttemptTrace {
                 strategy: ExtractionStrategyKind::SiteAdapter,
                 adapter_id: Some(adapter.id().to_owned()),
@@ -1101,7 +1125,10 @@ async fn run_isolated_adapter_chapter(
             Ok(ch)
         }
         Ok(Err(err)) => {
-            let allow_fallback = adapter.id() != "mangadex" && !is_terminal_scrape_error(&err);
+            let allow_fallback = !matches!(
+                adapter.id(),
+                "mangadex" | "pixiv_comic" | "mangaplus" | "ganma"
+            ) && !is_terminal_scrape_error(&err);
             report.strategies_attempted.push(StrategyAttemptTrace {
                 strategy: ExtractionStrategyKind::SiteAdapter,
                 adapter_id: Some(adapter.id().to_owned()),

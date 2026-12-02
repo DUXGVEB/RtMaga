@@ -445,6 +445,10 @@ pub fn diagnostic_from_error(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps every ScrapeError variant to a structured recognition status"
+)]
 fn classify_error_fields(
     err: &ScrapeError,
     url_kind: UrlKind,
@@ -532,6 +536,12 @@ fn classify_error_fields(
             url_kind,
             None,
             Some("No readable chapter page images were exposed by this page.".to_owned()),
+        ),
+        ScrapeError::Cancelled => (
+            RecognitionStatus::NetworkFailure,
+            url_kind,
+            None,
+            Some("Request was cancelled before completion.".to_owned()),
         ),
         ScrapeError::NotRecognized { .. }
         | ScrapeError::CorruptedData { .. }

@@ -841,6 +841,8 @@ pub(crate) fn extract_jp_catalog_page(
         let cover = img.and_then(|el| {
             el.value()
                 .attr("data-src")
+                .or_else(|| el.value().attr("data-original"))
+                .or_else(|| el.value().attr("data-lazy-src"))
                 .or_else(|| el.value().attr("src"))
                 .and_then(|s| abs_url(page_url, s))
         });
@@ -903,6 +905,97 @@ pub(crate) fn extract_jp_catalog_page(
         },
         filter_schema: SiteFilterSchema::default(),
     }
+}
+
+/// Recursively harvests catalog entries from an embedded JSON state blob (such as Next.js
+/// `__NEXT_DATA__`) when static HTML lacks direct series anchor links on CSR JP portals.
+#[must_use]
+pub(crate) fn extract_jp_catalog_entries_from_json(
+    val: &Value,
+    page_url: &Url,
+    portal_id: &str,
+    id_keys: &[&str],
+    title_keys: &[&str],
+    cover_keys: &[&str],
+    build_path: impl Fn(&str) -> String,
+) -> Vec<CatalogEntry> {
+    struct WalkCtx<'a, F> {
+        page_url: &'a Url,
+        portal_id: &'a str,
+        id_keys: &'a [&'a str],
+        title_keys: &'a [&'a str],
+        cover_keys: &'a [&'a str],
+        build_path: F,
+        seen: std::collections::HashSet<String>,
+        out: Vec<CatalogEntry>,
+    }
+
+    impl<F: Fn(&str) -> String> WalkCtx<'_, F> {
+        fn visit(&mut self, node: &Value, depth: usize) {
+            if depth > 12 || self.out.len() >= 60 {
+                return;
+            }
+            match node {
+                Value::Array(arr) => {
+                    for item in arr {
+                        self.visit(item, depth + 1);
+                        if self.out.len() >= 60 {
+                            break;
+                        }
+                    }
+                }
+                Value::Object(map) => {
+                    let id_opt = json_str(node, self.id_keys)
+                        .map(str::to_owned)
+                        .or_else(|| json_u64(node, self.id_keys).map(|n| n.to_string()));
+                    if let (Some(id), Some(title)) = (id_opt, json_str(node, self.title_keys)) {
+                        let path = (self.build_path)(&id);
+                        if let Some(target) = abs_url(self.page_url, &path) {
+                            let key = target.as_str().trim_end_matches('/').to_owned();
+                            if self.seen.insert(key) {
+                                let cover = json_str(node, self.cover_keys)
+                                    .and_then(|s| abs_url(self.page_url, s));
+                                self.out.push(CatalogEntry {
+                                    url: target,
+                                    title: title.to_owned(),
+                                    alt_titles: Vec::new(),
+                                    cover,
+                                    latest_chapter: None,
+                                    status: None,
+                                    genres: Vec::new(),
+                                    source_id: Some(format!("{}:{id}", self.portal_id)),
+                                    chapter_count: None,
+                                    updated_at: None,
+                                });
+                            }
+                        }
+                    }
+                    for child in map.values() {
+                        if matches!(child, Value::Object(_) | Value::Array(_)) {
+                            self.visit(child, depth + 1);
+                            if self.out.len() >= 60 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut ctx = WalkCtx {
+        page_url,
+        portal_id,
+        id_keys,
+        title_keys,
+        cover_keys,
+        build_path,
+        seen: std::collections::HashSet::new(),
+        out: Vec::new(),
+    };
+    ctx.visit(val, 0);
+    ctx.out
 }
 
 /// Ensures chapter lists are ordered oldest -> newest with deduplicated URLs.

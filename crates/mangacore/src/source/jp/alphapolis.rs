@@ -295,7 +295,7 @@ impl Source for AlphaPolisSource {
                 let cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
                     p.starts_with("/manga/official/")
                 });
-                if cat.entries.is_empty() {
+                if cat.entries.is_empty() && kind != UrlKind::SearchPage {
                     return Err(ScrapeError::NotRecognized {
                         url: page.final_url,
                         reason: "empty_alphapolis_catalog",

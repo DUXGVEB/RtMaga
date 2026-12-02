@@ -655,7 +655,19 @@ impl Source for MangaPlusSource {
                 "mangaplus",
             )
             .await?;
-        let cat = parse_catalog_json(&resp.html, url)?;
+        let mut cat = parse_catalog_json(&resp.html, url)?;
+        if let Some(q) = url
+            .query_pairs()
+            .find(|(k, _)| matches!(k.as_ref(), "q" | "keyword" | "query"))
+            .map(|(_, v)| v.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            let q_lower = q.to_ascii_lowercase();
+            cat.entries
+                .retain(|e| e.title.to_ascii_lowercase().contains(&q_lower));
+            cat.url_kind = UrlKind::SearchPage;
+            cat.query = Some(q);
+        }
         Ok(Resolved::Catalog(Box::new(cat)))
     }
 
