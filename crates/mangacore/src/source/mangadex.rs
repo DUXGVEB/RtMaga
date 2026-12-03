@@ -19,7 +19,7 @@ use crate::model::{
 };
 use crate::parse::filters::{
     CatalogFilterQuery, FilterAxis, FilterAxisKind, FilterOptionItem, FilterTagOption,
-    SiteFilterSchema, UnhandledFilterMask, UpdatedWithinFilter,
+    SiteFilterSchema, UnhandledFilterMask,
 };
 use crate::recognize::UrlKind;
 use crate::source::Source;
@@ -236,6 +236,10 @@ struct MdMangaAttrs {
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
+    last_chapter: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
     original_language: Option<String>,
     #[serde(default)]
     available_translated_languages: Vec<Option<String>>,
@@ -359,7 +363,10 @@ fn split_genres_and_tags(tags: &[MdTag]) -> (Vec<String>, Vec<String>) {
     let mut genres = Vec::new();
     let mut other_tags = Vec::new();
     for tag in tags {
-        let Some(name) = pick_localized(&tag.attributes.name, &["en", "vi"]) else {
+        let Some(raw_name) = pick_localized(&tag.attributes.name, &["en", "vi"]) else {
+            continue;
+        };
+        let Some(name) = crate::parse::meta::sanitize_tag_label(&raw_name) else {
             continue;
         };
         if tag.attributes.group.as_deref() == Some("genre") {
@@ -558,6 +565,50 @@ pub fn parse_chapter_feed_json(
     Ok((chapters, total))
 }
 
+fn map_mangadex_catalog_entry(item: MdEntity<MdMangaAttrs>) -> Option<CatalogEntry> {
+    let detail_url = canonical_manga_url(&item.id).ok()?;
+    let title = pick_localized(&item.attributes.title, &["en", "vi", "ja-ro", "ja"])?;
+    let (alt_titles, _) = collect_alt_titles(
+        &item.attributes.alt_titles,
+        &title,
+        item.attributes.original_language.as_deref(),
+    );
+    let cover = extract_cover_url(&item.id, &item.relationships, ".256.jpg");
+    let (mut genres, other_tags) = split_genres_and_tags(&item.attributes.tags);
+    for tag in other_tags {
+        if !genres.iter().any(|g| g.eq_ignore_ascii_case(&tag)) {
+            genres.push(tag);
+        }
+    }
+    let raw_last_ch = item
+        .attributes
+        .last_chapter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let latest_chapter = raw_last_ch.map(|c| format!("Ch. {c}"));
+    let chapter_count = parse_mangadex_last_chapter(raw_last_ch);
+    let updated_at = item
+        .attributes
+        .updated_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| s.len() >= 10)
+        .map(|s| s.chars().take(10).collect());
+    Some(CatalogEntry {
+        url: detail_url,
+        title,
+        alt_titles,
+        cover,
+        latest_chapter,
+        status: item.attributes.status,
+        genres,
+        source_id: Some(format!("mangadex:{}", item.id)),
+        chapter_count,
+        updated_at,
+    })
+}
+
 /// Parses a `MangaDex` `/manga` collection JSON response into a [`CatalogPage`].
 ///
 /// # Errors
@@ -586,35 +637,11 @@ pub fn parse_catalog_json(
         });
     }
 
-    let mut entries = Vec::with_capacity(resp.data.len());
-    for item in resp.data {
-        let Ok(detail_url) = canonical_manga_url(&item.id) else {
-            continue;
-        };
-        let Some(title) = pick_localized(&item.attributes.title, &["en", "vi", "ja-ro", "ja"])
-        else {
-            continue;
-        };
-        let (alt_titles, _) = collect_alt_titles(
-            &item.attributes.alt_titles,
-            &title,
-            item.attributes.original_language.as_deref(),
-        );
-        let cover = extract_cover_url(&item.id, &item.relationships, ".256.jpg");
-        let (genres, _) = split_genres_and_tags(&item.attributes.tags);
-        entries.push(CatalogEntry {
-            url: detail_url,
-            title,
-            alt_titles,
-            cover,
-            latest_chapter: None,
-            status: item.attributes.status,
-            genres,
-            source_id: Some(format!("mangadex:{}", item.id)),
-            chapter_count: None,
-            updated_at: None,
-        });
-    }
+    let entries: Vec<CatalogEntry> = resp
+        .data
+        .into_iter()
+        .filter_map(map_mangadex_catalog_entry)
+        .collect();
 
     let limit = resp.limit.unwrap_or(CATALOG_LIMIT).max(1);
     let offset = resp.offset.unwrap_or(0);
@@ -659,6 +686,20 @@ pub fn parse_catalog_json(
         },
         filter_schema: mangadex_filter_schema(),
     })
+}
+
+fn parse_mangadex_last_chapter(raw: Option<&str>) -> Option<u32> {
+    let n = raw?.parse::<f32>().ok()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped finite non-negative MangaDex lastChapter number"
+    )]
+    Some(n.floor().min(f32::from(u16::MAX)) as u32)
 }
 
 fn build_browse_page_url(base: &Url, page: u32, query: Option<&str>) -> Option<Url> {
@@ -932,8 +973,17 @@ impl MangaDexSource {
 
             if let Some(q) = query.as_deref() {
                 pairs.append_pair("title", q);
-                pairs.append_pair("order[relevance]", "desc");
-            } else if url.path().contains("/recent") {
+                match order_param.as_deref() {
+                    Some("followedCount") => pairs.append_pair("order[followedCount]", "desc"),
+                    Some("rating") => pairs.append_pair("order[rating]", "desc"),
+                    Some("createdAt") => pairs.append_pair("order[createdAt]", "desc"),
+                    Some("latestUploadedChapter") => {
+                        pairs.append_pair("order[latestUploadedChapter]", "desc")
+                    }
+                    _ => pairs.append_pair("order[relevance]", "desc"),
+                };
+            } else if order_param.as_deref() == Some("createdAt") || url.path().contains("/recent")
+            {
                 pairs.append_pair("order[createdAt]", "desc");
             } else if order_param.as_deref() == Some("followedCount") {
                 pairs.append_pair("order[followedCount]", "desc");
@@ -943,7 +993,11 @@ impl MangaDexSource {
                 pairs.append_pair("order[latestUploadedChapter]", "desc");
             }
 
-            if let Some(tid) = tag_id.as_deref() {
+            let mut seen_inc = BTreeSet::new();
+            let mut seen_exc = BTreeSet::new();
+            if let Some(tid) = tag_id.as_deref()
+                && seen_inc.insert(tid.to_ascii_lowercase())
+            {
                 pairs.append_pair("includedTags[]", tid);
             }
             for (k, v) in url.query_pairs() {
@@ -952,17 +1006,28 @@ impl MangaDexSource {
                     continue;
                 }
                 match k.as_ref() {
-                    "includedTags[]" | "includedTags" if is_uuid(val) => {
-                        pairs.append_pair("includedTags[]", val);
+                    "includedTags[]" | "includedTags" => {
+                        if let Some(uuid) = resolve_mangadex_tag_uuid(val)
+                            && seen_inc.insert(uuid.to_ascii_lowercase())
+                        {
+                            pairs.append_pair("includedTags[]", &uuid);
+                        }
                     }
-                    "excludedTags[]" | "excludedTags" if is_uuid(val) => {
-                        pairs.append_pair("excludedTags[]", val);
+                    "excludedTags[]" | "excludedTags" => {
+                        if let Some(uuid) = resolve_mangadex_tag_uuid(val)
+                            && seen_exc.insert(uuid.to_ascii_lowercase())
+                        {
+                            pairs.append_pair("excludedTags[]", &uuid);
+                        }
                     }
                     "status[]" | "status" => {
                         pairs.append_pair("status[]", val);
                     }
                     "publicationDemographic[]" | "publicationDemographic" => {
                         pairs.append_pair("publicationDemographic[]", val);
+                    }
+                    "updatedAtSince" => {
+                        pairs.append_pair("updatedAtSince", val);
                     }
                     _ => {}
                 }
@@ -1149,6 +1214,10 @@ pub fn mangadex_filter_schema() -> SiteFilterSchema {
             kind: FilterAxisKind::MultiSelect,
             options: vec![
                 FilterOptionItem {
+                    value: String::new(),
+                    label: "All".to_owned(),
+                },
+                FilterOptionItem {
                     value: "ongoing".to_owned(),
                     label: "Ongoing".to_owned(),
                 },
@@ -1171,6 +1240,10 @@ pub fn mangadex_filter_schema() -> SiteFilterSchema {
             label: "Demographic".to_owned(),
             kind: FilterAxisKind::MultiSelect,
             options: vec![
+                FilterOptionItem {
+                    value: String::new(),
+                    label: "All".to_owned(),
+                },
                 FilterOptionItem {
                     value: "shounen".to_owned(),
                     label: "Shounen".to_owned(),
@@ -1226,6 +1299,51 @@ pub fn mangadex_filter_schema() -> SiteFilterSchema {
     }
 }
 
+fn resolve_mangadex_tag_uuid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_uuid(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    let target = crate::parse::filters::normalize_tag_token(trimmed);
+    if target.is_empty() {
+        return None;
+    }
+    MANGADEX_DEFAULT_TAGS.iter().find_map(|(uuid, label)| {
+        (crate::parse::filters::normalize_tag_token(label) == target).then(|| (*uuid).to_owned())
+    })
+}
+
+fn format_utc_iso_since_hours(hours_ago: u64) -> String {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let target_secs = now_secs.saturating_sub(hours_ago.saturating_mul(3_600));
+    let days = i64::try_from(target_secs / 86_400).unwrap_or(0);
+    let rem = target_secs % 86_400;
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+
+    // Howard Hinnant's civil-from-days formula (1970-01-01 = day 0).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}")
+}
+
 pub(crate) fn build_mangadex_filtered_url(
     clean_q: Option<&str>,
     filters: &CatalogFilterQuery,
@@ -1233,33 +1351,57 @@ pub(crate) fn build_mangadex_filtered_url(
 ) -> Result<(Url, UnhandledFilterMask), ScrapeError> {
     let mut u = Url::parse("https://mangadex.org/titles")
         .map_err(|e| ScrapeError::InvalidUrl(e.to_string()))?;
+    let mut unresolved_inc = false;
+    let mut unresolved_exc = false;
+    let pushed_updated_since = filters.updated_within.max_hours();
     {
         let mut qp = u.query_pairs_mut();
         if let Some(q) = clean_q {
             qp.append_pair("q", q);
         }
+        let mut seen_inc = BTreeSet::new();
         for inc in &filters.include_tags {
-            qp.append_pair("includedTags[]", inc);
+            if let Some(uuid) = resolve_mangadex_tag_uuid(inc) {
+                if seen_inc.insert(uuid.clone()) {
+                    qp.append_pair("includedTags[]", &uuid);
+                }
+            } else {
+                unresolved_inc = true;
+            }
         }
+        let mut seen_exc = BTreeSet::new();
         for exc in &filters.exclude_tags {
-            qp.append_pair("excludedTags[]", exc);
+            if let Some(uuid) = resolve_mangadex_tag_uuid(exc) {
+                if seen_exc.insert(uuid.clone()) {
+                    qp.append_pair("excludedTags[]", &uuid);
+                }
+            } else {
+                unresolved_exc = true;
+            }
         }
         for (k, vals) in &filters.extra {
             for v in vals {
-                if !v.trim().is_empty() {
-                    qp.append_pair(k, v.trim());
+                let trimmed = v.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("all")
+                    && !trimmed.eq_ignore_ascii_case("any")
+                {
+                    qp.append_pair(k, trimmed);
                 }
             }
+        }
+        if let Some(hours) = pushed_updated_since {
+            qp.append_pair("updatedAtSince", &format_utc_iso_since_hours(hours));
         }
         if page_num > 1 {
             qp.append_pair("page", &page_num.to_string());
         }
     }
     let unhandled = UnhandledFilterMask {
-        include_tags: false,
-        exclude_tags: false,
+        include_tags: unresolved_inc,
+        exclude_tags: unresolved_exc,
         min_chapters: filters.min_chapters.unwrap_or(0) > 0,
-        updated_within: filters.updated_within != UpdatedWithinFilter::Any,
+        updated_within: false,
     };
     Ok((u, unhandled))
 }

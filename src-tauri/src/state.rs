@@ -41,6 +41,10 @@ pub(crate) struct AppState {
     pub update_task: Mutex<Option<JoinHandle<()>>>,
     /// Guards against overlapping manual and scheduled chapter-update runs.
     pub update_check_running: AtomicBool,
+    /// Monotonic cancellation counter for aborting an in-progress chapter update check.
+    pub update_cancel_gen: AtomicU64,
+    /// Broadcast channel notifying in-flight update tasks when the user cancels a check.
+    pub update_cancel_tx: watch::Sender<u64>,
     /// Guards against concurrent in-app update downloads/installations.
     pub update_install_running: AtomicBool,
     /// Cached result of the latest application release check.
@@ -68,6 +72,7 @@ impl AppState {
         proxy_key: [u8; 32],
     ) -> Arc<Self> {
         let (chapter_cancel_tx, _rx) = watch::channel(0_u64);
+        let (update_cancel_tx, _update_rx) = watch::channel(0_u64);
         let ai = AiEngine::new_with_engine(
             &data_dir,
             settings.accessibility.translation_model_tier,
@@ -89,6 +94,8 @@ impl AppState {
             proxy_key,
             update_task: Mutex::new(None),
             update_check_running: AtomicBool::new(false),
+            update_cancel_gen: AtomicU64::new(0),
+            update_cancel_tx,
             update_install_running: AtomicBool::new(false),
             latest_release: RwLock::new(None),
             sync: SyncManager::new(),

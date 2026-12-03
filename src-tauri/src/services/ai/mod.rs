@@ -132,6 +132,12 @@ pub(crate) struct AiStatusView {
     pub tier2_ready: bool,
     /// `true` while any AI model or NMT pack download is in progress.
     pub downloading: bool,
+    /// `true` when Tier 2 download is paused or has resumable partial bytes on disk.
+    #[serde(default)]
+    pub download_paused: bool,
+    /// Verified/partial bytes currently stored on disk for a paused or in-progress Tier 2 download.
+    #[serde(default)]
+    pub tier2_partial_bytes: u64,
     /// `true` when Vulkan GPU acceleration is detected on this device.
     pub vulkan_supported: bool,
     /// `true` while native inference sessions or sidecar workers are currently loaded in memory.
@@ -154,6 +160,7 @@ pub(crate) struct AiStatusView {
 pub(crate) enum AiDownloadStage {
     Starting,
     Downloading,
+    Paused,
     Verifying,
     Extracting,
     Completed,

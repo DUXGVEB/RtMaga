@@ -29,6 +29,16 @@
     onSelect,
     footer,
   }: Props = $props();
+
+  const CATEGORY_ACCENT: Record<SettingsTabKey, string> = {
+    general: "#3b82f6",
+    reader: "#10b981",
+    floating: "#8b5cf6",
+    accessibility: "#f59e0b",
+    network: "#06b6d4",
+    storage: "#f43f5e",
+    system: "#6366f1",
+  };
 </script>
 
 {#snippet categoryIcon(id: SettingsTabKey, active: boolean)}
@@ -55,6 +65,7 @@
   <nav aria-label={ariaLabel} class="flex flex-col gap-1">
     {#each categories as cat (cat.id)}
       {@const active = activeTab === cat.id}
+      {@const color = CATEGORY_ACCENT[cat.id]}
       <button
         type="button"
         onclick={() => onSelect(cat.id)}
@@ -62,7 +73,10 @@
         class="sidebar-item"
         class:sidebar-item-active={active}
       >
-        <span class="shrink-0">
+        <span
+          class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
+          style="background-color: color-mix(in srgb, {color} 15%, transparent); color: {color};"
+        >
           {@render categoryIcon(cat.id, active)}
         </span>
         <span class="min-w-0 flex-1 truncate">{cat.label}</span>
@@ -82,6 +96,7 @@
     style="border-color: var(--border); background-color: var(--surface); box-shadow: var(--shadow-sm);"
   >
     {#each categories as cat, idx (cat.id)}
+      {@const color = CATEGORY_ACCENT[cat.id]}
       <button
         type="button"
         onclick={() => onSelect(cat.id)}
@@ -90,7 +105,7 @@
       >
         <span
           class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border"
-          style="border-color: var(--border); background-color: var(--surface-subtle); color: var(--text-muted);"
+          style="border-color: color-mix(in srgb, {color} 28%, transparent); background-color: color-mix(in srgb, {color} 14%, var(--surface-subtle)); color: {color};"
         >
           {@render categoryIcon(cat.id, false)}
         </span>

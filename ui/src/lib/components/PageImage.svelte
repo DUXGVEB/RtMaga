@@ -367,6 +367,7 @@
       bind:this={imgEl}
       {src}
       alt={settingsStore.t.pageAlt(index + 1)}
+      crossorigin="anonymous"
       draggable="false"
       decoding={loadMode === "high" || loaded ? "sync" : "async"}
       fetchpriority={loadMode === "high" ? "high" : "auto"}

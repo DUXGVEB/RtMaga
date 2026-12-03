@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import {
     AlertTriangle,
     ArrowDown,
@@ -49,6 +49,10 @@
     emptyFilterQuery,
     emptyFilterSchema,
     filterKeyFor,
+    hasActiveFilters,
+    mergeFilterSchemas,
+    normalizeFilterQuery,
+    resolveUnfilteredBaseUrl,
     webFilterStore,
   } from "../stores/webFilter.svelte";
   import type {
@@ -91,14 +95,45 @@
   let searchResult = $state<MultiSourceSearchResponse | null>(null);
   let searchProgress = $state<{ done: number; total: number } | null>(null);
   let searchSeq = 0;
+  let searchController: AbortController | null = null;
   let openingEntryUrl = $state<string | null>(null);
+  let entryOpenSeq = 0;
 
   // Active per-website filter bar state (shown when a saved source is selected OR a direct link is typed)
   let selectedSourceForFilter = $state<SavedSourceView | null>(null);
   let activeFilterSchema = $state<SiteFilterSchema>(emptyFilterSchema());
+  let filterBarHostEl = $state<HTMLDivElement | null>(null);
   let loadingFilterSchema = $state(false);
   let applyingFilter = $state(false);
   let schemaReqSeq = 0;
+  let schemaController: AbortController | null = null;
+  let filterApplySeq = 0;
+  let filterApplyController: AbortController | null = null;
+  let isDestroyed = false;
+
+  function cancelPendingSourceFetches() {
+    searchSeq += 1;
+    schemaReqSeq += 1;
+    filterApplySeq += 1;
+    entryOpenSeq += 1;
+    searchController?.abort();
+    searchController = null;
+    schemaController?.abort();
+    schemaController = null;
+    filterApplyController?.abort();
+    filterApplyController = null;
+    searching = false;
+    searchProgress = null;
+    loadingFilterSchema = false;
+    applyingFilter = false;
+    openingEntryUrl = null;
+  }
+
+  onDestroy(() => {
+    isDestroyed = true;
+    sourcesLoadSeq += 1;
+    cancelPendingSourceFetches();
+  });
 
   let addModalOpen = $state(false);
   let addUrl = $state("");
@@ -193,21 +228,29 @@
 
   const typedLink = $derived(isLikelyDirectLink(searchQuery) ? searchQuery.trim() : null);
 
-  const activeFilterKey = $derived(() => {
+  const activeFilterKey = $derived.by(() => {
     if (typedLink) return filterKeyFor(null, typedLink);
-    if (selectedSourceForFilter) return filterKeyFor(selectedSourceForFilter.id, selectedSourceForFilter.baseUrl);
+    if (selectedSourceForFilter) {
+      return filterKeyFor(selectedSourceForFilter.id, selectedSourceForFilter.baseUrl);
+    }
     return null;
   });
 
-  const activeFilterValue = $derived(() => {
-    const key = activeFilterKey();
+  const activeFilterValue = $derived.by(() => {
+    const key = activeFilterKey;
     return key ? webFilterStore.getQuery(key) : emptyFilterQuery();
   });
 
-  const activeFilterLabel = $derived(() => {
+  const activeFilterLabel = $derived.by(() => {
     if (typedLink) return hostFromUrl(typedLink);
     if (selectedSourceForFilter) return selectedSourceForFilter.displayName;
     return "";
+  });
+
+  const resolvedFilterSchema = $derived.by(() => {
+    const key = activeFilterKey;
+    const stored = key ? webFilterStore.getSchema(key) : null;
+    return mergeFilterSchemas(stored, activeFilterSchema);
   });
 
   async function loadSources(showSpinner = !libraryCache.sourcesLoaded[visibilityFilter]) {
@@ -216,14 +259,14 @@
     if (showSpinner) loadingSources = true;
     try {
       const fresh = await api.listSavedSources(filter);
-      if (seq !== sourcesLoadSeq) return;
+      if (isDestroyed || seq !== sourcesLoadSeq) return;
       libraryCache.setSources(filter, fresh);
     } catch (err) {
-      if (seq === sourcesLoadSeq && !libraryCache.sourcesLoaded[filter]) {
+      if (!isDestroyed && seq === sourcesLoadSeq && !libraryCache.sourcesLoaded[filter]) {
         toasts.push(formatAppError(err, settingsStore.value.language).detail, "error");
       }
     } finally {
-      if (seq === sourcesLoadSeq) {
+      if (!isDestroyed && seq === sourcesLoadSeq) {
         loadingSources = false;
       }
     }
@@ -231,7 +274,12 @@
 
   $effect(() => {
     const filter = visibilityFilter;
-    void loadSources(!libraryCache.sourcesLoaded[filter]);
+    cancelPendingSourceFetches();
+    const showSkeleton = untrack(() => !libraryCache.sourcesLoaded[filter]);
+    void loadSources(showSkeleton);
+    return () => {
+      cancelPendingSourceFetches();
+    };
   });
 
   $effect(() => {
@@ -252,85 +300,150 @@
     const link = typedLink;
     if (!link) return;
     const key = filterKeyFor(null, link);
-    const cached = webFilterStore.getSchema(key);
+    const cached = untrack(() => webFilterStore.getSchema(key));
     if (cached) {
       activeFilterSchema = cached;
+      if (cached.tags.length > 0) {
+        loadingFilterSchema = false;
+        return;
+      }
+    } else {
+      activeFilterSchema = emptyFilterSchema();
     }
+    schemaController?.abort();
+    const controller = new AbortController();
+    schemaController = controller;
     const seq = ++schemaReqSeq;
     const timer = setTimeout(() => {
+      if (isDestroyed || controller.signal.aborted || seq !== schemaReqSeq) return;
       loadingFilterSchema = true;
       void api
         .getWebFilterSchema({ url: link })
         .then((schema) => {
-          if (seq !== schemaReqSeq) return;
-          activeFilterSchema = schema;
-          webFilterStore.setSchema(key, schema);
+          if (isDestroyed || controller.signal.aborted || seq !== schemaReqSeq) return;
+          const merged = mergeFilterSchemas(untrack(() => webFilterStore.getSchema(key)), schema);
+          activeFilterSchema = merged;
+          webFilterStore.setSchema(key, merged);
         })
         .catch(() => {
           // Non-fatal: baseline chapter & recency filters still remain ready immediately.
         })
         .finally(() => {
-          if (seq === schemaReqSeq) loadingFilterSchema = false;
+          if (!isDestroyed && seq === schemaReqSeq) loadingFilterSchema = false;
         });
     }, 350);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+      if (seq === schemaReqSeq) {
+        schemaReqSeq += 1;
+        loadingFilterSchema = false;
+      }
+    };
   });
 
   async function openSourceFilters(src: SavedSourceView) {
     if (selectedSourceForFilter?.id === src.id && !typedLink) {
       selectedSourceForFilter = null;
+      schemaController?.abort();
+      schemaController = null;
+      schemaReqSeq += 1;
+      loadingFilterSchema = false;
       return;
+    }
+    if (typedLink) {
+      searchQuery = "";
     }
     selectedSourceForFilter = src;
     const key = filterKeyFor(src.id, src.baseUrl);
-    activeFilterSchema = src.filterSchema ?? webFilterStore.getSchema(key) ?? emptyFilterSchema();
-    webFilterStore.setSchema(key, activeFilterSchema);
+    webFilterStore.setBaseUrl(key, src.baseUrl);
+    const mergedInitial = mergeFilterSchemas(webFilterStore.getSchema(key), src.filterSchema);
+    activeFilterSchema = mergedInitial;
+    webFilterStore.setSchema(key, mergedInitial);
 
-    if (activeFilterSchema.tags.length === 0) {
+    if (typeof requestAnimationFrame !== "undefined") {
+      requestAnimationFrame(() => {
+        filterBarHostEl?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    }
+
+    if (mergedInitial.tags.length === 0) {
+      schemaController?.abort();
+      const controller = new AbortController();
+      schemaController = controller;
       const seq = ++schemaReqSeq;
       loadingFilterSchema = true;
       try {
         const fetched = await api.getWebFilterSchema({ sourceId: src.id });
-        if (seq !== schemaReqSeq) return;
-        activeFilterSchema = fetched;
-        webFilterStore.setSchema(key, fetched);
+        if (isDestroyed || controller.signal.aborted || seq !== schemaReqSeq) return;
+        const merged = mergeFilterSchemas(webFilterStore.getSchema(key), fetched);
+        activeFilterSchema = merged;
+        webFilterStore.setSchema(key, merged);
       } catch {
         // Keep baseline filters usable even if schema probe times out.
       } finally {
-        if (seq === schemaReqSeq) loadingFilterSchema = false;
+        if (!isDestroyed && seq === schemaReqSeq) loadingFilterSchema = false;
       }
     }
   }
 
   async function applySourceFilters(nextQuery: CatalogFilterQuery) {
-    const key = activeFilterKey();
-    if (!key || applyingFilter) return;
-    webFilterStore.setQuery(key, nextQuery);
+    const key = activeFilterKey;
+    if (!key) return;
+    const normalized = normalizeFilterQuery(nextQuery);
+    const activeFiltersPayload = hasActiveFilters(normalized, resolvedFilterSchema)
+      ? normalized
+      : null;
+    filterApplyController?.abort();
+    const controller = new AbortController();
+    filterApplyController = controller;
+    const seq = ++filterApplySeq;
+    webFilterStore.setQuery(key, normalized);
     applyingFilter = true;
     try {
       if (typedLink) {
-        const cat = await api.browseCatalogUrl(typedLink, 1, nextQuery, false);
-        webFilterStore.setQuery(filterKeyFor(cat.sourceId ?? undefined, cat.url), nextQuery);
+        const baseForLink = resolveUnfilteredBaseUrl(typedLink);
+        const cat = await api.browseCatalogUrl(baseForLink, 1, activeFiltersPayload, false);
+        if (isDestroyed || controller.signal.aborted || seq !== filterApplySeq) return;
+        const targetKey = filterKeyFor(cat.sourceId ?? undefined, cat.url);
+        webFilterStore.setBaseUrl(targetKey, baseForLink);
+        webFilterStore.setSchema(targetKey, mergeFilterSchemas(resolvedFilterSchema, cat.filterSchema));
+        webFilterStore.setQuery(targetKey, normalized);
         router.goBrowse(cat.url, cat, false, cat.sourceId ?? undefined);
       } else if (selectedSourceForFilter) {
         const sid = selectedSourceForFilter.id;
-        const cat = await api.browseSavedSource(sid, nextQuery.query ?? null, 1, nextQuery, false);
-        webFilterStore.setQuery(filterKeyFor(sid, cat.url), nextQuery);
+        const baseForSrc = selectedSourceForFilter.baseUrl;
+        const cat = await api.browseSavedSource(
+          sid,
+          normalized.query ?? null,
+          1,
+          activeFiltersPayload,
+          false
+        );
+        if (isDestroyed || controller.signal.aborted || seq !== filterApplySeq) return;
+        const targetKey = filterKeyFor(sid, cat.url);
+        webFilterStore.setBaseUrl(targetKey, baseForSrc);
+        webFilterStore.setSchema(targetKey, mergeFilterSchemas(resolvedFilterSchema, cat.filterSchema));
+        webFilterStore.setQuery(targetKey, normalized);
         router.goBrowse(cat.url, cat, false, sid);
       }
     } catch (err) {
-      toasts.push(formatAppError(err, settingsStore.value.language).detail, "error", 4000);
+      if (!isDestroyed && !controller.signal.aborted && seq === filterApplySeq) {
+        toasts.push(formatAppError(err, settingsStore.value.language).detail, "error", 4000);
+      }
     } finally {
-      applyingFilter = false;
+      if (!isDestroyed && seq === filterApplySeq) {
+        applyingFilter = false;
+      }
     }
   }
 
   function resetSourceFilters() {
-    const key = activeFilterKey();
+    const key = activeFilterKey;
     if (key) webFilterStore.resetQuery(key);
   }
 
-  const sortedFilteredSources = $derived(() => {
+  const sortedFilteredSources = $derived.by(() => {
     const q = filterText.trim().toLowerCase();
     const list = q
       ? sources.filter(
@@ -375,9 +488,12 @@
     const q = (overrideQuery ?? searchQuery).trim();
     if (!q) return;
 
+    searchController?.abort();
+    const controller = new AbortController();
+    searchController = controller;
+    const seq = ++searchSeq;
+
     if (isLikelyDirectLink(q)) {
-      if (searching) return;
-      const seq = ++searchSeq;
       searching = true;
       searchProgress = null;
       try {
@@ -391,16 +507,23 @@
           Object.keys(existingFilters.extra).length > 0;
 
         if (hasFilters) {
-          const cat = await api.browseCatalogUrl(q, 1, existingFilters, false);
-          if (seq !== searchSeq) return;
+          const baseForLink = resolveUnfilteredBaseUrl(q);
+          const cat = await api.browseCatalogUrl(baseForLink, 1, existingFilters, false);
+          if (isDestroyed || controller.signal.aborted || seq !== searchSeq) return;
+          const targetKey = filterKeyFor(cat.sourceId ?? undefined, cat.url);
+          webFilterStore.setBaseUrl(targetKey, baseForLink);
+          webFilterStore.setSchema(targetKey, cat.filterSchema);
+          webFilterStore.setQuery(targetKey, existingFilters);
           await loadSources();
+          if (isDestroyed || controller.signal.aborted || seq !== searchSeq) return;
           router.goBrowse(cat.url, cat, false, cat.sourceId ?? undefined);
           return;
         }
 
         const res = await api.resolveUrl(q);
-        if (seq !== searchSeq) return;
+        if (isDestroyed || controller.signal.aborted || seq !== searchSeq) return;
         await loadSources();
+        if (isDestroyed || controller.signal.aborted || seq !== searchSeq) return;
         if (res.kind === "catalog" && res.catalog) {
           router.goBrowse(res.catalog.url, res.catalog, false, res.catalog.sourceId ?? undefined);
         } else if (res.manga) {
@@ -412,25 +535,24 @@
           }
         }
       } catch (err) {
-        if (seq === searchSeq) {
+        if (!isDestroyed && !controller.signal.aborted && seq === searchSeq) {
           toasts.push(formatAppError(err, settingsStore.value.language).detail, "error");
         }
       } finally {
-        if (seq === searchSeq) {
+        if (!isDestroyed && seq === searchSeq) {
           searching = false;
         }
       }
       return;
     }
 
-    const seq = ++searchSeq;
     searching = true;
     failedEntryCovers = {};
     searchProgress = null;
     searchResult = { query: q, groups: [] };
     try {
       const finalRes = await api.searchSavedSourcesStream(q, visibilityFilter, (ev) => {
-        if (seq !== searchSeq) return;
+        if (isDestroyed || controller.signal.aborted || seq !== searchSeq) return;
         if (ev.event === "started") {
           searchProgress = { done: 0, total: ev.total };
         } else if (ev.event === "group") {
@@ -444,14 +566,14 @@
           searchProgress = null;
         }
       });
-      if (seq !== searchSeq) return;
+      if (isDestroyed || controller.signal.aborted || seq !== searchSeq) return;
       searchResult = finalRes;
     } catch (err) {
-      if (seq === searchSeq) {
+      if (!isDestroyed && !controller.signal.aborted && seq === searchSeq) {
         toasts.push(formatAppError(err, settingsStore.value.language).detail, "error");
       }
     } finally {
-      if (seq === searchSeq) {
+      if (!isDestroyed && seq === searchSeq) {
         searching = false;
         searchProgress = null;
       }
@@ -464,10 +586,12 @@
     siteLabel = ""
   ) {
     if (openingEntryUrl) return;
+    const openSeq = ++entryOpenSeq;
     const coverEl = triggerEl?.querySelector<HTMLElement>("[data-hero-cover-src]") ?? null;
     openingEntryUrl = entry.url;
     try {
       const localHit = await api.lookupMangaByUrl(entry.url).catch(() => null);
+      if (isDestroyed || openSeq !== entryOpenSeq) return;
       if (localHit) {
         libraryCache.setMangaDetail(localHit.manga);
         if (localHit.isStale) {
@@ -494,7 +618,9 @@
       heroTransitionStore.captureFromElement(coverEl, entry.coverToken, tempId);
       router.goManga(tempId);
     } finally {
-      openingEntryUrl = null;
+      if (!isDestroyed && openSeq === entryOpenSeq) {
+        openingEntryUrl = null;
+      }
     }
   }
 
@@ -809,16 +935,25 @@
 
   <!-- Per-Website Multi-Tag, Min Chapters & Update Recency Filter Bar (ready as soon as a link is entered or a source is selected) -->
   {#if typedLink || selectedSourceForFilter}
-    <div transition:collapseReveal|local>
+    <div bind:this={filterBarHostEl} transition:collapseReveal|local>
       <WebFilterBar
-        schema={activeFilterSchema}
-        value={activeFilterValue()}
+        schema={resolvedFilterSchema}
+        value={activeFilterValue}
         loadingSchema={loadingFilterSchema}
         applying={applyingFilter}
         defaultExpanded={true}
-        siteLabel={activeFilterLabel()}
+        siteLabel={activeFilterLabel}
         onApply={(q) => void applySourceFilters(q)}
         onReset={resetSourceFilters}
+        onClose={!typedLink && selectedSourceForFilter
+          ? () => {
+              selectedSourceForFilter = null;
+              schemaController?.abort();
+              schemaController = null;
+              schemaReqSeq += 1;
+              loadingFilterSchema = false;
+            }
+          : undefined}
       />
     </div>
   {/if}
@@ -1026,9 +1161,6 @@
                 JA
               </span>
             </div>
-            <p class="mt-0.5 truncate text-xs" style="color: var(--text-muted);">
-              {t.jpPortalsSectionDesc}
-            </p>
           </div>
         </div>
         <ChevronDown
@@ -1228,7 +1360,7 @@
           <div class="h-28 animate-pulse rounded-2xl" style="background-color: var(--surface-hover);"></div>
         {/each}
       </div>
-    {:else if sortedFilteredSources().length === 0}
+    {:else if sortedFilteredSources.length === 0}
       <div
         in:viewReveal|local={{ duration: 160, y: 6 }}
         class="flex flex-col items-center justify-center gap-2.5 rounded-2xl border border-dashed py-12 text-center"
@@ -1238,7 +1370,7 @@
         <div class="text-sm font-medium" style="color: var(--text);">{t.sourcesEmptyTitle}</div>
       </div>
     {:else}
-      {@const visibleSources = sortedFilteredSources()}
+      {@const visibleSources = sortedFilteredSources}
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {#each visibleSources as src, idx (src.id)}
           {@const isSelectedFilter = selectedSourceForFilter?.id === src.id && !typedLink}
@@ -1263,7 +1395,9 @@
                   {#if src.iconToken && !failedIcons[src.id]}
                     <img
                       src={imgProxyUrl(src.iconToken)}
-                      alt={src.displayName}
+                      alt=""
+                      loading="eager"
+                      decoding="async"
                       onerror={() => {
                         failedIcons = { ...failedIcons, [src.id]: true };
                       }}

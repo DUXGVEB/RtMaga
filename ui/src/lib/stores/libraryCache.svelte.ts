@@ -1,4 +1,5 @@
 import type { CachedMangaMeta } from "../depthCarouselMath";
+import { coverCache } from "./coverCache.svelte";
 import type {
   BookmarkItemView,
   BookmarkSort,
@@ -117,11 +118,17 @@ class LibraryCacheStore {
       };
     }
     this.mangaPreviewById = nextPreviews;
+    coverCache.prefetchTokens(items.map((item) => ({ id: item.mangaId, token: item.coverToken })));
   }
 
   setSources(filter: VisibilityFilter, items: SavedSourceView[]) {
     this.sourcesByScope = { ...this.sourcesByScope, [filter]: items };
-    this.sourcesLoaded = { ...this.sourcesLoaded, [filter]: true };
+    if (!this.sourcesLoaded[filter]) {
+      this.sourcesLoaded = { ...this.sourcesLoaded, [filter]: true };
+    }
+    coverCache.prefetchTokens(
+      items.map((src) => ({ id: -100000 - src.id, token: src.iconToken }))
+    );
   }
 
   invalidateSources() {
@@ -220,6 +227,21 @@ class LibraryCacheStore {
     }
   }
 
+  removeMangaEverywhere(id: number) {
+    this.removeMangaDetail(id);
+    if (this.mangaMetaById[id]) {
+      const nextMeta = { ...this.mangaMetaById };
+      delete nextMeta[id];
+      this.mangaMetaById = nextMeta;
+    }
+    this.removeHistoryItem(id);
+    this.removeBookmarkItem(id);
+  }
+
+  invalidateBookmarks() {
+    this.bookmarksLoaded = {};
+  }
+
   invalidate() {
     this.historyLoaded = false;
     this.bookmarksLoaded = {};
@@ -256,7 +278,9 @@ class LibraryCacheStore {
 
   setBookmarks(sort: BookmarkSort, items: BookmarkItemView[]) {
     this.bookmarksBySort = { ...this.bookmarksBySort, [sort]: items };
-    this.bookmarksLoaded = { ...this.bookmarksLoaded, [sort]: true };
+    if (!this.bookmarksLoaded[sort]) {
+      this.bookmarksLoaded = { ...this.bookmarksLoaded, [sort]: true };
+    }
     const nextPreviews: Record<number, MangaPreviewSeed> = { ...this.mangaPreviewById };
     for (const item of items) {
       if (!nextPreviews[item.mangaId]) {
@@ -272,6 +296,7 @@ class LibraryCacheStore {
       }
     }
     this.mangaPreviewById = nextPreviews;
+    coverCache.prefetchTokens(items.map((item) => ({ id: item.mangaId, token: item.coverToken })));
   }
 
   removeBookmarkItem(mangaId: number) {

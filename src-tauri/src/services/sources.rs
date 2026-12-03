@@ -1,23 +1,68 @@
 //! Saved source onboarding, catalog browsing, dynamic per-website filter discovery,
 //! parallel multi-source search, and supplemental visibility isolation.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use mangacore::{
-    CatalogFilterQuery, CatalogPage, CmsKind, HttpClient, JpPortalEngine, Manga, RequestPriority,
-    Resolved, SiteFilterSchema, browse_or_filter_cms, browse_or_search_cms,
+    CancellationToken, CatalogFilterQuery, CatalogPage, CmsKind, HttpClient, JpPortalEngine, Manga,
+    RequestPriority, Resolved, SiteFilterSchema, browse_or_filter_cms, browse_or_search_cms,
     default_filter_schema_for_adapter, detect_site_structure, jp_portal_catalog,
     match_builtin_adapter_id, merge_filter_schemas, normalize_source_root, normalize_url,
-    parse::meta::detect_adult_signals,
+    parse::filters::extract_filter_schema_from_html, parse::meta::detect_adult_signals,
 };
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use url::Url;
 
+/// Monotonic generation counter cancelling obsolete background catalog next-page prefetches
+/// whenever the user browses a different source/page, changes filters, edits sources, or starts
+/// a new search.
+static CATALOG_PREFETCH_GEN: AtomicU64 = AtomicU64::new(0);
+static CATALOG_PREFETCH_TX: LazyLock<watch::Sender<u64>> = LazyLock::new(|| {
+    let (tx, _rx) = watch::channel(0_u64);
+    tx
+});
+
+/// Per-visibility-scope generation counters cancelling superseded multi-source searches so rapid
+/// query changes abort in-flight upstream requests instead of saturating connections.
+static MULTI_SEARCH_MAIN_GEN: AtomicU64 = AtomicU64::new(0);
+static MULTI_SEARCH_MAIN_TX: LazyLock<watch::Sender<u64>> = LazyLock::new(|| {
+    let (tx, _rx) = watch::channel(0_u64);
+    tx
+});
+static MULTI_SEARCH_SUPP_GEN: AtomicU64 = AtomicU64::new(0);
+static MULTI_SEARCH_SUPP_TX: LazyLock<watch::Sender<u64>> = LazyLock::new(|| {
+    let (tx, _rx) = watch::channel(0_u64);
+    tx
+});
+static MULTI_SEARCH_ALL_GEN: AtomicU64 = AtomicU64::new(0);
+static MULTI_SEARCH_ALL_TX: LazyLock<watch::Sender<u64>> = LazyLock::new(|| {
+    let (tx, _rx) = watch::channel(0_u64);
+    tx
+});
+
+fn bump_catalog_prefetch_gen() -> u64 {
+    let next = CATALOG_PREFETCH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = CATALOG_PREFETCH_TX.send(next);
+    next
+}
+
+fn multi_search_scope_channel(
+    filter: VisibilityFilter,
+) -> (&'static AtomicU64, &'static watch::Sender<u64>) {
+    match filter {
+        VisibilityFilter::MainOnly => (&MULTI_SEARCH_MAIN_GEN, &MULTI_SEARCH_MAIN_TX),
+        VisibilityFilter::SupplementalOnly => (&MULTI_SEARCH_SUPP_GEN, &MULTI_SEARCH_SUPP_TX),
+        VisibilityFilter::All => (&MULTI_SEARCH_ALL_GEN, &MULTI_SEARCH_ALL_TX),
+    }
+}
+
 use crate::cache::ImageCache;
+use crate::cache::catalog::CatalogCache;
 use crate::cache::image::CacheEntryMeta;
 use crate::error::AppError;
 use crate::image_proxy::encode_cover_token;
@@ -99,7 +144,18 @@ pub(crate) fn default_schema_for_host_or_parser(
     host: Option<&str>,
     parser_ref: Option<&str>,
 ) -> SiteFilterSchema {
-    default_filter_schema_for_adapter(parser_ref, host)
+    let base = default_filter_schema_for_adapter(parser_ref, host);
+    if base.tags.is_empty()
+        && base.filter_endpoint.is_none()
+        && (parser_ref == Some("moetruyen")
+            || host.is_some_and(|h| {
+                mangacore::source::moetruyen::is_moetruyen_host(&h.to_ascii_lowercase())
+            }))
+        && let Ok(url) = Url::parse(&format!("https://{}", host.unwrap_or("moetruyen.net")))
+    {
+        return mangacore::source::moetruyen::moetruyen_filter_schema(&url, None);
+    }
+    base
 }
 
 /// Lists saved sources filtered by visibility bucket (`main_only`, `supplemental_only`, `all`).
@@ -207,6 +263,7 @@ pub(crate) async fn update_saved_source(
         )
         .await?;
     state.catalogs.invalidate_all();
+    bump_catalog_prefetch_gen();
     Ok(map_saved_source_view(row, &state.proxy_key))
 }
 
@@ -217,7 +274,37 @@ pub(crate) async fn update_saved_source(
 /// Returns [`AppError::Db`] on SQLite failure.
 pub(crate) async fn delete_saved_source(state: &AppState, id: i64) -> Result<(), AppError> {
     state.catalogs.invalidate_all();
+    bump_catalog_prefetch_gen();
     state.db.delete_saved_source(id).await
+}
+
+async fn probe_html_filter_schema(
+    http: &HttpClient,
+    base_url: &Url,
+    kind: Option<CmsKind>,
+) -> Option<SiteFilterSchema> {
+    let mut candidates = vec![base_url.clone()];
+    if base_url
+        .host_str()
+        .is_some_and(|h| mangacore::source::moetruyen::is_moetruyen_host(&h.to_ascii_lowercase()))
+        && let Ok(manga_url) = base_url.join("/manga")
+    {
+        candidates.insert(0, manga_url);
+    }
+    let mut combined = SiteFilterSchema::default();
+    for target in candidates {
+        let Ok(Ok(page)) =
+            tokio::time::timeout(Duration::from_secs(6), http.fetch_html(&target)).await
+        else {
+            continue;
+        };
+        let extracted = extract_filter_schema_from_html(&page.html, &page.final_url, kind);
+        combined = merge_filter_schemas(Some(&combined), extracted);
+        if !combined.tags.is_empty() {
+            return Some(combined);
+        }
+    }
+    (!combined.tags.is_empty() || !combined.extra_axes.is_empty()).then_some(combined)
 }
 
 /// Returns (and lazily discovers if not yet cached) the dynamic per-website [`SiteFilterSchema`]
@@ -245,14 +332,33 @@ pub(crate) async fn get_web_filter_schema(
         if !view.filter_schema.tags.is_empty() {
             return Ok(view.filter_schema);
         }
+        let mut discovered = view.filter_schema.clone();
         if let Ok(outcome) = detect_site_structure(state.registry.http(), &row.base_url).await {
+            discovered = merge_filter_schemas(Some(&discovered), outcome.filter_schema);
+        }
+        if discovered.tags.is_empty()
+            && let Ok(base_parsed) = Url::parse(&row.base_url)
+        {
+            let kind = Some(CmsKind::from_storage_str(&row.source_kind));
+            if let Some(probed) =
+                probe_html_filter_schema(state.registry.http(), &base_parsed, kind).await
+            {
+                discovered = merge_filter_schemas(Some(&discovered), probed);
+            }
+        }
+        if !discovered.tags.is_empty() || !discovered.extra_axes.is_empty() {
             let merged = state
                 .db
-                .merge_saved_source_filter_schema(sid, &outcome.filter_schema)
+                .merge_saved_source_filter_schema(sid, &discovered)
                 .await?;
+            if let Ok(parsed) = Url::parse(&row.base_url)
+                && let Some(h) = parsed.host_str()
+            {
+                let _ = state.db.merge_host_filter_schema(h, &merged).await;
+            }
             return Ok(merge_filter_schemas(Some(&view.filter_schema), merged));
         }
-        return Ok(view.filter_schema);
+        return Ok(discovered);
     }
 
     let Some(url_str) = raw_url.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -276,10 +382,15 @@ pub(crate) async fn get_web_filter_schema(
     }
 
     if let Ok(outcome) = detect_site_structure(state.registry.http(), parsed.as_str()).await {
-        let merged = state
-            .db
-            .merge_host_filter_schema(host, &outcome.filter_schema)
-            .await?;
+        schema = merge_filter_schemas(Some(&schema), outcome.filter_schema);
+    }
+    if schema.tags.is_empty()
+        && let Some(probed) = probe_html_filter_schema(state.registry.http(), &parsed, None).await
+    {
+        schema = merge_filter_schemas(Some(&schema), probed);
+    }
+    if !schema.tags.is_empty() || !schema.extra_axes.is_empty() {
+        let merged = state.db.merge_host_filter_schema(host, &schema).await?;
         return Ok(merge_filter_schemas(Some(&schema), merged));
     }
 
@@ -304,6 +415,7 @@ pub(crate) async fn browse_saved_source(
     page: u32,
     force_refresh: bool,
 ) -> Result<CatalogPageView, AppError> {
+    bump_catalog_prefetch_gen();
     let row = state
         .db
         .get_saved_source_by_id(source_id)
@@ -317,13 +429,13 @@ pub(crate) async fn browse_saved_source(
     let kind = CmsKind::from_storage_str(&row.source_kind);
     let target_page = page.max(1);
 
-    let mut effective_filters = filters.unwrap_or_default();
+    let mut effective_filters = filters.unwrap_or_default().normalized();
     if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
         effective_filters.query = Some(q.to_owned());
     }
+    effective_filters = effective_filters.normalized();
 
-    let filter_sig = serde_json::to_string(&effective_filters).unwrap_or_default();
-    let cache_key = format!("src:{source_id}|p:{target_page}|f:{filter_sig}");
+    let cache_key = CatalogCache::source_key(source_id, target_page, &effective_filters);
     if !force_refresh && let Some(cached) = state.catalogs.get(&cache_key).await {
         return Ok(cached);
     }
@@ -350,72 +462,142 @@ pub(crate) async fn browse_saved_source(
     Ok(enrich_and_cache_catalog_view(state, cat, Some(source_id), Some(cache_key)).await)
 }
 
+async fn wait_until_gen_superseded(rx: &mut watch::Receiver<u64>, expected: u64) {
+    loop {
+        if *rx.borrow() != expected {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Returns `true` only when `url` represents an unfiltered source catalog/pagination page
+/// (no search/tag/category path segments and no filter query params beyond `page`/`offset`).
+///
+/// Used to prevent next-page prefetch of filtered pages from overwriting the unfiltered
+/// `src:{sid}|p:{page}|f:...` RAM cache entry.
+pub(crate) fn is_unfiltered_catalog_url(url: &Url) -> bool {
+    let path_low = url.path().to_ascii_lowercase();
+    if [
+        "/tim-kiem",
+        "/tim-truyen-nang-cao",
+        "/the-loai/",
+        "/genre/",
+        "/genres/",
+        "/manga-genre/",
+        "/tag/",
+        "/tags/",
+        "/category/",
+        "/danh-muc/",
+        "/search",
+    ]
+    .iter()
+    .any(|seg| path_low.contains(seg))
+    {
+        return false;
+    }
+    url.query_pairs().all(|(k, v)| {
+        v.trim().is_empty()
+            || matches!(k.to_ascii_lowercase().as_str(), "page" | "paged" | "offset")
+    })
+}
+
 /// Spawns a low-priority background prefetch of `next_url` into `state.catalogs` so clicking
 /// "Next Page" renders instantaneously without competing with visible cover image streams.
+///
+/// Automatically aborts immediately if a newer catalog navigation, source edit/delete, or search
+/// supersedes this prefetch generation.
 pub(crate) fn spawn_next_catalog_page_prefetch(
     state: Arc<AppState>,
     next_url: Url,
     source_id: Option<i64>,
 ) {
-    let empty_sig = serde_json::to_string(&CatalogFilterQuery::default()).unwrap_or_default();
+    let my_gen = bump_catalog_prefetch_gen();
+    let mut cancel_rx = CATALOG_PREFETCH_TX.subscribe();
+    let empty_filters = CatalogFilterQuery::default();
     let expected_page = mangacore::extract_page_number_from_url(&next_url).unwrap_or(2);
-    let url_key = format!("url:{}|p:{expected_page}|f:{empty_sig}", next_url.as_str());
-    let src_expected_key =
-        source_id.map(|sid| format!("src:{sid}|p:{expected_page}|f:{empty_sig}"));
+    let url_key = CatalogCache::url_key(next_url.as_str(), expected_page, &empty_filters);
+    let allow_source_cache = is_unfiltered_catalog_url(&next_url);
+    let src_expected_key = if allow_source_cache {
+        source_id.map(|sid| CatalogCache::source_key(sid, expected_page, &empty_filters))
+    } else {
+        None
+    };
 
     tokio::spawn(async move {
-        // Yield briefly so the active page's IPC response and visible `<img>` requests go first.
-        tokio::time::sleep(Duration::from_millis(320)).await;
-        if state.catalogs.get(&url_key).await.is_some() {
-            return;
-        }
-        if let Some(ref sk) = src_expected_key
-            && state.catalogs.get(sk).await.is_some()
-        {
-            return;
-        }
-        let policy = state.current_settings().await.headless_policy();
-        if let Ok(Resolved::Catalog(cat)) = state
-            .registry
-            .resolve_with_priority(next_url.as_str(), policy, RequestPriority::Prefetch)
-            .await
-        {
-            let host = cat.url.host_str().unwrap_or("").to_owned();
-            let mut merged_cat = *cat;
-            let base_schema = default_schema_for_host_or_parser(Some(&host), None);
-            merged_cat.filter_schema =
-                merge_filter_schemas(Some(&base_schema), merged_cat.filter_schema);
-            if let Ok(Some(cached_host)) = state.db.get_host_filter_schema(&host).await {
+        // Yield briefly so the active page's IPC response and visible `<img>` requests go first,
+        // aborting immediately if a newer catalog navigation supersedes this prefetch.
+        let prefetch_work = async {
+            tokio::time::sleep(Duration::from_millis(320)).await;
+            if CATALOG_PREFETCH_GEN.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            if state.catalogs.get(&url_key).await.is_some() {
+                return;
+            }
+            if let Some(ref sk) = src_expected_key
+                && state.catalogs.get(sk).await.is_some()
+            {
+                return;
+            }
+            let policy = state.current_settings().await.headless_policy();
+            if CATALOG_PREFETCH_GEN.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            if let Ok(Resolved::Catalog(cat)) = state
+                .registry
+                .resolve_with_priority(next_url.as_str(), policy, RequestPriority::Prefetch)
+                .await
+            {
+                if CATALOG_PREFETCH_GEN.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
+                let host = cat.url.host_str().unwrap_or("").to_owned();
+                let mut merged_cat = *cat;
+                let base_schema = default_schema_for_host_or_parser(Some(&host), None);
                 merged_cat.filter_schema =
-                    merge_filter_schemas(Some(&cached_host), merged_cat.filter_schema);
-            }
-            let actual_page = merged_cat.pagination.current_page;
-            let actual_key = format!(
-                "url:{}|p:{actual_page}|f:{empty_sig}",
-                merged_cat.url.as_str()
-            );
-            let view = map_catalog_view(merged_cat, source_id, &state.proxy_key);
-            state.catalogs.insert(actual_key, view.clone()).await;
-            if actual_key_differs(&url_key, &view.url, actual_page, &empty_sig) {
-                state.catalogs.insert(url_key, view.clone()).await;
-            }
-            // Populate `src:{sid}|p:{page}|f:...` keys too so `browse_saved_source` hits RAM cache!
-            if let Some(sid) = source_id {
-                let src_actual_key = format!("src:{sid}|p:{actual_page}|f:{empty_sig}");
-                state.catalogs.insert(src_actual_key, view.clone()).await;
-                if actual_page != expected_page
-                    && let Some(sk) = src_expected_key
+                    merge_filter_schemas(Some(&base_schema), merged_cat.filter_schema);
+                if let Ok(Some(cached_host)) = state.db.get_host_filter_schema(&host).await {
+                    merged_cat.filter_schema =
+                        merge_filter_schemas(Some(&cached_host), merged_cat.filter_schema);
+                }
+                let actual_page = merged_cat.pagination.current_page;
+                let final_is_unfiltered = is_unfiltered_catalog_url(&merged_cat.url);
+                let actual_key =
+                    CatalogCache::url_key(merged_cat.url.as_str(), actual_page, &empty_filters);
+                let view = map_catalog_view(merged_cat, source_id, &state.proxy_key);
+                state
+                    .catalogs
+                    .insert(actual_key.clone(), view.clone())
+                    .await;
+                if actual_key != url_key {
+                    state.catalogs.insert(url_key, view.clone()).await;
+                }
+                // Populate `src:{sid}|p:{page}|f:...` keys ONLY for genuinely unfiltered pages
+                // so filtered tag/search pages never poison the unfiltered source cache.
+                if allow_source_cache
+                    && final_is_unfiltered
+                    && let Some(sid) = source_id
                 {
-                    state.catalogs.insert(sk, view).await;
+                    let src_actual_key = CatalogCache::source_key(sid, actual_page, &empty_filters);
+                    state.catalogs.insert(src_actual_key, view.clone()).await;
+                    if actual_page != expected_page
+                        && let Some(sk) = src_expected_key
+                    {
+                        state.catalogs.insert(sk, view).await;
+                    }
                 }
             }
+        };
+
+        tokio::select! {
+            biased;
+            () = wait_until_gen_superseded(&mut cancel_rx, my_gen) => {}
+            () = prefetch_work => {}
         }
     });
-}
-
-fn actual_key_differs(orig_key: &str, final_url: &str, page: u32, sig: &str) -> bool {
-    let candidate = format!("url:{final_url}|p:{page}|f:{sig}");
-    orig_key != candidate
 }
 
 const MULTI_SEARCH_CONCURRENCY: usize = 6;
@@ -451,6 +633,10 @@ pub(crate) async fn search_across_sources(
     search_across_sources_inner(state, query, filter, None).await
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "coordinates scope cancellation, bounded JoinSet streaming, and deterministic result ordering"
+)]
 async fn search_across_sources_inner(
     state: &Arc<AppState>,
     query: &str,
@@ -463,6 +649,13 @@ async fn search_across_sources_inner(
             message: "search keyword must not be empty".to_owned(),
         });
     }
+
+    bump_catalog_prefetch_gen();
+    let (scope_gen, scope_tx) = multi_search_scope_channel(filter);
+    let my_gen = scope_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = scope_tx.send(my_gen);
+    let mut cancel_rx = scope_tx.subscribe();
+    let cancel_token = CancellationToken::new();
 
     let sources: Vec<SavedSourceRow> = state
         .db
@@ -500,6 +693,7 @@ async fn search_across_sources_inner(
         let permit_sem = Arc::clone(&sem);
         let state_ref = Arc::clone(state);
         let q_owned = clean_q.to_owned();
+        let task_cancel = cancel_token.clone();
         set.spawn(async move {
             let Ok(_permit) = permit_sem.acquire().await else {
                 return (
@@ -511,14 +705,26 @@ async fn search_across_sources_inner(
                     },
                 );
             };
-            let group = search_single_source(&state_ref, row, &q_owned).await;
+            let group = search_single_source(&state_ref, row, &q_owned, task_cancel).await;
             (idx, group)
         });
     }
 
     let mut ordered: Vec<(usize, SourceSearchGroupView)> = Vec::with_capacity(total);
     let mut done = 0_usize;
-    while let Some(res) = set.join_next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            () = wait_until_gen_superseded(&mut cancel_rx, my_gen) => {
+                cancel_token.cancel();
+                set.abort_all();
+                break;
+            }
+            res = set.join_next() => res,
+        };
+        let Some(res) = next else {
+            break;
+        };
         if let Ok((idx, group)) = res {
             done += 1;
             if let Some(ref ch) = on_event {
@@ -554,6 +760,7 @@ async fn search_single_source(
     state: &AppState,
     row: SavedSourceRow,
     query: &str,
+    cancel: CancellationToken,
 ) -> SourceSearchGroupView {
     let source_id = row.id;
     let view = map_saved_source_view(row.clone(), &state.proxy_key);
@@ -565,8 +772,9 @@ async fn search_single_source(
         };
     };
     let kind = CmsKind::from_storage_str(&row.source_kind);
+    let http = state.registry.http().with_cancellation(cancel);
     let fut = browse_or_search_cms(
-        state.registry.http(),
+        &http,
         kind,
         &base_url,
         row.parser_ref.as_deref(),
@@ -943,5 +1151,67 @@ mod tests {
                 portal.id
             );
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_prefetch_generation_signals_cancellation_when_bumped() {
+        use super::{CATALOG_PREFETCH_TX, bump_catalog_prefetch_gen, wait_until_gen_superseded};
+
+        let initial_gen = bump_catalog_prefetch_gen();
+        let mut rx = CATALOG_PREFETCH_TX.subscribe();
+        let waiter = tokio::spawn(async move {
+            wait_until_gen_superseded(&mut rx, initial_gen).await;
+        });
+
+        let next_gen = bump_catalog_prefetch_gen();
+        assert!(
+            next_gen > initial_gen,
+            "generation counter must advance monotonically"
+        );
+        tokio::time::timeout(std::time::Duration::from_millis(500), waiter)
+            .await
+            .expect("stale catalog prefetch watcher must wake promptly on generation bump")
+            .expect("watcher task must not panic");
+    }
+
+    #[test]
+    fn unfiltered_catalog_url_guard_blocks_filtered_prefetch_poisoning() {
+        use super::{default_schema_for_host_or_parser, is_unfiltered_catalog_url};
+
+        for ok_url in [
+            "https://truyenqq.com.vn/truyen-moi-cap-nhat/trang-2.html",
+            "https://mangadex.org/titles?page=2",
+            "https://moetruyen.net/manga?page=3",
+        ] {
+            let parsed = Url::parse(ok_url).expect("valid url");
+            assert!(
+                is_unfiltered_catalog_url(&parsed),
+                "unfiltered page URL must be allowed: {ok_url}"
+            );
+        }
+
+        for filtered_url in [
+            "https://truyenqq.com.vn/tim-kiem-nang-cao/trang-2.html?category=26&status=-1",
+            "https://truyenqq.com.vn/the-loai/action-26/trang-2.html",
+            "https://mangadex.org/titles?includedTags[]=391b0423-d847-456f-aff0-8b0cfc03066b&page=2",
+            "https://moetruyen.net/genres/action?page=2",
+            "https://example.com/?s=hero&page=2",
+        ] {
+            let parsed = Url::parse(filtered_url).expect("valid url");
+            assert!(
+                !is_unfiltered_catalog_url(&parsed),
+                "filtered/tag/search URL must never overwrite unfiltered source cache: {filtered_url}"
+            );
+        }
+
+        let moe = default_schema_for_host_or_parser(Some("moetruyen.net"), Some("moetruyen"));
+        assert_eq!(
+            moe.filter_endpoint.as_deref(),
+            Some("https://moetruyen.net/manga")
+        );
+        let md = default_schema_for_host_or_parser(Some("mangadex.org"), Some("mangadex"));
+        assert_ne!(md.tags.len(), 0);
+        let tqq = default_schema_for_host_or_parser(Some("truyenqq.com.vn"), Some("truyenqq"));
+        assert_ne!(tqq.tags.len(), 0);
     }
 }

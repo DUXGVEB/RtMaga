@@ -109,7 +109,7 @@
       </button>
     {/snippet}
 
-    <SettingRow label={t.floatingAutoDimLabel} description={t.floatingAutoDimDesc}>
+    <SettingRow label={t.floatingAutoDimLabel}>
       <ToggleSwitch
         checked={s.floating.autoDimInReader}
         ariaLabel={t.floatingAutoDimLabel}

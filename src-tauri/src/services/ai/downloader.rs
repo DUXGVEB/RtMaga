@@ -103,6 +103,43 @@ pub(crate) fn is_tier2_installed(storage_root: &Path) -> bool {
     }
 }
 
+/// Control signal for active AI model downloads (`Pause` keeps `.part` files; `Stop` deletes them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadControl {
+    Running,
+    Pause,
+    Stop,
+}
+
+/// Non-error lifecycle outcome of a Tier 2 bundle download attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadOutcome {
+    Completed,
+    Paused,
+    Cancelled,
+}
+
+/// Sums on-disk partial/downloaded bytes for an incomplete Tier 2 bundle (`0` when fully installed).
+pub(crate) fn partial_tier2_bytes(storage_root: &Path, sidecar: SidecarTarget) -> u64 {
+    if is_tier2_installed(storage_root) {
+        return 0;
+    }
+    let assets = tier2_bundle_assets(sidecar);
+    let mut sum = 0_u64;
+    for asset in &assets {
+        let dest = asset_destination(storage_root, asset);
+        if file_matches_size(&dest, asset.expected_bytes) {
+            sum = sum.saturating_add(asset.expected_bytes);
+            continue;
+        }
+        let part = part_path_for(&dest);
+        if let Ok(meta) = std::fs::metadata(&part) {
+            sum = sum.saturating_add(meta.len().min(asset.expected_bytes));
+        }
+    }
+    sum
+}
+
 /// Sums the on-disk bytes currently installed for Tier 2 (`tier2/` weights + Windows sidecar dir).
 pub(crate) fn installed_tier2_bytes(storage_root: &Path) -> u64 {
     let mut sum = 0_u64;
@@ -112,6 +149,15 @@ pub(crate) fn installed_tier2_bytes(storage_root: &Path) -> u64 {
         sum = sum.saturating_add(dir_size_sync(&storage_root.join(WIN_LLAMA_SIDECAR_DIR)));
     }
     sum
+}
+
+/// Removes incomplete Tier 2 partial downloads (`.part` files and partial directories) without
+/// touching an already-completed Tier 2 installation.
+pub(crate) async fn cleanup_partial_tier2_downloads(storage_root: &Path) -> Result<(), AppError> {
+    if is_tier2_installed(storage_root) {
+        return Ok(());
+    }
+    delete_tier2_assets(storage_root).await
 }
 
 /// Deletes all downloaded Tier 2 model weights, partial files, and Windows sidecar binaries.
@@ -151,13 +197,17 @@ pub(crate) async fn delete_tier2_assets(storage_root: &Path) -> Result<(), AppEr
 /// # Errors
 ///
 /// Returns [`AppError`] on network failure, cancellation, checksum mismatch, or extraction failure.
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates multi-asset tier2 bundle download with pause, resume, stop cleanup, and extraction"
+)]
 pub(crate) async fn download_tier2_bundle<F>(
     storage_root: &Path,
     sidecar: SidecarTarget,
     proxy: Option<&ProxyConfig>,
-    cancel_rx: watch::Receiver<bool>,
+    control_rx: watch::Receiver<DownloadControl>,
     mut on_progress: F,
-) -> Result<(), AppError>
+) -> Result<DownloadOutcome, AppError>
 where
     F: FnMut(AiDownloadProgressEvent) + Send,
 {
@@ -182,19 +232,30 @@ where
 
     for (idx, asset) in assets.iter().enumerate() {
         let file_index = u32::try_from(idx.saturating_add(1)).unwrap_or(file_count);
-
-        if *cancel_rx.borrow() {
+        let ctrl = *control_rx.borrow();
+        if ctrl == DownloadControl::Pause {
+            let partial = partial_tier2_bytes(storage_root, sidecar).max(completed_prefix_bytes);
+            emit(
+                AiDownloadStage::Paused,
+                asset.id,
+                file_index,
+                partial,
+                0,
+                Some("Download paused".to_owned()),
+            );
+            return Ok(DownloadOutcome::Paused);
+        }
+        if ctrl == DownloadControl::Stop {
+            let _ = cleanup_partial_tier2_downloads(storage_root).await;
             emit(
                 AiDownloadStage::Cancelled,
                 asset.id,
                 file_index,
-                completed_prefix_bytes,
+                0,
                 0,
                 Some("Download cancelled".to_owned()),
             );
-            return Err(AppError::Internal {
-                message: "AI model download cancelled".to_owned(),
-            });
+            return Ok(DownloadOutcome::Cancelled);
         }
 
         // Skip re-downloading if already fully present and verified on disk.
@@ -217,7 +278,7 @@ where
             &client,
             storage_root,
             asset,
-            cancel_rx.clone(),
+            control_rx.clone(),
             |stage, file_bytes, speed, msg| {
                 let agg = prefix.saturating_add(file_bytes.min(asset.expected_bytes));
                 emit(stage, asset.id, file_index, agg, speed, msg);
@@ -226,20 +287,45 @@ where
         .await;
 
         if let Err(err) = res {
-            let stage = if *cancel_rx.borrow() {
-                AiDownloadStage::Cancelled
-            } else {
-                AiDownloadStage::Failed
-            };
-            emit(
-                stage,
-                asset.id,
-                file_index,
-                completed_prefix_bytes,
-                0,
-                Some(err.to_string()),
-            );
-            return Err(err);
+            let ctrl = *control_rx.borrow();
+            match ctrl {
+                DownloadControl::Pause => {
+                    let partial =
+                        partial_tier2_bytes(storage_root, sidecar).max(completed_prefix_bytes);
+                    emit(
+                        AiDownloadStage::Paused,
+                        asset.id,
+                        file_index,
+                        partial,
+                        0,
+                        Some("Download paused".to_owned()),
+                    );
+                    return Ok(DownloadOutcome::Paused);
+                }
+                DownloadControl::Stop => {
+                    let _ = cleanup_partial_tier2_downloads(storage_root).await;
+                    emit(
+                        AiDownloadStage::Cancelled,
+                        asset.id,
+                        file_index,
+                        0,
+                        0,
+                        Some("Download cancelled".to_owned()),
+                    );
+                    return Ok(DownloadOutcome::Cancelled);
+                }
+                DownloadControl::Running => {
+                    emit(
+                        AiDownloadStage::Failed,
+                        asset.id,
+                        file_index,
+                        completed_prefix_bytes,
+                        0,
+                        Some(err.to_string()),
+                    );
+                    return Err(err);
+                }
+            }
         }
 
         if asset.archive == AiArchiveFormat::ZipArchive {
@@ -265,7 +351,7 @@ where
         0,
         Some("Qwen3-VL-2B ready".to_owned()),
     );
-    Ok(())
+    Ok(DownloadOutcome::Completed)
 }
 
 /// Downloads and SHA-256 verifies one or more Windows offline OPUS-MT translation packs.
@@ -278,7 +364,7 @@ pub(crate) async fn download_opus_nmt_packs<F>(
     storage_root: &Path,
     pack_ids: &[String],
     proxy: Option<&ProxyConfig>,
-    cancel_rx: watch::Receiver<bool>,
+    control_rx: watch::Receiver<DownloadControl>,
     mut on_progress: F,
 ) -> Result<(), AppError>
 where
@@ -316,7 +402,7 @@ where
 
     for (idx, asset) in assets.iter().enumerate() {
         let file_index = u32::try_from(idx.saturating_add(1)).unwrap_or(file_count);
-        if *cancel_rx.borrow() {
+        if *control_rx.borrow() != DownloadControl::Running {
             emit(
                 AiDownloadStage::Cancelled,
                 asset.id,
@@ -349,7 +435,7 @@ where
             &client,
             storage_root,
             asset,
-            cancel_rx.clone(),
+            control_rx.clone(),
             |stage, file_bytes, speed, msg| {
                 let agg = prefix.saturating_add(file_bytes.min(asset.expected_bytes));
                 emit(stage, asset.id, file_index, agg, speed, msg);
@@ -358,10 +444,10 @@ where
         .await;
 
         if let Err(err) = res {
-            let stage = if *cancel_rx.borrow() {
-                AiDownloadStage::Cancelled
-            } else {
+            let stage = if *control_rx.borrow() == DownloadControl::Running {
                 AiDownloadStage::Failed
+            } else {
+                AiDownloadStage::Cancelled
             };
             emit(
                 stage,
@@ -458,11 +544,15 @@ async fn finalize_sidecar_archive(storage_root: &Path, zip_dest: &Path) -> Resul
 /// # Errors
 ///
 /// Returns [`AppError`] on invalid URL, network error, cancellation, or verification mismatch.
+#[expect(
+    clippy::too_many_lines,
+    reason = "manages verified asset retries, pause/stop control signals, SHA-256 verification, and atomic promotion"
+)]
 pub(crate) async fn download_verified_asset<F>(
     client: &Client,
     storage_root: &Path,
     spec: &ModelAssetSpec,
-    cancel_rx: watch::Receiver<bool>,
+    control_rx: watch::Receiver<DownloadControl>,
     mut on_event: F,
 ) -> Result<PathBuf, AppError>
 where
@@ -492,21 +582,38 @@ where
     }
 
     let part_path = part_path_for(&dest);
-    on_event(AiDownloadStage::Starting, 0, 0, None);
+    let existing_start = tokio::fs::metadata(&part_path)
+        .await
+        .map_or(0_u64, |m| m.len().min(spec.expected_bytes));
+    on_event(AiDownloadStage::Starting, existing_start, 0, None);
 
     let mut last_err: Option<AppError> = None;
     for attempt in 0..=RETRY_BACKOFF_MS.len() {
-        if *cancel_rx.borrow() {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(AppError::Internal {
-                message: "download cancelled".to_owned(),
-            });
+        let ctrl = *control_rx.borrow();
+        match ctrl {
+            DownloadControl::Pause => {
+                return Err(AppError::Internal {
+                    message: "download paused".to_owned(),
+                });
+            }
+            DownloadControl::Stop => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(AppError::Internal {
+                    message: "download cancelled".to_owned(),
+                });
+            }
+            DownloadControl::Running => {}
         }
 
-        match stream_into_part(client, spec, &part_path, cancel_rx.clone(), &mut on_event).await {
+        match stream_into_part(client, spec, &part_path, control_rx.clone(), &mut on_event).await {
             Ok(()) => {
                 last_err = None;
                 break;
+            }
+            Err(DownloadStepError::Paused) => {
+                return Err(AppError::Internal {
+                    message: "download paused".to_owned(),
+                });
             }
             Err(DownloadStepError::Cancelled) => {
                 let _ = tokio::fs::remove_file(&part_path).await;
@@ -521,15 +628,24 @@ where
             Err(DownloadStepError::Retryable(err)) => {
                 last_err = Some(err);
                 if let Some(&delay_ms) = RETRY_BACKOFF_MS.get(attempt) {
-                    let mut wait_rx = cancel_rx.clone();
+                    let mut wait_rx = control_rx.clone();
                     tokio::select! {
                         () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
                         _ = wait_rx.changed() => {
-                            if *wait_rx.borrow() {
-                                let _ = tokio::fs::remove_file(&part_path).await;
-                                return Err(AppError::Internal {
-                                    message: "download cancelled during retry backoff".to_owned(),
-                                });
+                            let ctrl = *wait_rx.borrow();
+                            match ctrl {
+                                DownloadControl::Pause => {
+                                    return Err(AppError::Internal {
+                                        message: "download paused during retry backoff".to_owned(),
+                                    });
+                                }
+                                DownloadControl::Stop => {
+                                    let _ = tokio::fs::remove_file(&part_path).await;
+                                    return Err(AppError::Internal {
+                                        message: "download cancelled during retry backoff".to_owned(),
+                                    });
+                                }
+                                DownloadControl::Running => {}
                             }
                         }
                     }
@@ -539,15 +655,24 @@ where
     }
 
     if let Some(err) = last_err {
-        let _ = tokio::fs::remove_file(&part_path).await;
+        // Keep `.part` intact on transient network failure so user can resume instead of losing GBs!
         return Err(err);
     }
 
-    if *cancel_rx.borrow() {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(AppError::Internal {
-            message: "download cancelled before verification".to_owned(),
-        });
+    let ctrl = *control_rx.borrow();
+    match ctrl {
+        DownloadControl::Pause => {
+            return Err(AppError::Internal {
+                message: "download paused before verification".to_owned(),
+            });
+        }
+        DownloadControl::Stop => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(AppError::Internal {
+                message: "download cancelled before verification".to_owned(),
+            });
+        }
+        DownloadControl::Running => {}
     }
 
     on_event(
@@ -572,6 +697,7 @@ where
 }
 
 enum DownloadStepError {
+    Paused,
     Cancelled,
     Retryable(AppError),
     Fatal(AppError),
@@ -579,13 +705,13 @@ enum DownloadStepError {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "handles resumable HTTP Range negotiation, chunked streaming, cancellation, and speed tracking"
+    reason = "handles resumable HTTP Range negotiation, chunked streaming, pause/cancellation, and speed tracking"
 )]
 async fn stream_into_part<F>(
     client: &Client,
     spec: &ModelAssetSpec,
     part_path: &Path,
-    mut cancel_rx: watch::Receiver<bool>,
+    mut control_rx: watch::Receiver<DownloadControl>,
     on_event: &mut F,
 ) -> Result<(), DownloadStepError>
 where
@@ -612,13 +738,14 @@ where
         res = req.send() => res.map_err(|e| DownloadStepError::Retryable(AppError::Network {
             message: format!("download request failed for {}: {e}", spec.id),
         }))?,
-        _ = cancel_rx.changed() => {
-            if *cancel_rx.borrow() {
-                return Err(DownloadStepError::Cancelled);
-            }
-            return Err(DownloadStepError::Retryable(AppError::Network {
-                message: "cancel channel closed unexpectedly".to_owned(),
-            }));
+        _ = control_rx.changed() => {
+            return match *control_rx.borrow() {
+                DownloadControl::Pause => Err(DownloadStepError::Paused),
+                DownloadControl::Stop => Err(DownloadStepError::Cancelled),
+                DownloadControl::Running => Err(DownloadStepError::Retryable(AppError::Network {
+                    message: "control channel changed unexpectedly".to_owned(),
+                })),
+            };
         }
     };
 
@@ -701,19 +828,34 @@ where
     on_event(AiDownloadStage::Downloading, downloaded, 0, None);
 
     loop {
-        if *cancel_rx.borrow() {
-            return Err(DownloadStepError::Cancelled);
+        let ctrl = *control_rx.borrow();
+        match ctrl {
+            DownloadControl::Pause => {
+                let _ = file.flush().await;
+                return Err(DownloadStepError::Paused);
+            }
+            DownloadControl::Stop => {
+                return Err(DownloadStepError::Cancelled);
+            }
+            DownloadControl::Running => {}
         }
 
         let maybe_chunk = tokio::select! {
             chunk_res = response.chunk() => chunk_res.map_err(|e| DownloadStepError::Retryable(AppError::Network {
                 message: format!("stream interrupted while downloading {}: {e}", spec.id),
             }))?,
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
-                    return Err(DownloadStepError::Cancelled);
+            _ = control_rx.changed() => {
+                let ctrl = *control_rx.borrow();
+                match ctrl {
+                    DownloadControl::Pause => {
+                        let _ = file.flush().await;
+                        return Err(DownloadStepError::Paused);
+                    }
+                    DownloadControl::Stop => {
+                        return Err(DownloadStepError::Cancelled);
+                    }
+                    DownloadControl::Running => continue,
                 }
-                continue;
             }
         };
 
@@ -1514,7 +1656,7 @@ mod tests {
         };
 
         let client = build_download_client(None).expect("build test client");
-        let (_tx, rx) = watch::channel(false);
+        let (_tx, rx) = watch::channel(DownloadControl::Running);
         let final_path = download_verified_asset(&client, &root, &spec, rx, |_, _, _, _| {})
             .await
             .expect("resumed download must pass SHA-256 and promote");
@@ -1536,7 +1678,7 @@ mod tests {
             kind: AiAssetKind::Tier2Vlm,
             archive: AiArchiveFormat::RawFile,
         };
-        let (_tx2, rx2) = watch::channel(false);
+        let (_tx2, rx2) = watch::channel(DownloadControl::Running);
         let err = download_verified_asset(&client, &root, &bad_spec, rx2, |_, _, _, _| {})
             .await
             .expect_err("wrong SHA-256 must fail");

@@ -831,13 +831,10 @@
               />
             {:else}
               <div
-                class="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center"
+                class="flex h-full w-full items-center justify-center pb-10"
                 style="background-color: var(--surface-subtle); color: var(--text-muted);"
               >
-                <BookOpen size={34} strokeWidth={1.5} />
-                <span class="line-clamp-3 text-xs font-semibold" style="color: var(--text);">
-                  {item.title}
-                </span>
+                <BookOpen size={38} strokeWidth={1.45} class="opacity-60" />
               </div>
             {/if}
 

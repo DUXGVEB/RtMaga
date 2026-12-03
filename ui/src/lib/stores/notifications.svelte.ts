@@ -1,5 +1,6 @@
 import { api } from "../api";
 import type { NotificationItemView } from "../types";
+import { coverCache } from "./coverCache.svelte";
 
 class NotificationsStore {
   items = $state<NotificationItemView[]>([]);
@@ -26,7 +27,11 @@ class NotificationsStore {
   async refresh() {
     this.loading = true;
     try {
-      this.items = await api.listNotifications();
+      const next = await api.listNotifications();
+      this.items = next;
+      coverCache.prefetchTokens(
+        next.map((item) => ({ id: item.mangaId, token: item.coverToken }))
+      );
     } catch {
       // Ignore outside Tauri runtime.
     } finally {

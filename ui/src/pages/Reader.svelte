@@ -284,7 +284,10 @@
   let horizontalStageEl = $state<HTMLDivElement | null>(null);
   let lastScrollOffset = 0;
   let prefetched = new Map<string, ChapterView>();
+  let prefetchingUrls = new Set<string>();
   let preloadedImageTokens = new Set<string>();
+  let pendingPreloadImages = new Map<string, HTMLImageElement>();
+  let chapterLoadController: AbortController | null = null;
   let purgedChapterUrls = new Set<string>();
   let saveTimer: number | null = null;
   let mangaSettingsSaveTimer: number | null = null;
@@ -1134,11 +1137,35 @@
     }
   }
 
+  function abortPendingImagePreloads(keepTokens?: Set<string>) {
+    for (const [token, img] of pendingPreloadImages.entries()) {
+      if (keepTokens?.has(token)) continue;
+      img.onload = null;
+      img.onerror = null;
+      img.src = "";
+      pendingPreloadImages.delete(token);
+      preloadedImageTokens.delete(token);
+    }
+    if (!keepTokens) {
+      preloadedImageTokens.clear();
+    }
+  }
+
   function preloadHorizontalNearbyImages() {
-    if (!isHorizontal || !activeChapter) return;
+    if (!isHorizontal || !activeChapter) {
+      abortPendingImagePreloads();
+      return;
+    }
     const windowSize = Math.max(5, Math.min(8, readerSettings.preloadImages || 6));
     const startIdx = Math.max(0, focusedPageIdx - 1);
     const endIdx = Math.min(activeChapter.images.length - 1, focusedPageIdx + windowSize);
+    const activeWindowTokens = new Set<string>();
+    for (let i = startIdx; i <= endIdx; i += 1) {
+      const token = activeChapter.images[i];
+      if (token) activeWindowTokens.add(token);
+    }
+    abortPendingImagePreloads(activeWindowTokens);
+
     for (let i = startIdx; i <= endIdx; i += 1) {
       const token = activeChapter.images[i];
       if (!token || preloadedImageTokens.has(token)) continue;
@@ -1149,6 +1176,19 @@
       }
       const img = new Image();
       img.decoding = "async";
+      const finalize = () => {
+        if (pendingPreloadImages.get(token) === img) {
+          pendingPreloadImages.delete(token);
+        }
+        img.onload = null;
+        img.onerror = null;
+      };
+      img.onload = finalize;
+      img.onerror = () => {
+        finalize();
+        preloadedImageTokens.delete(token);
+      };
+      pendingPreloadImages.set(token, img);
       img.src = imgProxyUrl(token, false, { priority: "prefetch" });
     }
   }
@@ -2187,6 +2227,10 @@
   }
 
   async function loadInitial(targetUrl: string, scrollRatio: number, pageIndex: number) {
+    chapterLoadController?.abort();
+    const controller = new AbortController();
+    chapterLoadController = controller;
+    const { signal } = controller;
     const seq = ++loadSeq;
     verticalChapterTransitionKey += 1;
     closingReader = false;
@@ -2200,7 +2244,8 @@
     focusedPageIdx = Math.max(0, pageIndex);
     activeGroupIdx = 0;
     horizontalAtEnd = false;
-    preloadedImageTokens.clear();
+    abortPendingImagePreloads();
+    prefetchingUrls.clear();
     prefetched.clear();
     purgedChapterUrls.clear();
     markedReadSet.clear();
@@ -2226,11 +2271,11 @@
       if (cachedManga) {
         manga = cachedManga;
         chapterData = await api.getChapter(targetUrl, mangaId);
-        if (seq !== loadSeq) return;
+        if (signal.aborted || seq !== loadSeq) return;
         void api
           .getManga(mangaId)
           .then((fresh) => {
-            if (seq === loadSeq) {
+            if (!signal.aborted && seq === loadSeq) {
               manga = fresh;
               libraryCache.setMangaDetail(fresh);
             }
@@ -2241,7 +2286,7 @@
           api.getManga(mangaId).catch(() => null),
           api.getChapter(targetUrl, mangaId),
         ]);
-        if (seq !== loadSeq) return;
+        if (signal.aborted || seq !== loadSeq) return;
         if (mangaData) {
           libraryCache.setMangaDetail(mangaData);
         }
@@ -2264,7 +2309,7 @@
       }
 
       await tick();
-      if (seq !== loadSeq) return;
+      if (signal.aborted || seq !== loadSeq) return;
 
       if ((pageIndex > 0 || scrollRatio > 0.02) && scrollEl) {
         applyScrollRestore(scrollRatio, pageIndex, chapterData.url);
@@ -2449,6 +2494,12 @@
 
     return () => {
       closingReader = true;
+      loadSeq += 1;
+      chapterLoadController?.abort();
+      chapterLoadController = null;
+      abortPendingImagePreloads();
+      prefetchingUrls.clear();
+      void api.cancelChapterFetch().catch(() => {});
       captureCurrentProgressNow(false);
       clearPendingTimers(true, false);
       void aiTranslateStore.disableAndPurge();
@@ -2538,6 +2589,11 @@
     });
     return () => {
       loadSeq += 1;
+      chapterLoadController?.abort();
+      chapterLoadController = null;
+      abortPendingImagePreloads();
+      prefetchingUrls.clear();
+      void api.cancelChapterFetch().catch(() => {});
       clearPendingTimers(true, !closingReader);
     };
   });
@@ -2548,7 +2604,9 @@
     const active = aiTranslateOn;
     const eng = aiTranslateStore.activeEngine;
     if (sid > 0 && active) {
-      void aiTranslateStore.loadSeriesContext(sid, eng === "ai_local");
+      untrack(() => {
+        void aiTranslateStore.loadSeriesContext(sid, eng === "ai_local");
+      });
     }
   });
 
@@ -2598,17 +2656,16 @@
     if (focusKey === lastAiFocusKey) return;
 
     const movedPage = lastAiFocusKey !== "";
-    lastAiFocusKey = focusKey;
-
     if (movedPage) {
-      aiTranslateStore.cancelJobs();
+      untrack(() => aiTranslateStore.cancelJobs());
     }
 
-    const focusY = measureActivePageFocusY(pageIdx);
+    const focusY = untrack(() => measureActivePageFocusY(pageIdx));
     const layoutMode = isAutoWebtoonActive ? "webtoon" : "manga";
     aiPageDispatchTimer = window.setTimeout(() => {
       aiPageDispatchTimer = null;
-      if (aiScrollSettling || lastAiFocusKey !== focusKey || aiTranslateStore.translationPaused) return;
+      if (aiScrollSettling || aiTranslateStore.translationPaused) return;
+      lastAiFocusKey = focusKey;
       aiTranslateStore.updateViewport(chap.url, pageIdx);
       const runTasks = activeTokens.map((tok, offset) =>
         aiTranslateStore.schedulePage(tok, {
@@ -2642,7 +2699,7 @@
           });
         });
       }
-    }, movedPage ? 220 : 80);
+    }, movedPage ? 200 : 60);
   });
 
   let prevLayoutSig = "";
@@ -2773,11 +2830,19 @@
 
   async function prefetchNext(nextUrl: string) {
     const normNext = normUrl(nextUrl);
-    if (prefetched.has(normNext) || strip.some((c) => normUrl(c.url) === normNext)) return;
+    if (
+      prefetched.has(normNext) ||
+      prefetchingUrls.has(normNext) ||
+      strip.some((c) => normUrl(c.url) === normNext)
+    ) {
+      return;
+    }
     const seq = loadSeq;
+    const signal = chapterLoadController?.signal;
+    prefetchingUrls.add(normNext);
     try {
       const data = await api.getChapter(nextUrl, mangaId, "prefetch");
-      if (seq === loadSeq) {
+      if (seq === loadSeq && !signal?.aborted) {
         if (prefetched.size >= 3) {
           const oldestKey = prefetched.keys().next().value;
           if (oldestKey) prefetched.delete(oldestKey);
@@ -2786,6 +2851,8 @@
       }
     } catch {
       // Prefetch errors surface only if user transitions.
+    } finally {
+      prefetchingUrls.delete(normNext);
     }
   }
 
@@ -2859,6 +2926,8 @@
 
   function jumpToChapter(url: string) {
     if (!url) return;
+    abortPendingImagePreloads();
+    prefetchingUrls.clear();
     if (activeChapter && normUrl(activeChapter.url) !== normUrl(url)) {
       purgeFinishedChapterCache(activeChapter.url);
     }
@@ -3644,7 +3713,7 @@
       ? '[data-hslide-active="true"] [data-ai-bubble="true"]'
       : '[data-ai-bubble="true"]';
     const candidates = scope.querySelectorAll<HTMLElement>(selector);
-    const padPx = 8;
+    const padPx = 16;
 
     let bestEl: HTMLElement | null = null;
     let bestArea = Number.POSITIVE_INFINITY;
@@ -3701,6 +3770,16 @@
 
     const tapX = e.clientX;
     const tapY = e.clientY;
+
+    // Immediate bubble hit-test before double-tap debounce so Bubble Auto-Zoom feels instant.
+    if (aiBubbleZoom && hitTestBubbleAtPoint(tapX, tapY)) {
+      lastTapAt = 0;
+      if (singleTapTimer !== null) {
+        window.clearTimeout(singleTapTimer);
+        singleTapTimer = null;
+      }
+      return;
+    }
 
     const runSingleAction = () => {
       if (aiBubbleZoom && hitTestBubbleAtPoint(tapX, tapY)) {
@@ -3944,11 +4023,18 @@
 
     const tapX = e.clientX;
     const tapY = e.clientY;
-    const runSingleTap = () => {
-      // Bubble Magnifier: single tap on any detected speech bubble opens the Floating Text Callout.
-      if (aiBubbleZoom && hitTestBubbleAtPoint(tapX, tapY)) {
-        return;
+
+    // Bubble Magnifier: immediate hit-test on tap without waiting for double-tap debounce.
+    if (aiBubbleZoom && hitTestBubbleAtPoint(tapX, tapY)) {
+      lastTapAt = 0;
+      if (singleTapTimer !== null) {
+        window.clearTimeout(singleTapTimer);
+        singleTapTimer = null;
       }
+      return;
+    }
+
+    const runSingleTap = () => {
       executeSingleTap(tapX, tapY);
     };
 
@@ -4996,7 +5082,7 @@
             <div class="font-semibold">{t.readerCatLayout}</div>
             <div class="truncate text-[10px]" style="color: var(--text-muted);">
               {isHorizontal
-                ? `${t.modeHorizontal} · ${effectiveHorizontalDirection.toUpperCase()} · ${effectivePagesPerGroup}x${isHorizontalSeamless ? ` · ${t.horizontalNoGapLabel}` : ""}`
+                ? `${t.modeHorizontal} · ${effectiveHorizontalDirection === "rtl" ? t.dirRtlShort : t.dirLtrShort} · ${effectivePagesPerGroup}x${isHorizontalSeamless ? ` · ${t.horizontalNoGapLabel}` : ""}`
                 : `${t.modeVertical} · ${effectiveNoGap ? t.noGapModeLabel : `${effectiveVerticalGapPx}px`}`}
             </div>
           </div>

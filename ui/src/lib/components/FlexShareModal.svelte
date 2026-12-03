@@ -8,15 +8,18 @@
     Film,
     Image as ImageIcon,
     Palette,
+    RefreshCw,
     RotateCcw,
+    Share2,
     SlidersHorizontal,
     Sparkles,
     Type,
     Upload,
     X,
   } from "lucide-svelte";
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { api, formatAppError, imgProxyUrl } from "../api";
+  import { sanitizeTagList } from "../tagSanitizer";
   import { router } from "../stores/router.svelte";
   import {
     FIXED_DROP_SHADOW_PRESET,
@@ -77,6 +80,7 @@
     type SpringState,
   } from "../flexCardMotion";
   import { adaptiveOverlay, backdropFade, prefersReducedMotion, pressable } from "../motion";
+  import { localizeMangaStatus } from "../i18n";
   import { deviceEnv } from "../stores/deviceEnv.svelte";
   import { settingsStore } from "../stores/settings.svelte";
   import { toasts } from "../stores/toast.svelte";
@@ -123,7 +127,8 @@
     )
   );
   const ageRatingAvailable = $derived(hasValidAgeRating(ageRating));
-  const cleanStatus = $derived(status?.trim() ? status.trim() : null);
+  const cleanTags = $derived(sanitizeTagList(tags));
+  const cleanStatus = $derived(localizeMangaStatus(status, settingsStore.t));
   const cleanGroup = $derived(scanlationGroup?.trim() ? scanlationGroup.trim() : null);
   const completedReading = $derived(isReadingCompleted(chaptersRead, totalChapters));
 
@@ -151,6 +156,9 @@
   let customCoverFile = $state<File | null>(null);
   let customCoverBlobUrl = $state<string | null>(null);
   let coverLoading = $state<boolean>(false);
+  let coverError = $state<boolean>(false);
+  let loadedCoverToken = $state<string | null>(null);
+  let previewCoverImgEl = $state<HTMLImageElement | null>(null);
   let coverZoom = $state<number>(1.0);
   let coverPanX = $state<number>(0);
   let coverPanY = $state<number>(0);
@@ -171,8 +179,9 @@
   let exportFormat = $state<FlexCardExportFormat>("png");
   let staticPreset = $state<FlexCardStaticPreset>("1080p");
   let gifPreset = $state<FlexCardGifPreset>("480p");
-  let exportingAction = $state<"save" | "copy" | null>(null);
+  let exportingAction = $state<"save" | "copy" | "share" | null>(null);
   let exportStatusLabel = $state<string>("");
+  let viewportWidth = $state<number>(typeof window !== "undefined" ? window.innerWidth : 412);
 
   // Active Worker & request tracking (strictly terminated on heavy export, idle timeout, error, or close)
   const WORKER_IDLE_TIMEOUT_MS = 5000;
@@ -246,7 +255,9 @@
   );
 
   const activeCoverUrl = $derived(
-    useCustomCover && customCoverBlobUrl ? customCoverBlobUrl : originalCoverBlobUrl
+    useCustomCover && customCoverBlobUrl
+      ? customCoverBlobUrl
+      : (originalCoverBlobUrl ?? (coverToken && !coverError ? imgProxyUrl(coverToken) : null))
   );
   const activeCoverBlob = $derived<Blob | null>(
     useCustomCover && customCoverFile ? customCoverFile : originalCoverBlob
@@ -270,9 +281,13 @@
   );
   const notePreview = $derived(formatPersonalNotePreview(personalNote, noteBudget));
 
-  // Preview logical geometry (shares exact layout invariants with worker renderer)
-  const previewBaseWidth = $derived(aspectRatio === "9:16" ? 264 : 300);
-  const previewBaseHeight = $derived(aspectRatio === "9:16" ? 469 : 375);
+  // Preview logical geometry (scales cleanly for narrow 340-412px phones while preserving exact ratio)
+  const previewBaseWidth = $derived(
+    Math.min(aspectRatio === "9:16" ? 264 : 300, Math.max(210, viewportWidth - 48))
+  );
+  const previewBaseHeight = $derived(
+    Math.round(previewBaseWidth * (aspectRatio === "9:16" ? 16 / 9 : 5 / 4))
+  );
   const previewLayout = $derived(
     computeFlexCardLayout(
       previewBaseWidth,
@@ -455,11 +470,37 @@
     }
   }
 
+  async function captureImgElementBlob(img: HTMLImageElement | null): Promise<Blob | null> {
+    if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+      return null;
+    }
+    let canvas: HTMLCanvasElement | null = null;
+    try {
+      canvas = document.createElement("canvas");
+      canvas.width = img.naturalWidth;
+      canvas.height = img.naturalHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0);
+      return await new Promise<Blob | null>((resolve) => canvas?.toBlob(resolve, "image/png"));
+    } catch {
+      return null;
+    } finally {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+        canvas = null;
+      }
+    }
+  }
+
   async function loadOriginalCover(token: string) {
     abortCoverFetch();
     const controller = new AbortController();
     coverFetchAbort = controller;
     coverLoading = true;
+    coverError = false;
+    loadedCoverToken = token;
     try {
       let res = await fetch(imgProxyUrl(token, false, { full: true }), {
         signal: controller.signal,
@@ -468,15 +509,35 @@
       if (!res || !res.ok) {
         res = await fetch(imgProxyUrl(token), { signal: controller.signal }).catch(() => null);
       }
-      if (!res || !res.ok || destroyed || controller.signal.aborted) return;
-      const blob = await res.blob();
-      if (destroyed || controller.signal.aborted || blob.size === 0) return;
+      if (destroyed || controller.signal.aborted) return;
+
+      let blob: Blob | null = null;
+      if (res && res.ok) {
+        const fetched = await res.blob().catch(() => null);
+        if (fetched && fetched.size > 0) {
+          blob = fetched;
+        }
+      }
+      if (destroyed || controller.signal.aborted) return;
+
+      if (!blob) {
+        blob = await captureImgElementBlob(previewCoverImgEl);
+      }
+      if (destroyed || controller.signal.aborted) return;
+
+      if (!blob || blob.size === 0) {
+        if (!previewCoverImgEl?.complete || !previewCoverImgEl?.naturalWidth) {
+          coverError = true;
+        }
+        return;
+      }
 
       if (originalCoverBlobUrl) {
         URL.revokeObjectURL(originalCoverBlobUrl);
       }
       originalCoverBlob = blob;
       originalCoverBlobUrl = URL.createObjectURL(blob);
+      coverError = false;
       await extractPaletteFromBlob(blob, true);
     } finally {
       if (coverFetchAbort === controller) {
@@ -487,6 +548,15 @@
       }
     }
   }
+
+  $effect(() => {
+    const tok = coverToken;
+    untrack(() => {
+      if (tok && tok !== loadedCoverToken && !destroyed) {
+        void loadOriginalCover(tok);
+      }
+    });
+  });
 
   function handleCustomCoverPicked(e: Event) {
     const input = e.currentTarget as HTMLInputElement;
@@ -844,6 +914,14 @@
     fileName: string;
     isHeavyExport: boolean;
   }> {
+    if (!useCustomCover && !originalCoverBlob && coverToken) {
+      await loadOriginalCover(coverToken);
+    }
+    const exportCoverBlob: Blob | null =
+      useCustomCover && customCoverFile
+        ? customCoverFile
+        : (originalCoverBlob ?? (await captureImgElementBlob(previewCoverImgEl)));
+
     const composer = buildComposerState();
     const labels = {
       chaptersShort: ft.flexCardChaptersUnit,
@@ -864,7 +942,7 @@
       let workerRes: FlexWorkerResponse | null = await runWorkerRender(
         "render-gif-frames",
         payload,
-        activeCoverBlob
+        exportCoverBlob
       );
       if (!workerRes.ok || workerRes.kind !== "render-gif-frames") {
         const message = workerRes.ok ? "Unexpected worker reply" : workerRes.error;
@@ -903,7 +981,7 @@
     let workerRes: FlexWorkerResponse | null = await runWorkerRender(
       "render-static",
       payload,
-      activeCoverBlob
+      exportCoverBlob
     );
     if (!workerRes.ok || workerRes.kind !== "render-static") {
       const message = workerRes.ok ? "Unexpected worker reply" : workerRes.error;
@@ -920,7 +998,7 @@
     };
   }
 
-  async function handleExportAction(action: "save" | "copy") {
+  async function handleExportAction(action: "save" | "copy" | "share") {
     if (exportingAction !== null || destroyed || !effectiveOpen) return;
     exportingAction = action;
     let mediaBytes: Uint8Array | null = null;
@@ -936,6 +1014,34 @@
         return;
       }
 
+      // Desktop/Web Share API attempt before packing binary IPC envelope
+      if (action === "share" && !deviceEnv.isAndroid) {
+        if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+          const shareCopy = new Uint8Array(mediaBytes);
+          const shareFile = new File([shareCopy], fileName, { type: mimeType });
+          const shareData: ShareData = { files: [shareFile], title };
+          const canNativeWebShare =
+            typeof navigator.canShare === "function" ? navigator.canShare(shareData) : false;
+          if (canNativeWebShare) {
+            if (shouldTerminateWorkerNow) {
+              terminateActiveWorker();
+            }
+            try {
+              await navigator.share(shareData);
+              if (!destroyed) {
+                toasts.push(ft.flexCardSharedToast, "success", 2400);
+              }
+              return;
+            } catch (shareErr) {
+              if (shareErr instanceof DOMException && shareErr.name === "AbortError") {
+                return;
+              }
+              // Fall through to native clipboard fallback below.
+            }
+          }
+        }
+      }
+
       envelope = packMediaBinaryEnvelope(fileName, mimeType, mediaBytes);
       mediaBytes = null; // Drop raw bytes immediately before IPC handoff.
 
@@ -949,6 +1055,16 @@
         envelope = null;
         if (!destroyed && !res.cancelled && res.saved) {
           toasts.push(ft.flexCardSavedToast(res.fileName), "success", 2800);
+        }
+      } else if (action === "share") {
+        const res = await api.shareFlexCardMedia(envelope);
+        envelope = null;
+        if (!destroyed && res.shared) {
+          toasts.push(
+            res.mode === "desktop_clipboard" ? ft.flexCardCopiedToast : ft.flexCardSharedToast,
+            "success",
+            2400
+          );
         }
       } else {
         const res = await api.copyFlexCardToClipboard(envelope);
@@ -1418,8 +1534,8 @@
   }
 
   onMount(() => {
-    selectedTags = tags.slice(0, 4);
-    if (coverToken) {
+    selectedTags = cleanTags.slice(0, 4);
+    if (coverToken && coverToken !== loadedCoverToken) {
       void loadOriginalCover(coverToken);
     }
 
@@ -1448,6 +1564,9 @@
     }
 
     const onResize = () => {
+      if (typeof window !== "undefined") {
+        viewportWidth = window.innerWidth;
+      }
       if (destroyed || morphRafId !== null || morphTarget !== 1) return;
       if (resizeMeasureRaf !== null) return;
       resizeMeasureRaf = requestAnimationFrame(() => {
@@ -1670,15 +1789,49 @@
           >
             {#if activeCoverUrl}
               <img
+                bind:this={previewCoverImgEl}
                 src={activeCoverUrl}
                 alt={title}
+                crossorigin="anonymous"
                 draggable="false"
+                onload={() => {
+                  coverError = false;
+                  if (!useCustomCover && !originalCoverBlob && previewCoverImgEl) {
+                    void captureImgElementBlob(previewCoverImgEl).then((captured) => {
+                      if (captured && !originalCoverBlob && !destroyed) {
+                        originalCoverBlob = captured;
+                        void extractPaletteFromBlob(captured, true);
+                      }
+                    });
+                  }
+                }}
+                onerror={() => {
+                  if (!useCustomCover && !originalCoverBlobUrl) {
+                    coverError = true;
+                  }
+                }}
                 class="h-full w-full object-cover will-change-transform"
                 style="transform: {coverImgTransformCss()};"
               />
             {:else if coverLoading}
               <div class="flex h-full w-full items-center justify-center">
                 <LatticeLoader size="sm" tone="inherit" inline />
+              </div>
+            {:else if coverError && coverToken}
+              <div class="flex h-full w-full flex-col items-center justify-center gap-2 p-2 text-center">
+                <ImageIcon size={24} class="opacity-50" />
+                <button
+                  type="button"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    if (coverToken) void loadOriginalCover(coverToken);
+                  }}
+                  class="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-semibold"
+                  style="border-color: {contrast.pillBorder}; background-color: {contrast.pillBg}; color: {contrast.textPrimary};"
+                >
+                  <RefreshCw size={10} />
+                  <span>{ft.flexCardRetryCover}</span>
+                </button>
               </div>
             {:else}
               <div class="flex h-full w-full items-center justify-center opacity-50">
@@ -1966,17 +2119,14 @@
           ></div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-center gap-2 text-[11px]" style="color: var(--text-muted);">
-          <span>{ft.flexCardCoverDragHint}</span>
-          {#if isGifPreview}
-            <span
-              class="rounded-full px-2 py-0.5 font-semibold"
-              style="background-color: var(--accent-soft); color: var(--accent);"
-            >
-              {ft.flexCardGifMinimalNote}
-            </span>
-          {/if}
-        </div>
+        {#if isGifPreview}
+          <span
+            class="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+            style="background-color: var(--accent-soft); color: var(--accent);"
+          >
+            {ft.flexCardExportGifLabel}
+          </span>
+        {/if}
       </div>
 
       <!-- Scrollable Controls Pane -->
@@ -2372,13 +2522,13 @@
             </div>
 
             <!-- Selectable Compact Tags -->
-            {#if tags.length > 0}
+            {#if cleanTags.length > 0}
               <div class="flex flex-col gap-1.5 border-t pt-2.5" style="border-color: var(--border);">
                 <span class="text-[11px] font-semibold" style="color: var(--text-muted);">
-                  {ft.flexCardTagsLabel} ({selectedTags.length}/{Math.min(tags.length, 8)})
+                  {ft.flexCardTagsLabel} ({selectedTags.length}/{Math.min(cleanTags.length, 8)})
                 </span>
                 <div class="flex flex-wrap gap-1.5">
-                  {#each tags.slice(0, 18) as tag (tag)}
+                  {#each cleanTags.slice(0, 18) as tag (tag)}
                     {@const active = selectedTags.includes(tag)}
                     <button
                       type="button"
@@ -2451,11 +2601,6 @@
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-xs font-bold">{ft.flexCardExportFormatLabel}</span>
-            {#if !gifAllowed}
-              <span class="text-[11px]" style="color: var(--text-muted);">
-                {ft.flexCardGifRadiantOnlyHint}
-              </span>
-            {/if}
           </div>
 
           <div class="grid gap-1.5 {gifAllowed ? 'grid-cols-2' : 'grid-cols-1'}">
@@ -2568,20 +2713,37 @@
         {/if}
       </div>
 
-      <div class="flex w-full items-center justify-end gap-2 sm:w-auto">
+      <div class="grid w-full grid-cols-3 items-stretch gap-2 sm:flex sm:w-auto sm:items-center sm:justify-end">
         <button
           type="button"
           use:pressable
           disabled={exportingAction !== null}
           onclick={() => void handleExportAction("copy")}
-          class="btn-3d btn-3d-surface inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl px-4 text-xs font-semibold disabled:opacity-50 sm:flex-initial"
+          title={ft.flexCardCopyBtn}
+          aria-label={ft.flexCardCopyBtn}
+          class="btn-3d btn-3d-surface inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold disabled:opacity-50 sm:px-4"
         >
           {#if exportingAction === "copy"}
             <LatticeLoader size="xs" tone="inherit" inline />
           {:else}
-            <Copy size={15} />
+            <Copy size={15} class="shrink-0" />
           {/if}
-          <span>{ft.flexCardCopyBtn}</span>
+          <span class="truncate">{ft.flexCardCopyBtn}</span>
+        </button>
+
+        <button
+          type="button"
+          use:pressable
+          disabled={exportingAction !== null}
+          onclick={() => void handleExportAction("share")}
+          class="btn-3d btn-3d-surface inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold disabled:opacity-50 sm:px-4"
+        >
+          {#if exportingAction === "share"}
+            <LatticeLoader size="xs" tone="inherit" inline />
+          {:else}
+            <Share2 size={15} class="shrink-0" />
+          {/if}
+          <span class="truncate">{ft.flexCardShareBtn}</span>
         </button>
 
         <button
@@ -2589,14 +2751,14 @@
           use:pressable
           disabled={exportingAction !== null}
           onclick={() => void handleExportAction("save")}
-          class="btn-3d btn-3d-accent inline-flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl px-5 text-xs font-semibold disabled:opacity-50 sm:flex-initial"
+          class="btn-3d btn-3d-accent inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold disabled:opacity-50 sm:px-5"
         >
           {#if exportingAction === "save"}
             <LatticeLoader size="xs" tone="inherit" inline />
           {:else}
-            <Download size={15} />
+            <Download size={15} class="shrink-0" />
           {/if}
-          <span>{ft.flexCardSaveBtn}</span>
+          <span class="truncate">{ft.flexCardSaveBtn}</span>
         </button>
       </div>
     </div>

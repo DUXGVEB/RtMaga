@@ -395,8 +395,8 @@ const en: Dictionary = {
   notificationsLabel: "Desktop notifications",
   notificationsDesc: "Show an OS notification when new chapters are found.",
   sourcesSection: "Sources",
-  headlessLabel: "Headless browser fallback",
-  headlessDesc: "Automatically used on Windows when a site renders page images via JavaScript.",
+  headlessLabel: "Background browser mode",
+  headlessDesc: "Automatically used on Windows when a site loads page images via JavaScript.",
   cacheSection: "Image Cache",
   cacheUsageLabel: "Current disk usage",
   cacheUsageDesc: (size, files) => `${size} (${files} cached images)`,
@@ -412,7 +412,7 @@ const en: Dictionary = {
   toastFoundOne: (title, latest) => `New chapter: ${title} (${latest})`,
   toastFoundMany: (n) => `${n} manga have new chapters`,
   toastNoHistoryToCheck: "No manga in history to check yet.",
-  toastNoNewChapters: (c) => `Checked ${c} manga - no new chapters yet.`,
+  toastNoNewChapters: (c) => `Checked ${c} manga — no new chapters yet.`,
   toastCheckFailed: "Failed to check for updates right now.",
 
   appUpdatesSection: "Application Updates",
@@ -452,7 +452,7 @@ const en: Dictionary = {
     "This site enabled anti-bot protection. Open a browser window to complete verification, then try again.",
   errNotRecognizedTitle: "Could not recognize manga content",
   errNotRecognizedDetail:
-    "Try pasting a direct manga overview or chapter link, or enable Headless Browser fallback in Settings.",
+    "Try pasting a direct manga overview or chapter link, or enable Background browser mode in Settings.",
   errNetworkTitle: "Could not connect to the website",
   errNotFoundTitle: "Not found",
   errAppTitle: "Application error",
@@ -487,7 +487,7 @@ const en: Dictionary = {
   dimUnfocusedDesc: "Softly dim pages or groups outside your current focus area.",
   dimLevelLabel: (pct) => `Dim intensity (${pct}%)`,
 
-  proxySection: "Network Proxy (Anti-Geo-Block)",
+  proxySection: "Network Proxy (Region Bypass)",
   proxySubtitle:
     "In-app proxy only — does not alter system VPN settings or route other applications.",
   proxyDirect: "Direct",
@@ -497,9 +497,9 @@ const en: Dictionary = {
   proxyPortLabel: "Port",
   proxyUsernameLabel: "Username (optional)",
   proxyPasswordLabel: "Password (optional)",
-  proxyFailClosedLabel: "Allow direct fallback on proxy error",
+  proxyFailClosedLabel: "Allow direct connection on proxy error",
   proxyFailClosedDesc:
-    "Off by default (recommended) to prevent accidental real-IP leaks if the proxy fails.",
+    "Off by default (recommended) to prevent accidental real-IP exposure if the proxy fails.",
   proxyTestUrlLabel: "Test URL",
   proxyTestBtn: "Test connection",
   proxyTesting: "Testing...",
@@ -516,9 +516,9 @@ const en: Dictionary = {
   proxyRemoveRule: "Remove",
   proxyNoRules: "No per-source overrides configured.",
 
-  syncSection: "LAN Sync (Serverless)",
+  syncSection: "LAN Sync",
   syncSubtitle:
-    "Direct device-to-device sync over local Wi-Fi/LAN. No backend server or account required.",
+    "Direct device-to-device sync over local Wi-Fi or LAN. No central server or account required.",
   syncDeviceLabel: (name) => `This device: ${name}`,
   syncPcSendTab: "Send to Phone (QR)",
   syncPcReceiveTab: "Receive from Phone (Code)",
@@ -529,7 +529,7 @@ const en: Dictionary = {
   syncCancelBtn: "End Session",
   syncExpiresIn: (mmss) => `Expires in ${mmss}`,
   syncWaitingPeer: "Waiting for the other device on the same LAN...",
-  syncCopyCode: "Copy fallback code",
+  syncCopyCode: "Copy manual sync code",
   syncCopied: "Copied!",
   syncFallbackAddr: (addr) => `LAN address: ${addr}`,
   syncEnterPinLabel: "6-digit Pairing Code",
@@ -541,8 +541,8 @@ const en: Dictionary = {
   syncStartCamera: "Scan QR with Camera",
   syncStopCamera: "Stop Camera",
   syncScanImageBtn: "Scan QR from Image",
-  syncPasteCodePlaceholder: "Or paste fallback code from PC...",
-  syncCameraError: "Could not access camera. Use 'Scan QR from Image' or paste the fallback code.",
+  syncPasteCodePlaceholder: "Or paste manual sync code from PC...",
+  syncCameraError: "Could not access camera. Use 'Scan QR from Image' or paste the manual sync code.",
   syncQrNotFound: "No valid RtMaga QR code found in the selected image.",
   syncConfirmTitle: "Confirm Data Transfer",
   syncConfirmSendDesc: (peer, ip, count) =>
@@ -555,7 +555,7 @@ const en: Dictionary = {
   syncTransferring: "Transferring & merging reading history...",
   syncCompletedTitle: "Sync Completed",
   syncReportSummary: (added, updated, skipped, kept) =>
-    `Added ${added} new • Updated ${updated} newer chapters • Skipped ${skipped} same • Kept ${kept} local ahead`,
+    `Added ${added} new • Updated ${updated} chapters • Skipped ${skipped} unchanged • Kept ${kept} newer on this device`,
   syncResetBtn: "Done",
   syncSecurityNote:
     "One-time session expires in 5 min • Max 5 failed attempts • Same LAN only • Data sync only, no remote control.",
@@ -566,30 +566,30 @@ const vi: Dictionary = {
   navHome: "Trang chủ",
   navHistory: "Lịch sử",
   navSettings: "Cài đặt",
-  checkUpdates: "Kiểm tra chap mới",
+  checkUpdates: "Kiểm tra chương mới",
   checking: "Đang kiểm tra...",
   checkingProgress: (d, t) => `Đang kiểm tra (${d}/${t})`,
-  checkUpdatesTooltip: "Kiểm tra chap mới cho các truyện trong lịch sử",
+  checkUpdatesTooltip: "Kiểm tra chương mới cho các truyện trong lịch sử",
   lightMode: "Chế độ sáng",
   darkMode: "Chế độ tối",
 
-  homeTitle: "Dán link truyện để đọc ngay",
-  newChapters: "Có chap mới",
+  homeTitle: "Dán liên kết truyện để đọc ngay",
+  newChapters: "Có chương mới",
   continueReading: "Đọc tiếp",
   viewAllHistory: "Xem tất cả lịch sử",
   noRecentTitle: "Chưa có truyện nào gần đây",
   noRecentDesc:
-    "Dán một link truyện vào ô phía trên để bắt đầu. Tiến độ đọc sẽ tự động lưu tại đây.",
+    "Dán một liên kết truyện vào ô phía trên để bắt đầu. Tiến độ đọc sẽ tự động lưu tại đây.",
 
-  linkPlaceholder: "Dán link truyện/chương hoặc nhập tên để tìm...",
-  fetching: "Đang lấy",
+  linkPlaceholder: "Dán liên kết truyện/chương hoặc nhập tên để tìm...",
+  fetching: "Đang tải",
   open: "Mở truyện",
   openVerification: "Mở cửa sổ để tự xác minh",
   waitingVerification: "Đang chờ xác minh...",
   toastOpeningVerify: "Đang mở cửa sổ trình duyệt để bạn tự xác minh...",
   toastVerifyDone: "Đã xác minh xong, đang thử tải lại truyện...",
 
-  badgeNew: "Chap mới",
+  badgeNew: "Chương mới",
   chaptersBtn: "Chương",
   backHome: "Trang chủ",
   refreshChapters: "Làm mới chương",
@@ -607,39 +607,39 @@ const vi: Dictionary = {
   back: "Quay lại",
   backTooltip: "Quay lại (Esc)",
   readingFallback: "Đang đọc",
-  prevChapterTooltip: "Chap trước (←)",
-  nextChapterTooltip: "Chap sau (→)",
-  quickSettingsTooltip: "Tuỳ chỉnh nhanh",
+  prevChapterTooltip: "Chương trước (←)",
+  nextChapterTooltip: "Chương sau (→)",
+  quickSettingsTooltip: "Tùy chỉnh nhanh",
   fullscreenTooltip: "Toàn màn hình (F)",
   imageWidth: "Độ rộng ảnh",
   fitWindow: "Vừa khung",
-  autoAppendNext: "Tự nối chap tiếp theo",
+  autoAppendNext: "Tự động nối chương tiếp theo",
   readerBg: "Nền trình đọc",
   bgDark: "Tối",
   bgLight: "Sáng",
-  bgAppTheme: "Theo app",
+  bgAppTheme: "Theo ứng dụng",
   loadingPages: "Đang tải ảnh chương...",
   retry: "Thử lại",
   loadingNextChapter: "Đang nối chương tiếp theo...",
-  nextChapter: "Đọc chương tiếp theo",
+  nextChapter: "Chương tiếp theo",
   reachedLatest: "Bạn đã đọc đến chương mới nhất",
   failedPage: (n) => `Không tải được trang ${n}`,
   pageAlt: (n) => `Trang ${n}`,
 
   historyTitle: "Lịch sử đọc",
   historySubtitle:
-    "App tự động kiểm tra chap mới cho các truyện có mặt ở đây. Xoá khỏi lịch sử sẽ ngừng kiểm tra.",
-  clearAll: "Xoá tất cả",
-  confirmClear: "Xác nhận xoá hết",
-  cancel: "Huỷ",
+    "Ứng dụng tự động kiểm tra chương mới cho các truyện có mặt tại đây. Xóa khỏi lịch sử sẽ ngừng kiểm tra.",
+  clearAll: "Xóa tất cả",
+  confirmClear: "Xác nhận xóa tất cả",
+  cancel: "Hủy",
   historyEmptyTitle: "Lịch sử trống",
   historyEmptyDesc: "Truyện sẽ xuất hiện tại đây ngay khi bạn mở đọc chương đầu tiên.",
   today: "Hôm nay",
   yesterday: "Hôm qua",
   earlier: "Cũ hơn",
-  removeHistoryTooltip: "Xoá khỏi lịch sử",
-  toastRemovedHistory: "Đã xoá khỏi lịch sử và ngừng kiểm tra chap mới.",
-  toastClearedHistory: "Đã xoá toàn bộ lịch sử đọc.",
+  removeHistoryTooltip: "Xóa khỏi lịch sử",
+  toastRemovedHistory: "Đã xóa khỏi lịch sử và ngừng kiểm tra chương mới.",
+  toastClearedHistory: "Đã xóa toàn bộ lịch sử đọc.",
 
   settingsTitle: "Cài đặt",
   settingsSubtitle: "Mọi thay đổi được lưu tự động và áp dụng ngay.",
@@ -653,17 +653,17 @@ const vi: Dictionary = {
   themeDark: "Tối",
   readerSection: "Trình đọc truyện",
   widthModeLabel: "Chế độ độ rộng ảnh",
-  widthModeDesc: "Giữ cố định theo pixel, theo phần trăm hoặc vừa cửa sổ.",
-  widthPixels: "Pixel",
+  widthModeDesc: "Giữ cố định theo điểm ảnh, theo phần trăm hoặc vừa cửa sổ.",
+  widthPixels: "Điểm ảnh",
   widthPercent: "Phần trăm",
   widthLabelPx: (px) => `Độ rộng (${px} px)`,
   widthLabelPct: (pct) => `Độ rộng (${pct}%)`,
   gapLabel: (px) => `Khoảng cách giữa các ảnh (${px} px)`,
-  gapDesc: "Để 0 px để ảnh nối liền mạch theo chiều dọc.",
+  gapDesc: "Đặt 0 px để ảnh nối liền mạch theo chiều dọc.",
   preloadLabel: (n) => `Số ảnh tải trước (${n} ảnh)`,
   preloadDesc: "Tải sẵn ảnh phía dưới để cuộn mượt hơn.",
-  autoAppendDesc: "Tắt đi nếu bạn muốn hiện nút bấm chuyển chương ở cuối trang.",
-  updatesSection: "Kiểm tra chap mới",
+  autoAppendDesc: "Tắt tùy chọn này nếu bạn muốn hiện nút chuyển chương ở cuối trang.",
+  updatesSection: "Cập nhật chương mới",
   checkNow: "Kiểm tra ngay",
   autoCheckLabel: "Tự động kiểm tra truyện trong lịch sử",
   autoCheckDesc: "Chạy nền theo chu kỳ đã chọn.",
@@ -673,28 +673,28 @@ const vi: Dictionary = {
   notificationsDesc: "Hiện thông báo khi phát hiện chương mới.",
   sourcesSection: "Nguồn dữ liệu",
   headlessLabel: "Trình duyệt chạy ngầm",
-  headlessDesc: "Tự động bật trên Windows khi gặp web tải ảnh bằng JavaScript.",
+  headlessDesc: "Tự động bật trên Windows khi trang truyện tải ảnh bằng JavaScript.",
   cacheSection: "Bộ nhớ đệm ảnh",
   cacheUsageLabel: "Dung lượng đang dùng",
   cacheUsageDesc: (size, files) => `${size} (${files} ảnh đã lưu tạm)`,
   calculating: "Đang tính...",
-  clearCache: "Xoá cache",
-  clearing: "Đang xoá...",
+  clearCache: "Xóa bộ nhớ đệm",
+  clearing: "Đang xóa...",
   maxCacheLabel: (mb) => `Giới hạn tối đa (${mb} MB)`,
-  toastCacheCleared: "Đã xoá bộ nhớ đệm ảnh.",
-  toastCacheClearFailed: "Không thể xoá bộ nhớ đệm.",
+  toastCacheCleared: "Đã xóa bộ nhớ đệm ảnh.",
+  toastCacheClearFailed: "Không thể xóa bộ nhớ đệm.",
   toastSettingsSaveFailed: "Không lưu được cài đặt.",
   dismissNotification: "Đóng thông báo",
 
-  toastFoundOne: (title, latest) => `Chap mới: ${title} (${latest})`,
-  toastFoundMany: (n) => `Có ${n} truyện vừa ra chap mới`,
+  toastFoundOne: (title, latest) => `Chương mới: ${title} (${latest})`,
+  toastFoundMany: (n) => `Có ${n} truyện có chương mới`,
   toastNoHistoryToCheck: "Chưa có truyện nào trong lịch sử để kiểm tra.",
-  toastNoNewChapters: (c) => `Đã kiểm tra ${c} truyện — chưa có chap mới.`,
-  toastCheckFailed: "Không thể kiểm tra chap mới lúc này.",
+  toastNoNewChapters: (c) => `Đã kiểm tra ${c} truyện — chưa có chương mới.`,
+  toastCheckFailed: "Không thể kiểm tra chương mới lúc này.",
 
   appUpdatesSection: "Cập nhật ứng dụng",
   appVersionLabel: (v) => `Phiên bản hiện tại: v${v}`,
-  checkAppUpdatesLabel: "Tự kiểm tra bản phát hành mới khi mở app",
+  checkAppUpdatesLabel: "Tự kiểm tra bản phát hành mới khi mở ứng dụng",
   checkAppUpdatesDesc: "Tự động thông báo khi có phiên bản RtMaga mới hơn.",
   checkReleaseNow: "Kiểm tra bản mới",
   releaseAvailableBanner: (v) => `Đã có phiên bản RtMaga v${v}`,
@@ -712,23 +712,23 @@ const vi: Dictionary = {
   updateLater: "Để sau",
   updateStageDownloading: "Đang tải bản cập nhật...",
   updateStageVerifying: "Đang kiểm tra toàn vẹn tệp...",
-  updateStageBackingUp: "Đang sao lưu lịch sử & cài đặt...",
+  updateStageBackingUp: "Đang sao lưu lịch sử và cài đặt...",
   updateStageInstalling: "Đang khởi chạy trình cài đặt...",
   updateStatusRestarting: "Đã mở trình cài đặt. RtMaga sẽ đóng và tự khởi động lại sau khi nâng cấp.",
   updateAndroidPermissionHint:
-    "Hãy bật quyền 'Cài đặt ứng dụng không rõ nguồn gốc' cho RtMaga trong màn hình Cài đặt vừa mở, sau đó quay lại và bấm 'Cài đặt ngay' (tệp đã tải sẵn).",
+    "Vui lòng bật quyền 'Cài đặt ứng dụng không rõ nguồn gốc' cho RtMaga trong màn hình Cài đặt vừa mở, sau đó quay lại và nhấn 'Cài đặt ngay' (tệp đã tải sẵn).",
   updateAndroidInstallerOpened:
     "Đã mở trình cài đặt hệ thống. Xác nhận cài đặt để nâng cấp mà không mất dữ liệu.",
   toastHistoryUpdateFailed: "Không thể cập nhật lịch sử đọc.",
 
   errInvalidUrlTitle: "Đường dẫn không hợp lệ",
-  errInvalidUrlDetail: "Hãy dán link truyện hoặc link chương hợp lệ (bắt đầu bằng https://...).",
+  errInvalidUrlDetail: "Vui lòng dán liên kết truyện hoặc liên kết chương hợp lệ (bắt đầu bằng https://...).",
   errBlockedTitle: (host) => `Trang ${host} yêu cầu xác minh`,
   errBlockedDetail:
-    "Trang web đang bật kiểm tra chống bot. Hãy mở cửa sổ để tự xác minh rồi thử lại.",
-  errNotRecognizedTitle: "Chưa nhận diện được truyện từ link này",
+    "Trang truyện đang bật xác minh bảo mật. Vui lòng mở cửa sổ để tự xác minh rồi thử lại.",
+  errNotRecognizedTitle: "Không nhận diện được nội dung truyện từ liên kết này",
   errNotRecognizedDetail:
-    "Hãy thử dán trực tiếp link trang truyện hoặc trang chương, hoặc bật Headless trong Cài đặt.",
+    "Vui lòng thử dán trực tiếp liên kết trang truyện hoặc trang chương, hoặc bật Trình duyệt chạy ngầm trong Cài đặt.",
   errNetworkTitle: "Không kết nối được tới trang truyện",
   errNotFoundTitle: "Không tìm thấy dữ liệu",
   errAppTitle: "Lỗi ứng dụng",
@@ -743,13 +743,13 @@ const vi: Dictionary = {
   verticalContinuous: "Cuộn liên tục",
   verticalGrouped: "Gom nhóm trang",
   horizontalDirLabel: "Hướng đọc ngang",
-  dirLtr: "Trái sang phải (LTR)",
-  dirRtl: "Phải sang trái (RTL)",
+  dirLtr: "Trái sang phải",
+  dirRtl: "Phải sang trái",
   pagesPerGroupLabel: "Số trang mỗi nhóm",
-  pagesPerGroupDesc: "Hiển thị 1, 2, 3 hoặc số trang tuỳ chỉnh trong mỗi nhóm (1-8).",
+  pagesPerGroupDesc: "Hiển thị 1, 2, 3 hoặc số trang tùy chỉnh trong mỗi nhóm (1–8).",
   pageGapLabel: (px) => `Khoảng cách trong nhóm (${px} px)`,
   groupGapLabel: (px) => `Khoảng cách giữa các nhóm (${px} px)`,
-  snapModeLabel: "Chế độ căn dừng (Snap)",
+  snapModeLabel: "Chế độ căn dừng",
   snapNone: "Tự do",
   snapPage: "Theo trang",
   snapGroup: "Theo nhóm",
@@ -760,41 +760,41 @@ const vi: Dictionary = {
   centerGroupsLabel: "Căn giữa nhóm trang",
   centerGroupsDesc: "Căn giữa nhóm trang đang đọc theo chiều ngang màn hình.",
   dimUnfocusedLabel: "Làm tối trang ngoài vùng đọc",
-  dimUnfocusedDesc: "Giảm độ sáng nhẹ cho các trang/nhóm nằm ngoài vùng đang tập trung.",
+  dimUnfocusedDesc: "Giảm độ sáng nhẹ cho các trang hoặc nhóm nằm ngoài vùng đang tập trung.",
   dimLevelLabel: (pct) => `Mức độ làm tối (${pct}%)`,
 
-  proxySection: "Proxy nội bộ (Vượt chặn IP vùng)",
+  proxySection: "Máy chủ trung gian (Vượt chặn vùng)",
   proxySubtitle:
-    "Chỉ áp dụng trong RtMaga — không phải VPN hệ thống và không ảnh hưởng ứng dụng khác.",
+    "Chỉ áp dụng bên trong RtMaga — không thay đổi cài đặt VPN hệ thống và không ảnh hưởng ứng dụng khác.",
   proxyDirect: "Trực tiếp",
-  proxyEnabled: "Bật Proxy",
+  proxyEnabled: "Máy chủ trung gian",
   proxyProtocolLabel: "Giao thức",
-  proxyHostLabel: "Địa chỉ Proxy",
-  proxyPortLabel: "Cổng (Port)",
-  proxyUsernameLabel: "Tài khoản (tuỳ chọn)",
-  proxyPasswordLabel: "Mật khẩu (tuỳ chọn)",
-  proxyFailClosedLabel: "Cho phép chuyển sang kết nối trực tiếp khi Proxy lỗi",
+  proxyHostLabel: "Địa chỉ máy chủ trung gian",
+  proxyPortLabel: "Cổng",
+  proxyUsernameLabel: "Tên đăng nhập (tùy chọn)",
+  proxyPasswordLabel: "Mật khẩu (tùy chọn)",
+  proxyFailClosedLabel: "Cho phép chuyển sang kết nối trực tiếp khi gặp lỗi",
   proxyFailClosedDesc:
-    "Mặc định tắt (khuyên dùng) để tránh vô tình lộ IP thật khi Proxy gặp sự cố.",
-  proxyTestUrlLabel: "Link kiểm tra",
+    "Mặc định tắt (khuyên dùng) để tránh vô tình lộ địa chỉ IP thật khi máy chủ trung gian gặp sự cố.",
+  proxyTestUrlLabel: "Đường dẫn kiểm tra",
   proxyTestBtn: "Kiểm tra kết nối",
   proxyTesting: "Đang kiểm tra...",
   proxyTestOk: (ms, status) =>
     status ? `Kết nối thành công (${ms} ms, HTTP ${status})` : `Kết nối thành công (${ms} ms)`,
-  proxyTestFailed: (msg) => `Kiểm tra Proxy thất bại: ${msg}`,
-  proxyDomainRulesTitle: "Quy tắc Proxy theo từng nguồn truyện",
+  proxyTestFailed: (msg) => `Kiểm tra kết nối trung gian thất bại: ${msg}`,
+  proxyDomainRulesTitle: "Quy tắc định tuyến theo từng nguồn truyện",
   proxyDomainRulesDesc: "Thiết lập định tuyến riêng cho từng tên miền trang truyện.",
   proxyDomainPlaceholder: "Tên miền (vd: example.com)",
-  proxyRuleForceProxy: "Luôn dùng Proxy",
-  proxyRuleForceDirect: "Luôn trực tiếp",
-  proxyRuleCustomProxy: "Proxy riêng",
+  proxyRuleForceProxy: "Luôn dùng máy chủ trung gian",
+  proxyRuleForceDirect: "Luôn kết nối trực tiếp",
+  proxyRuleCustomProxy: "Máy chủ trung gian riêng",
   proxyAddRule: "Thêm quy tắc",
-  proxyRemoveRule: "Xoá",
+  proxyRemoveRule: "Xóa",
   proxyNoRules: "Chưa có quy tắc riêng theo nguồn nào.",
 
-  syncSection: "Đồng bộ qua LAN (Không cần server)",
+  syncSection: "Đồng bộ qua mạng LAN",
   syncSubtitle:
-    "Truyền lịch sử đọc trực tiếp giữa các thiết bị cùng Wi-Fi/LAN. Không có backend hay tài khoản.",
+    "Truyền lịch sử đọc trực tiếp giữa các thiết bị cùng mạng Wi-Fi hoặc LAN. Không cần máy chủ trung tâm hay tài khoản.",
   syncDeviceLabel: (name) => `Thiết bị này: ${name}`,
   syncPcSendTab: "Gửi sang điện thoại (QR)",
   syncPcReceiveTab: "Nhận từ điện thoại (Mã ghép nối)",
@@ -810,16 +810,16 @@ const vi: Dictionary = {
   syncFallbackAddr: (addr) => `Địa chỉ LAN: ${addr}`,
   syncEnterPinLabel: "Mã ghép nối 6 chữ số",
   syncEnterPinPlaceholder: "Nhập mã 6 số",
-  syncManualAddrToggle: "Không tự tìm thấy? Nhập IP:Port thủ công",
+  syncManualAddrToggle: "Không tự tìm thấy? Nhập địa chỉ IP:Cổng thủ công",
   syncManualAddrPlaceholder: "vd: 192.168.1.42:54321",
   syncConnectBtn: "Kết nối",
   syncConnecting: "Đang kết nối...",
-  syncStartCamera: "Quét QR bằng Camera",
-  syncStopCamera: "Tắt Camera",
+  syncStartCamera: "Quét QR bằng máy ảnh",
+  syncStopCamera: "Tắt máy ảnh",
   syncScanImageBtn: "Quét QR từ ảnh",
   syncPasteCodePlaceholder: "Hoặc dán mã dự phòng từ máy tính...",
   syncCameraError:
-    "Không truy cập được camera. Hãy dùng 'Quét QR từ ảnh' hoặc dán mã dự phòng.",
+    "Không thể truy cập máy ảnh. Vui lòng dùng 'Quét QR từ ảnh' hoặc dán mã dự phòng.",
   syncQrNotFound: "Không tìm thấy mã QR RtMaga hợp lệ trong ảnh đã chọn.",
   syncConfirmTitle: "Xác nhận truyền dữ liệu",
   syncConfirmSendDesc: (peer, ip, count) =>
@@ -828,14 +828,14 @@ const vi: Dictionary = {
     `Nhận và gộp ${count} truyện từ "${peer}" (${ip})? Truyện trùng sẽ giữ chương đọc mới hơn.`,
   syncApproveBtn: "Xác nhận & Đồng bộ",
   syncDeclineBtn: "Từ chối",
-  syncWaitingOtherConfirm: "Đang chờ thiết bị kia bấm xác nhận...",
+  syncWaitingOtherConfirm: "Đang chờ thiết bị kia xác nhận...",
   syncTransferring: "Đang truyền và gộp lịch sử đọc...",
   syncCompletedTitle: "Đồng bộ hoàn tất",
   syncReportSummary: (added, updated, skipped, kept) =>
-    `Thêm mới ${added} • Cập nhật ${updated} chap mới hơn • Bỏ qua ${skipped} trùng chap • Giữ ${kept} bản máy này mới hơn`,
+    `Thêm mới ${added} • Cập nhật ${updated} chương mới hơn • Bỏ qua ${skipped} chương không đổi • Giữ ${kept} bản mới hơn trên thiết bị này`,
   syncResetBtn: "Hoàn tất",
   syncSecurityNote:
-    "Mã dùng 1 lần, tự huỷ sau 5 phút • Tối đa 5 lần nhập sai • Chỉ hoạt động cùng mạng LAN • Chỉ đồng bộ dữ liệu, không điều khiển thiết bị.",
+    "Phiên dùng một lần, tự hủy sau 5 phút • Tối đa 5 lần nhập sai • Chỉ hoạt động trong cùng mạng LAN • Chỉ đồng bộ dữ liệu, không điều khiển thiết bị.",
 };
 
 const zh: Dictionary = {
@@ -2348,7 +2348,7 @@ const V3_EN: V3Dictionary = {
   floatingAutoDimDesc: "Gently fades floating buttons when idle and restores brightness on touch.",
 
   netProtectionSection: "Network Protection (In-App DNS)",
-  netProtectionSubtitle: "Zero-config Encrypted DNS (DNS-over-HTTPS) for manga requests inside RtMaga — no system VPN required.",
+  netProtectionSubtitle: "Encrypted DNS (DoH) for manga requests inside RtMaga — no system VPN required.",
   netSystemDns: "System DNS",
   netEncryptedDnsOn: "Encrypted DNS",
   netHonestDisclaimer:
@@ -2359,7 +2359,7 @@ const V3_EN: V3Dictionary = {
   netTypeLocalTunnel: "Local Tunnel",
   netProfileLabel: "Filtering profile",
   netAccountIdLabel: "Profile / Account ID",
-  netSystemFallbackLabel: "Fall back to System DNS on failure",
+  netSystemFallbackLabel: "Switch to System DNS on failure",
   netSystemFallbackDesc: "Automatically use OS DNS if the selected provider cannot be reached.",
   netTestDnsBtn: "Test DNS provider",
   netTestDnsOk: (ms, ips) => `Connected · ${ms} ms (${ips} IPs)`,
@@ -2405,7 +2405,7 @@ const V3_VI: V3Dictionary = {
   orientationLandscape: "Khóa ngang",
 
   autoWebtoonLabel: "Tự động nhận diện Webtoon / Dải dài",
-  autoWebtoonDesc: "Phân tích tỉ lệ ảnh đã tải và tự chuyển sang cuộn dọc liền mạch (không khoảng trống).",
+  autoWebtoonDesc: "Phân tích tỷ lệ ảnh đã tải và tự chuyển sang cuộn dọc liền mạch không khoảng trống.",
   autoWebtoonBadge: "Chế độ Webtoon tự động",
   toastWebtoonDetected: "Phát hiện truyện Webtoon — tự chuyển sang cuộn dọc liền mạch",
   readerOverrideActive: "Chế độ riêng cho truyện này",
@@ -2416,12 +2416,12 @@ const V3_VI: V3Dictionary = {
 
   deviceIdentitySection: "Tên thiết bị",
   deviceDetectedLabel: "Thiết bị được nhận diện",
-  deviceCustomNameLabel: "Tên hiển thị (LAN Sync)",
+  deviceCustomNameLabel: "Tên hiển thị (Đồng bộ LAN)",
   deviceCustomNameDesc: "Để trống để tự dùng tên thật của thiết bị.",
   deviceResetName: "Khôi phục tên mặc định",
 
   floatingSection: "Nút nổi tùy chỉnh",
-  floatingSubtitle: "Tùy chỉnh hiển thị và vị trí các nút nổi (tự động tránh đè nhau và tránh tai thỏ/cử chỉ).",
+  floatingSubtitle: "Tùy chỉnh hiển thị và vị trí các nút nổi (tự động tránh chồng lấn và vùng khuyết màn hình).",
   floatingScrollTopScreens: "Hiện nút Lên đầu trang tại",
   floatingScrollTopPos: "Vị trí nút Lên đầu trang",
   floatingScreenManga: "Chi tiết truyện",
@@ -2437,11 +2437,11 @@ const V3_VI: V3Dictionary = {
   floatingAutoDimDesc: "Tự giảm độ sáng nút nổi khi không thao tác và sáng lại khi chạm.",
 
   netProtectionSection: "Bảo vệ mạng (DNS nội bộ)",
-  netProtectionSubtitle: "Chọn nhanh nhà cung cấp DNS mã hóa (DNS-over-HTTPS) trong ứng dụng — không cần cấu hình phức tạp hay VPN hệ thống.",
+  netProtectionSubtitle: "Chọn nhanh nhà cung cấp DNS mã hóa (DoH) trong ứng dụng — không cần cấu hình phức tạp hay VPN hệ thống.",
   netSystemDns: "DNS hệ thống",
   netEncryptedDnsOn: "Bật DNS mã hóa",
   netHonestDisclaimer:
-    "DNS mã hóa / Lọc DNS chỉ mã hóa tra cứu tên miền bên trong RtMaga để vượt chặn DNS nhà mạng hoặc lọc quảng cáo/mã độc. Đây KHÔNG phải VPN và không đổi địa chỉ IP; nếu cần định tuyến toàn bộ lưu lượng, hãy dùng Local SOCKS5/HTTP Proxy hoặc VPN ngoài.",
+    "DNS mã hóa / Lọc DNS chỉ mã hóa tra cứu tên miền bên trong RtMaga để vượt chặn DNS nhà mạng hoặc lọc quảng cáo/mã độc. Đây KHÔNG phải VPN và không ẩn địa chỉ IP; nếu cần định tuyến toàn bộ lưu lượng, hãy dùng đường hầm SOCKS5/HTTP cục bộ hoặc VPN ngoài.",
   netSelectProvider: "Chọn nhà cung cấp",
   netTypeEncryptedDns: "DNS mã hóa",
   netTypeDnsFiltering: "Lọc DNS",
@@ -2453,10 +2453,10 @@ const V3_VI: V3Dictionary = {
   netTestDnsBtn: "Kiểm tra DNS",
   netTestDnsOk: (ms, ips) => `Đã kết nối · ${ms} ms (${ips} IP)`,
   netTestDnsFailed: "Kết nối thất bại",
-  netLocalTunnelPresetBtn: "Dùng Local SOCKS5 (127.0.0.1:40000)",
-  netLocalTunnelPresetDesc: "Định tuyến qua cổng proxy SOCKS5 cục bộ (ví dụ WARP local proxy).",
-  netLocalTunnelPresetApplied: "Đã áp dụng cấu hình Local SOCKS5 (127.0.0.1:40000)",
-  netAdvancedProxyToggle: "Cấu hình Proxy thủ công & Quy tắc theo tên miền",
+  netLocalTunnelPresetBtn: "Dùng đường hầm SOCKS5 cục bộ (127.0.0.1:40000)",
+  netLocalTunnelPresetDesc: "Định tuyến lưu lượng qua đường hầm SOCKS5 cục bộ (ví dụ dịch vụ WARP cục bộ).",
+  netLocalTunnelPresetApplied: "Đã áp dụng cấu hình đường hầm SOCKS5 cục bộ (127.0.0.1:40000)",
+  netAdvancedProxyToggle: "Cấu hình máy chủ trung gian nâng cao & Quy tắc theo tên miền",
 };
 
 const V3_ZH: V3Dictionary = {
@@ -2883,7 +2883,7 @@ const V4_EN: V4Dictionary = {
   completedSection: "Completed",
   completedSectionDesc: "Manga you have caught up on. They automatically return above when a new chapter is detected.",
 
-  quickJumpPlaceholder: "Jump ch #...",
+  quickJumpPlaceholder: "Jump to chapter #...",
   quickJumpGo: "Go",
   quickJumpNotFound: (q) => `No chapter matching "${q}".`,
   hideMangaBtn: "Hide",
@@ -2901,15 +2901,15 @@ const V4_EN: V4Dictionary = {
   previewMarginChip: "Margin",
 
   diagnosticsSection: "Crash & Error Diagnostics",
-  diagnosticsDesc: "Recent local application errors and crash reports (tokens and credentials are automatically redacted).",
+  diagnosticsDesc: "Recent local application errors and crash reports (credentials and sensitive details are automatically hidden).",
   diagnosticsCount: (n) => (n === 1 ? "1 log entry" : `${n} log entries`),
   diagnosticsRefreshBtn: "Refresh",
   diagnosticsCopyBtn: "Copy JSON",
   diagnosticsExportBtn: "Export Logs",
   diagnosticsClearBtn: "Clear",
   diagnosticsEmpty: "No error or crash logs recorded.",
-  diagnosticsCopied: "Sanitized diagnostic logs copied to clipboard.",
-  diagnosticsExported: "Sanitized diagnostic logs exported.",
+  diagnosticsCopied: "Diagnostic logs copied to clipboard (sensitive data hidden).",
+  diagnosticsExported: "Diagnostic logs exported (sensitive data hidden).",
   diagnosticsCleared: "Diagnostic logs cleared.",
   diagnosticsExportFailed: "Could not export diagnostic logs.",
 
@@ -2942,7 +2942,7 @@ const V4_EN: V4Dictionary = {
   speedLimitDesc: "Throttle total download bandwidth across chapters and images (0 = Unlimited).",
   speedLimitUnlimited: "Unlimited",
   cachePreservesUserDataNote: "Clearing cache only removes temporary images — your library, history, bookmarks, and settings stay safe.",
-  maxCacheDesc: "Oldest cached images are automatically evicted when disk usage exceeds this limit.",
+  maxCacheDesc: "Oldest cached images are automatically removed when disk usage exceeds this limit.",
   cacheBySourceTitle: "Clear cache by source",
   cacheBySourceDesc: "Remove cached images belonging to a single website.",
   cacheByMangaTitle: "Clear cache by manga",
@@ -2963,7 +2963,7 @@ const V4_EN: V4Dictionary = {
   netSystemDnsActiveNote:
     "System DNS is active — custom encrypted DNS is disabled. Switch to Encrypted DNS to choose a provider.",
   netMissingAccountIdWarn:
-    "Enter your Profile ID above before enabling this provider, or allow system DNS fallback.",
+    "Enter your Profile ID above before enabling this provider, or allow switching to System DNS on failure.",
   readerCatLayout: "Layout & Spacing",
   readerCatDisplay: "Display & Visuals",
   readerCatControls: "Controls & Gestures",
@@ -2980,7 +2980,7 @@ const V4_EN: V4Dictionary = {
 const V4_VI: V4Dictionary = {
   errUnsupportedSourceTitle: (host) => `Nguồn không được hỗ trợ (${host})`,
   errTimeoutTitle: "Hết thời gian chờ kết nối",
-  errHttpStatusTitle: (status) => `Trang web trả về mã lỗi HTTP ${status}`,
+  errHttpStatusTitle: (status) => `Trang nguồn trả về mã lỗi HTTP ${status}`,
   errMissingImagesTitle: "Không tìm thấy ảnh hợp lệ trong chương",
   errInvalidImageTitle: "Định dạng ảnh không hợp lệ hoặc bị hỏng",
   errCorruptedDataTitle: "Dữ liệu bị hỏng hoặc không thể đọc",
@@ -2991,27 +2991,27 @@ const V4_VI: V4Dictionary = {
   failedPageSkipped: (n) => `Trang ${n} lỗi (đã bỏ qua)`,
   retryingPage: (n, attempt) => `Đang thử tải lại trang ${n} (lần ${attempt})...`,
   readerResetZoom: "Đặt lại thu phóng",
-  quickChapterJump: "Nhảy nhanh tới chương",
-  noGapModeLabel: "Chế độ không khoảng cách (No-Gap)",
+  quickChapterJump: "Chuyển nhanh đến chương",
+  noGapModeLabel: "Chế độ không khoảng cách",
   noGapModeDesc: "Loại bỏ hoàn toàn khoảng cách dọc giữa các trang để đọc dải dài liền mạch.",
   keepScreenOnLabel: "Giữ màn hình luôn sáng khi đọc",
   keepScreenOnDesc: "Ngăn màn hình tự tắt trong lúc bạn đang mở trình đọc truyện.",
   skipBrokenImagesLabel: "Tự bỏ qua ảnh hỏng",
   skipBrokenImagesDesc: "Thu gọn trang ảnh lỗi hoàn toàn thành thẻ nhỏ để không làm gián đoạn việc đọc.",
   chapterDividerFinished: (name) => `Hết ${name}`,
-  readerProgressSeek: "Kéo thanh tiến độ để nhảy trang",
+  readerProgressSeek: "Kéo thanh tiến độ để chuyển trang",
 
   badgeCompleted: "Đã đọc xong",
   unreadBadge: (n) => `Còn ${n} chưa đọc`,
   coverTapResumeHint: "Chạm ảnh bìa để đọc tiếp",
-  toastMangaCompletedNoResume: "Bạn đã đọc hết các chương hiện có. Hãy bấm vào tên truyện để xem danh sách chương.",
+  toastMangaCompletedNoResume: "Bạn đã đọc hết các chương hiện có. Hãy nhấn vào tên truyện để xem danh sách chương.",
   crashRecoveryTitle: "Phiên đọc trước đã bị đóng đột ngột",
   crashRecoveryDesc: (title, chapter) => `Khôi phục đọc tiếp ${title} — ${chapter}?`,
   crashRecoveryResume: "Đọc tiếp ngay",
   completedSection: "Đã đọc xong",
   completedSectionDesc: "Các truyện đã đọc đến chương mới nhất. Khi có chương mới, truyện sẽ tự động quay lại danh sách phía trên.",
 
-  quickJumpPlaceholder: "Nhảy tới chap...",
+  quickJumpPlaceholder: "Chuyển nhanh đến chương...",
   quickJumpGo: "Đi",
   quickJumpNotFound: (q) => `Không tìm thấy chương khớp với "${q}".`,
   hideMangaBtn: "Ẩn truyện",
@@ -3020,7 +3020,7 @@ const V4_VI: V4Dictionary = {
   deleteMangaBtn: "Xóa vĩnh viễn",
   deleteMangaConfirmTitle: "Xóa vĩnh viễn truyện này?",
   deleteMangaConfirmScope: (title) =>
-    `Hành động này sẽ xóa vĩnh viễn "${title}" cùng toàn bộ danh sách chương, lịch sử đọc, đánh dấu, thông báo và ảnh cache trên máy. Không thể hoàn tác.`,
+    `Hành động này sẽ xóa vĩnh viễn "${title}" cùng toàn bộ danh sách chương, lịch sử đọc, đánh dấu, thông báo và bộ nhớ đệm ảnh trên thiết bị. Không thể hoàn tác.`,
   deleteMangaConfirmBtn: "Xóa vĩnh viễn",
   toastMangaDeleted: "Đã xóa vĩnh viễn truyện và toàn bộ dữ liệu liên quan.",
 
@@ -3029,7 +3029,7 @@ const V4_VI: V4Dictionary = {
   previewMarginChip: "Lề ngang",
 
   diagnosticsSection: "Nhật ký lỗi & Sự cố",
-  diagnosticsDesc: "Ghi nhận lỗi gần đây và báo cáo sự cố cục bộ (mật khẩu và token được tự động ẩn).",
+  diagnosticsDesc: "Ghi nhận lỗi gần đây và báo cáo sự cố cục bộ (mật khẩu và thông tin nhạy cảm được tự động ẩn).",
   diagnosticsCount: (n) => `${n} bản ghi nhật ký`,
   diagnosticsRefreshBtn: "Làm mới",
   diagnosticsCopyBtn: "Sao chép JSON",
@@ -3041,18 +3041,18 @@ const V4_VI: V4Dictionary = {
   diagnosticsCleared: "Đã xóa toàn bộ nhật ký lỗi.",
   diagnosticsExportFailed: "Không thể xuất nhật ký lỗi.",
 
-  settingsSearchPlaceholder: "Tìm kiếm cài đặt (vd: tốc độ, cache, lề, chạm đúp, truyện ẩn, lỗi)...",
+  settingsSearchPlaceholder: "Tìm kiếm cài đặt (vd: tốc độ, bộ nhớ đệm, lề, chạm đúp, truyện ẩn, nhật ký)...",
   settingsSearchClear: "Xóa tìm kiếm",
   settingsSearchEmpty: (q) => `Không có cài đặt nào khớp với "${q}".`,
-  resetSectionBtn: "Mặc định",
+  resetSectionBtn: "Đặt lại",
   verticalMarginLabel: (px) => `Lề trái/phải khi cuộn dọc (${px} px)`,
   verticalMarginDesc: "Thêm khoảng trống hai bên lề màn hình ở chế độ đọc dọc.",
   dimLevelDesc: "Điều chỉnh mức độ làm tối các trang nằm ngoài vùng đang tập trung.",
-  horizontalDirDesc: "Chọn chiều đọc từ trái sang phải (LTR) hoặc kiểu manga Nhật (RTL).",
+  horizontalDirDesc: "Chọn chiều đọc từ trái sang phải hoặc kiểu truyện Nhật từ phải sang trái.",
   pageGapDesc: "Khoảng cách giữa các trang bên trong cùng một nhóm trang ngang.",
   groupGapDesc: "Khoảng cách ngăn cách giữa các nhóm trang liên tiếp khi cuộn ngang.",
   snapModeDesc: "Tự căn dừng theo từng trang, từng nhóm trang hoặc cuộn tự do.",
-  doubleTapActionLabel: "Thao tác khi chạm đúp (Double-Tap)",
+  doubleTapActionLabel: "Thao tác khi chạm đúp",
   doubleTapActionDesc: "Chọn hành động khi bạn chạm nhanh 2 lần trong trình đọc.",
   doubleTapZoom: "Thu phóng (1x ↔ 1.8x)",
   doubleTapToggleToolbar: "Ẩn/hiện thanh công cụ",
@@ -3069,29 +3069,29 @@ const V4_VI: V4Dictionary = {
   speedLimitLabel: "Giới hạn tốc độ mạng toàn cục",
   speedLimitDesc: "Giới hạn tổng băng thông tải ảnh và dữ liệu chương (0 = Không giới hạn).",
   speedLimitUnlimited: "Không giới hạn",
-  cachePreservesUserDataNote: "Xóa cache chỉ xóa ảnh tải tạm — truyện, lịch sử đọc, đánh dấu và cài đặt vẫn được giữ nguyên.",
+  cachePreservesUserDataNote: "Xóa bộ nhớ đệm chỉ xóa ảnh tải tạm — truyện, lịch sử đọc, đánh dấu và cài đặt vẫn được giữ nguyên.",
   maxCacheDesc: "Ảnh cũ nhất sẽ tự động được dọn dẹp khi bộ nhớ đệm vượt quá giới hạn này.",
-  cacheBySourceTitle: "Xóa cache theo nguồn web",
-  cacheBySourceDesc: "Chỉ xóa ảnh tạm thuộc về một trang web cụ thể.",
-  cacheByMangaTitle: "Xóa cache theo từng truyện",
+  cacheBySourceTitle: "Xóa bộ nhớ đệm theo nguồn",
+  cacheBySourceDesc: "Chỉ xóa ảnh tạm thuộc về một trang nguồn cụ thể.",
+  cacheByMangaTitle: "Xóa bộ nhớ đệm theo từng truyện",
   cacheByMangaDesc: "Chỉ xóa ảnh tạm của một bộ truyện cụ thể.",
-  toastScopedCacheCleared: (target) => `Đã xóa ảnh cache của ${target}.`,
+  toastScopedCacheCleared: (target) => `Đã xóa bộ nhớ đệm ảnh của ${target}.`,
   hiddenMangaSection: "Quản lý truyện đã ẩn",
   hiddenMangaDesc: "Khôi phục truyện đã ẩn về Trang chủ hoặc xóa vĩnh viễn khỏi thiết bị.",
   hiddenMangaEmpty: "Chưa có truyện nào bị ẩn.",
   unhideMangaBtn: "Hiện lại",
   toastMangaUnhidden: (title) => `Đã khôi phục "${title}" về thư viện.`,
   resetAllSection: "Đặt lại toàn bộ cài đặt",
-  resetAllDesc: "Khôi phục tất cả tùy chỉnh về mặc định ban đầu mà không xóa truyện, lịch sử, đánh dấu hay cache.",
+  resetAllDesc: "Khôi phục tất cả tùy chỉnh về mặc định ban đầu mà không xóa truyện, lịch sử, đánh dấu hay bộ nhớ đệm.",
   resetAllBtn: "Đặt lại tất cả",
   resetAllConfirmTitle: "Khôi phục toàn bộ cài đặt về mặc định?",
   resetAllConfirmDesc:
-    "Mọi tùy chọn giao diện, trình đọc, nút nổi, mạng và nguồn sẽ trở về mặc định. Thư viện truyện, danh sách chương, lịch sử đọc, đánh dấu và cache ảnh sẽ KHÔNG bị xóa.",
+    "Mọi tùy chọn giao diện, trình đọc, nút nổi, mạng và nguồn sẽ trở về mặc định. Thư viện truyện, danh sách chương, lịch sử đọc, đánh dấu và bộ nhớ đệm ảnh sẽ KHÔNG bị xóa.",
 
   netSystemDnsActiveNote:
     "Đang dùng DNS hệ thống — DNS mã hóa tùy chỉnh đang tắt. Chuyển sang DNS mã hóa để chọn nhà cung cấp.",
   netMissingAccountIdWarn:
-    "Hãy nhập Profile ID ở trên trước khi bật nhà cung cấp này, hoặc cho phép dự phòng DNS hệ thống.",
+    "Vui lòng nhập mã hồ sơ ở trên trước khi bật nhà cung cấp này, hoặc cho phép chuyển về DNS hệ thống khi lỗi.",
   readerCatLayout: "Bố cục & Khoảng cách",
   readerCatDisplay: "Hiển thị & Giao diện",
   readerCatControls: "Điều khiển & Cử chỉ",
@@ -3448,7 +3448,7 @@ const V5_EN: V5Dictionary = {
   endCardPagesSummary: (pages) => `${pages} ${pages === 1 ? "page" : "pages"} read`,
   endCardMetadataHeading: "Chapter Metadata & Credits",
   endCardCreditsLabel: "Credits",
-  endCardCreditsPlaceholder: "Translator & scanlation credits unavailable",
+  endCardCreditsPlaceholder: "Translation group credits unavailable",
   endCardSourceLabel: "Source",
   endCardReturnLastPage: "Back to Last Page",
   zoneNextPageLabel: "Next page",
@@ -3476,7 +3476,7 @@ const V5_EN: V5Dictionary = {
 
   errContentProtectedTitle: (host) => `${host} uses browser-only display protection`,
   errContentProtectedDetail:
-    "This chapter uses IMGX / canvas display protection that prevents direct image reading inside third-party apps. Open the chapter in your browser to read it.",
+    "This chapter uses browser-only display protection that prevents direct image reading inside external apps. Open the chapter in your browser to read it.",
   openInBrowserBtn: "Open in browser",
   perMangaSettingsBadge: "Custom settings for this manga",
   perMangaSettingsHint: "Changes here apply only to this manga.",
@@ -3488,23 +3488,23 @@ const V5_VI: V5Dictionary = {
   clearUrlBtn: "Xóa URL",
   pasteUrlBtn: "Dán",
   clipboardEmptyError: "Bộ nhớ tạm đang trống.",
-  clipboardPermissionError: "Không có quyền đọc bộ nhớ tạm. Hãy dán trực tiếp vào ô nhập.",
+  clipboardPermissionError: "Không có quyền đọc bộ nhớ tạm. Vui lòng dán trực tiếp vào ô nhập.",
   clipboardUnsupportedError: "Môi trường này không hỗ trợ nút dán tự động.",
 
   errDnsFailureTitle: (host) => `Lỗi phân giải DNS (${host})`,
   errTlsFailureTitle: (host) => `Lỗi kết nối TLS/SSL (${host})`,
-  errRateLimitedTitle: "Trang web giới hạn tần suất (HTTP 429)",
+  errRateLimitedTitle: "Trang nguồn giới hạn tần suất (HTTP 429)",
   errAccessRestrictedTitle: (host, status) => `Trang ${host} từ chối truy cập (HTTP ${status})`,
   errApiFailureTitle: (service) => `Lỗi API ${service}`,
   errMissingMetadataTitle: "Thiếu thông tin truyện bắt buộc",
 
   browseTitle: "Duyệt danh mục",
-  browseSearchPlaceholder: "Tìm truyện trên trang này...",
+  browseSearchPlaceholder: "Tìm truyện trên nguồn này...",
   browseSearchBtn: "Tìm",
   browseCategoriesLabel: "Danh mục",
   browseResultsCount: (n) => `${n} truyện`,
   browseEmptyTitle: "Không tìm thấy truyện nào",
-  browseEmptyDesc: "Hãy thử từ khóa, thể loại hoặc trang khác.",
+  browseEmptyDesc: "Vui lòng thử từ khóa, thể loại hoặc trang khác.",
   browsePrevPage: "Trang trước",
   browseNextPage: "Trang sau",
   browsePageIndicator: (cur, total) => (total ? `Trang ${cur} / ${total}` : `Trang ${cur}`),
@@ -3531,9 +3531,9 @@ const V5_VI: V5Dictionary = {
 
   releaseStatusUpToDate: (version) => `Đã là bản mới nhất — bạn đang dùng RtMaga v${version}.`,
   releaseStatusChecking: "Đang kiểm tra bản cập nhật ứng dụng...",
-  releaseStatusServerUnavailable: "Máy chủ cập nhật hiện không khả dụng. Hãy thử lại sau.",
+  releaseStatusServerUnavailable: "Máy chủ cập nhật hiện không khả dụng. Vui lòng thử lại sau.",
   releaseStatusInvalidMetadata: "Dữ liệu phát hành từ máy chủ không hợp lệ.",
-  releaseStatusRateLimited: "Đã chạm giới hạn kiểm tra của GitHub. Hãy thử lại sau.",
+  releaseStatusRateLimited: "Đã chạm giới hạn kiểm tra của GitHub. Vui lòng thử lại sau.",
   releaseStatusNetworkError: "Lỗi mạng khi kiểm tra bản cập nhật.",
   appFullscreenEnter: "Toàn màn hình (F11)",
   appFullscreenExit: "Chế độ cửa sổ (F11)",
@@ -3542,7 +3542,7 @@ const V5_VI: V5Dictionary = {
   endCardFinishedLabel: "Đã hoàn thành chương",
   endCardPagesSummary: (pages) => `Đã đọc ${pages} trang`,
   endCardMetadataHeading: "Thông tin chương & nhóm dịch",
-  endCardCreditsLabel: "Nhóm dịch / Tín dụng",
+  endCardCreditsLabel: "Nhóm dịch / Ghi công",
   endCardCreditsPlaceholder: "Chưa có thông tin nhóm dịch",
   endCardSourceLabel: "Nguồn",
   endCardReturnLastPage: "Quay lại trang cuối",
@@ -3571,7 +3571,7 @@ const V5_VI: V5Dictionary = {
 
   errContentProtectedTitle: (host) => `${host} bảo vệ hiển thị chỉ trên trình duyệt`,
   errContentProtectedDetail:
-    "Chương này dùng cơ chế bảo vệ hiển thị IMGX / canvas khiến ứng dụng ngoài không thể đọc trực tiếp ảnh gốc. Hãy mở chương trên trình duyệt ngoài để đọc.",
+    "Chương này sử dụng cơ chế bảo vệ hiển thị chỉ dành cho trình duyệt nên ứng dụng không thể đọc trực tiếp ảnh gốc. Vui lòng mở chương trên trình duyệt ngoài để đọc.",
   openInBrowserBtn: "Mở trên trình duyệt",
   perMangaSettingsBadge: "Cài đặt riêng truyện này",
   perMangaSettingsHint: "Thay đổi ở đây chỉ áp dụng riêng cho truyện này.",
@@ -3653,26 +3653,26 @@ const V6_EN: V6Dictionary = {
   errActionOpeningLogin: "Waiting for sign-in...",
   errActionOpenBrowserReading: "Open in browser reading mode",
   errActionOpenOriginalSite: "Open original website",
-  errActionNetworkSettings: "Network / Proxy Settings",
+  errActionNetworkSettings: "Network & Proxy Settings",
   errActionCopyDiagnostics: "Copy diagnostic report",
-  errDiagnosticsCopied: "Sanitized diagnostic report copied.",
+  errDiagnosticsCopied: "Diagnostic report copied (sensitive data hidden).",
 
-  errTechDetailsToggle: "Diagnostic details (for developers)",
+  errTechDetailsToggle: "Technical diagnostic details",
   errTechCode: "Error code",
   errTechDomain: "Domain",
   errTechPageType: "Page type",
   errTechConfidence: "Confidence",
   errTechStage: "Failed stage",
   errTechHttpStatus: "HTTP status",
-  errTechContentType: "Content-Type",
+  errTechContentType: "Content type",
   errTechBytes: "Response size",
   errTechCandidates: "Image candidates",
   errTechValidated: "Validated images",
-  errTechAdapter: "Adapter",
-  errTechStrategies: "Strategies attempted",
-  errTechFinalUrl: "Final URL (redacted)",
+  errTechAdapter: "Source handler",
+  errTechStrategies: "Methods attempted",
+  errTechFinalUrl: "Final URL (private data hidden)",
   errTechBrowserErrors: "Browser execution errors",
-  errTechEvidence: "Inspected signals & evidence",
+  errTechEvidence: "Inspected signals & details",
 
   toastLoginSynced: "Signed in! Session cookies synced, retrying...",
   toastLoginExternalOpened: "Opened sign-in page in external browser.",
@@ -3700,30 +3700,30 @@ const V6_VI: V6Dictionary = {
   errGroupUnsupportedFormat: "Định dạng kỹ thuật không hỗ trợ",
   errGroupNetwork: "Lỗi mạng & máy chủ",
 
-  errActionSignIn: "Đăng nhập qua trang web",
+  errActionSignIn: "Đăng nhập qua trang nguồn",
   errActionOpeningLogin: "Đang chờ đăng nhập...",
   errActionOpenBrowserReading: "Đọc qua trình duyệt",
-  errActionOpenOriginalSite: "Mở trang web gốc",
-  errActionNetworkSettings: "Cài đặt Mạng / Proxy",
+  errActionOpenOriginalSite: "Mở trang nguồn gốc",
+  errActionNetworkSettings: "Cài đặt mạng & Máy chủ trung gian",
   errActionCopyDiagnostics: "Sao chép báo cáo chẩn đoán",
   errDiagnosticsCopied: "Đã sao chép báo cáo chẩn đoán (đã ẩn dữ liệu nhạy cảm).",
 
-  errTechDetailsToggle: "Chi tiết chẩn đoán kỹ thuật (dành cho nhà phát triển)",
+  errTechDetailsToggle: "Chi tiết chẩn đoán kỹ thuật",
   errTechCode: "Mã lỗi",
   errTechDomain: "Tên miền",
   errTechPageType: "Loại trang",
   errTechConfidence: "Độ tin cậy",
   errTechStage: "Giai đoạn lỗi",
   errTechHttpStatus: "Mã HTTP",
-  errTechContentType: "Content-Type",
+  errTechContentType: "Loại nội dung",
   errTechBytes: "Kích thước phản hồi",
-  errTechCandidates: "Ứng viên ảnh phát hiện",
-  errTechValidated: "Ảnh xác thực hợp lệ",
-  errTechAdapter: "Bộ nguồn (Adapter)",
-  errTechStrategies: "Các chiến lược đã thử",
-  errTechFinalUrl: "URL đích (đã ẩn bí mật)",
+  errTechCandidates: "Ảnh phát hiện",
+  errTechValidated: "Ảnh hợp lệ",
+  errTechAdapter: "Bộ xử lý nguồn",
+  errTechStrategies: "Các phương thức đã thử",
+  errTechFinalUrl: "URL đích (đã ẩn dữ liệu riêng tư)",
   errTechBrowserErrors: "Lỗi thực thi trình duyệt",
-  errTechEvidence: "Bằng chứng & tín hiệu đã quét",
+  errTechEvidence: "Tín hiệu & chi tiết đã quét",
 
   toastLoginSynced: "Đã đăng nhập và đồng bộ phiên trình duyệt, đang thử lại...",
   toastLoginExternalOpened: "Đã mở trang đăng nhập trên trình duyệt ngoài.",
@@ -3733,10 +3733,10 @@ const V6_VI: V6Dictionary = {
   accentModeLight: "Màu nền sáng",
   accentModeDark: "Màu nền tối",
   accentCustomLabel: "Tùy chọn",
-  accentLowContrastHint: "Độ tương phản hơi thấp so với nền hiện tại — nên chọn màu đậm/sáng hơn.",
+  accentLowContrastHint: "Độ tương phản hơi thấp so với nền hiện tại — nên chọn màu đậm hoặc sáng hơn.",
   accentResetModeBtn: "Mặc định",
   navOrderSection: "Thứ tự thanh điều hướng",
-  navOrderDesc: "Sắp xếp vị trí Trang chủ, Nguồn, Đã lưu, Lịch sử, Cài đặt",
+  navOrderDesc: "Sắp xếp vị trí Trang chủ, Nguồn, Đánh dấu, Lịch sử, Cài đặt",
   navMoveUp: "Đưa lên",
   navMoveDown: "Đưa xuống",
   navResetOrderBtn: "Đặt lại thứ tự",
@@ -3801,7 +3801,7 @@ export interface V7Dictionary {
   errEncryptedArchiveTitle: string;
   errUnsupportedFormatTitle: string;
 
-  // Mihon / Tachiyomi (.tachibk / .proto.gz) Backup Import
+  // External (.tachibk / .proto.gz) Backup Import
   tachibkModalTitle: string;
   tachibkMetadataNote: string;
   tachibkStatTitles: string;
@@ -3929,13 +3929,13 @@ const V7_EN: V7Dictionary = {
       : `Saved "${name}" to Sources.`,
   sourcesUpdatedToast: "Updated saved source.",
   sourcesDeletedToast: "Deleted saved source.",
-  sourcesMovedToast: "Updated source visibility bucket.",
+  sourcesMovedToast: "Updated source category.",
   sourcesResultsHeading: (query: string, count: number) => `Search "${query}" · ${count} results`,
   sourcesClearSearchBtn: "Back to sources",
 
-  cbzDropTitle: "Import local comics, ebooks, folders, or .tachibk backups",
+  cbzDropTitle: "Import local comics, ebooks, folders, or backup files",
   cbzDropSubtitle:
-    "Drop archives (.cbz/.cbr/.cb7/.cbt/.epub/.pdf), folders, images, or external backups (.tachibk/.proto.gz).",
+    "Drop archives (.cbz, .cbr, .cb7, .cbt, .epub, .pdf), folders, images, or external backups (.tachibk, .proto.gz).",
   cbzPickBtn: "Choose files",
   cbzPickFolderBtn: "Folder",
   cbzImporting: "Importing...",
@@ -3948,43 +3948,43 @@ const V7_EN: V7Dictionary = {
 
   tachibkModalTitle: "External Backup (.tachibk)",
   tachibkMetadataNote:
-    ".tachibk backups import library metadata, categories, and reading progress (auto-linking to matching local files in RtMaga) rather than offline page images.",
+    "External .tachibk backups import library details, categories, and reading progress (auto-linking to matching local files in RtMaga) rather than offline page images.",
   tachibkStatTitles: "Titles",
   tachibkStatMatched: "Matched local / library",
   tachibkStatCategories: "Categories",
   tachibkStatReadChapters: "Chapters read",
   tachibkOptSyncProgress: "Sync reading progress",
-  tachibkOptImportCatalog: "Import metadata-only entries",
+  tachibkOptImportCatalog: "Import details-only entries",
   tachibkOptImportCategories: "Import categories as tags",
   tachibkOptImportBookmarks: "Import library bookmarks",
   tachibkSearchPlaceholder: "Search title, author, source, or category...",
   tachibkFilterAll: "All",
   tachibkFilterMatched: "Matched",
-  tachibkFilterUnmatched: "Metadata-only",
+  tachibkFilterUnmatched: "Details only",
   tachibkSelectVisible: "Select visible",
   tachibkClearVisible: "Clear visible",
   tachibkMatchLocalBadge: "Linked · Local",
   tachibkMatchLibraryBadge: "Matched · Library",
   tachibkMatchCatalogBadge: "Matched · Catalog",
-  tachibkMetadataOnlyBadge: "Metadata only",
-  tachibkSkippedHint: "Skipped (metadata-only off)",
+  tachibkMetadataOnlyBadge: "Details only",
+  tachibkSkippedHint: "Skipped (details-only off)",
   tachibkChaptersReadProgress: (read: number, total: number) => `${read}/${total} read`,
   tachibkImportBtn: (count: number) => `Import ${count} title${count === 1 ? "" : "s"}`,
   tachibkImportingBtn: "Importing backup...",
   tachibkImportSummary: (matched: number, catalog: number) =>
-    `${matched} matched · ${catalog} metadata-only`,
+    `${matched} matched · ${catalog} details-only`,
   tachibkImportedToast: (linked: number, catalog: number, chaptersRead: number) =>
     `Backup imported: ${linked} matched, ${catalog} catalog added, ${chaptersRead} chapters synced.`,
   tachibkEmptyEntries: "No matching titles in this backup.",
   tachibkCatalogSiteBadge: "Catalog · No local files",
-  tachibkCatalogShortBadge: "Metadata",
+  tachibkCatalogShortBadge: "Details only",
   tachibkCatalogBanner:
-    "Imported as metadata & reading progress from a .tachibk backup. Attach local comic files (CBZ, CBR, PDF, or folders) using 'Add local chapters' to read offline.",
+    "Imported as library details and reading progress from an external .tachibk backup. Attach local comic files (CBZ, CBR, PDF, or folders) using 'Add local chapters' to read offline.",
   tachibkCatalogChapterNoFilesToast:
-    "Metadata-only chapter — attach local comic files on this page to read offline.",
+    "Details-only chapter — attach local comic files on this page to read offline.",
 
-  webFilterTitle: "Site Filters",
-  webFilterTagsLabel: "Tags / Genres",
+  webFilterTitle: "Source Filters",
+  webFilterTagsLabel: "Tags & Genres",
   webFilterTagSearchPlaceholder: "Filter tags...",
   webFilterTagHint: "1st click: Include (✓) · 2nd click: Exclude (✕) · 3rd click: Clear",
   webFilterMinChaptersLabel: "Min chapters",
@@ -3996,11 +3996,11 @@ const V7_EN: V7Dictionary = {
   webFilterUpdated365d: "Last 1 year",
   webFilterApplyBtn: "Apply filters",
   webFilterResetBtn: "Reset",
-  webFilterLoadingSchema: "Detecting site filters...",
+  webFilterLoadingSchema: "Loading source filters...",
   webFilterActiveCount: (n: number) => `${n} active`,
   webFilterMoreTags: (n: number) => `+${n} more tags`,
   webFilterShowLessTags: "Show fewer",
-  sourcesFilterThisSiteBtn: "Filter",
+  sourcesFilterThisSiteBtn: "Filter by Tag",
   browseJumpPagePlaceholder: "Page...",
   browseJumpGoBtn: "Go",
 
@@ -4015,9 +4015,9 @@ const V7_EN: V7Dictionary = {
   showMoreTags: (n: number) => `+${n} more tags`,
   showLessTags: "Collapse tags",
 
-  feedbackSectionTitle: "Bug Report & Feedback Composer",
+  feedbackSectionTitle: "Bug Report & Feedback",
   feedbackSectionDesc:
-    "Compose a bug report or feature suggestion and choose whether to attach specific sanitized logs.",
+    "Compose a bug report or feature suggestion and optionally attach selected diagnostic logs.",
   feedbackKindLabel: "Type",
   feedbackKindBug: "Bug Report",
   feedbackKindSuggestion: "Feedback / Idea",
@@ -4026,7 +4026,7 @@ const V7_EN: V7Dictionary = {
   feedbackDescLabel: "Description",
   feedbackDescPlaceholder: "Steps to reproduce, URL pattern, or expected behavior...",
   feedbackAttachLogsLabel: "Attach Diagnostic Logs",
-  feedbackAttachLogsDesc: "Choose exact sanitized logs below (secrets & home paths redacted).",
+  feedbackAttachLogsDesc: "Choose diagnostic logs below (credentials and personal paths are hidden).",
   feedbackSelectLogsHint: "Select logs to include in report:",
   feedbackSelectAllLogs: "Select all",
   feedbackClearSelectedLogs: "Clear selection",
@@ -4036,11 +4036,11 @@ const V7_EN: V7Dictionary = {
   feedbackCopyMarkdownBtn: "Copy Markdown",
   feedbackSaveFileBtn: "Save .md File",
   feedbackTitleRequired: "Please enter a title for your report or feedback.",
-  feedbackCopiedToast: "Copied sanitized Markdown report to clipboard.",
+  feedbackCopiedToast: "Report copied to clipboard in Markdown format.",
   feedbackOpenedGithubToast: (truncated: boolean) =>
     truncated
-      ? "Report was long so full Markdown was copied to clipboard — paste it into GitHub Issue."
-      : "Opened pre-filled GitHub Issue form.",
+      ? "Report was long so the full Markdown was copied to clipboard — paste it into the GitHub issue form."
+      : "Opened GitHub issue form with your report details.",
   feedbackSavedFileToast: (path: string) => `Saved feedback report to ${path}`,
   feedbackReportSourceShortcut: "Report issue with this source",
 };
@@ -4048,25 +4048,25 @@ const V7_EN: V7Dictionary = {
 const V7_VI: V7Dictionary = {
   navSources: "Nguồn",
   sourcesPageTitle: "Nguồn truyện",
-  sourcesPageSubtitle: "Tìm truyện song song trên các nguồn đã lưu hoặc mở thẳng danh mục từng web",
+  sourcesPageSubtitle: "Tìm truyện song song trên các nguồn đã lưu hoặc duyệt trực tiếp danh mục từng nguồn",
   suppSourcesTitle: "Nguồn bổ sung",
   suppSourcesDesc:
-    "Các nguồn có tín hiệu 18+/mature hoặc được bạn chuyển vào đây sẽ tách riêng khỏi mục Nguồn chính.",
-  sourcesSearchPlaceholder: "Nhập tên truyện để tìm đa nguồn hoặc dán link...",
+    "Các nguồn được đánh dấu 18+ / nội dung trưởng thành hoặc được chuyển vào đây sẽ tách riêng khỏi mục Nguồn chính.",
+  sourcesSearchPlaceholder: "Nhập tên truyện để tìm đa nguồn hoặc dán liên kết...",
   sourcesSearchBtn: "Tìm kiếm",
   sourcesAddBtn: "Thêm nguồn",
   sourcesFilterPlaceholder: "Lọc nguồn đã lưu...",
   sourcesEmptyTitle: "Chưa có nguồn nào được lưu",
-  sourcesEmptyDesc: "Hãy thêm link trang truyện hoặc mở bất kỳ link truyện/danh mục nào để tự lưu nguồn.",
+  sourcesEmptyDesc: "Thêm URL trang truyện hoặc mở bất kỳ liên kết truyện/danh mục nào để tự động lưu nguồn.",
   sourcesSearchEmpty: "Không tìm thấy truyện phù hợp từ các nguồn đang bật.",
   sourcesAddModalTitle: "Thêm nguồn truyện mới",
-  sourcesAddUrlLabel: "Địa chỉ trang web",
-  sourcesAddUrlPlaceholder: "https://example-comics.com",
+  sourcesAddUrlLabel: "URL trang nguồn",
+  sourcesAddUrlPlaceholder: "https://example.com",
   sourcesAddNameLabel: "Tên hiển thị (tùy chọn)",
-  sourcesAddNamePlaceholder: "Tự nhận diện từ trang web",
+  sourcesAddNamePlaceholder: "Tự động nhận diện từ trang nguồn",
   sourcesSaveBtn: "Lưu",
-  sourcesEditModalTitle: "Sửa nguồn & Tên miền phụ (Mirror)",
-  sourcesMirrorLabel: "Tên miền / Base URL hiện tại",
+  sourcesEditModalTitle: "Sửa nguồn & Tên miền dự phòng",
+  sourcesMirrorLabel: "Tên miền / URL gốc hiện tại",
   sourcesBrowseBtn: "Mở nguồn",
   sourcesEditBtn: "Sửa",
   sourcesMoveToSuppBtn: "Chuyển vào Nguồn bổ sung",
@@ -4085,60 +4085,60 @@ const V7_VI: V7Dictionary = {
   sourcesResultsHeading: (query: string, count: number) => `Kết quả "${query}" · ${count} truyện`,
   sourcesClearSearchBtn: "Quay lại danh sách nguồn",
 
-  cbzDropTitle: "Nhập truyện cục bộ hoặc sao lưu .tachibk",
+  cbzDropTitle: "Nhập truyện cục bộ hoặc bản sao lưu ngoài (.tachibk)",
   cbzDropSubtitle:
-    "Kéo thả file (.cbz/.cbr/.cb7/.cbt/.epub/.pdf), thư mục, ảnh hoặc bản sao lưu ngoài (.tachibk/.proto.gz).",
-  cbzPickBtn: "Chọn file",
+    "Kéo thả tệp (.cbz, .cbr, .cb7, .cbt, .epub, .pdf), thư mục, ảnh hoặc bản sao lưu ngoài (.tachibk, .proto.gz).",
+  cbzPickBtn: "Chọn tệp",
   cbzPickFolderBtn: "Thư mục",
   cbzImporting: "Đang nhập...",
   cbzImportedToast: (title: string, chapters: number) => `Đã nhập "${title}" (${chapters} chương).`,
   cbzAddChaptersBtn: "Thêm chương cục bộ",
-  cbzLocalBadge: "Truyện nội bộ",
-  cbzNoSupportedFilesToast: "Không tìm thấy file truyện, PDF/EPUB, ảnh hoặc bản sao lưu .tachibk hợp lệ nào.",
-  errEncryptedArchiveTitle: "File được mã hóa hoặc đặt mật khẩu",
-  errUnsupportedFormatTitle: "Định dạng file không được hỗ trợ",
+  cbzLocalBadge: "Cục bộ",
+  cbzNoSupportedFilesToast: "Không tìm thấy tệp truyện, PDF/EPUB, ảnh hoặc bản sao lưu .tachibk hợp lệ nào.",
+  errEncryptedArchiveTitle: "Tệp được mã hóa hoặc đặt mật khẩu",
+  errUnsupportedFormatTitle: "Định dạng tệp không được hỗ trợ",
 
   tachibkModalTitle: "Bản sao lưu ngoài (.tachibk)",
   tachibkMetadataNote:
-    "File .tachibk nhập thông tin truyện, danh mục và tiến độ đọc (tự liên kết với truyện cục bộ trùng tên trong RtMaga), không chứa ảnh trang truyện offline.",
+    "Tệp .tachibk nhập thông tin truyện, danh mục và tiến độ đọc (tự động liên kết với truyện cục bộ trùng tên trong RtMaga), không chứa ảnh trang truyện ngoại tuyến.",
   tachibkStatTitles: "Tổng truyện",
   tachibkStatMatched: "Khớp thư viện",
   tachibkStatCategories: "Danh mục",
   tachibkStatReadChapters: "Chương đã đọc",
   tachibkOptSyncProgress: "Đồng bộ tiến độ đọc",
-  tachibkOptImportCatalog: "Nhập mục chỉ có metadata",
+  tachibkOptImportCatalog: "Nhập mục chỉ có thông tin",
   tachibkOptImportCategories: "Nhập danh mục thành thẻ",
   tachibkOptImportBookmarks: "Nhập dấu trang thư viện",
   tachibkSearchPlaceholder: "Tìm tên truyện, tác giả, nguồn hoặc danh mục...",
   tachibkFilterAll: "Tất cả",
   tachibkFilterMatched: "Đã khớp",
-  tachibkFilterUnmatched: "Chỉ metadata",
+  tachibkFilterUnmatched: "Chỉ thông tin",
   tachibkSelectVisible: "Chọn đang hiện",
   tachibkClearVisible: "Bỏ chọn",
   tachibkMatchLocalBadge: "Liên kết · Cục bộ",
   tachibkMatchLibraryBadge: "Khớp · Thư viện",
   tachibkMatchCatalogBadge: "Khớp · Danh mục",
-  tachibkMetadataOnlyBadge: "Chỉ metadata",
-  tachibkSkippedHint: "Bỏ qua (tắt nhập metadata)",
+  tachibkMetadataOnlyBadge: "Chỉ thông tin",
+  tachibkSkippedHint: "Bỏ qua (tắt nhập chỉ thông tin)",
   tachibkChaptersReadProgress: (read: number, total: number) => `Đã đọc ${read}/${total}`,
   tachibkImportBtn: (count: number) => `Nhập ${count} truyện`,
   tachibkImportingBtn: "Đang nhập sao lưu...",
   tachibkImportSummary: (matched: number, catalog: number) =>
-    `${matched} khớp sẵn · ${catalog} chỉ metadata`,
+    `${matched} khớp sẵn · ${catalog} chỉ thông tin`,
   tachibkImportedToast: (linked: number, catalog: number, chaptersRead: number) =>
     `Đã nhập sao lưu: ${linked} liên kết, ${catalog} mục danh mục mới, ${chaptersRead} chương đã đồng bộ.`,
   tachibkEmptyEntries: "Không có truyện nào khớp bộ lọc trong bản sao lưu.",
-  tachibkCatalogSiteBadge: "Danh mục · Chưa có file",
-  tachibkCatalogShortBadge: "Metadata",
+  tachibkCatalogSiteBadge: "Danh mục · Chưa có tệp",
+  tachibkCatalogShortBadge: "Chỉ thông tin",
   tachibkCatalogBanner:
-    "Mục này chỉ lưu thông tin & tiến độ đọc từ file .tachibk. Hãy bấm 'Thêm chương cục bộ' để gắn file CBZ, CBR, PDF hoặc thư mục ảnh để đọc offline.",
+    "Mục này chỉ lưu thông tin và tiến độ đọc từ tệp .tachibk. Nhấn 'Thêm chương cục bộ' để gắn tệp CBZ, CBR, PDF hoặc thư mục ảnh để đọc ngoại tuyến.",
   tachibkCatalogChapterNoFilesToast:
-    "Chương chỉ có metadata — hãy gắn file truyện cục bộ tại trang này để đọc offline.",
+    "Chương chỉ có thông tin — hãy gắn tệp truyện cục bộ tại trang này để đọc ngoại tuyến.",
 
-  webFilterTitle: "Bộ lọc theo web",
-  webFilterTagsLabel: "Thể loại / Tag",
-  webFilterTagSearchPlaceholder: "Tìm nhanh tag...",
-  webFilterTagHint: "Bấm 1: Chọn (✓) · Bấm 2: Loại trừ (✕) · Bấm 3: Bỏ chọn",
+  webFilterTitle: "Bộ lọc nguồn",
+  webFilterTagsLabel: "Thẻ / Thể loại",
+  webFilterTagSearchPlaceholder: "Tìm nhanh thẻ...",
+  webFilterTagHint: "Nhấn 1 lần: Chọn (✓) · Nhấn 2 lần: Loại trừ (✕) · Nhấn 3 lần: Bỏ chọn",
   webFilterMinChaptersLabel: "Số chương tối thiểu",
   webFilterAnyOption: "Tất cả",
   webFilterUpdatedLabel: "Ngày cập nhật",
@@ -4146,13 +4146,13 @@ const V7_VI: V7Dictionary = {
   webFilterUpdated7d: "7 ngày qua",
   webFilterUpdated30d: "30 ngày qua",
   webFilterUpdated365d: "1 năm qua",
-  webFilterApplyBtn: "Áp dụng lọc",
+  webFilterApplyBtn: "Áp dụng bộ lọc",
   webFilterResetBtn: "Đặt lại",
-  webFilterLoadingSchema: "Đang đọc bộ lọc từ web...",
+  webFilterLoadingSchema: "Đang tải bộ lọc của nguồn...",
   webFilterActiveCount: (n: number) => `Đang lọc ${n}`,
-  webFilterMoreTags: (n: number) => `+${n} tag nữa`,
+  webFilterMoreTags: (n: number) => `+${n} thẻ nữa`,
   webFilterShowLessTags: "Thu gọn",
-  sourcesFilterThisSiteBtn: "Lọc tag",
+  sourcesFilterThisSiteBtn: "Lọc theo thẻ",
   browseJumpPagePlaceholder: "Trang...",
   browseJumpGoBtn: "Đi",
 
@@ -4167,32 +4167,32 @@ const V7_VI: V7Dictionary = {
   showMoreTags: (n: number) => `+${n} thẻ nữa`,
   showLessTags: "Thu gọn thẻ",
 
-  feedbackSectionTitle: "Soạn thảo Báo lỗi / Góp ý",
+  feedbackSectionTitle: "Báo lỗi & Góp ý",
   feedbackSectionDesc:
-    "Gửi báo lỗi hoặc góp ý tính năng và chọn cụ thể log chẩn đoán nào được đính kèm.",
+    "Soạn báo lỗi hoặc góp ý tính năng và tùy chọn đính kèm nhật ký chẩn đoán cụ thể.",
   feedbackKindLabel: "Loại phản hồi",
   feedbackKindBug: "Báo lỗi",
   feedbackKindSuggestion: "Góp ý",
-  feedbackTitleLabel: "Tên lỗi / góp ý",
+  feedbackTitleLabel: "Tiêu đề",
   feedbackTitlePlaceholder: "Tóm tắt ngắn gọn lỗi gặp phải hoặc đề xuất của bạn...",
   feedbackDescLabel: "Mô tả chi tiết",
-  feedbackDescPlaceholder: "Các bước tái hiện lỗi, hành vi mong muốn hoặc link trang gặp sự cố...",
-  feedbackAttachLogsLabel: "Đính kèm log chẩn đoán",
-  feedbackAttachLogsDesc: "Tự chọn từng dòng log bên dưới (mật khẩu & đường dẫn máy đã được ẩn).",
-  feedbackSelectLogsHint: "Chọn các log muốn gửi kèm:",
+  feedbackDescPlaceholder: "Các bước tái hiện lỗi, hành vi mong muốn hoặc liên kết trang gặp sự cố...",
+  feedbackAttachLogsLabel: "Đính kèm nhật ký chẩn đoán",
+  feedbackAttachLogsDesc: "Chọn từng mục nhật ký bên dưới (mật khẩu và đường dẫn cá nhân đã được ẩn).",
+  feedbackSelectLogsHint: "Chọn các mục nhật ký muốn gửi kèm:",
   feedbackSelectAllLogs: "Chọn tất cả",
   feedbackClearSelectedLogs: "Bỏ chọn",
   feedbackSelectedCount: (n: number) => `Đã chọn ${n}`,
-  feedbackNoLogsAvailable: "Chưa có dòng log chẩn đoán nào được ghi nhận.",
-  feedbackOpenGithubBtn: "Gửi Issue lên GitHub",
+  feedbackNoLogsAvailable: "Chưa có nhật ký chẩn đoán nào được ghi nhận.",
+  feedbackOpenGithubBtn: "Gửi báo lỗi lên GitHub",
   feedbackCopyMarkdownBtn: "Sao chép Markdown",
-  feedbackSaveFileBtn: "Lưu file .md",
-  feedbackTitleRequired: "Vui lòng nhập tên lỗi hoặc tiêu đề góp ý.",
-  feedbackCopiedToast: "Đã sao chép báo cáo Markdown (đã ẩn thông tin nhạy cảm).",
+  feedbackSaveFileBtn: "Lưu tệp .md",
+  feedbackTitleRequired: "Vui lòng nhập tiêu đề lỗi hoặc góp ý.",
+  feedbackCopiedToast: "Đã sao chép báo cáo Markdown vào bộ nhớ tạm (đã ẩn thông tin nhạy cảm).",
   feedbackOpenedGithubToast: (truncated: boolean) =>
     truncated
-      ? "Báo cáo khá dài nên đã tự sao chép toàn bộ vào bộ nhớ tạm — bạn chỉ cần dán vào trang Issue GitHub."
-      : "Đã mở trang tạo Issue GitHub với nội dung soạn sẵn.",
+      ? "Báo cáo khá dài nên đã tự động sao chép toàn bộ vào bộ nhớ tạm — bạn chỉ cần dán vào biểu mẫu báo lỗi trên GitHub."
+      : "Đã mở biểu mẫu báo lỗi GitHub với nội dung soạn sẵn.",
   feedbackSavedFileToast: (path: string) => `Đã lưu báo cáo vào ${path}`,
   feedbackReportSourceShortcut: "Báo lỗi nguồn này",
 };
@@ -4283,41 +4283,41 @@ interface V9Dictionary {
 }
 
 const V9_EN: V9Dictionary = {
-  rtmagaBackupTitle: "Native .rtmaga Binary Backup",
+  rtmagaBackupTitle: "RtMaga Backup (.rtmaga)",
   rtmagaBackupDesc:
-    "Fast LZ4-compressed, CRC32-verified snapshots of your library, reading progress, sources, and settings (auth tokens excluded).",
+    "Fast compressed, integrity-verified snapshots of your library, reading progress, sources, and settings (credentials excluded).",
   rtmagaBackupBlockManga: "Library & Reading Progress",
-  rtmagaBackupBlockMangaDesc: "Manga metadata, bookmarks, and delta interacted chapters",
+  rtmagaBackupBlockMangaDesc: "Manga details, bookmarks, and saved chapter progress",
   rtmagaBackupBlockTrackers: "Saved Sources & Trackers",
   rtmagaBackupBlockTrackersDesc: "Configured sites, mirror URLs, and visibility rules",
   rtmagaBackupBlockPrefs: "App & Reader Preferences",
-  rtmagaBackupBlockPrefsDesc: "Theme, reader layouts, and network settings (credentials stripped)",
+  rtmagaBackupBlockPrefsDesc: "Theme, reader layouts, and network settings (credentials excluded)",
   rtmagaBackupExportBtn: "Export .rtmaga",
   rtmagaBackupExportingBtn: "Exporting…",
   rtmagaBackupImportBtn: "Import .rtmaga",
   rtmagaBackupImportingBtn: "Importing…",
-  rtmagaBackupSelectBlockWarn: "Select at least one block to export.",
+  rtmagaBackupSelectBlockWarn: "Select at least one section to export.",
   rtmagaBackupExportedToast: (fileName: string, sizeLabel: string) =>
     `Backup saved: ${fileName} (${sizeLabel})`,
   rtmagaBackupPreviewTitle: "Restore .rtmaga Backup",
-  rtmagaBackupChecksumVerified: "CRC32 Verified",
+  rtmagaBackupChecksumVerified: "Integrity Verified",
   rtmagaBackupCreatedAtLabel: "Created",
   rtmagaBackupDeviceLabel: "Device",
   rtmagaBackupArchiveSizeLabel: "Archive Size",
-  rtmagaBackupModeHeading: "Restore Strategy",
+  rtmagaBackupModeHeading: "Restore Mode",
   rtmagaBackupModeSmartMerge: "Smart Merge (Recommended)",
   rtmagaBackupModeSmartMergeDesc:
     "Matches titles by source & URL, keeps all read flags, and preserves the furthest page read.",
   rtmagaBackupModeOverwrite: "Overwrite",
   rtmagaBackupModeOverwriteDesc:
-    "Atomically replaces existing records in the included backup blocks.",
+    "Replaces existing records in the included backup sections.",
   rtmagaBackupOverwriteWarning:
-    "Overwrite replaces existing library or source rows in the selected backup blocks inside one transaction.",
+    "Overwrite replaces existing library or source entries in the selected backup sections safely in one step.",
   rtmagaBackupConfirmImportBtn: "Restore Backup",
   rtmagaBackupImportedToast: (added: number, merged: number, chapters: number) =>
     `Backup restored: ${added} added, ${merged} merged, ${chapters} chapters synced.`,
   rtmagaBackupStatManga: "Titles",
-  rtmagaBackupStatChapters: "Interacted Ch.",
+  rtmagaBackupStatChapters: "Saved Chapters",
   rtmagaBackupStatSources: "Sources",
   rtmagaBackupStatPrefsIncluded: "Settings Included",
   rtmagaBackupStatPrefsOmitted: "Settings Not Included",
@@ -4339,36 +4339,36 @@ const V9_EN: V9Dictionary = {
 };
 
 const V9_VI: V9Dictionary = {
-  rtmagaBackupTitle: "Sao lưu nhị phân .rtmaga",
+  rtmagaBackupTitle: "Sao lưu RtMaga (.rtmaga)",
   rtmagaBackupDesc:
-    "Sao lưu nén LZ4 siêu gọn, kiểm tra toàn vẹn CRC32 cho thư viện, tiến độ đọc, nguồn và cài đặt (tự ẩn mật khẩu/token).",
+    "Bản sao lưu nén gọn, có kiểm tra toàn vẹn cho thư viện, tiến độ đọc, nguồn và cài đặt (không lưu thông tin đăng nhập).",
   rtmagaBackupBlockManga: "Thư viện & Tiến độ đọc",
-  rtmagaBackupBlockMangaDesc: "Thông tin truyện, dấu trang và các chương đã tương tác (delta)",
+  rtmagaBackupBlockMangaDesc: "Thông tin truyện, dấu trang và tiến độ các chương đã đọc",
   rtmagaBackupBlockTrackers: "Nguồn đã lưu & Theo dõi",
-  rtmagaBackupBlockTrackersDesc: "Danh sách nguồn truyện, tên miền phụ và chế độ hiển thị",
+  rtmagaBackupBlockTrackersDesc: "Danh sách nguồn truyện, tên miền dự phòng và chế độ hiển thị",
   rtmagaBackupBlockPrefs: "Cài đặt ứng dụng & Trình đọc",
-  rtmagaBackupBlockPrefsDesc: "Giao diện, bố cục đọc và cấu hình mạng (không xuất mật khẩu/cookie)",
+  rtmagaBackupBlockPrefsDesc: "Giao diện, bố cục đọc và cấu hình mạng (không xuất thông tin đăng nhập)",
   rtmagaBackupExportBtn: "Xuất .rtmaga",
   rtmagaBackupExportingBtn: "Đang xuất…",
   rtmagaBackupImportBtn: "Nhập .rtmaga",
   rtmagaBackupImportingBtn: "Đang nhập…",
-  rtmagaBackupSelectBlockWarn: "Hãy chọn ít nhất một mục để sao lưu.",
+  rtmagaBackupSelectBlockWarn: "Vui lòng chọn ít nhất một mục để sao lưu.",
   rtmagaBackupExportedToast: (fileName: string, sizeLabel: string) =>
     `Đã xuất sao lưu: ${fileName} (${sizeLabel})`,
   rtmagaBackupPreviewTitle: "Khôi phục sao lưu .rtmaga",
-  rtmagaBackupChecksumVerified: "Đã xác thực CRC32",
+  rtmagaBackupChecksumVerified: "Đã xác thực toàn vẹn",
   rtmagaBackupCreatedAtLabel: "Thời gian tạo",
   rtmagaBackupDeviceLabel: "Thiết bị",
   rtmagaBackupArchiveSizeLabel: "Dung lượng tệp",
   rtmagaBackupModeHeading: "Chế độ khôi phục",
-  rtmagaBackupModeSmartMerge: "Gộp thông minh (Mặc định)",
+  rtmagaBackupModeSmartMerge: "Gộp thông minh (Khuyên dùng)",
   rtmagaBackupModeSmartMergeDesc:
-    "Khớp truyện theo (nguồn, URL), giữ nguyên trạng thái đã đọc và trang đọc xa nhất.",
+    "Khớp truyện theo nguồn và URL, giữ nguyên trạng thái đã đọc và trang đọc xa nhất.",
   rtmagaBackupModeOverwrite: "Ghi đè toàn bộ",
   rtmagaBackupModeOverwriteDesc:
-    "Thay thế hoàn toàn dữ liệu hiện có trong các khối sao lưu tương ứng.",
+    "Thay thế toàn bộ dữ liệu hiện có trong các mục sao lưu tương ứng.",
   rtmagaBackupOverwriteWarning:
-    "Ghi đè sẽ xóa và thay thế các mục hiện tại thuộc khối dữ liệu có trong bản sao lưu (an toàn trong 1 giao dịch SQLite).",
+    "Ghi đè sẽ xóa và thay thế các mục hiện có thuộc phần dữ liệu đã chọn trong một lần khôi phục an toàn.",
   rtmagaBackupConfirmImportBtn: "Khôi phục ngay",
   rtmagaBackupImportedToast: (added: number, merged: number, chapters: number) =>
     `Đã khôi phục: ${added} truyện mới, ${merged} truyện gộp, ${chapters} chương đồng bộ.`,
@@ -4380,7 +4380,7 @@ const V9_VI: V9Dictionary = {
 
   readerImgActionTitle: (pageNum: number) => `Tùy chọn Trang ${pageNum}`,
   readerImgDownloadBtn: "Tải ảnh xuống",
-  readerImgDownloadDesc: "Lưu trực tiếp vào Thư viện ảnh / Pictures từ bộ nhớ đệm",
+  readerImgDownloadDesc: "Lưu trực tiếp vào Thư viện ảnh từ bộ nhớ đệm",
   readerImgSetCoverBtn: "Đặt làm ảnh bìa",
   readerImgSetCoverDesc: "Dùng trang này làm ảnh bìa truyện trong thư viện",
   readerImgDownloadingToast: "Đang lưu ảnh…",
@@ -4389,8 +4389,8 @@ const V9_VI: V9Dictionary = {
 
   mangaTitleSearchInSources: "Tìm trong Nguồn",
   mangaTitleCopyTitle: "Sao chép tên truyện",
-  mangaTitleCopiedToast: "Đã sao chép tên truyện",
-  mangaTitleMenuHint: "Bấm vào tên truyện để tìm trong nguồn hoặc sao chép",
+  mangaTitleCopiedToast: "Đã sao chép tên truyện vào bộ nhớ tạm",
+  mangaTitleMenuHint: "Nhấn vào tên truyện để tìm trong nguồn hoặc sao chép",
   mangaOpenExternalSourceTooltip: "Mở liên kết nguồn gốc bằng trình duyệt ngoài",
 };
 
@@ -4454,10 +4454,10 @@ const V10_EN: V10Dictionary = {
 };
 
 const V10_VI: V10Dictionary = {
-  randomMangaTrigger: "Random truyện",
-  randomMangaTitle: "Random truyện",
+  randomMangaTrigger: "Truyện ngẫu nhiên",
+  randomMangaTitle: "Truyện ngẫu nhiên",
   randomMangaSubtitle: "Quay vòng 3D để chọn bộ truyện đọc tiếp",
-  randomMangaSpinBtn: "Random truyện",
+  randomMangaSpinBtn: "Chọn ngẫu nhiên",
   randomMangaSpinningBtn: "Đang quay…",
   randomMangaPickingLabel: "Đang chọn truyện…",
   randomMangaPickingSub: "Đang xáo trộn thư viện của bạn",
@@ -4471,7 +4471,7 @@ const V10_VI: V10Dictionary = {
   randomMangaPoolBadge: (poolSize: number, totalSize: number) =>
     poolSize < totalSize ? `${poolSize} / ${totalSize} truyện` : `${totalSize} truyện`,
   randomMangaEmptyTitle: "Chưa có truyện để quay",
-  randomMangaEmptyDesc: "Hãy thêm truyện vào thư viện hoặc đổi bộ lọc thể loại để thử lại.",
+  randomMangaEmptyDesc: "Vui lòng thêm truyện vào thư viện hoặc đổi bộ lọc thể loại để thử lại.",
   randomMangaNoSummary: "Mở chi tiết truyện để xem tóm tắt đầy đủ và danh sách chương.",
   randomMangaGestureHint: "Vuốt, cuộn chuột hoặc nhấn phím ← →",
   randomMangaClickCenterHint: "Chạm bìa giữa để mở chi tiết",
@@ -4523,6 +4523,7 @@ interface V11Dictionary {
   aiRescanContext: string;
   aiNewCharPromptToggle: string;
   aiSaveAndRetranslate: string;
+  aiRetranslatePageBtn: string;
   aiNewCharPrompt: string;
   aiNewCharAdd: string;
   aiNewCharEdit: string;
@@ -4536,7 +4537,11 @@ interface V11Dictionary {
   a11yStatusReady: string;
   a11yStatusNotDownloaded: string;
   a11yStatusDownloading: string;
+  a11yStatusPaused: string;
   a11yDownloadBtn: string;
+  a11yPauseDownloadBtn: string;
+  a11yResumeDownloadBtn: string;
+  a11yStopDownloadBtn: string;
   a11yCancelDownloadBtn: string;
   a11yDeleteModelBtn: string;
   a11yShortcutLabel: string;
@@ -4546,6 +4551,7 @@ interface V11Dictionary {
   a11yFirstUseDownloadTier2: string;
   a11yConfirmDeleteTitle: string;
   a11yDownloadCompleteToast: string;
+  a11yDownloadPausedToast: string;
   a11yDownloadCancelledToast: string;
   a11yModelDeletedToast: string;
   a11yTranslatingStatus: string;
@@ -4583,23 +4589,23 @@ const V11_EN: V11Dictionary = {
   a11yBubbleZoomTitle: "Bubble Auto-Zoom",
   a11yAiTranslateTitle: "Translation Overlay",
   a11yTranslationEngineTitle: "Translation Engine",
-  a11yGgTranslateToggleTitle: "GG Translate Overlay",
-  a11yLocalAiTranslateToggleTitle: "AI Local Translation Overlay",
+  a11yGgTranslateToggleTitle: "Quick Translate Overlay",
+  a11yLocalAiTranslateToggleTitle: "Local AI Translation Overlay",
   a11yOcrEngineTitle: "PP-OCRv6 Text Recognition (Built-in)",
   a11yTranslationToggleDescGg:
-    "Uses built-in OCR and GG Translate immediately with no extra download.",
+    "Uses built-in OCR and Quick Translate immediately with no extra download.",
   a11yTranslationToggleDescLocalFallback:
-    "Local AI model is not downloaded yet — automatically uses GG Translate (Fallback).",
+    "Local AI model is not downloaded yet — automatically using Quick Translate.",
   a11yTranslationToggleDescLocalReady:
     "Translates speech bubbles on-device using Qwen3-VL-2B with series context.",
   a11yAiToolsTitle: "AI Reader",
-  aiEngineGgLabel: "GG Translate",
+  aiEngineGgLabel: "Quick Translate",
   aiEngineGgDesc: "Fast · Light",
-  aiEngineLocalLabel: "AI Local",
+  aiEngineLocalLabel: "Local AI",
   aiEngineLocalDesc: "Context",
-  aiPillGgBadge: "GG Translate",
-  aiPillLocalBadge: "AI Local",
-  aiPillGgFallbackBadge: "GG Translate (Fallback)",
+  aiPillGgBadge: "Quick Translate",
+  aiPillLocalBadge: "Local AI",
+  aiPillGgFallbackBadge: "Quick Translate (Auto)",
   aiPillContextBadge: "AI Context",
   aiStatusActiveEngine: (engine) => `Running: ${engine}`,
   aiStatusOcrReady: "OCR: Ready",
@@ -4612,6 +4618,7 @@ const V11_EN: V11Dictionary = {
   aiRescanContext: "Re-scan",
   aiNewCharPromptToggle: "New Character Prompt",
   aiSaveAndRetranslate: "Save & Re-translate Page",
+  aiRetranslatePageBtn: "Re-translate page",
   aiNewCharPrompt: "New character: {name} ({pronouns}). Add to series context?",
   aiNewCharAdd: "Add",
   aiNewCharEdit: "Edit",
@@ -4625,16 +4632,21 @@ const V11_EN: V11Dictionary = {
   a11yStatusReady: "Ready",
   a11yStatusNotDownloaded: "Not Downloaded",
   a11yStatusDownloading: "Downloading",
+  a11yStatusPaused: "Paused",
   a11yDownloadBtn: "Download",
+  a11yPauseDownloadBtn: "Pause",
+  a11yResumeDownloadBtn: "Resume",
+  a11yStopDownloadBtn: "Stop",
   a11yCancelDownloadBtn: "Cancel",
   a11yDeleteModelBtn: "Delete",
   a11yShortcutLabel: "Accessibility & AI",
   a11yFirstUseTitle: "Translation Overlay",
-  a11yFirstUseBody: "Use GG Translate immediately, or download Qwen3-VL-2B for context-aware local AI translation.",
-  a11yFirstUseUseLite: "Use GG Translate (Instant)",
+  a11yFirstUseBody: "Use Quick Translate immediately, or download Qwen3-VL-2B for context-aware local AI translation.",
+  a11yFirstUseUseLite: "Use Quick Translate (Instant)",
   a11yFirstUseDownloadTier2: "Download Qwen3-VL-2B",
   a11yConfirmDeleteTitle: "Delete Qwen3-VL-2B?",
   a11yDownloadCompleteToast: "Qwen3-VL-2B ready",
+  a11yDownloadPausedToast: "Download paused",
   a11yDownloadCancelledToast: "Download cancelled",
   a11yModelDeletedToast: "Qwen3-VL-2B deleted",
   a11yTranslatingStatus: "Translating…",
@@ -4672,25 +4684,25 @@ const V11_VI: V11Dictionary = {
   a11yOneHandedRight: "Phải",
   a11yBubbleZoomTitle: "Phóng to khung thoại",
   a11yAiTranslateTitle: "Lớp dịch trang truyện",
-  a11yTranslationEngineTitle: "Động cơ dịch",
-  a11yGgTranslateToggleTitle: "Bật GG Dịch",
-  a11yLocalAiTranslateToggleTitle: "Bật lớp dịch AI Cục bộ",
+  a11yTranslationEngineTitle: "Công cụ dịch",
+  a11yGgTranslateToggleTitle: "Bật lớp dịch nhanh",
+  a11yLocalAiTranslateToggleTitle: "Bật lớp dịch AI cục bộ",
   a11yOcrEngineTitle: "Nhận diện chữ PP-OCRv6 (Tích hợp sẵn)",
   a11yTranslationToggleDescGg:
-    "Sử dụng OCR tích hợp sẵn và GG Dịch ngay lập tức, không cần tải thêm mô hình.",
+    "Sử dụng nhận diện chữ tích hợp sẵn và Dịch nhanh ngay lập tức, không cần tải thêm mô hình.",
   a11yTranslationToggleDescLocalFallback:
-    "Chưa tải mô hình AI cục bộ — tự động chuyển sang GG Dịch (Dự phòng).",
+    "Chưa tải mô hình AI cục bộ — tự động chuyển sang Dịch nhanh.",
   a11yTranslationToggleDescLocalReady:
-    "Dịch bóng thoại trực tiếp trên thiết bị bằng Qwen3-VL-2B kèm ngữ cảnh bộ truyện.",
-  a11yAiToolsTitle: "AI Đọc truyện",
-  aiEngineGgLabel: "GG Dịch",
+    "Dịch khung thoại trực tiếp trên thiết bị bằng Qwen3-VL-2B kèm ngữ cảnh bộ truyện.",
+  a11yAiToolsTitle: "Công cụ dịch AI",
+  aiEngineGgLabel: "Dịch nhanh",
   aiEngineGgDesc: "Nhanh · Nhẹ",
-  aiEngineLocalLabel: "AI Cục bộ",
+  aiEngineLocalLabel: "AI cục bộ",
   aiEngineLocalDesc: "Ngữ cảnh",
-  aiPillGgBadge: "GG Dịch",
-  aiPillLocalBadge: "AI Cục bộ",
-  aiPillGgFallbackBadge: "GG Dịch (Dự phòng)",
-  aiPillContextBadge: "AI Ngữ cảnh",
+  aiPillGgBadge: "Dịch nhanh",
+  aiPillLocalBadge: "AI cục bộ",
+  aiPillGgFallbackBadge: "Dịch nhanh (Tự động)",
+  aiPillContextBadge: "Ngữ cảnh AI",
   aiStatusActiveEngine: (engine) => `Đang chạy: ${engine}`,
   aiStatusOcrReady: "OCR: Sẵn sàng",
   aiStatusOcrMissing: "OCR: Thiếu gói nhận diện",
@@ -4702,29 +4714,35 @@ const V11_VI: V11Dictionary = {
   aiRescanContext: "Quét lại",
   aiNewCharPromptToggle: "Hỏi nhân vật mới",
   aiSaveAndRetranslate: "Lưu & Dịch lại trang",
+  aiRetranslatePageBtn: "Dịch lại trang",
   aiNewCharPrompt: "Nhân vật mới: {name} ({pronouns}). Thêm vào ngữ cảnh?",
   aiNewCharAdd: "Thêm",
   aiNewCharEdit: "Sửa",
   aiNewCharNamePlaceholder: "Tên nhân vật",
   aiNewCharPronounsPlaceholder: "Xưng hô (vd: anh/em)",
   a11yModelSectionTitle: "Mô hình dịch thuật",
-  a11yModelLiteTitle: "Lite (Tích hợp sẵn)",
-  a11yModelLiteBadge: "Lite",
+  a11yModelLiteTitle: "Gọn nhẹ (Tích hợp sẵn)",
+  a11yModelLiteBadge: "Gọn nhẹ",
   a11yModelTier2Title: "Qwen3-VL-2B (Độ chính xác cao)",
   a11yModelTier2Badge: "Qwen3-VL-2B",
   a11yStatusReady: "Sẵn sàng",
   a11yStatusNotDownloaded: "Chưa tải",
   a11yStatusDownloading: "Đang tải",
+  a11yStatusPaused: "Đã tạm dừng",
   a11yDownloadBtn: "Tải xuống",
+  a11yPauseDownloadBtn: "Tạm dừng",
+  a11yResumeDownloadBtn: "Tiếp tục",
+  a11yStopDownloadBtn: "Dừng hẳn",
   a11yCancelDownloadBtn: "Hủy",
   a11yDeleteModelBtn: "Xóa",
   a11yShortcutLabel: "Trợ năng & AI",
   a11yFirstUseTitle: "Lớp dịch trang truyện",
-  a11yFirstUseBody: "Dùng ngay GG Dịch không cần tải thêm, hoặc tải Qwen3-VL-2B để dịch AI cục bộ hiểu ngữ cảnh.",
-  a11yFirstUseUseLite: "Dùng GG Dịch ngay",
+  a11yFirstUseBody: "Dùng ngay Dịch nhanh không cần tải thêm, hoặc tải Qwen3-VL-2B để dịch AI cục bộ theo ngữ cảnh.",
+  a11yFirstUseUseLite: "Dùng Dịch nhanh ngay",
   a11yFirstUseDownloadTier2: "Tải Qwen3-VL-2B",
   a11yConfirmDeleteTitle: "Xóa mô hình Qwen3-VL-2B?",
   a11yDownloadCompleteToast: "Qwen3-VL-2B đã sẵn sàng",
+  a11yDownloadPausedToast: "Đã tạm dừng tải xuống",
   a11yDownloadCancelledToast: "Đã hủy tải xuống",
   a11yModelDeletedToast: "Đã xóa Qwen3-VL-2B",
   a11yTranslatingStatus: "Đang dịch…",
@@ -4789,6 +4807,7 @@ const V11_ZH: V11Dictionary = {
   aiRescanContext: "重新扫描",
   aiNewCharPromptToggle: "新角色提示",
   aiSaveAndRetranslate: "保存并重译当前页",
+  aiRetranslatePageBtn: "重译当前页",
   aiNewCharPrompt: "发现新角色：{name}（{pronouns}）。是否添加到作品上下文？",
   aiNewCharAdd: "添加",
   aiNewCharEdit: "编辑",
@@ -4802,7 +4821,11 @@ const V11_ZH: V11Dictionary = {
   a11yStatusReady: "已就绪",
   a11yStatusNotDownloaded: "未下载",
   a11yStatusDownloading: "下载中",
+  a11yStatusPaused: "已暂停",
   a11yDownloadBtn: "下载",
+  a11yPauseDownloadBtn: "暂停",
+  a11yResumeDownloadBtn: "继续",
+  a11yStopDownloadBtn: "彻底停止",
   a11yCancelDownloadBtn: "取消",
   a11yDeleteModelBtn: "删除",
   a11yShortcutLabel: "无障碍与 AI",
@@ -4812,6 +4835,7 @@ const V11_ZH: V11Dictionary = {
   a11yFirstUseDownloadTier2: "下载 Qwen3-VL-2B",
   a11yConfirmDeleteTitle: "删除 Qwen3-VL-2B？",
   a11yDownloadCompleteToast: "Qwen3-VL-2B 已就绪",
+  a11yDownloadPausedToast: "已暂停下载",
   a11yDownloadCancelledToast: "已取消下载",
   a11yModelDeletedToast: "已删除 Qwen3-VL-2B",
   a11yTranslatingStatus: "正在翻译…",
@@ -4877,6 +4901,7 @@ const V11_JA: V11Dictionary = {
   aiRescanContext: "再スキャン",
   aiNewCharPromptToggle: "新キャラ確認",
   aiSaveAndRetranslate: "保存してこのページを再翻訳",
+  aiRetranslatePageBtn: "このページを再翻訳",
   aiNewCharPrompt: "新キャラクター: {name}（{pronouns}）。作品コンテキストに追加しますか？",
   aiNewCharAdd: "追加",
   aiNewCharEdit: "編集",
@@ -4890,7 +4915,11 @@ const V11_JA: V11Dictionary = {
   a11yStatusReady: "準備完了",
   a11yStatusNotDownloaded: "未ダウンロード",
   a11yStatusDownloading: "ダウンロード中",
+  a11yStatusPaused: "一時停止中",
   a11yDownloadBtn: "ダウンロード",
+  a11yPauseDownloadBtn: "一時停止",
+  a11yResumeDownloadBtn: "再開",
+  a11yStopDownloadBtn: "完全停止",
   a11yCancelDownloadBtn: "キャンセル",
   a11yDeleteModelBtn: "削除",
   a11yShortcutLabel: "アクセシビリティ・AI",
@@ -4900,6 +4929,7 @@ const V11_JA: V11Dictionary = {
   a11yFirstUseDownloadTier2: "Qwen3-VL-2B をダウンロード",
   a11yConfirmDeleteTitle: "Qwen3-VL-2B を削除しますか？",
   a11yDownloadCompleteToast: "Qwen3-VL-2B の準備が完了しました",
+  a11yDownloadPausedToast: "ダウンロードを一時停止しました",
   a11yDownloadCancelledToast: "ダウンロードをキャンセルしました",
   a11yModelDeletedToast: "Qwen3-VL-2B を削除しました",
   a11yTranslatingStatus: "翻訳中…",
@@ -4967,6 +4997,7 @@ const V11_RU: V11Dictionary = {
   aiRescanContext: "Пересканировать",
   aiNewCharPromptToggle: "Запрос новых персонажей",
   aiSaveAndRetranslate: "Сохранить и перевести страницу",
+  aiRetranslatePageBtn: "Перевести страницу снова",
   aiNewCharPrompt: "Новый персонаж: {name} ({pronouns}). Добавить в контекст серии?",
   aiNewCharAdd: "Добавить",
   aiNewCharEdit: "Изменить",
@@ -4980,7 +5011,11 @@ const V11_RU: V11Dictionary = {
   a11yStatusReady: "Готово",
   a11yStatusNotDownloaded: "Не загружена",
   a11yStatusDownloading: "Загрузка",
+  a11yStatusPaused: "Пауза",
   a11yDownloadBtn: "Скачать",
+  a11yPauseDownloadBtn: "Пауза",
+  a11yResumeDownloadBtn: "Продолжить",
+  a11yStopDownloadBtn: "Остановить",
   a11yCancelDownloadBtn: "Отмена",
   a11yDeleteModelBtn: "Удалить",
   a11yShortcutLabel: "Доступность и ИИ",
@@ -4990,6 +5025,7 @@ const V11_RU: V11Dictionary = {
   a11yFirstUseDownloadTier2: "Скачать Qwen3-VL-2B",
   a11yConfirmDeleteTitle: "Удалить Qwen3-VL-2B?",
   a11yDownloadCompleteToast: "Qwen3-VL-2B готова",
+  a11yDownloadPausedToast: "Загрузка приостановлена",
   a11yDownloadCancelledToast: "Загрузка отменена",
   a11yModelDeletedToast: "Qwen3-VL-2B удалена",
   a11yTranslatingStatus: "Перевод…",
@@ -5056,6 +5092,7 @@ const V11_KO: V11Dictionary = {
   aiRescanContext: "다시 스캔",
   aiNewCharPromptToggle: "새 캐릭터 알림",
   aiSaveAndRetranslate: "저장 후 현재 페이지 다시 번역",
+  aiRetranslatePageBtn: "현재 페이지 다시 번역",
   aiNewCharPrompt: "새 캐릭터: {name} ({pronouns}). 작품 컨텍스트에 추가할까요?",
   aiNewCharAdd: "추가",
   aiNewCharEdit: "편집",
@@ -5069,7 +5106,11 @@ const V11_KO: V11Dictionary = {
   a11yStatusReady: "준비됨",
   a11yStatusNotDownloaded: "다운로드 안 됨",
   a11yStatusDownloading: "다운로드 중",
+  a11yStatusPaused: "일시정지됨",
   a11yDownloadBtn: "다운로드",
+  a11yPauseDownloadBtn: "일시정지",
+  a11yResumeDownloadBtn: "계속",
+  a11yStopDownloadBtn: "완전 중지",
   a11yCancelDownloadBtn: "취소",
   a11yDeleteModelBtn: "삭제",
   a11yShortcutLabel: "접근성 및 AI",
@@ -5079,6 +5120,7 @@ const V11_KO: V11Dictionary = {
   a11yFirstUseDownloadTier2: "Qwen3-VL-2B 다운로드",
   a11yConfirmDeleteTitle: "Qwen3-VL-2B를 삭제할까요?",
   a11yDownloadCompleteToast: "Qwen3-VL-2B 준비 완료",
+  a11yDownloadPausedToast: "다운로드 일시정지됨",
   a11yDownloadCancelledToast: "다운로드 취소됨",
   a11yModelDeletedToast: "Qwen3-VL-2B 삭제됨",
   a11yTranslatingStatus: "번역 중…",
@@ -5145,6 +5187,7 @@ const V11_TH: V11Dictionary = {
   aiRescanContext: "สแกนใหม่",
   aiNewCharPromptToggle: "ถามตัวละครใหม่",
   aiSaveAndRetranslate: "บันทึกและแปลหน้านี้ใหม่",
+  aiRetranslatePageBtn: "แปลหน้านี้ใหม่",
   aiNewCharPrompt: "ตัวละครใหม่: {name} ({pronouns}) เพิ่มลงในบริบทของเรื่องหรือไม่?",
   aiNewCharAdd: "เพิ่ม",
   aiNewCharEdit: "แก้ไข",
@@ -5158,7 +5201,11 @@ const V11_TH: V11Dictionary = {
   a11yStatusReady: "พร้อมใช้งาน",
   a11yStatusNotDownloaded: "ยังไม่ดาวน์โหลด",
   a11yStatusDownloading: "กำลังดาวน์โหลด",
+  a11yStatusPaused: "หยุดชั่วคราว",
   a11yDownloadBtn: "ดาวน์โหลด",
+  a11yPauseDownloadBtn: "หยุดชั่วคราว",
+  a11yResumeDownloadBtn: "ดาวน์โหลดต่อ",
+  a11yStopDownloadBtn: "หยุดถาวร",
   a11yCancelDownloadBtn: "ยกเลิก",
   a11yDeleteModelBtn: "ลบ",
   a11yShortcutLabel: "การเข้าถึง & AI",
@@ -5168,6 +5215,7 @@ const V11_TH: V11Dictionary = {
   a11yFirstUseDownloadTier2: "ดาวน์โหลด Qwen3-VL-2B",
   a11yConfirmDeleteTitle: "ลบโมเดล Qwen3-VL-2B?",
   a11yDownloadCompleteToast: "Qwen3-VL-2B พร้อมใช้งานแล้ว",
+  a11yDownloadPausedToast: "หยุดการดาวน์โหลดชั่วคราวแล้ว",
   a11yDownloadCancelledToast: "ยกเลิกการดาวน์โหลดแล้ว",
   a11yModelDeletedToast: "ลบ Qwen3-VL-2B แล้ว",
   a11yTranslatingStatus: "กำลังแปล…",
@@ -5482,11 +5530,11 @@ const V13_EN: V13Dictionary = {
   extRepoUrlPlaceholder: "https://example.com/index.json",
   extRepoNameLabel: "Repository name (optional)",
   extRepoNamePlaceholder: "Auto-detected from repository",
-  extDirectUrlLabel: "Manifest or package URL",
-  extDirectUrlPlaceholder: "https://example.com/manifest.json",
-  extLocalFileHint: "Select an extension manifest or package archive from your device.",
+  extDirectUrlLabel: "Extension package or config URL",
+  extDirectUrlPlaceholder: "https://example.com/extension.json",
+  extLocalFileHint: "Select an extension package or configuration file from your device.",
   extChooseFileBtn: "Import Package",
-  extDropFileHint: "Or drop a package or manifest file here",
+  extDropFileHint: "Or drop an extension package or file here",
   extRepositoriesHeading: "Repositories",
   extInstalledHeading: "Installed Extensions",
   extEmptyRepos: "No repositories added yet.",
@@ -5509,9 +5557,9 @@ const V13_EN: V13Dictionary = {
   extRepoRemovedToast: "Repository removed.",
   extInstalledToast: (name: string) => `Extension installed: ${name}`,
   extRemovedToast: "Extension uninstalled.",
-  extErrInvalidTitle: "Invalid or unsupported extension/repository",
+  extErrInvalidTitle: "Invalid or unsupported extension or repository",
   extErrInvalidDetail:
-    "The provided URL, manifest, or archive is not a recognized extension or repository.",
+    "The provided URL or file is not a recognized extension or repository.",
   extErrUnsupportedOsTitle: "Unsupported operating system",
   extErrUnsupportedOsDetail: "This extension is not supported on this operating system.",
   extErrNetworkTitle: "Network error",
@@ -5524,7 +5572,7 @@ const V13_EN: V13Dictionary = {
   readingNotifTimeout1h: "1h",
   readingNotifTimeout2h: "2h",
   readingNotifTimeoutOff: "Off",
-  readingNotifPrivacyLabel: "Privacy mode",
+  readingNotifPrivacyLabel: "Privacy Mode",
   readingNotifPrivacyDesc: "Mask sensitive titles and covers on lock screen",
   readingNotifPrivacyAuto: "Auto",
   readingNotifPrivacyAlways: "Always",
@@ -5537,49 +5585,49 @@ const V13_EN: V13Dictionary = {
 };
 
 const V13_VI: V13Dictionary = {
-  extSectionTitle: "Tiện ích mở rộng & Kho nguồn",
-  extAddRepoBtn: "Thêm kho nguồn",
-  extInstallBtn: "Cài đặt tiện ích",
-  extImportModalTitle: "Thêm kho nguồn hoặc cài đặt tiện ích",
-  extModeRepo: "URL kho nguồn",
+  extSectionTitle: "Tiện ích mở rộng & Kho tiện ích",
+  extAddRepoBtn: "Thêm kho tiện ích",
+  extInstallBtn: "Cài đặt tiện ích mở rộng",
+  extImportModalTitle: "Thêm kho tiện ích hoặc cài đặt tiện ích mở rộng",
+  extModeRepo: "URL kho tiện ích",
   extModeUrl: "URL trực tiếp",
   extModeFile: "Tệp cục bộ",
-  extRepoUrlLabel: "URL kho nguồn",
+  extRepoUrlLabel: "URL kho tiện ích",
   extRepoUrlPlaceholder: "https://example.com/index.json",
-  extRepoNameLabel: "Tên kho nguồn (tùy chọn)",
-  extRepoNamePlaceholder: "Tự động nhận diện từ kho nguồn",
-  extDirectUrlLabel: "URL tệp kê khai hoặc gói tiện ích",
-  extDirectUrlPlaceholder: "https://example.com/manifest.json",
-  extLocalFileHint: "Chọn tệp kê khai hoặc gói lưu trữ tiện ích từ thiết bị của bạn.",
+  extRepoNameLabel: "Tên kho tiện ích (tùy chọn)",
+  extRepoNamePlaceholder: "Tự động nhận diện từ kho tiện ích",
+  extDirectUrlLabel: "URL gói hoặc tệp cấu hình tiện ích",
+  extDirectUrlPlaceholder: "https://example.com/extension.json",
+  extLocalFileHint: "Chọn gói tiện ích hoặc tệp cấu hình từ thiết bị của bạn.",
   extChooseFileBtn: "Nhập gói tiện ích",
-  extDropFileHint: "Hoặc kéo thả gói tiện ích / tệp kê khai vào đây",
-  extRepositoriesHeading: "Kho nguồn",
-  extInstalledHeading: "Tiện ích đã cài",
-  extEmptyRepos: "Chưa thêm kho nguồn nào.",
-  extEmptyInstalled: "Chưa cài đặt tiện ích nào.",
+  extDropFileHint: "Hoặc kéo thả gói tiện ích hoặc tệp cấu hình vào đây",
+  extRepositoriesHeading: "Kho tiện ích",
+  extInstalledHeading: "Tiện ích mở rộng đã cài",
+  extEmptyRepos: "Chưa thêm kho tiện ích nào.",
+  extEmptyInstalled: "Chưa cài đặt tiện ích mở rộng nào.",
   extRefreshRepoBtn: "Làm mới",
   extRemoveBtn: "Xóa",
   extUninstallBtn: "Gỡ cài đặt",
   extBrowseEntriesBtn: "Danh sách",
   extHideEntriesBtn: "Thu gọn",
   extInstallEntryBtn: "Cài đặt",
-  extRepoCountLabel: (n: number) => `${n} kho nguồn`,
-  extInstalledCountLabel: (n: number) => `${n} tiện ích`,
+  extRepoCountLabel: (n: number) => `${n} kho tiện ích`,
+  extInstalledCountLabel: (n: number) => `${n} tiện ích mở rộng`,
   extLastSyncedLabel: (when: string) => `Đồng bộ ${when}`,
   extUnsupportedOsBadge: "Không hỗ trợ trên hệ điều hành này",
   extSupportedBadge: "Tương thích",
   extDisabledBadge: "Đã tắt",
-  extToggleAria: "Bật hoặc tắt tiện ích",
-  extRepoAddedToast: (name: string) => `Đã thêm kho nguồn: ${name}`,
-  extRepoRefreshedToast: (name: string) => `Đã làm mới kho nguồn: ${name}`,
-  extRepoRemovedToast: "Đã xóa kho nguồn.",
-  extInstalledToast: (name: string) => `Đã cài đặt tiện ích: ${name}`,
-  extRemovedToast: "Đã gỡ cài đặt tiện ích.",
-  extErrInvalidTitle: "Tiện ích hoặc kho nguồn không hợp lệ / không được hỗ trợ",
+  extToggleAria: "Bật hoặc tắt tiện ích mở rộng",
+  extRepoAddedToast: (name: string) => `Đã thêm kho tiện ích: ${name}`,
+  extRepoRefreshedToast: (name: string) => `Đã làm mới kho tiện ích: ${name}`,
+  extRepoRemovedToast: "Đã xóa kho tiện ích.",
+  extInstalledToast: (name: string) => `Đã cài đặt tiện ích mở rộng: ${name}`,
+  extRemovedToast: "Đã gỡ cài đặt tiện ích mở rộng.",
+  extErrInvalidTitle: "Tiện ích mở rộng hoặc kho tiện ích không hợp lệ",
   extErrInvalidDetail:
-    "URL, tệp kê khai hoặc tệp lưu trữ đã cung cấp không phải là tiện ích hoặc kho nguồn hợp lệ.",
+    "URL hoặc tệp đã cung cấp không phải là tiện ích mở rộng hoặc kho tiện ích hợp lệ.",
   extErrUnsupportedOsTitle: "Hệ điều hành không được hỗ trợ",
-  extErrUnsupportedOsDetail: "Tiện ích này không được hỗ trợ trên hệ điều hành hiện tại.",
+  extErrUnsupportedOsDetail: "Tiện ích mở rộng này không được hỗ trợ trên hệ điều hành hiện tại.",
   extErrNetworkTitle: "Lỗi mạng",
   readingNotifSection: "Thông báo tiến trình đọc",
   readingNotifEnableLabel: "Hiển thị tiến trình đọc",
@@ -5971,7 +6019,7 @@ const V14_EN: V14Dictionary = {
 
 const V14_VI: V14Dictionary = {
   jpPortalsSectionTitle: "Cổng truyện Nhật miễn phí",
-  jpPortalsSectionDesc: "26 cổng web truyện chính thức của Nhật hỗ trợ nhận diện link tự động",
+  jpPortalsSectionDesc: "Cổng truyện chính thức miễn phí của Nhật Bản, hỗ trợ nhận diện liên kết tự động",
   jpPortalsCountLabel: (n: number) => `${n} cổng`,
   jpPortalsSearchPlaceholder: "Lọc cổng truyện Nhật...",
   jpPortalsLangFilterAll: "Tất cả",
@@ -6063,6 +6111,721 @@ const V14_DICTIONARIES: Record<Language, V14Dictionary> = {
   th: V14_TH,
 };
 
+export interface V15Dictionary {
+  sidebarExpand: string;
+  sidebarCollapse: string;
+
+  mangaStatusOngoing: string;
+  mangaStatusCompleted: string;
+  mangaStatusHiatus: string;
+  mangaStatusCancelled: string;
+  errMangaDetailsLoadFailed: string;
+
+  diagFailedUrlLabel: string;
+  diagResolvedUrlLabel: string;
+  diagChapterUrlLabel: string;
+  diagStageLabel: string;
+  diagApiErrorLabel: string;
+  diagNoAdditionalDetail: string;
+  diagSourceReportPrefix: string;
+  errTechStrategyStats: (candidates: number, validated: number, durationMs: number) => string;
+
+  rtmagaBackupFormatVersion: (ver: number) => string;
+  rtmagaBackupUncompressedSize: (size: string) => string;
+  tachibkMatchedLocalCount: (n: number) => string;
+
+  proxyTogglePasswordVisibility: string;
+  proxyUnknownError: string;
+  netAccountIdPlaceholder: string;
+  netNextDnsProfileIdLabel: string;
+  netProfileDefault: string;
+  netProfileUnfiltered: string;
+  netProfileDefaultUnfiltered: string;
+  netProfileMalware: string;
+  netProfileMalwareRecommended: string;
+  netProfileFamily: string;
+  netProfileAdblock: string;
+  netProfileBase: string;
+  netProfileCustom: string;
+
+  syncQrAlt: string;
+  syncUnknownPeer: string;
+  syncDevicePcFallback: string;
+  syncDevicePhoneFallback: string;
+
+  dirLtrShort: string;
+  dirRtlShort: string;
+  hoursShort: (h: number) => string;
+
+  aiPillCompactQuick: string;
+  aiPillCompactQuickAuto: string;
+
+  sourceEngineBuiltin: string;
+  sourceEngineGallery: string;
+  sourceEngineBrowser: string;
+  sourceEngineAuto: string;
+
+  cbzFilterAll: string;
+  cbzFilterBackups: string;
+  cbzFilterArchives: string;
+  cbzFilterDocs: string;
+  cbzFilterImages: string;
+}
+
+const V15_EN: V15Dictionary = {
+  sidebarExpand: "Expand sidebar",
+  sidebarCollapse: "Collapse sidebar",
+
+  mangaStatusOngoing: "Ongoing",
+  mangaStatusCompleted: "Completed",
+  mangaStatusHiatus: "On Hiatus",
+  mangaStatusCancelled: "Cancelled",
+  errMangaDetailsLoadFailed: "Could not load manga details.",
+
+  diagFailedUrlLabel: "Failed URL",
+  diagResolvedUrlLabel: "Resolved URL",
+  diagChapterUrlLabel: "Chapter URL",
+  diagStageLabel: "Stage",
+  diagApiErrorLabel: "API Error",
+  diagNoAdditionalDetail: "(No additional details)",
+  diagSourceReportPrefix: "Source",
+  errTechStrategyStats: (candidates, validated, durationMs) =>
+    `${candidates} found, ${validated} valid (${durationMs} ms)`,
+
+  rtmagaBackupFormatVersion: (ver) => `format v${ver}`,
+  rtmagaBackupUncompressedSize: (size) => `${size} uncompressed`,
+  tachibkMatchedLocalCount: (n) => `${n} local`,
+
+  proxyTogglePasswordVisibility: "Toggle password visibility",
+  proxyUnknownError: "Unknown error",
+  netAccountIdPlaceholder: "e.g. a1b2c3",
+  netNextDnsProfileIdLabel: "NextDNS Profile ID",
+  netProfileDefault: "Default",
+  netProfileUnfiltered: "Unfiltered",
+  netProfileDefaultUnfiltered: "Default (Unfiltered)",
+  netProfileMalware: "Malware Protection",
+  netProfileMalwareRecommended: "Malware Blocking (Recommended)",
+  netProfileFamily: "Family Protection",
+  netProfileAdblock: "Ad & Tracker Blocking",
+  netProfileBase: "Ads + Trackers + Malware",
+  netProfileCustom: "Custom Profile",
+
+  syncQrAlt: "RtMaga LAN Sync QR Code",
+  syncUnknownPeer: "Unknown device",
+  syncDevicePcFallback: "PC",
+  syncDevicePhoneFallback: "Phone",
+
+  dirLtrShort: "LTR",
+  dirRtlShort: "RTL",
+  hoursShort: (h) => `${h}h`,
+
+  aiPillCompactQuick: "QT",
+  aiPillCompactQuickAuto: "QT*",
+
+  sourceEngineBuiltin: "Built-in",
+  sourceEngineGallery: "Gallery",
+  sourceEngineBrowser: "Browser",
+  sourceEngineAuto: "Auto",
+
+  cbzFilterAll: "All Supported Comics, Images & Backups",
+  cbzFilterBackups: "External Backups (TACHIBK, PROTO.GZ)",
+  cbzFilterArchives: "Comic Archives (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
+  cbzFilterDocs: "Ebooks & Documents (EPUB, PDF)",
+  cbzFilterImages: "Images (JPG, PNG, WebP, AVIF, GIF, BMP)",
+};
+
+const V15_VI: V15Dictionary = {
+  sidebarExpand: "Mở rộng thanh bên",
+  sidebarCollapse: "Thu gọn thanh bên",
+
+  mangaStatusOngoing: "Đang tiến hành",
+  mangaStatusCompleted: "Đã hoàn thành",
+  mangaStatusHiatus: "Tạm ngưng",
+  mangaStatusCancelled: "Đã hủy",
+  errMangaDetailsLoadFailed: "Không thể tải thông tin chi tiết của truyện.",
+
+  diagFailedUrlLabel: "URL lỗi",
+  diagResolvedUrlLabel: "URL đích",
+  diagChapterUrlLabel: "URL chương",
+  diagStageLabel: "Giai đoạn",
+  diagApiErrorLabel: "Lỗi API",
+  diagNoAdditionalDetail: "(Không có thông tin bổ sung)",
+  diagSourceReportPrefix: "Nguồn",
+  errTechStrategyStats: (candidates, validated, durationMs) =>
+    `${candidates} tìm thấy, ${validated} hợp lệ (${durationMs} ms)`,
+
+  rtmagaBackupFormatVersion: (ver) => `định dạng v${ver}`,
+  rtmagaBackupUncompressedSize: (size) => `${size} chưa nén`,
+  tachibkMatchedLocalCount: (n) => `${n} cục bộ`,
+
+  proxyTogglePasswordVisibility: "Hiện hoặc ẩn mật khẩu",
+  proxyUnknownError: "Lỗi không xác định",
+  netAccountIdPlaceholder: "vd: a1b2c3",
+  netNextDnsProfileIdLabel: "Mã hồ sơ NextDNS",
+  netProfileDefault: "Mặc định",
+  netProfileUnfiltered: "Không lọc",
+  netProfileDefaultUnfiltered: "Mặc định (Không lọc)",
+  netProfileMalware: "Chống mã độc",
+  netProfileMalwareRecommended: "Chặn mã độc (Khuyên dùng)",
+  netProfileFamily: "Bảo vệ gia đình",
+  netProfileAdblock: "Chặn quảng cáo & theo dõi",
+  netProfileBase: "Quảng cáo + Theo dõi + Mã độc",
+  netProfileCustom: "Hồ sơ tùy chỉnh",
+
+  syncQrAlt: "Mã QR đồng bộ LAN RtMaga",
+  syncUnknownPeer: "Thiết bị không xác định",
+  syncDevicePcFallback: "Máy tính",
+  syncDevicePhoneFallback: "Điện thoại",
+
+  dirLtrShort: "Trái → Phải",
+  dirRtlShort: "Phải → Trái",
+  hoursShort: (h) => `${h} giờ`,
+
+  aiPillCompactQuick: "Dịch",
+  aiPillCompactQuickAuto: "Dịch*",
+
+  sourceEngineBuiltin: "Tích hợp sẵn",
+  sourceEngineGallery: "Thư viện ảnh",
+  sourceEngineBrowser: "Trình duyệt",
+  sourceEngineAuto: "Tự động",
+
+  cbzFilterAll: "Tất cả truyện, hình ảnh & sao lưu hỗ trợ",
+  cbzFilterBackups: "Bản sao lưu ngoài (TACHIBK, PROTO.GZ)",
+  cbzFilterArchives: "Tệp nén truyện (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
+  cbzFilterDocs: "Sách điện tử & Tài liệu (EPUB, PDF)",
+  cbzFilterImages: "Hình ảnh (JPG, PNG, WebP, AVIF, GIF, BMP)",
+};
+
+const V15_ZH: V15Dictionary = {
+  sidebarExpand: "展开侧边栏",
+  sidebarCollapse: "收起侧边栏",
+
+  mangaStatusOngoing: "连载中",
+  mangaStatusCompleted: "已完结",
+  mangaStatusHiatus: "休刊中",
+  mangaStatusCancelled: "已取消",
+  errMangaDetailsLoadFailed: "无法加载漫画详情。",
+
+  diagFailedUrlLabel: "失败 URL",
+  diagResolvedUrlLabel: "解析后 URL",
+  diagChapterUrlLabel: "章节 URL",
+  diagStageLabel: "阶段",
+  diagApiErrorLabel: "API 错误",
+  diagNoAdditionalDetail: "（无附加详情）",
+  diagSourceReportPrefix: "来源",
+  errTechStrategyStats: (candidates, validated, durationMs) =>
+    `发现 ${candidates}，有效 ${validated}（${durationMs} ms）`,
+
+  rtmagaBackupFormatVersion: (ver) => `格式 v${ver}`,
+  rtmagaBackupUncompressedSize: (size) => `未压缩 ${size}`,
+  tachibkMatchedLocalCount: (n) => `${n} 本地`,
+
+  proxyTogglePasswordVisibility: "切换密码可见性",
+  proxyUnknownError: "未知错误",
+  netAccountIdPlaceholder: "例如 a1b2c3",
+  netNextDnsProfileIdLabel: "NextDNS 配置 ID",
+  netProfileDefault: "默认",
+  netProfileUnfiltered: "不过滤",
+  netProfileDefaultUnfiltered: "默认（不过滤）",
+  netProfileMalware: "恶意软件防护",
+  netProfileMalwareRecommended: "拦截恶意软件（推荐）",
+  netProfileFamily: "家庭保护",
+  netProfileAdblock: "拦截广告与追踪",
+  netProfileBase: "广告 + 追踪 + 恶意软件",
+  netProfileCustom: "自定义配置",
+
+  syncQrAlt: "RtMaga 局域网同步二维码",
+  syncUnknownPeer: "未知设备",
+  syncDevicePcFallback: "电脑",
+  syncDevicePhoneFallback: "手机",
+
+  dirLtrShort: "左→右",
+  dirRtlShort: "右→左",
+  hoursShort: (h) => `${h} 小时`,
+
+  aiPillCompactQuick: "快译",
+  aiPillCompactQuickAuto: "快译*",
+
+  sourceEngineBuiltin: "内置",
+  sourceEngineGallery: "图库",
+  sourceEngineBrowser: "浏览器",
+  sourceEngineAuto: "自动",
+
+  cbzFilterAll: "所有支持的漫画、图片和备份",
+  cbzFilterBackups: "外部备份 (TACHIBK, PROTO.GZ)",
+  cbzFilterArchives: "漫画压缩包 (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
+  cbzFilterDocs: "电子书与文档 (EPUB, PDF)",
+  cbzFilterImages: "图片 (JPG, PNG, WebP, AVIF, GIF, BMP)",
+};
+
+const V15_JA: V15Dictionary = {
+  sidebarExpand: "サイドバーを展開",
+  sidebarCollapse: "サイドバーを折りたたむ",
+
+  mangaStatusOngoing: "連載中",
+  mangaStatusCompleted: "完結済み",
+  mangaStatusHiatus: "休載中",
+  mangaStatusCancelled: "打ち切り",
+  errMangaDetailsLoadFailed: "作品の情報を読み込めませんでした。",
+
+  diagFailedUrlLabel: "失敗した URL",
+  diagResolvedUrlLabel: "解決後の URL",
+  diagChapterUrlLabel: "チャプター URL",
+  diagStageLabel: "ステージ",
+  diagApiErrorLabel: "API エラー",
+  diagNoAdditionalDetail: "（追加情報なし）",
+  diagSourceReportPrefix: "ソース",
+  errTechStrategyStats: (candidates, validated, durationMs) =>
+    `候補 ${candidates}、有効 ${validated} (${durationMs} ms)`,
+
+  rtmagaBackupFormatVersion: (ver) => `形式 v${ver}`,
+  rtmagaBackupUncompressedSize: (size) => `非圧縮 ${size}`,
+  tachibkMatchedLocalCount: (n) => `ローカル ${n}`,
+
+  proxyTogglePasswordVisibility: "パスワード表示切替",
+  proxyUnknownError: "不明なエラー",
+  netAccountIdPlaceholder: "例: a1b2c3",
+  netNextDnsProfileIdLabel: "NextDNS プロファイル ID",
+  netProfileDefault: "標準",
+  netProfileUnfiltered: "フィルタなし",
+  netProfileDefaultUnfiltered: "標準（フィルタなし）",
+  netProfileMalware: "マルウェア対策",
+  netProfileMalwareRecommended: "マルウェアブロック（推奨）",
+  netProfileFamily: "ファミリー保護",
+  netProfileAdblock: "広告・トラッカー遮断",
+  netProfileBase: "広告 + トラッカー + マルウェア",
+  netProfileCustom: "カスタムプロファイル",
+
+  syncQrAlt: "RtMaga LAN 同期 QR コード",
+  syncUnknownPeer: "不明な端末",
+  syncDevicePcFallback: "PC",
+  syncDevicePhoneFallback: "スマートフォン",
+
+  dirLtrShort: "左→右",
+  dirRtlShort: "右→左",
+  hoursShort: (h) => `${h}時間`,
+
+  aiPillCompactQuick: "翻訳",
+  aiPillCompactQuickAuto: "翻訳*",
+
+  sourceEngineBuiltin: "内蔵",
+  sourceEngineGallery: "ギャラリー",
+  sourceEngineBrowser: "ブラウザ",
+  sourceEngineAuto: "自動",
+
+  cbzFilterAll: "対応コミック・画像・バックアップすべて",
+  cbzFilterBackups: "外部バックアップ (TACHIBK, PROTO.GZ)",
+  cbzFilterArchives: "コミックアーカイブ (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
+  cbzFilterDocs: "電子書籍・文書 (EPUB, PDF)",
+  cbzFilterImages: "画像 (JPG, PNG, WebP, AVIF, GIF, BMP)",
+};
+
+const V15_RU: V15Dictionary = {
+  sidebarExpand: "Развернуть боковую панель",
+  sidebarCollapse: "Свернуть боковую панель",
+
+  mangaStatusOngoing: "Выходит",
+  mangaStatusCompleted: "Завершено",
+  mangaStatusHiatus: "Пауза",
+  mangaStatusCancelled: "Отменено",
+  errMangaDetailsLoadFailed: "Не удалось загрузить сведения о манге.",
+
+  diagFailedUrlLabel: "Ошибка URL",
+  diagResolvedUrlLabel: "Итоговый URL",
+  diagChapterUrlLabel: "URL главы",
+  diagStageLabel: "Этап",
+  diagApiErrorLabel: "Ошибка API",
+  diagNoAdditionalDetail: "(Нет дополнительных сведений)",
+  diagSourceReportPrefix: "Источник",
+  errTechStrategyStats: (candidates, validated, durationMs) =>
+    `найдено ${candidates}, проверено ${validated} (${durationMs} мс)`,
+
+  rtmagaBackupFormatVersion: (ver) => `формат v${ver}`,
+  rtmagaBackupUncompressedSize: (size) => `${size} без сжатия`,
+  tachibkMatchedLocalCount: (n) => `${n} локально`,
+
+  proxyTogglePasswordVisibility: "Показать или скрыть пароль",
+  proxyUnknownError: "Неизвестная ошибка",
+  netAccountIdPlaceholder: "напр. a1b2c3",
+  netNextDnsProfileIdLabel: "ID профиля NextDNS",
+  netProfileDefault: "По умолчанию",
+  netProfileUnfiltered: "Без фильтрации",
+  netProfileDefaultUnfiltered: "По умолчанию (без фильтрации)",
+  netProfileMalware: "Защита от вредоносных сайтов",
+  netProfileMalwareRecommended: "Блокировка угроз (рекомендуется)",
+  netProfileFamily: "Семейная защита",
+  netProfileAdblock: "Блокировка рекламы и трекеров",
+  netProfileBase: "Реклама + Трекеры + Угрозы",
+  netProfileCustom: "Пользовательский профиль",
+
+  syncQrAlt: "QR-код LAN-синхронизации RtMaga",
+  syncUnknownPeer: "Неизвестное устройство",
+  syncDevicePcFallback: "ПК",
+  syncDevicePhoneFallback: "Телефон",
+
+  dirLtrShort: "Слева→",
+  dirRtlShort: "←Справа",
+  hoursShort: (h) => `${h} ч`,
+
+  aiPillCompactQuick: "БП",
+  aiPillCompactQuickAuto: "БП*",
+
+  sourceEngineBuiltin: "Встроенный",
+  sourceEngineGallery: "Галерея",
+  sourceEngineBrowser: "Браузер",
+  sourceEngineAuto: "Авто",
+
+  cbzFilterAll: "Все поддерживаемые комиксы, изображения и копии",
+  cbzFilterBackups: "Внешние резервные копии (TACHIBK, PROTO.GZ)",
+  cbzFilterArchives: "Архивы комиксов (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
+  cbzFilterDocs: "Электронные книги и документы (EPUB, PDF)",
+  cbzFilterImages: "Изображения (JPG, PNG, WebP, AVIF, GIF, BMP)",
+};
+
+const V15_KO: V15Dictionary = {
+  sidebarExpand: "사이드바 펼치기",
+  sidebarCollapse: "사이드바 접기",
+
+  mangaStatusOngoing: "연재 중",
+  mangaStatusCompleted: "완결",
+  mangaStatusHiatus: "휴재",
+  mangaStatusCancelled: "연재 중단",
+  errMangaDetailsLoadFailed: "작품 정보를 불러올 수 없습니다.",
+
+  diagFailedUrlLabel: "실패 URL",
+  diagResolvedUrlLabel: "최종 URL",
+  diagChapterUrlLabel: "회차 URL",
+  diagStageLabel: "단계",
+  diagApiErrorLabel: "API 오류",
+  diagNoAdditionalDetail: "(추가 세부 정보 없음)",
+  diagSourceReportPrefix: "소스",
+  errTechStrategyStats: (candidates, validated, durationMs) =>
+    `후보 ${candidates}, 유효 ${validated} (${durationMs} ms)`,
+
+  rtmagaBackupFormatVersion: (ver) => `형식 v${ver}`,
+  rtmagaBackupUncompressedSize: (size) => `압축 해제 ${size}`,
+  tachibkMatchedLocalCount: (n) => `로컬 ${n}`,
+
+  proxyTogglePasswordVisibility: "비밀번호 표시 전환",
+  proxyUnknownError: "알 수 없는 오류",
+  netAccountIdPlaceholder: "예: a1b2c3",
+  netNextDnsProfileIdLabel: "NextDNS 프로필 ID",
+  netProfileDefault: "기본값",
+  netProfileUnfiltered: "필터 없음",
+  netProfileDefaultUnfiltered: "기본값 (필터 없음)",
+  netProfileMalware: "악성코드 차단",
+  netProfileMalwareRecommended: "악성코드 차단 (권장)",
+  netProfileFamily: "가족 보호",
+  netProfileAdblock: "광고 및 추적 차단",
+  netProfileBase: "광고 + 추적 + 악성코드",
+  netProfileCustom: "사용자 지정 프로필",
+
+  syncQrAlt: "RtMaga LAN 동기화 QR 코드",
+  syncUnknownPeer: "알 수 없는 기기",
+  syncDevicePcFallback: "PC",
+  syncDevicePhoneFallback: "휴대전화",
+
+  dirLtrShort: "좌→우",
+  dirRtlShort: "우→좌",
+  hoursShort: (h) => `${h}시간`,
+
+  aiPillCompactQuick: "번역",
+  aiPillCompactQuickAuto: "번역*",
+
+  sourceEngineBuiltin: "내장",
+  sourceEngineGallery: "갤러리",
+  sourceEngineBrowser: "브라우저",
+  sourceEngineAuto: "자동",
+
+  cbzFilterAll: "지원되는 모든 만화, 이미지 및 백업",
+  cbzFilterBackups: "외부 백업 (TACHIBK, PROTO.GZ)",
+  cbzFilterArchives: "만화 압축 파일 (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
+  cbzFilterDocs: "전자책 및 문서 (EPUB, PDF)",
+  cbzFilterImages: "이미지 (JPG, PNG, WebP, AVIF, GIF, BMP)",
+};
+
+const V15_TH: V15Dictionary = {
+  sidebarExpand: "ขยายแถบด้านข้าง",
+  sidebarCollapse: "ย่อแถบด้านข้าง",
+
+  mangaStatusOngoing: "กำลังเผยแพร่",
+  mangaStatusCompleted: "จบแล้ว",
+  mangaStatusHiatus: "พักชั่วคราว",
+  mangaStatusCancelled: "ยกเลิกแล้ว",
+  errMangaDetailsLoadFailed: "ไม่สามารถโหลดรายละเอียดมังงะได้",
+
+  diagFailedUrlLabel: "URL ที่ล้มเหลว",
+  diagResolvedUrlLabel: "URL ปลายทาง",
+  diagChapterUrlLabel: "URL ตอน",
+  diagStageLabel: "ขั้นตอน",
+  diagApiErrorLabel: "ข้อผิดพลาด API",
+  diagNoAdditionalDetail: "(ไม่มีรายละเอียดเพิ่มเติม)",
+  diagSourceReportPrefix: "แหล่งที่มา",
+  errTechStrategyStats: (candidates, validated, durationMs) =>
+    `พบ ${candidates}, ใช้งานได้ ${validated} (${durationMs} ms)`,
+
+  rtmagaBackupFormatVersion: (ver) => `รูปแบบ v${ver}`,
+  rtmagaBackupUncompressedSize: (size) => `${size} ไม่บีบอัด`,
+  tachibkMatchedLocalCount: (n) => `${n} ในเครื่อง`,
+
+  proxyTogglePasswordVisibility: "แสดงหรือซ่อนรหัสผ่าน",
+  proxyUnknownError: "ข้อผิดพลาดที่ไม่ทราบสาเหตุ",
+  netAccountIdPlaceholder: "เช่น a1b2c3",
+  netNextDnsProfileIdLabel: "รหัสโปรไฟล์ NextDNS",
+  netProfileDefault: "ค่าเริ่มต้น",
+  netProfileUnfiltered: "ไม่กรอง",
+  netProfileDefaultUnfiltered: "ค่าเริ่มต้น (ไม่กรอง)",
+  netProfileMalware: "ป้องกันมัลแวร์",
+  netProfileMalwareRecommended: "บล็อกมัลแวร์ (แนะนำ)",
+  netProfileFamily: "ปกป้องครอบครัว",
+  netProfileAdblock: "บล็อกโฆษณาและตัวติดตาม",
+  netProfileBase: "โฆษณา + ตัวติดตาม + มัลแวร์",
+  netProfileCustom: "โปรไฟล์กำหนดเอง",
+
+  syncQrAlt: "คิวอาร์โค้ดซิงค์ LAN ของ RtMaga",
+  syncUnknownPeer: "อุปกรณ์ที่ไม่รู้จัก",
+  syncDevicePcFallback: "คอมพิวเตอร์",
+  syncDevicePhoneFallback: "โทรศัพท์",
+
+  dirLtrShort: "ซ้าย→ขวา",
+  dirRtlShort: "ขวา→ซ้าย",
+  hoursShort: (h) => `${h} ชม.`,
+
+  aiPillCompactQuick: "แปล",
+  aiPillCompactQuickAuto: "แปล*",
+
+  sourceEngineBuiltin: "ในตัว",
+  sourceEngineGallery: "แกลเลอรี",
+  sourceEngineBrowser: "เบราว์เซอร์",
+  sourceEngineAuto: "อัตโนมัติ",
+
+  cbzFilterAll: "การ์ตูน รูปภาพ และไฟล์สำรองทั้งหมดที่รองรับ",
+  cbzFilterBackups: "ไฟล์สำรองภายนอก (TACHIBK, PROTO.GZ)",
+  cbzFilterArchives: "ไฟล์บีบอัดการ์ตูน (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
+  cbzFilterDocs: "อีบุ๊กและเอกสาร (EPUB, PDF)",
+  cbzFilterImages: "รูปภาพ (JPG, PNG, WebP, AVIF, GIF, BMP)",
+};
+
+const V15_DICTIONARIES: Record<Language, V15Dictionary> = {
+  en: V15_EN,
+  vi: V15_VI,
+  zh: V15_ZH,
+  ja: V15_JA,
+  ru: V15_RU,
+  ko: V15_KO,
+  th: V15_TH,
+};
+
+const ACCENT_PRESET_LABELS: Record<Language, Record<string, string>> = {
+  en: {
+    Crimson: "Crimson",
+    Cobalt: "Cobalt",
+    Teal: "Teal",
+    Emerald: "Emerald",
+    Violet: "Violet",
+    Amber: "Amber",
+    Tangerine: "Tangerine",
+    Azure: "Azure",
+    Rose: "Rose",
+    Sky: "Sky",
+    Mint: "Mint",
+    Jade: "Jade",
+    Lavender: "Lavender",
+    Gold: "Gold",
+    Coral: "Coral",
+    Cyan: "Cyan",
+  },
+  vi: {
+    Crimson: "Đỏ thẫm",
+    Cobalt: "Xanh coban",
+    Teal: "Xanh mòng két",
+    Emerald: "Xanh ngọc lục bảo",
+    Violet: "Tím đậm",
+    Amber: "Hổ phách",
+    Tangerine: "Cam quýt",
+    Azure: "Xanh thiên thanh",
+    Rose: "Hồng đậm",
+    Sky: "Xanh da trời",
+    Mint: "Xanh bạc hà",
+    Jade: "Xanh ngọc bích",
+    Lavender: "Tím oải hương",
+    Gold: "Vàng kim",
+    Coral: "Cam san hô",
+    Cyan: "Xanh lơ",
+  },
+  zh: {
+    Crimson: "绯红",
+    Cobalt: "钴蓝",
+    Teal: "青绿",
+    Emerald: "翠绿",
+    Violet: "紫罗兰",
+    Amber: "琥珀",
+    Tangerine: "橘橙",
+    Azure: "天蓝",
+    Rose: "玫瑰红",
+    Sky: "晴空蓝",
+    Mint: "薄荷绿",
+    Jade: "翡翠绿",
+    Lavender: "薰衣草紫",
+    Gold: "流金",
+    Coral: "珊瑚橙",
+    Cyan: "青色",
+  },
+  ja: {
+    Crimson: "クリムゾン",
+    Cobalt: "コバルト",
+    Teal: "ティール",
+    Emerald: "エメラルド",
+    Violet: "バイオレット",
+    Amber: "アンバー",
+    Tangerine: "タンジェリン",
+    Azure: "アジュール",
+    Rose: "ローズ",
+    Sky: "スカイ",
+    Mint: "ミント",
+    Jade: "ジェイド",
+    Lavender: "ラベンダー",
+    Gold: "ゴールド",
+    Coral: "コーラル",
+    Cyan: "シアン",
+  },
+  ru: {
+    Crimson: "Малиновый",
+    Cobalt: "Кобальтовый",
+    Teal: "Бирюзовый",
+    Emerald: "Изумрудный",
+    Violet: "Фиолетовый",
+    Amber: "Янтарный",
+    Tangerine: "Мандариновый",
+    Azure: "Лазурный",
+    Rose: "Розовый",
+    Sky: "Небесный",
+    Mint: "Мятный",
+    Jade: "Нефритовый",
+    Lavender: "Лавандовый",
+    Gold: "Золотой",
+    Coral: "Коралловый",
+    Cyan: "Голубой",
+  },
+  ko: {
+    Crimson: "크림슨",
+    Cobalt: "코발트",
+    Teal: "틸",
+    Emerald: "에메랄드",
+    Violet: "바이올렛",
+    Amber: "앰버",
+    Tangerine: "탠저린",
+    Azure: "애저",
+    Rose: "로즈",
+    Sky: "스카이",
+    Mint: "민트",
+    Jade: "제이드",
+    Lavender: "라벤더",
+    Gold: "골드",
+    Coral: "코랄",
+    Cyan: "시안",
+  },
+  th: {
+    Crimson: "แดงเข้ม",
+    Cobalt: "น้ำเงินโคบอลต์",
+    Teal: "เขียวน้ำทะเล",
+    Emerald: "เขียวมรกต",
+    Violet: "ม่วงเข้ม",
+    Amber: "เหลืองอำพัน",
+    Tangerine: "ส้มสด",
+    Azure: "ฟ้าคราม",
+    Rose: "ชมพูกุหลาบ",
+    Sky: "ฟ้าอ่อน",
+    Mint: "เขียวมิ้นต์",
+    Jade: "เขียวหยก",
+    Lavender: "ม่วงลาเวนเดอร์",
+    Gold: "ทอง",
+    Coral: "ส้มปะการัง",
+    Cyan: "ฟ้าอมเขียว",
+  },
+};
+
+export function localizeAccentPreset(label: string, lang: Language): string {
+  return ACCENT_PRESET_LABELS[lang]?.[label] ?? ACCENT_PRESET_LABELS.en[label] ?? label;
+}
+
+export function localizeMangaStatus(
+  rawStatus: string | null | undefined,
+  t: FullDictionary
+): string | null {
+  const trimmed = rawStatus?.trim();
+  if (!trimmed) return null;
+  const norm = trimmed.toLowerCase().replace(/[\s_-]+/g, " ");
+  if (
+    norm === "ongoing" ||
+    norm === "publishing" ||
+    norm === "in progress" ||
+    norm === "updating" ||
+    norm === "releasing" ||
+    norm === "đang tiến hành" ||
+    norm === "đang cập nhật" ||
+    norm === "đang ra"
+  ) {
+    return t.mangaStatusOngoing;
+  }
+  if (
+    norm === "completed" ||
+    norm === "complete" ||
+    norm === "finished" ||
+    norm === "full" ||
+    norm === "đã hoàn thành" ||
+    norm === "hoàn thành"
+  ) {
+    return t.mangaStatusCompleted;
+  }
+  if (norm === "hiatus" || norm === "on hiatus" || norm === "paused" || norm === "tạm ngưng") {
+    return t.mangaStatusHiatus;
+  }
+  if (
+    norm === "cancelled" ||
+    norm === "canceled" ||
+    norm === "dropped" ||
+    norm === "discontinued" ||
+    norm === "đã hủy"
+  ) {
+    return t.mangaStatusCancelled;
+  }
+  return trimmed;
+}
+
+export function localizeDohProfileLabel(
+  providerId: string,
+  profileId: string,
+  fallbackLabel: string,
+  t: FullDictionary
+): string {
+  if (providerId === "cloudflare" && profileId === "default") return `${t.netProfileDefault} (1.1.1.1)`;
+  if (providerId === "google" && profileId === "default") return `${t.netProfileDefault} (8.8.8.8)`;
+  if (providerId === "mullvad" && profileId === "default") return t.netProfileDefaultUnfiltered;
+  if (providerId === "quad9" && profileId === "malware") return t.netProfileMalwareRecommended;
+  switch (profileId) {
+    case "default":
+      return t.netProfileDefault;
+    case "unfiltered":
+    case "p0":
+      return t.netProfileUnfiltered;
+    case "malware":
+    case "p1":
+      return t.netProfileMalware;
+    case "family":
+      return t.netProfileFamily;
+    case "adblock":
+    case "p2":
+      return t.netProfileAdblock;
+    case "base":
+      return t.netProfileBase;
+    case "custom":
+      return t.netProfileCustom;
+    default:
+      return fallbackLabel;
+  }
+}
+
 export type FullDictionary = Dictionary &
   V3Dictionary &
   V4Dictionary &
@@ -6076,6 +6839,7 @@ export type FullDictionary = Dictionary &
   V12Dictionary &
   V13Dictionary &
   V14Dictionary &
+  V15Dictionary &
   FlexCardDictionary;
 
 const DICTIONARIES: Record<Language, Dictionary> = { en, vi, zh, ja, ru, ko, th };
@@ -6095,6 +6859,7 @@ export function getDict(lang: Language): FullDictionary {
     ...(V12_DICTIONARIES[lang] ?? V12_EN),
     ...(V13_DICTIONARIES[lang] ?? V13_EN),
     ...(V14_DICTIONARIES[lang] ?? V14_EN),
+    ...(V15_DICTIONARIES[lang] ?? V15_EN),
     ...(FLEX_CARD_DICTIONARIES[lang] ?? FLEX_CARD_DICTIONARIES.en),
   };
 }

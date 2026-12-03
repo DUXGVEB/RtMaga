@@ -108,7 +108,7 @@
     </SettingRow>
 
     {#if !isHorizontal}
-      <SettingRow label={t.noGapModeLabel} description={t.noGapModeDesc}>
+      <SettingRow label={t.noGapModeLabel}>
         <ToggleSwitch
           checked={s.reader.vertical.noGapMode}
           ariaLabel={t.noGapModeLabel}
@@ -167,7 +167,7 @@
         </div>
       </SettingRow>
 
-      <SettingRow label={t.autoAppendNext} description={t.autoAppendDesc}>
+      <SettingRow label={t.autoAppendNext}>
         <ToggleSwitch
           checked={s.reader.autoNextChapter}
           ariaLabel={t.autoAppendNext}
@@ -183,8 +183,9 @@
               onPatch((d) => (d.reader.horizontal.direction = "ltr" as HorizontalDirection))}
             class="setting-chip inline-flex items-center gap-1"
             class:setting-chip-active={s.reader.horizontal.direction === "ltr"}
+            title={t.dirLtr}
           >
-            <span>LTR</span>
+            <span>{t.dirLtrShort}</span>
             <ArrowRight size={12} aria-hidden="true" />
           </button>
           <button
@@ -193,9 +194,10 @@
               onPatch((d) => (d.reader.horizontal.direction = "rtl" as HorizontalDirection))}
             class="setting-chip inline-flex items-center gap-1"
             class:setting-chip-active={s.reader.horizontal.direction === "rtl"}
+            title={t.dirRtl}
           >
             <ArrowLeft size={12} aria-hidden="true" />
-            <span>RTL</span>
+            <span>{t.dirRtlShort}</span>
           </button>
         </div>
       </SettingRow>
@@ -427,7 +429,7 @@
     flush={true}
     bind:open={behaviorOpen}
   >
-    <SettingRow label={t.keepScreenOnLabel} description={t.keepScreenOnDesc}>
+    <SettingRow label={t.keepScreenOnLabel}>
       <ToggleSwitch
         checked={s.reader.behavior.keepScreenOn}
         ariaLabel={t.keepScreenOnLabel}
@@ -435,7 +437,7 @@
       />
     </SettingRow>
 
-    <SettingRow label={t.autoMarkReadLabel} description={t.autoMarkReadDesc}>
+    <SettingRow label={t.autoMarkReadLabel}>
       <ToggleSwitch
         checked={s.reader.behavior.autoMarkReadOnOpen}
         ariaLabel={t.autoMarkReadLabel}
@@ -443,7 +445,7 @@
       />
     </SettingRow>
 
-    <SettingRow label={t.skipBrokenImagesLabel} description={t.skipBrokenImagesDesc}>
+    <SettingRow label={t.skipBrokenImagesLabel}>
       <ToggleSwitch
         checked={s.reader.behavior.skipBrokenImages}
         ariaLabel={t.skipBrokenImagesLabel}

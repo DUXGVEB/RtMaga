@@ -101,6 +101,7 @@ class AppReleaseStore {
   installError = $state<string | null>(null);
 
   private initialized = false;
+  private checkGen = 0;
 
   shouldShowBanner = $derived(
     Boolean(this.release?.updateAvailable && this.dismissedTag !== this.release.tagName)
@@ -144,8 +145,18 @@ class AppReleaseStore {
     }
   }
 
+  cancelCheck() {
+    this.checkGen += 1;
+    this.checking = false;
+    if (this.checkStatus === "checking") {
+      this.checkStatus = "idle";
+      this.statusMessage = null;
+    }
+  }
+
   async checkNow(options?: { showToast?: boolean }): Promise<ReleaseCheckStatus> {
     if (this.checking) return this.checkStatus;
+    const gen = ++this.checkGen;
     const showToast = options?.showToast ?? true;
     this.checking = true;
     this.checkStatus = "checking";
@@ -154,6 +165,7 @@ class AppReleaseStore {
 
     try {
       const info = await api.checkAppRelease();
+      if (gen !== this.checkGen) return "idle";
       this.release = info;
       this.currentVersion = info.currentVersion;
       this.lastCheckedAt = Date.now();
@@ -178,6 +190,7 @@ class AppReleaseStore {
       }
       return "up_to_date";
     } catch (err) {
+      if (gen !== this.checkGen) return "idle";
       this.lastCheckedAt = Date.now();
       const classified = classifyReleaseError(err);
       this.checkStatus = classified.status;
@@ -187,7 +200,9 @@ class AppReleaseStore {
       }
       return classified.status;
     } finally {
-      this.checking = false;
+      if (gen === this.checkGen) {
+        this.checking = false;
+      }
     }
   }
 

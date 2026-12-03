@@ -160,6 +160,16 @@ pub(crate) struct FlexCardClipboardResult {
     pub bytes: usize,
 }
 
+/// Result returned after sharing a Flex Card PNG or GIF via native OS share sheet or fallback.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FlexCardShareResult {
+    pub shared: bool,
+    pub mime_type: String,
+    pub mode: String,
+    pub bytes: usize,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GifEncodeJsonPayload {
@@ -873,6 +883,35 @@ pub(crate) async fn copy_flex_card_to_clipboard(
     }
 }
 
+/// Shares a rendered Flex Card PNG or Radiant GIF via native OS share sheet on Android
+/// (`Intent.ACTION_SEND` + `FileProvider`), falling back to native clipboard handoff on desktop.
+///
+/// # Errors
+///
+/// Returns [`AppError`] if the payload is invalid or native share/clipboard handoff fails.
+pub(crate) async fn share_flex_card_media(
+    app: &AppHandle,
+    request: &Request<'_>,
+) -> Result<FlexCardShareResult, AppError> {
+    let media = parse_media_request(request)?;
+
+    #[cfg(target_os = "android")]
+    {
+        share_media_android(app, media).await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let clip = copy_clipboard_desktop(app, media).await?;
+        Ok(FlexCardShareResult {
+            shared: clip.copied,
+            mime_type: clip.mime_type,
+            mode: "desktop_clipboard".to_owned(),
+            bytes: clip.bytes,
+        })
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 fn write_file_atomically(dest: &Path, ext: &str, bytes: &[u8]) -> Result<(), AppError> {
     if let Some(parent) = dest.parent() {
@@ -1106,8 +1145,8 @@ mod android_bridge {
     use tauri::{AppHandle, Manager, Runtime};
 
     use super::{
-        FlexCardClipboardResult, FlexCardMediaSaveResult, FlexMediaInput, TempMediaGuard,
-        sweep_old_flex_share_files,
+        FlexCardClipboardResult, FlexCardMediaSaveResult, FlexCardShareResult, FlexMediaInput,
+        TempMediaGuard, sweep_old_flex_share_files,
     };
     use crate::error::AppError;
 
@@ -1124,6 +1163,12 @@ mod android_bridge {
     #[serde(rename_all = "camelCase")]
     struct AndroidClipboardReply {
         copied: bool,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AndroidShareReply {
+        shared: bool,
     }
 
     /// Registers the native `FlexSharePlugin` Kotlin class on Android.
@@ -1270,12 +1315,80 @@ mod android_bridge {
             bytes: byte_len,
         })
     }
+
+    pub(crate) async fn share_media_android(
+        app: &AppHandle,
+        media: FlexMediaInput,
+    ) -> Result<FlexCardShareResult, AppError> {
+        let cache_dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|err| AppError::Internal {
+                message: format!("failed to resolve Android app cache directory: {err}"),
+            })?;
+        let share_dir = cache_dir.join("flex_share");
+        let nonce: u64 = rand::random();
+        let ext = media.kind.extension();
+        let staged_path = share_dir.join(format!("flex_share_{nonce:08x}.{ext}"));
+        let byte_len = media.bytes.len();
+        let bytes = media.bytes;
+        let staged_for_write = staged_path.clone();
+
+        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            std::fs::create_dir_all(&share_dir).map_err(|err| AppError::Internal {
+                message: format!("failed to prepare Android flex_share cache directory: {err}"),
+            })?;
+            sweep_old_flex_share_files(&share_dir);
+            std::fs::write(&staged_for_write, &bytes).map_err(|err| AppError::Internal {
+                message: format!("failed to write staged share media: {err}"),
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| AppError::Internal {
+            message: format!("Android share staging task failed: {err}"),
+        })??;
+
+        let app_clone = app.clone();
+        let file_name = media.file_name;
+        let mime_type = media.kind.mime_type().to_owned();
+        let mime_for_call = mime_type.clone();
+
+        let reply: AndroidShareReply = tokio::task::spawn_blocking(move || {
+            let state = app_clone.state::<FlexShareState<tauri::Wry>>();
+            state
+                .0
+                .run_mobile_plugin(
+                    "shareMedia",
+                    serde_json::json!({
+                        "tempPath": staged_path.to_string_lossy(),
+                        "fileName": file_name,
+                        "mimeType": mime_for_call,
+                        "title": "RtMaga",
+                    }),
+                )
+                .map_err(|err| AppError::Internal {
+                    message: format!("Android FlexSharePlugin.shareMedia failed: {err}"),
+                })
+        })
+        .await
+        .map_err(|err| AppError::Internal {
+            message: format!("Android share bridge task failed: {err}"),
+        })??;
+
+        Ok(FlexCardShareResult {
+            shared: reply.shared,
+            mime_type,
+            mode: "android_intent".to_owned(),
+            bytes: byte_len,
+        })
+    }
 }
 
 #[cfg(target_os = "android")]
 pub(crate) use android_bridge::init_plugin;
 #[cfg(target_os = "android")]
-use android_bridge::{copy_clipboard_android, save_media_android};
+use android_bridge::{copy_clipboard_android, save_media_android, share_media_android};
 
 #[cfg(test)]
 mod tests {

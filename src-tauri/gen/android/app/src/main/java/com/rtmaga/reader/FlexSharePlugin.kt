@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -34,6 +35,14 @@ class CopyFlexMediaArgs {
   var tempPath: String = ""
   var fileName: String = "rtmaga_flex_card.png"
   var mimeType: String = "image/png"
+}
+
+@InvokeArg
+class ShareFlexMediaArgs {
+  var tempPath: String = ""
+  var fileName: String = "rtmaga_flex_card.png"
+  var mimeType: String = "image/png"
+  var title: String = ""
 }
 
 @TauriPlugin
@@ -240,6 +249,79 @@ class FlexSharePlugin(private val activity: Activity) : Plugin(activity) {
 
               val res = JSObject()
               res.put("copied", true)
+              res.put("uri", contentUri.toString())
+              res.put("mimeType", mime)
+              invoke.resolve(res)
+            } catch (uiEx: Exception) {
+              invoke.reject(uiEx.message ?: uiEx.toString())
+            }
+          }
+        } catch (ex: Exception) {
+          invoke.reject(ex.message ?: ex.toString())
+        }
+      }
+    } catch (ex: Exception) {
+      invoke.reject(ex.message ?: ex.toString())
+    }
+  }
+
+  @Command
+  fun shareMedia(invoke: Invoke) {
+    try {
+      val args = invoke.parseArgs(ShareFlexMediaArgs::class.java)
+      val srcFile = File(args.tempPath)
+      if (!srcFile.isFile || !isInsideCacheDir(srcFile)) {
+        invoke.reject("Flex Card share source file is missing or outside app cache directory")
+        return
+      }
+
+      ioExecutor.execute {
+        try {
+          val mime = detectVerifiedMime(srcFile, args.mimeType)
+          val safeName = sanitizeFileName(args.fileName, mime)
+          val shareDir = File(activity.cacheDir, FLEX_SHARE_CACHE_SUBDIR)
+          if (!shareDir.exists()) {
+            shareDir.mkdirs()
+          }
+
+          val shareFile = if (srcFile.parentFile?.canonicalFile == shareDir.canonicalFile) {
+            srcFile
+          } else {
+            val dest = File(shareDir, safeName)
+            FileInputStream(srcFile).use { input ->
+              FileOutputStream(dest).use { out ->
+                input.copyTo(out, 64 * 1024)
+                out.flush()
+              }
+            }
+            dest
+          }
+          sweepOldShareCacheFiles(shareDir, shareFile)
+
+          val contentUri = FileProvider.getUriForFile(
+            activity,
+            "${activity.packageName}.fileprovider",
+            shareFile
+          )
+
+          activity.runOnUiThread {
+            try {
+              val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, contentUri)
+                if (args.title.isNotBlank()) {
+                  putExtra(Intent.EXTRA_SUBJECT, args.title)
+                }
+                clipData = ClipData.newUri(activity.contentResolver, safeName, contentUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+              }
+              val chooser = Intent.createChooser(shareIntent, args.title.ifBlank { safeName }).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+              }
+              activity.startActivity(chooser)
+
+              val res = JSObject()
+              res.put("shared", true)
               res.put("uri", contentUri.toString())
               res.put("mimeType", mime)
               invoke.resolve(res)

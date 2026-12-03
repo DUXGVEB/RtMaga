@@ -42,26 +42,24 @@
 
   const t = $derived(settingsStore.t);
 
-  const importMangaLabel = $derived(() => {
-    const dict = t as unknown as Record<string, unknown>;
-    if (typeof dict.importMangaBtn === "string" && dict.importMangaBtn) return dict.importMangaBtn;
-    return settingsStore.value.language === "vi" ? "Nhập truyện" : "Import Manga";
-  });
+  const importMangaLabel = $derived(() => t.importMangaBtn);
 
-  const importFilesLabel = $derived(() => {
-    const dict = t as unknown as Record<string, unknown>;
-    if (typeof dict.importFilesOption === "string" && dict.importFilesOption) {
-      return dict.importFilesOption;
-    }
-    return t.cbzPickBtn;
-  });
+  const importFilesLabel = $derived(() => t.importFilesOption || t.cbzPickBtn);
 
-  const importFolderLabel = $derived(() => {
-    const dict = t as unknown as Record<string, unknown>;
-    if (typeof dict.importFolderOption === "string" && dict.importFolderOption) {
-      return dict.importFolderOption;
-    }
-    return t.cbzPickFolderBtn;
+  const importFolderLabel = $derived(() => t.importFolderOption || t.cbzPickFolderBtn);
+
+  const localizedDialogFilters = $derived.by(() => {
+    const names = [
+      t.cbzFilterAll,
+      t.cbzFilterBackups,
+      t.cbzFilterArchives,
+      t.cbzFilterDocs,
+      t.cbzFilterImages,
+    ];
+    return COMIC_DIALOG_FILTERS.map((flt, idx) => ({
+      name: names[idx] ?? flt.name,
+      extensions: flt.extensions,
+    }));
   });
 
   function showImportError(err: unknown) {
@@ -215,7 +213,7 @@
         const picked = await openNativeDialog({
           multiple: true,
           directory: false,
-          filters: COMIC_DIALOG_FILTERS,
+          filters: localizedDialogFilters,
         });
         const paths = normalizeDialogSelection(picked);
         if (paths.length > 0) {

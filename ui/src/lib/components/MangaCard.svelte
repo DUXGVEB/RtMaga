@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { Bookmark, BookOpen, CheckCircle2, Sparkles, ZoomIn } from "lucide-svelte";
   import { imgProxyUrl } from "../api";
   import { isMetadataOnlyChapterUrl, isTachibkCatalogSite } from "../comicFormats";
@@ -28,11 +29,12 @@
 
   $effect(() => {
     const tok = item.coverToken;
+    const mangaId = item.mangaId;
     coverError = false;
     coverLoaded = Boolean(
       tok &&
-        (coverCache.isDecoded(item.mangaId, tok) ||
-          (coverImgEl && coverImgEl.complete && coverImgEl.naturalWidth > 0))
+        (coverCache.isDecoded(mangaId, tok) ||
+          untrack(() => Boolean(coverImgEl && coverImgEl.complete && coverImgEl.naturalWidth > 0)))
     );
   });
 
@@ -96,10 +98,19 @@
       class="block h-full w-full cursor-pointer text-left"
     >
       {#if item.coverToken && !coverError}
+        {#if !coverLoaded}
+          <div
+            class="absolute inset-0 flex items-center justify-center"
+            style="color: var(--text-muted);"
+            aria-hidden="true"
+          >
+            <BookOpen size={28} strokeWidth={1.5} class="opacity-45" />
+          </div>
+        {/if}
         <img
           bind:this={coverImgEl}
           src={imgProxyUrl(item.coverToken)}
-          alt={item.title}
+          alt=""
           loading={priority ? "eager" : "lazy"}
           fetchpriority={priority ? "high" : undefined}
           decoding="async"
@@ -110,7 +121,7 @@
           onerror={() => {
             coverError = true;
           }}
-          class="h-full w-full object-cover transition-[transform,opacity] duration-150 ease-out group-hover:scale-[1.03] {coverLoaded
+          class="relative h-full w-full object-cover transition-[transform,opacity] duration-150 ease-out group-hover:scale-[1.03] {coverLoaded
             ? 'opacity-100'
             : 'opacity-0'}"
         />

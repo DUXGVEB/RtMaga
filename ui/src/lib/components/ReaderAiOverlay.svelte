@@ -87,8 +87,8 @@
           style="{rectToPercentStyle(rect)} {showText && typography
             ? `${roleSurfaceStyle(role, isFocusedBubble)} padding: 2px 4px; font-size: ${typography.fontSizePx}px; line-height: ${typography.lineHeight};`
             : isFocusedBubble
-              ? 'background-color: color-mix(in srgb, var(--accent) 8%, transparent); box-shadow: 0 0 0 2px var(--accent); border-radius: 0.5rem;'
-              : 'background-color: transparent;'}"
+              ? 'background-color: color-mix(in srgb, var(--accent) 14%, transparent); box-shadow: 0 0 0 2px var(--accent); border-radius: 0.5rem;'
+              : 'background-color: color-mix(in srgb, var(--accent) 5%, transparent); border: 1.5px dashed color-mix(in srgb, var(--accent) 48%, transparent); border-radius: 0.5rem;'}"
         >
           {#if showText && typography}
             <span class="ai-bubble-text">

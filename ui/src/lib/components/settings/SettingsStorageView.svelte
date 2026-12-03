@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Eye, EyeOff, RotateCcw, Trash2 } from "lucide-svelte";
+  import { BookOpen, Eye, EyeOff, RotateCcw, Trash2 } from "lucide-svelte";
   import { flip } from "svelte/animate";
   import { imgProxyUrl } from "../../api";
   import type { FullDictionary } from "../../i18n";
@@ -184,10 +184,6 @@
         />
         <span class="text-[11px]" style="color: var(--text-muted);">2 GB</span>
       </div>
-
-      <p class="text-xs leading-snug" style="color: var(--text-muted);">
-        {t.cachePreservesUserDataNote}
-      </p>
     </div>
 
     <!-- Scoped Cache & Hidden Manga Switcher -->
@@ -269,7 +265,7 @@
                     <button
                       type="button"
                       onclick={() => (confirmingScopeKey = scopeKey)}
-                      class="gpu-press rounded-lg border px-2.5 py-1 text-xs font-medium"
+                      class="gpu-press shrink-0 whitespace-nowrap rounded-lg border px-2.5 py-1 text-xs font-medium"
                       style="border-color: var(--border); color: var(--danger);"
                     >
                       {t.clearCache}
@@ -323,7 +319,7 @@
                     <button
                       type="button"
                       onclick={() => (confirmingScopeKey = scopeKey)}
-                      class="gpu-press rounded-lg border px-2.5 py-1 text-xs font-medium"
+                      class="gpu-press shrink-0 whitespace-nowrap rounded-lg border px-2.5 py-1 text-xs font-medium"
                       style="border-color: var(--border); color: var(--danger);"
                     >
                       {t.clearCache}
@@ -353,16 +349,22 @@
                   >
                     <div
                       data-hidden-cover
-                      class="h-11 w-8 shrink-0 overflow-hidden rounded-md"
-                      style="background-color: var(--surface-hover);"
+                      class="flex h-11 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md"
+                      style="background-color: var(--surface-hover); color: var(--text-muted);"
                     >
                       {#if item.coverToken}
                         <img
                           src={imgProxyUrl(item.coverToken)}
-                          alt={item.title}
-                          loading="lazy"
+                          alt=""
+                          loading="eager"
+                          decoding="async"
+                          onerror={(e) => {
+                            (e.currentTarget as HTMLImageElement).style.display = "none";
+                          }}
                           class="h-full w-full object-cover"
                         />
+                      {:else}
+                        <BookOpen size={13} aria-hidden="true" />
                       {/if}
                     </div>
                     <div class="min-w-0 flex-1">

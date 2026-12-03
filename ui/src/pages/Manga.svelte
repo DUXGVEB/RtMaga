@@ -21,8 +21,10 @@
     X,
     ZoomIn,
   } from "lucide-svelte";
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { api, formatAppError, imgProxyUrl } from "../lib/api";
+  import { localizeMangaStatus } from "../lib/i18n";
+  import { sanitizeTagLabel } from "../lib/tagSanitizer";
   import CoverZoomModal from "../lib/components/CoverZoomModal.svelte";
   import { coverCache } from "../lib/stores/coverCache.svelte";
   import {
@@ -62,6 +64,7 @@
   import { router } from "../lib/stores/router.svelte";
   import { settingsStore } from "../lib/stores/settings.svelte";
   import { toasts } from "../lib/stores/toast.svelte";
+  import { updatesStore } from "../lib/stores/updates.svelte";
   import type {
     ChapterAccessState,
     ChapterRefView,
@@ -340,6 +343,12 @@
     return /^https?:\/\//i.test(raw) ? raw : null;
   });
 
+  const hasReadFromFirst = $derived(
+    Boolean(manga?.progress) &&
+      (manga?.chapters.length ?? 0) > 0 &&
+      Boolean(manga && !isTachibkCatalogSite(manga.site))
+  );
+
   function openCoverLightbox() {
     if (!manga?.coverToken || coverError || !coverLightboxGuard.canAct()) return;
     coverLightboxGuard.lock();
@@ -465,17 +474,19 @@
     const seen = new Set<string>();
     const out: { label: string; isGenre: boolean }[] = [];
     for (const g of manga.genres) {
-      const clean = g.trim();
+      const clean = sanitizeTagLabel(g);
+      if (!clean) continue;
       const key = clean.toLowerCase();
-      if (clean && !seen.has(key)) {
+      if (!seen.has(key)) {
         seen.add(key);
         out.push({ label: clean, isGenre: true });
       }
     }
     for (const tag of manga.tags) {
-      const clean = tag.trim();
+      const clean = sanitizeTagLabel(tag);
+      if (!clean) continue;
       const key = clean.toLowerCase();
-      if (clean && !seen.has(key)) {
+      if (!seen.has(key)) {
         seen.add(key);
         out.push({ label: clean, isGenre: false });
       }
@@ -598,7 +609,7 @@
           coverError = false;
         } else {
           refreshErrorState = formatAppError(
-            new Error("Manga details could not be loaded."),
+            new Error(t.errMangaDetailsLoadFailed),
             settingsStore.value.language
           );
         }
@@ -706,7 +717,10 @@
   }
 
   $effect(() => {
-    void load(id);
+    const targetId = id;
+    untrack(() => {
+      void load(targetId);
+    });
   });
 
   const chapterLanguages = $derived(() => {
@@ -928,6 +942,10 @@
       const next = await api.toggleBookmark(manga.id);
       manga = { ...manga, bookmarked: next };
       libraryCache.setMangaDetail(manga);
+      if (!next) {
+        libraryCache.removeBookmarkItem(manga.id);
+      }
+      libraryCache.invalidateBookmarks();
       toasts.push(next ? t.toastBookmarkAdded : t.toastBookmarkRemoved, "success", 1800);
     } catch {
       toasts.push(t.toastHistoryUpdateFailed, "error");
@@ -946,7 +964,8 @@
         toasts.push(t.toastMangaUnhidden(manga.title), "success", 2400);
       } else {
         await api.setMangaHidden(manga.id, "hide");
-        libraryCache.removeMangaDetail(manga.id);
+        libraryCache.removeMangaEverywhere(manga.id);
+        updatesStore.setNewCountFromHistory(libraryCache.history.filter((h) => h.hasNew).length);
         void notificationsStore.refresh();
         toasts.push(t.toastMangaHidden, "info", 2800);
         router.goHome();
@@ -964,7 +983,8 @@
     deleting = true;
     try {
       await api.deleteMangaPermanently(manga.id);
-      libraryCache.removeMangaDetail(manga.id);
+      libraryCache.removeMangaEverywhere(manga.id);
+      updatesStore.setNewCountFromHistory(libraryCache.history.filter((h) => h.hasNew).length);
       void notificationsStore.refresh();
       showDeleteModal = false;
       toasts.push(t.toastMangaDeleted, "info", 2800);
@@ -1272,7 +1292,7 @@
           <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]" style="color: var(--text-muted);">
             <span>{t.chapterCount(manga.chapters.length)}</span>
             {#if manga.status}
-              <span class="capitalize">· {manga.status}</span>
+              <span>· {localizeMangaStatus(manga.status, t)}</span>
             {/if}
           </div>
         </div>
@@ -1399,10 +1419,10 @@
             {/if}
             {#if manga.status}
               <span
-                class="hidden rounded-md px-2 py-0.5 text-[11px] font-semibold capitalize sm:inline-flex"
+                class="hidden rounded-md px-2 py-0.5 text-[11px] font-semibold sm:inline-flex"
                 style="background-color: var(--surface-subtle); color: var(--text);"
               >
-                {t.mangaStatusLabel}: {manga.status}
+                {t.mangaStatusLabel}: {localizeMangaStatus(manga.status, t)}
               </span>
             {/if}
             {#if manga.ageRating}
@@ -1534,13 +1554,17 @@
             </span>
           </button>
 
-          <div class="flex w-full items-center gap-2 sm:w-auto">
+          <div
+            class="grid w-full items-stretch gap-2 {hasReadFromFirst
+              ? 'grid-cols-3'
+              : 'grid-cols-2'} sm:flex sm:w-auto sm:items-stretch"
+          >
             <button
               type="button"
               use:pressable
               onclick={toggleBookmark}
               disabled={isPendingManga}
-              class="btn-3d btn-3d-surface inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2.5 text-sm font-medium disabled:opacity-45 sm:min-h-[42px] sm:flex-initial"
+              class="btn-3d btn-3d-surface inline-flex h-full min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-center text-xs leading-tight font-medium disabled:opacity-45 sm:min-h-[42px] sm:w-auto sm:px-4 sm:text-sm"
               style="border-color: {manga.bookmarked
                 ? 'var(--accent)'
                 : 'var(--border-strong)'}; background-color: {manga.bookmarked
@@ -1550,11 +1574,11 @@
                 : 'var(--text)'};"
             >
               {#key manga.bookmarked}
-                <span in:badgePop|local={{ duration: 160, start: 0.65 }} class="inline-flex">
+                <span in:badgePop|local={{ duration: 160, start: 0.65 }} class="inline-flex shrink-0">
                   <Bookmark size={15} fill={manga.bookmarked ? "currentColor" : "none"} />
                 </span>
               {/key}
-              <span>{manga.bookmarked ? t.bookmarkedLabel : t.bookmarkAdd}</span>
+              <span class="min-w-0 leading-tight">{manga.bookmarked ? t.bookmarkedLabel : t.bookmarkAdd}</span>
             </button>
 
             <button
@@ -1563,13 +1587,13 @@
               onclick={openFlexShare}
               title={ft.flexCardModalTitle}
               aria-label={ft.flexCardShareBtn}
-              class="btn-3d btn-3d-surface inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2.5 text-sm font-medium sm:min-h-[42px] sm:flex-initial"
+              class="btn-3d btn-3d-surface inline-flex h-full min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-center text-xs leading-tight font-medium sm:min-h-[42px] sm:w-auto sm:px-4 sm:text-sm"
             >
-              <Share2 size={15} />
-              <span>{ft.flexCardShareBtn}</span>
+              <Share2 size={15} class="shrink-0" />
+              <span class="min-w-0 leading-tight">{ft.flexCardShareBtn}</span>
             </button>
 
-            {#if manga.progress && manga.chapters.length > 0 && !isTachibkCatalogSite(manga.site)}
+            {#if hasReadFromFirst}
               <button
                 type="button"
                 use:pressable
@@ -1585,7 +1609,7 @@
                   }
                   openChapter(firstReadable);
                 }}
-                class="btn-3d btn-3d-surface min-h-[44px] flex-1 rounded-xl px-4 py-2.5 text-sm font-medium sm:min-h-[42px] sm:flex-initial"
+                class="btn-3d btn-3d-surface inline-flex h-full min-h-[44px] w-full items-center justify-center rounded-xl px-2.5 py-2 text-center text-xs leading-tight font-medium sm:min-h-[42px] sm:w-auto sm:px-4 sm:text-sm"
               >
                 {t.readFromFirst}
               </button>

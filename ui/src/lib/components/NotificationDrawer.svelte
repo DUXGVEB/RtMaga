@@ -22,6 +22,7 @@
   const t = $derived(settingsStore.t);
   const isCompactMobile = $derived(deviceEnv.layoutTier === "compact");
   const drawerGuard = createOverlayGuard(180);
+  let failedCovers = $state<Record<number, boolean>>({});
 
   function closeDrawerSafely() {
     if (!drawerGuard.canAct()) return;
@@ -194,15 +195,18 @@
                   : 'color-mix(in srgb, var(--accent) 35%, var(--border))'};"
               >
                 <div
-                  class="h-14 w-10 shrink-0 overflow-hidden rounded-xl"
+                  class="relative h-14 w-10 shrink-0 overflow-hidden rounded-xl"
                   style="background-color: var(--surface-hover);"
                 >
-                  {#if item.coverToken}
+                  {#if item.coverToken && !failedCovers[item.id]}
                     <img
                       src={imgProxyUrl(item.coverToken)}
-                      alt={item.mangaTitle}
-                      loading="lazy"
+                      alt=""
+                      loading="eager"
                       decoding="async"
+                      onerror={() => {
+                        failedCovers = { ...failedCovers, [item.id]: true };
+                      }}
                       class="h-full w-full object-cover"
                     />
                   {:else}

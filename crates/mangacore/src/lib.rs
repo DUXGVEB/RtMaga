@@ -66,6 +66,7 @@ pub use parse::filters::{
     estimate_age_hours_from_label, extract_generic_filter_schema, filter_entries_client_side,
     merge_filter_schemas,
 };
+pub use parse::meta::{sanitize_tag_label, sanitize_tag_list};
 pub use parse::pagination::{
     apply_page_to_template, extract_page_number_from_url, extract_universal_pagination,
     template_from_numbered_url,

@@ -49,6 +49,7 @@
   } from "../lib/stores/router.svelte";
   import { settingsStore } from "../lib/stores/settings.svelte";
   import { toasts } from "../lib/stores/toast.svelte";
+  import { updatesStore } from "../lib/stores/updates.svelte";
   import { normalizeNavOrder } from "../lib/themeAccent";
   import type {
     CacheInfo,
@@ -194,7 +195,7 @@
 
   const readerSummaryText = $derived.by(() => {
     if (isHorizontal) {
-      const dir = s.reader.horizontal.direction === "rtl" ? "RTL" : "LTR";
+      const dir = s.reader.horizontal.direction === "rtl" ? t.dirRtlShort : t.dirLtrShort;
       const base = `${t.modeHorizontal} · ${dir} · ${s.reader.horizontal.pagesPerGroup}x`;
       return s.reader.horizontal.noGapMode ? `${base} · ${t.horizontalNoGapLabel}` : base;
     }
@@ -244,7 +245,7 @@
 
   const networkSummaryText = $derived.by(() => {
     const dnsPart = s.doh.enabled ? `DNS ${s.doh.providerId}` : t.netSystemDns;
-    return s.proxy.enabled ? `${dnsPart} · Proxy` : `${dnsPart} · LAN`;
+    return s.proxy.enabled ? `${dnsPart} · ${t.proxyEnabled}` : `${dnsPart} · LAN`;
   });
 
   const storageSummaryText = $derived.by(() => {
@@ -788,6 +789,8 @@
       const target = pendingDeleteHidden;
       await api.deleteMangaPermanently(target.id);
       hiddenManga = hiddenManga.filter((m) => m.id !== target.id);
+      libraryCache.removeMangaEverywhere(target.id);
+      updatesStore.setNewCountFromHistory(libraryCache.history.filter((h) => h.hasNew).length);
       pendingDeleteHidden = null;
       void notificationsStore.refresh();
       void loadCacheInfo();

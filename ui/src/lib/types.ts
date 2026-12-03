@@ -953,6 +953,7 @@ export interface UpdateProgress {
 export interface UpdateSummary {
   checked: number;
   found: FoundUpdate[];
+  cancelled?: boolean;
 }
 
 export interface AppReleaseInfo {
@@ -1202,6 +1203,8 @@ export interface AiStatusView {
   tier2Supported: boolean;
   tier2Ready: boolean;
   downloading: boolean;
+  downloadPaused?: boolean;
+  tier2PartialBytes?: number;
   vulkanSupported: boolean;
   loadedInMemory: boolean;
   activeJobs: number;
@@ -1213,6 +1216,7 @@ export interface AiStatusView {
 export type AiDownloadStage =
   | "starting"
   | "downloading"
+  | "paused"
   | "verifying"
   | "extracting"
   | "completed"
@@ -1413,5 +1417,6 @@ export type {
   FlexCardGifPreset,
   FlexCardLogoVariant,
   FlexCardMediaSaveResult,
+  FlexCardShareResult,
   FlexCardStaticPreset,
 } from "./flexCard";

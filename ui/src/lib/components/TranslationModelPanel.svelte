@@ -5,7 +5,10 @@
     Cpu,
     Download,
     Loader2,
+    Pause,
+    Play,
     Sparkles,
+    Square,
     Trash2,
     X,
   } from "lucide-svelte";
@@ -24,10 +27,17 @@
   const tier2Supported = $derived(aiTranslateStore.tier2Supported);
   const tier2Ready = $derived(aiTranslateStore.tier2Ready);
   const downloading = $derived(aiTranslateStore.downloading);
+  const downloadPaused = $derived(aiTranslateStore.downloadPaused);
+  const tier2PartialBytes = $derived(aiTranslateStore.tier2PartialBytes);
   const isDownloadingNmtPack = $derived(aiTranslateStore.isDownloadingNmtPack);
   const downloadingTier2 = $derived(downloading && !isDownloadingNmtPack);
   const progress = $derived(aiTranslateStore.downloadProgress);
   const busy = $derived(aiTranslateStore.busyAction !== null);
+  const pausedPercent = $derived(() => {
+    const req = tier2Model?.requiredBytes ?? 1_455_437_792;
+    if (req <= 0 || tier2PartialBytes <= 0) return 0;
+    return Math.min(99, Math.round((tier2PartialBytes / req) * 100));
+  });
 
   onMount(() => {
     void aiTranslateStore.init();
@@ -192,21 +202,44 @@
               {t.a11yTier2Unsupported}
             </span>
           {:else if downloadingTier2}
-            <span
-              class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
-              style="background-color: var(--accent-soft); color: var(--accent);"
+            <button
+              type="button"
+              onclick={() => void aiTranslateStore.pauseDownload()}
+              class="btn-3d btn-3d-surface gpu-press inline-flex min-h-[36px] items-center gap-1 rounded-xl border px-3 py-1 text-xs font-semibold"
+              style="border-color: var(--border); background-color: var(--surface); color: var(--text);"
             >
-              <Loader2 size={11} class="animate-spin" />
-              <span>{t.a11yStatusDownloading}</span>
-            </span>
+              <Pause size={12} />
+              <span>{t.a11yPauseDownloadBtn}</span>
+            </button>
             <button
               type="button"
               onclick={() => void aiTranslateStore.cancelDownload()}
               class="btn-3d btn-3d-surface gpu-press inline-flex min-h-[36px] items-center gap-1 rounded-xl border px-3 py-1 text-xs font-semibold"
               style="border-color: var(--border); background-color: var(--surface); color: var(--danger);"
             >
-              <X size={13} />
-              <span>{t.a11yCancelDownloadBtn}</span>
+              <Square size={11} />
+              <span>{t.a11yStopDownloadBtn}</span>
+            </button>
+          {:else if downloadPaused && !tier2Ready}
+            <button
+              type="button"
+              disabled={busy}
+              onclick={() => void aiTranslateStore.downloadTier2()}
+              class="btn-3d btn-3d-accent gpu-press inline-flex min-h-[36px] items-center gap-1 rounded-xl px-3 py-1 text-xs font-semibold disabled:opacity-50"
+              style="background-color: var(--accent); color: var(--accent-fg);"
+            >
+              <Play size={12} />
+              <span>{t.a11yResumeDownloadBtn}</span>
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onclick={() => void aiTranslateStore.cancelDownload()}
+              class="btn-3d btn-3d-surface gpu-press inline-flex min-h-[36px] items-center gap-1 rounded-xl border px-3 py-1 text-xs font-semibold disabled:opacity-50"
+              style="border-color: var(--border); background-color: var(--surface); color: var(--danger);"
+            >
+              <Square size={11} />
+              <span>{t.a11yStopDownloadBtn}</span>
             </button>
           {:else if tier2Ready}
             <span
@@ -292,6 +325,27 @@
             <div
               class="h-full w-full origin-left rounded-full transition-transform duration-150 ease-out"
               style="transform: scaleX({Math.max(0.03, Math.min(1, progress.percent / 100))}); background-color: var(--accent);"
+            ></div>
+          </div>
+        </div>
+      {:else if downloadPaused && !tier2Ready && tier2Model}
+        <div
+          transition:collapseReveal|local
+          class="flex flex-col gap-1.5 border-t pt-2.5 text-[11px]"
+          style="border-color: var(--border);"
+        >
+          <div class="flex items-center justify-between gap-2 tabular-nums">
+            <span class="truncate font-medium" style="color: var(--text-muted);">
+              {t.a11yStatusPaused} · {formatBytes(tier2PartialBytes)} / {formatBytes(tier2Model.requiredBytes)}
+            </span>
+            <span class="font-mono font-semibold" style="color: var(--accent);">
+              {pausedPercent()}%
+            </span>
+          </div>
+          <div class="h-1.5 w-full overflow-hidden rounded-full" style="background-color: var(--border);">
+            <div
+              class="h-full w-full origin-left rounded-full"
+              style="transform: scaleX({Math.max(0.03, Math.min(1, pausedPercent() / 100))}); background-color: var(--accent);"
             ></div>
           </div>
         </div>

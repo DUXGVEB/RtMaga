@@ -2,6 +2,15 @@
 
 All notable changes to **RtMaga** are documented in this file.
 
+## [4.1.1] - 2026-12-03
+
+### Added & Improved
+- **Network & Source Engine:** hardened HTTP client with canonical in-flight dedup/cancellation, bounded backoff with jitter, and platform-aware `Referer`/`Origin`/`User-Agent` resolution for JP portals and major catalogs; expanded parser filters, metadata extraction, and per-site adapters.
+- **AI Translation:** refined dual-engine (GG Translate / local) pipeline, Tier-2 model downloader, ONNX Tier-1 runtime, 3-stream context, and reader AI overlay/pill controls.
+- **Library & Reader:** improved catalog/image caching and image-proxy protections, flex-card and reader polish, source manager, random manga, and web-filter UI.
+- **i18n & Tests:** expanded locale dictionaries, added a tag/link spam sanitizer, and new `i18nPurity` / `webFilter` unit tests.
+- **CI:** fixed Windows OCR asset handling and Android SDK/Java 21 build setup; added release dispatch workflow.
+
 ## [3.3.0] - 2026-11-27
 
 ### Added & Improved

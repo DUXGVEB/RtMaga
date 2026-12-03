@@ -1,3 +1,4 @@
+import { sanitizeTagLabel } from "./tagSanitizer.ts";
 import type { BookmarkItemView, HistoryItemView, MangaView } from "./types";
 
 function isCatalogOnlyEntry(site: string, chapterUrl: string | null | undefined): boolean {
@@ -451,7 +452,7 @@ export function extractGenreStats(items: readonly RandomMangaItem[]): GenreStat[
   for (const item of items) {
     const seenInItem = new Set<string>();
     for (const raw of item.genres) {
-      const clean = raw.trim();
+      const clean = sanitizeTagLabel(raw);
       if (!clean) continue;
       const key = clean.toLowerCase();
       if (seenInItem.has(key)) continue;

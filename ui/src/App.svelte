@@ -240,12 +240,13 @@
 
           <button
             type="button"
-            onclick={() => updatesStore.checkNow()}
-            disabled={checkingAny}
-            class="compact-header-btn touch-target gpu-press flex items-center justify-center rounded-xl disabled:opacity-55"
-            style="color: var(--text-muted);"
-            title={t.checkUpdatesTooltip}
-            aria-label={t.checkUpdates}
+            onclick={() => updatesStore.toggleCheck()}
+            class="compact-header-btn touch-target gpu-press flex items-center justify-center rounded-xl"
+            style="color: {checkingAny ? 'var(--accent)' : 'var(--text-muted)'}; background-color: {checkingAny
+              ? 'var(--accent-soft)'
+              : 'transparent'};"
+            title={checkingAny ? t.cancel : t.checkUpdatesTooltip}
+            aria-label={checkingAny ? t.cancel : t.checkUpdates}
           >
             <RefreshCw size={17} class={checkingAny ? "animate-spin" : ""} />
           </button>

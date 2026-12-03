@@ -306,7 +306,7 @@
               </span>
               {#if preview.matchedLocalCount > 0}
                 <span class="text-[10px] font-semibold" style="color: var(--text-muted);">
-                  ({preview.matchedLocalCount} local)
+                  ({t.tachibkMatchedLocalCount(preview.matchedLocalCount)})
                 </span>
               {/if}
             </div>

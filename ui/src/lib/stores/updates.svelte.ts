@@ -10,16 +10,25 @@ class UpdatesStore {
   progress = $state<UpdateProgress | null>(null);
   lastFound = $state<FoundUpdate[]>([]);
   private initialized = false;
+  private checkGen = 0;
+  private cancelled = false;
 
   async init() {
     if (this.initialized) return;
     this.initialized = true;
     try {
       await api.onUpdatesProgress((p) => {
+        if (this.cancelled && p.total > 0) return;
+        if (p.total === 0) {
+          this.progress = null;
+          this.checking = false;
+          return;
+        }
         this.progress = p;
         this.checking = p.done < p.total;
       });
       await api.onUpdatesFound((found) => {
+        if (this.cancelled) return;
         this.lastFound = found;
         this.newCount += found.length;
         const t = settingsStore.t;
@@ -38,20 +47,40 @@ class UpdatesStore {
     this.newCount = count;
   }
 
+  cancelCheck() {
+    this.checkGen += 1;
+    this.cancelled = true;
+    this.checking = false;
+    this.progress = null;
+    appReleaseStore.cancelCheck();
+    void api.cancelUpdatesCheck().catch(() => {});
+  }
+
+  toggleCheck() {
+    if (this.checking || appReleaseStore.checking) {
+      this.cancelCheck();
+      return;
+    }
+    void this.checkNow();
+  }
+
   async checkNow() {
     if (this.checking || appReleaseStore.checking) return;
+    const gen = ++this.checkGen;
+    this.cancelled = false;
     this.checking = true;
     const t = settingsStore.t;
     try {
-      // Check both manga chapter updates and application release version cleanly
-      // so both update locations explicitly notify when the app is already up to date.
       const [chapterResult, releaseStatus] = await Promise.allSettled([
         api.checkUpdatesNow(),
         appReleaseStore.checkNow({ showToast: true }),
       ]);
 
+      if (gen !== this.checkGen || this.cancelled) return;
+
       if (chapterResult.status === "fulfilled") {
         const summary = chapterResult.value;
+        if (summary.cancelled) return;
         if (summary.found.length === 0) {
           const msg =
             summary.checked === 0
@@ -65,8 +94,10 @@ class UpdatesStore {
         toasts.push(t.toastCheckFailed, "error");
       }
     } finally {
-      this.checking = false;
-      this.progress = null;
+      if (gen === this.checkGen) {
+        this.checking = false;
+        this.progress = null;
+      }
     }
   }
 }

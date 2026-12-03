@@ -79,7 +79,6 @@
 
     <SettingRow
       label={t.speedLimitLabel}
-      description={t.speedLimitDesc}
       forId="settings-speed-limit"
       layout="responsive"
     >
@@ -119,7 +118,7 @@
       {/snippet}
     </SettingRow>
 
-    <SettingRow label={t.headlessLabel} description={t.headlessDesc}>
+    <SettingRow label={t.headlessLabel}>
       <ToggleSwitch
         checked={s.sources.headlessEnabled}
         ariaLabel={t.headlessLabel}
@@ -133,7 +132,6 @@
   <SettingAccordion
     id="settings-supplemental-sources"
     title={t.suppSourcesTitle}
-    description={t.suppSourcesDesc}
     bind:open={supplementalOpen}
   >
     <SourceManagerPanel scope="supplemental" />

@@ -123,8 +123,8 @@
             onclick={toggleCollapse}
             class="gpu-press flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
             style="color: var(--text-muted);"
-            title={userCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-            aria-label={userCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            title={userCollapsed ? t.sidebarExpand : t.sidebarCollapse}
+            aria-label={userCollapsed ? t.sidebarExpand : t.sidebarCollapse}
           >
             {#key userCollapsed}
               <span in:badgePop|local={{ duration: 140, start: 0.72 }} class="inline-flex">
@@ -283,12 +283,12 @@
   <div class="flex flex-col gap-1 border-t pt-3" style="border-color: var(--border);">
     <button
       type="button"
-      onclick={() => updatesStore.checkNow()}
-      disabled={checkingAny}
+      onclick={() => updatesStore.toggleCheck()}
       class="nav-item gpu-press text-xs"
       class:nav-item-rail={isRailMode}
-      title={t.checkUpdatesTooltip}
-      aria-label={t.checkUpdates}
+      style={checkingAny ? "color: var(--accent);" : undefined}
+      title={checkingAny ? t.cancel : t.checkUpdatesTooltip}
+      aria-label={checkingAny ? t.cancel : t.checkUpdates}
     >
       <RefreshCw size={16} class={checkingAny ? "animate-spin" : ""} />
       {#if !isRailMode}
@@ -296,7 +296,7 @@
           {#if updatesStore.checking && updatesStore.progress}
             {t.checkingProgress(updatesStore.progress.done, updatesStore.progress.total)}
           {:else if checkingAny}
-            {t.checking}
+            {t.cancel}
           {:else}
             {t.checkUpdates}
           {/if}

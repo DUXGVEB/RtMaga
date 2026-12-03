@@ -445,7 +445,7 @@
   function formatSyncTimestamp(ts: number | null): string {
     if (!ts) return "";
     try {
-      return new Date(ts * 1000).toLocaleString(undefined, {
+      return new Date(ts * 1000).toLocaleString(settingsStore.locale, {
         month: "short",
         day: "numeric",
         hour: "2-digit",
@@ -462,13 +462,13 @@
   style="background-color: var(--surface); border-color: var(--border);"
 >
   <!-- Compact Unified Header -->
-  <div class="flex flex-wrap items-center justify-between gap-2">
+  <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
     <button
       type="button"
       onclick={() => {
         expanded = !expanded;
       }}
-      class="flex min-w-0 flex-1 items-center gap-2 text-left"
+      class="flex min-w-0 flex-1 items-center gap-2.5 text-left"
       aria-expanded={expanded}
     >
       <div
@@ -481,13 +481,13 @@
         <div class="flex flex-wrap items-center gap-1.5">
           <span class="truncate text-xs font-semibold sm:text-sm">{t.extSectionTitle}</span>
           <span
-            class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+            class="shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium"
             style="background-color: var(--surface-hover); color: var(--text-muted);"
           >
             {t.extRepoCountLabel(repos.length)}
           </span>
           <span
-            class="rounded-full px-2 py-0.5 text-[10px] font-medium"
+            class="shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium"
             style="background-color: var(--surface-hover); color: var(--text-muted);"
           >
             {t.extInstalledCountLabel(extensions.length)}
@@ -502,26 +502,26 @@
       />
     </button>
 
-    <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+    <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:shrink-0 sm:flex-wrap sm:items-center sm:gap-1.5">
       <button
         type="button"
         use:pressable
         onclick={() => openImportModal("repo")}
-        class="btn-3d btn-3d-subtle inline-flex min-h-[34px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold"
+        class="btn-3d btn-3d-subtle inline-flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-semibold"
         style="color: var(--text);"
       >
-        <FolderGit2 size={13} />
-        <span>{t.extAddRepoBtn}</span>
+        <FolderGit2 size={13} class="shrink-0" />
+        <span class="truncate">{t.extAddRepoBtn}</span>
       </button>
 
       <button
         type="button"
         use:pressable
         onclick={() => openImportModal("url")}
-        class="btn-3d btn-3d-accent inline-flex min-h-[34px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold"
+        class="btn-3d btn-3d-accent inline-flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-semibold"
       >
-        <Plus size={13} />
-        <span>{t.extInstallBtn}</span>
+        <Plus size={13} class="shrink-0" />
+        <span class="truncate">{t.extInstallBtn}</span>
       </button>
     </div>
   </div>

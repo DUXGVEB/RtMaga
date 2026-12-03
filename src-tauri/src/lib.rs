@@ -101,6 +101,7 @@ pub fn run() {
             commands::delete_notification,
             commands::clear_notifications,
             commands::check_updates_now,
+            commands::cancel_update_check,
             commands::get_settings,
             commands::set_settings,
             commands::reset_settings_section,
@@ -176,6 +177,7 @@ pub fn run() {
             commands::ai_download_tier2,
             commands::ai_download_nmt_packs,
             commands::ai_delete_nmt_pack,
+            commands::ai_pause_download,
             commands::ai_cancel_download,
             commands::ai_delete_tier2,
             commands::ai_translate_page,
@@ -211,6 +213,7 @@ pub fn run() {
             commands::export_flex_card_gif,
             commands::save_flex_card_media,
             commands::copy_flex_card_to_clipboard,
+            commands::share_flex_card_media,
         ]);
 
     match builder.build(tauri::generate_context!()) {
@@ -255,6 +258,61 @@ fn handle_run_event(handle: &tauri::AppHandle, event: &tauri::RunEvent) {
     }
 }
 
+fn spawn_startup_cover_warmup(state_for_covers: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        state_for_covers.images.warm_covers_from_disk(120).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        let mut targets: Vec<cache::CoverHydrationTarget> = Vec::new();
+        if let Ok(manga_rows) = state_for_covers.db.list_targets_for_updates().await {
+            for row in manga_rows {
+                if let Some(ref raw_cover) = row.cover_url
+                    && let Ok(cover_url) = url::Url::parse(raw_cover)
+                    && matches!(cover_url.scheme(), "http" | "https")
+                {
+                    let referer = url::Url::parse(&row.url).unwrap_or_else(|_| cover_url.clone());
+                    targets.push(cache::CoverHydrationTarget {
+                        cover_url,
+                        referer,
+                        site: Some(row.site),
+                        manga_id: Some(row.id),
+                    });
+                }
+            }
+        }
+        if let Ok(sources) = state_for_covers
+            .db
+            .list_saved_sources(repo::sources::VisibilityFilter::All)
+            .await
+        {
+            for src in sources {
+                if let Some(ref raw_icon) = src.icon_url
+                    && let Ok(icon_url) = url::Url::parse(raw_icon)
+                    && matches!(icon_url.scheme(), "http" | "https")
+                {
+                    let referer =
+                        url::Url::parse(&src.base_url).unwrap_or_else(|_| icon_url.clone());
+                    let host = referer
+                        .host_str()
+                        .map(|h| h.trim_start_matches("www.").to_ascii_lowercase());
+                    targets.push(cache::CoverHydrationTarget {
+                        cover_url: icon_url,
+                        referer,
+                        site: host,
+                        manga_id: None,
+                    });
+                }
+            }
+        }
+        if !targets.is_empty() {
+            state_for_covers
+                .images
+                .spawn_batch_cover_hydration(state_for_covers.registry.http().clone(), targets);
+        }
+    });
+}
+
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = app.path().app_local_data_dir()?;
     let db_path = data_dir.join("rtmaga.db");
@@ -289,6 +347,10 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let state_for_ext_reaper = Arc::clone(&app_state);
     let cache_root_for_cleanup = app.path().app_cache_dir().ok();
     app.manage(app_state);
+
+    // Warm persistent covers & favicons into RAM shortly after first paint so Library, Bookmarks,
+    // History, Notifications, Random, and Sources render thumbnails instantaneously.
+    spawn_startup_cover_warmup(Arc::clone(&state_for_maintenance));
 
     // Run non-critical startup hygiene asynchronously after first-frame render so app launch
     // never blocks on disk sweeps or SQLite WAL checkpoints.

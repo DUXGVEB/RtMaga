@@ -20,11 +20,12 @@ use crate::error::AppError;
 #[cfg(target_os = "android")]
 use crate::services::ai::AiDownloadStage;
 use crate::services::ai::cache::{AiResultCache, hex_lower};
+use crate::services::ai::downloader::{
+    DownloadControl, DownloadOutcome, cleanup_partial_tier2_downloads, delete_tier2_assets,
+    download_tier2_bundle, installed_tier2_bytes, partial_tier2_bytes, resolve_storage_root,
+};
 #[cfg(not(target_os = "android"))]
 use crate::services::ai::downloader::{delete_opus_nmt_pack, download_opus_nmt_packs};
-use crate::services::ai::downloader::{
-    delete_tier2_assets, download_tier2_bundle, installed_tier2_bytes, resolve_storage_root,
-};
 #[cfg(not(target_os = "android"))]
 use crate::services::ai::llama_tier2::GpuOffloadMode;
 use crate::services::ai::llama_tier2::Tier2LlamaBackend;
@@ -228,8 +229,9 @@ pub(crate) struct AiEngine {
     job_cancel_tx: watch::Sender<u64>,
     active_jobs: AtomicU32,
     download_running: AtomicBool,
+    download_paused: AtomicBool,
     downloading_pack_id: RwLock<Option<String>>,
-    download_cancel_tx: watch::Sender<bool>,
+    download_control_tx: watch::Sender<DownloadControl>,
     inference_gate: Arc<Semaphore>,
 }
 
@@ -254,7 +256,7 @@ impl AiEngine {
     /// Constructs an idle [`AiEngine`] with zero models loaded in RAM.
     pub(crate) fn new(data_dir: &Path, initial_tier: TranslationModelTier) -> Self {
         let (job_cancel_tx, _job_rx) = watch::channel(0_u64);
-        let (download_cancel_tx, _dl_rx) = watch::channel(false);
+        let (download_control_tx, _dl_rx) = watch::channel(DownloadControl::Running);
         Self {
             data_dir: data_dir.to_path_buf(),
             active_tier: RwLock::new(initial_tier),
@@ -266,8 +268,9 @@ impl AiEngine {
             job_cancel_tx,
             active_jobs: AtomicU32::new(0),
             download_running: AtomicBool::new(false),
+            download_paused: AtomicBool::new(false),
             downloading_pack_id: RwLock::new(None),
-            download_cancel_tx,
+            download_control_tx,
             inference_gate: Arc::new(Semaphore::new(1)),
         }
     }
@@ -323,6 +326,10 @@ impl AiEngine {
         let sidecar_target = select_sidecar_target(&caps);
         let tier2_req = total_bytes(&tier2_bundle_assets(sidecar_target));
         let tier2_installed_bytes = installed_tier2_bytes(&storage_root);
+        let tier2_partial_bytes = partial_tier2_bytes(&storage_root, sidecar_target);
+        let download_paused = !tier2_installed
+            && !tier2_downloading
+            && (self.download_paused.load(Ordering::Acquire) || tier2_partial_bytes > 0);
 
         let tier2_status = if tier2_downloading {
             AiModelStatus::Downloading
@@ -392,6 +399,8 @@ impl AiEngine {
             tier2_supported,
             tier2_ready: tier2_installed,
             downloading,
+            download_paused,
+            tier2_partial_bytes,
             vulkan_supported: caps.vulkan_supported,
             loaded_in_memory: self.tier1.is_loaded() || self.tier2.is_loaded(),
             active_jobs: self.active_jobs.load(Ordering::Relaxed),
@@ -518,21 +527,38 @@ impl AiEngine {
         }
 
         *self.downloading_pack_id.write().await = None;
-        let _ = self.download_cancel_tx.send_replace(false);
-        let cancel_rx = self.download_cancel_tx.subscribe();
+        self.download_paused.store(false, Ordering::Release);
+        let _ = self
+            .download_control_tx
+            .send_replace(DownloadControl::Running);
+        let control_rx = self.download_control_tx.subscribe();
         let storage_root = self.storage_root(Some(app));
         let sidecar = select_sidecar_target(&caps);
 
         let app_clone = app.clone();
         let download_res =
-            download_tier2_bundle(&storage_root, sidecar, proxy, cancel_rx, move |ev| {
+            download_tier2_bundle(&storage_root, sidecar, proxy, control_rx, move |ev| {
                 let _ = on_progress.send(ev.clone());
                 let _ = app_clone.emit("ai://download-progress", &ev);
             })
             .await;
 
         self.download_running.store(false, Ordering::Release);
-        download_res?;
+        let outcome = download_res?;
+        match outcome {
+            DownloadOutcome::Paused => {
+                self.download_paused.store(true, Ordering::Release);
+                return Ok(self.status(Some(app)).await);
+            }
+            DownloadOutcome::Cancelled => {
+                self.download_paused.store(false, Ordering::Release);
+                let _ = cleanup_partial_tier2_downloads(&storage_root).await;
+                return Ok(self.status(Some(app)).await);
+            }
+            DownloadOutcome::Completed => {
+                self.download_paused.store(false, Ordering::Release);
+            }
+        }
 
         // Auto-register and hot-switch immediately without restart.
         *self.active_tier.write().await = TranslationModelTier::Qwen3Vl2B;
@@ -569,14 +595,16 @@ impl AiEngine {
 
         let first_id = pack_ids.first().cloned();
         *self.downloading_pack_id.write().await = first_id;
-        let _ = self.download_cancel_tx.send_replace(false);
+        let _ = self
+            .download_control_tx
+            .send_replace(DownloadControl::Running);
 
         #[cfg(not(target_os = "android"))]
         let res = {
-            let cancel_rx = self.download_cancel_tx.subscribe();
+            let control_rx = self.download_control_tx.subscribe();
             let storage_root = self.storage_root(Some(app));
             let app_clone = app.clone();
-            download_opus_nmt_packs(&storage_root, pack_ids, proxy, cancel_rx, move |ev| {
+            download_opus_nmt_packs(&storage_root, pack_ids, proxy, control_rx, move |ev| {
                 let _ = on_progress.send(ev.clone());
                 let _ = app_clone.emit("ai://download-progress", &ev);
             })
@@ -615,7 +643,7 @@ impl AiEngine {
             let base_bytes = u64::try_from(idx)
                 .unwrap_or(0)
                 .saturating_mul(MLKIT_MODEL_APPROX_BYTES);
-            if *self.download_cancel_tx.borrow() {
+            if *self.download_control_tx.borrow() != DownloadControl::Running {
                 emit_ev(AiDownloadProgressEvent {
                     stage: AiDownloadStage::Cancelled,
                     asset_id: lang.clone(),
@@ -728,9 +756,24 @@ impl AiEngine {
         Ok(self.status(app).await)
     }
 
-    /// Cancels any active AI model or NMT pack download immediately and triggers `.part` rollback.
+    /// Pauses an active Tier 2 model download immediately while preserving `.part` files on disk
+    /// for HTTP `Range` resumption.
+    pub(crate) async fn pause_download(&self, app: Option<&AppHandle>) -> AiStatusView {
+        self.download_paused.store(true, Ordering::Release);
+        let _ = self
+            .download_control_tx
+            .send_replace(DownloadControl::Pause);
+        self.status(app).await
+    }
+
+    /// Stops any active or paused AI model download completely and removes all partial `.part` files.
     pub(crate) async fn cancel_download(&self, app: Option<&AppHandle>) -> AiStatusView {
-        let _ = self.download_cancel_tx.send_replace(true);
+        self.download_paused.store(false, Ordering::Release);
+        let _ = self.download_control_tx.send_replace(DownloadControl::Stop);
+        if !self.download_running.load(Ordering::Acquire) {
+            let storage_root = self.storage_root(app);
+            let _ = cleanup_partial_tier2_downloads(&storage_root).await;
+        }
         self.status(app).await
     }
 
@@ -744,7 +787,8 @@ impl AiEngine {
         &self,
         app: Option<&AppHandle>,
     ) -> Result<AiStatusView, AppError> {
-        let _ = self.download_cancel_tx.send_replace(true);
+        self.download_paused.store(false, Ordering::Release);
+        let _ = self.download_control_tx.send_replace(DownloadControl::Stop);
         let _ = self.cancel_jobs(app).await;
         self.tier2.hard_unload(app).await;
 
@@ -818,7 +862,8 @@ impl AiEngine {
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "v4.1.0 page translation entrypoint carries optional series/chapter/layout/engine context"
+        clippy::fn_params_excessive_bools,
+        reason = "v4.1.0 page translation entrypoint carries optional series/chapter/layout/engine/refresh context"
     )]
     pub(crate) async fn translate_page_with_context(
         &self,
@@ -834,10 +879,13 @@ impl AiEngine {
         page_index: Option<i64>,
         layout: Option<crate::services::ai::ReadingLayoutMode>,
         engine_override: Option<crate::settings::TranslationEngine>,
+        force_refresh: bool,
         db: Option<&crate::repo::Database>,
         proxy: Option<&mangacore::ProxyConfig>,
     ) -> Result<PageAiResultView, AppError> {
         let started = Instant::now();
+        let normalized_lang = normalize_target_lang(target_lang);
+        let target_lang = normalized_lang.as_str();
         if mode.is_detect_only() {
             return self
                 .infer_raw_bytes(
@@ -870,15 +918,36 @@ impl AiEngine {
         };
         let tier2_installed = tier2_supported && Tier2LlamaBackend::is_installed(&storage_root);
 
-        let effective_engine = match requested_engine {
-            crate::settings::TranslationEngine::AiLocal if !tier2_installed => {
-                crate::settings::TranslationEngine::GgTranslate
-            }
-            other => other,
-        };
-        let pre_fallback_from_ai_local = requested_engine
-            == crate::settings::TranslationEngine::AiLocal
-            && effective_engine == crate::settings::TranslationEngine::GgTranslate;
+        // STRICT: Never silently fall back from Local AI (`ai_local`) to Google Translate.
+        // Surface an explicit actionable error so users know Local AI is not ready/installed.
+        if requested_engine == crate::settings::TranslationEngine::AiLocal && !tier2_installed {
+            let err_msg = if tier2_supported {
+                "Local AI model (Qwen3-VL-2B) is not downloaded yet. Download it in the AI panel or switch to GG Translate."
+            } else {
+                "Local AI (Qwen3-VL-2B) native runtime is unavailable in this build. Switch engine to GG Translate."
+            };
+            return Ok(PageAiResultView {
+                page_key: page_key.to_owned(),
+                tier_used: TranslationModelTier::Qwen3Vl2B,
+                target_lang: target_lang.to_owned(),
+                detect_only: false,
+                from_cache: false,
+                cancelled: false,
+                aborted: false,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                image_width: 0,
+                image_height: 0,
+                regions: Vec::new(),
+                missing_nmt_packs: Vec::new(),
+                error: Some(err_msg.to_owned()),
+                engine_used: crate::settings::TranslationEngine::AiLocal,
+                fallback_from_ai_local: false,
+                new_characters: Vec::new(),
+            });
+        }
+
+        let effective_engine = requested_engine;
+        let pre_fallback_from_ai_local = false;
 
         let page_hash = AiResultCache::compute_image_hash(image_bytes);
         let mut main_context = String::new();
@@ -912,7 +981,11 @@ impl AiEngine {
             target_lang,
         );
 
-        if let Some(mut cached) = self.cache.get(&tier3_key).await {
+        if !force_refresh
+            && let Some(mut cached) = self.cache.get(&tier3_key).await
+            && cached.error.is_none()
+            && !cached.regions.is_empty()
+        {
             cached.from_cache = true;
             cached.engine_used = effective_engine;
             cached.fallback_from_ai_local = pre_fallback_from_ai_local;
@@ -924,7 +997,8 @@ impl AiEngine {
             return Ok(cached);
         }
 
-        if let Some(database) = db
+        if !force_refresh
+            && let Some(database) = db
             && let Ok(Some(json)) = database
                 .get_ai_translation_cache(
                     &page_hash,
@@ -934,6 +1008,8 @@ impl AiEngine {
                 )
                 .await
             && let Ok(mut parsed) = serde_json::from_str::<PageAiResultView>(&json)
+            && parsed.error.is_none()
+            && !parsed.regions.is_empty()
         {
             parsed.from_cache = true;
             parsed.engine_used = effective_engine;
@@ -998,6 +1074,7 @@ impl AiEngine {
             && let Ok(Some((w, h, b_json))) =
                 database.get_ai_ocr_cache(chap_id, p_idx, &page_hash).await
             && let Ok(cached_boxes) = serde_json::from_str::<Vec<CachedOcrBox>>(&b_json)
+            && (!cached_boxes.is_empty() || !force_refresh)
         {
             let boxes = cached_boxes
                 .into_iter()
@@ -1057,7 +1134,9 @@ impl AiEngine {
                 let tier = *self.active_tier.read().await;
                 return Ok(make_cancelled(w, h, tier));
             }
-            if let (Some(chap_id), Some(p_idx), Some(database)) = (chapter_id, page_index, db) {
+            if !extracted.is_empty()
+                && let (Some(chap_id), Some(p_idx), Some(database)) = (chapter_id, page_index, db)
+            {
                 let to_cache: Vec<CachedOcrBox> = extracted
                     .iter()
                     .map(|b| CachedOcrBox {
@@ -1081,7 +1160,8 @@ impl AiEngine {
         );
 
         let mut new_characters = Vec::new();
-        let mut final_engine = effective_engine;
+        let final_engine = effective_engine;
+        let mut translation_error: Option<String> = None;
         let translated_texts: Vec<String> = if bubbles.is_empty() {
             Vec::new()
         } else {
@@ -1172,27 +1252,12 @@ impl AiEngine {
                             })
                             .collect()
                     } else {
-                        final_engine = crate::settings::TranslationEngine::GgTranslate;
-                        match crate::services::ai::gg_translate::translate_bubbles_gg(
-                            proxy,
-                            &bubbles,
-                            target_lang,
-                            &glossary_terms,
-                            cancel_rx.clone(),
-                            expected_gen,
-                        )
-                        .await
-                        {
-                            Ok(Some(texts)) => texts,
-                            Ok(None) => {
-                                return Ok(make_cancelled(
-                                    image_width,
-                                    image_height,
-                                    TranslationModelTier::Lite,
-                                ));
-                            }
-                            Err(_) => bubbles.iter().map(|b| b.source_text.clone()).collect(),
-                        }
+                        // STRICT: Never silently switch to GG Translate when Local AI fails.
+                        translation_error = Some(
+                            "Local AI failed to produce a valid translation for this page. Tap Retry."
+                                .to_owned(),
+                        );
+                        Vec::new()
                     }
                 }
             }
@@ -1206,29 +1271,29 @@ impl AiEngine {
             return Ok(make_cancelled(image_width, image_height, tier));
         }
 
-        let regions: Vec<TranslatedRegionView> = bubbles
-            .iter()
-            .zip(translated_texts)
-            .map(|(b, text)| TranslatedRegionView {
-                text,
-                source_text: Some(b.source_text.clone()),
-                bbox: b.bbox,
-                confidence: b.confidence,
-                id: b.id,
-                rect: b.rect,
-                role: b.role,
-            })
-            .collect();
+        let regions: Vec<TranslatedRegionView> = if translation_error.is_some() {
+            Vec::new()
+        } else {
+            bubbles
+                .iter()
+                .zip(translated_texts)
+                .map(|(b, text)| TranslatedRegionView {
+                    text,
+                    source_text: Some(b.source_text.clone()),
+                    bbox: b.bbox,
+                    confidence: b.confidence,
+                    id: b.id,
+                    rect: b.rect,
+                    role: b.role,
+                })
+                .collect()
+        };
 
         if let Some(ch) = on_region {
             for r in &regions {
                 let _ = ch.send(r.clone());
             }
         }
-
-        let fallback_from_ai_local = requested_engine
-            == crate::settings::TranslationEngine::AiLocal
-            && final_engine == crate::settings::TranslationEngine::GgTranslate;
 
         let result = PageAiResultView {
             page_key: page_key.to_owned(),
@@ -1246,16 +1311,19 @@ impl AiEngine {
             image_height,
             regions,
             missing_nmt_packs: Vec::new(),
-            error: None,
+            error: translation_error,
             engine_used: final_engine,
-            fallback_from_ai_local,
+            fallback_from_ai_local: false,
             new_characters,
         };
 
-        // Cache Integrity Guard: NEVER write cancelled/aborted results, and always partition
-        // Tier 3 RAM/disk + SQLite keys by `final_engine` so fallback results never pollute
-        // the `ai_local` cache slot.
-        if !result.cancelled && !result.aborted && *cancel_rx.borrow() == expected_gen {
+        // Cache Integrity Guard: NEVER write cancelled, errored, or empty translation results.
+        if !result.cancelled
+            && !result.aborted
+            && result.error.is_none()
+            && !result.regions.is_empty()
+            && *cancel_rx.borrow() == expected_gen
+        {
             let final_context_hash = if matches!(
                 final_engine,
                 crate::settings::TranslationEngine::GgTranslate
@@ -1349,6 +1417,7 @@ impl AiEngine {
     /// Core inference path operating directly on raw image bytes (also exercised by unit tests).
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "internal page inference pipeline carrying cache key, bytes, target language, mode, focus coordinate, and streaming channel"
     )]
     pub(crate) async fn infer_raw_bytes(
@@ -1444,7 +1513,9 @@ impl AiEngine {
             )),
             BackendOutput::Completed(page_res) => {
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let cacheable = page_res.missing_nmt_packs.is_empty() && page_res.error.is_none();
+                let cacheable = page_res.missing_nmt_packs.is_empty()
+                    && page_res.error.is_none()
+                    && !page_res.regions.is_empty();
                 let result = PageAiResultView {
                     page_key,
                     tier_used: effective_tier,
@@ -1661,7 +1732,6 @@ fn derive_page_key(page_token: &str) -> String {
     hex.chars().take(24).collect()
 }
 
-#[expect(dead_code, reason = "legacy helper retained for translate_page")]
 fn normalize_target_lang(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
     match trimmed.as_str() {
@@ -1936,6 +2006,7 @@ mod tests {
                 None,
                 None,
                 Some(crate::settings::TranslationEngine::GgTranslate),
+                false,
                 None,
                 None,
             )
@@ -1957,9 +2028,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ai_local_without_weights_falls_back_to_gg_translate() {
+    async fn ai_local_without_weights_returns_explicit_error_without_gg_fallback() {
         let root = std::env::temp_dir().join(format!(
-            "rtmaga_ailocal_fallback_{}_{}",
+            "rtmaga_ailocal_no_fallback_{}_{}",
             std::process::id(),
             crate::repo::now_unix_secs()
         ));
@@ -1981,10 +2052,49 @@ mod tests {
             "active_engine reflects user selection"
         );
 
+        let page_bytes = synthetic_manga_page_png();
+        let res = engine
+            .translate_page_with_context(
+                None,
+                &page_bytes,
+                "ai-local-missing-weights",
+                "vi",
+                AiPageMode::Translate,
+                Some(500),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(crate::settings::TranslationEngine::AiLocal),
+                false,
+                None,
+                None,
+            )
+            .await
+            .expect("missing weights returns structured result with explicit error");
+        assert_eq!(
+            res.engine_used,
+            crate::settings::TranslationEngine::AiLocal,
+            "must stay on ai_local instead of silently switching to gg_translate"
+        );
+        assert!(
+            !res.fallback_from_ai_local,
+            "must not fall back to gg_translate"
+        );
+        assert!(
+            res.error.is_some(),
+            "must surface an explicit error telling user Qwen3-VL-2B is not downloaded"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end async test verifies active job counter, SQLite persistence, and Tier 2/3 cache invariants"
+    )]
     async fn translate_page_with_context_never_underflows_active_jobs_and_preserves_sqlite_tier2_tier3()
      {
         let root = std::env::temp_dir().join(format!(
@@ -2023,21 +2133,48 @@ mod tests {
                 Some("chap://1"),
                 Some(0),
                 None,
-                Some(crate::settings::TranslationEngine::AiLocal),
+                Some(crate::settings::TranslationEngine::GgTranslate),
+                false,
                 Some(&db),
                 None,
             )
             .await
             .expect("empty-bubble translation succeeds offline");
-        assert!(
-            res.fallback_from_ai_local,
-            "ai_local without weights flags fallback_from_ai_local"
+        assert_eq!(
+            res.engine_used,
+            crate::settings::TranslationEngine::GgTranslate
         );
         assert_eq!(
             engine.active_jobs.load(Ordering::Acquire),
             0,
             "active_jobs must return to 0 and never underflow to u32::MAX"
         );
+
+        // Seed a non-empty Tier 3 translation cache entry to verify SQLite Tier 2 & Tier 3 survive unload.
+        let seeded = PageAiResultView {
+            regions: vec![TranslatedRegionView {
+                id: 1,
+                text: "Xin chào".to_owned(),
+                source_text: Some("こんにちは".to_owned()),
+                bbox: [100, 100, 300, 200],
+                rect: crate::services::ai::clustering::bbox_u16_to_normalized_rect([
+                    100, 100, 300, 200,
+                ]),
+                role: crate::services::ai::BubbleRole::Dialogue,
+                confidence: 0.95,
+            }],
+            ..res
+        };
+        let empty_ctx_hash = AiResultCache::compute_context_hash("", &[]);
+        db.put_ai_translation_cache(
+            &page_hash,
+            AiResultCache::engine_id_str(crate::settings::TranslationEngine::GgTranslate),
+            &empty_ctx_hash,
+            "vi",
+            &serde_json::to_string(&seeded).expect("serialize seeded result"),
+        )
+        .await
+        .expect("seed tier 3 cache");
 
         // Unloading RAM/tmp cache must preserve SQLite Tier 2 & Tier 3 for 0ms re-open (Choice 3A).
         let _ = engine
@@ -2066,17 +2203,15 @@ mod tests {
                 Some("chap://1"),
                 Some(0),
                 None,
-                Some(crate::settings::TranslationEngine::AiLocal),
+                Some(crate::settings::TranslationEngine::GgTranslate),
+                false,
                 Some(&db),
                 None,
             )
             .await
             .expect("SQLite Tier 3 cache hit succeeds");
         assert!(cached_res.from_cache, "served from preserved SQLite Tier 3");
-        assert!(
-            cached_res.fallback_from_ai_local,
-            "cache hit must preserve fallback_from_ai_local flag"
-        );
+        assert_eq!(cached_res.regions.len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

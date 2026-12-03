@@ -1040,18 +1040,60 @@ impl ImageCache {
         None
     }
 
-    /// Returns total bytes and file count currently stored in the clearable transient page cache
-    /// (`is_cover = 0`). Persistent covers in `<data_dir>/covers/` are tracked separately.
+    /// Preloads recently used persistent covers & source icons from `<data_dir>/covers/` into
+    /// `cover_ram` on startup so Library, Bookmarks, History, Random, Notifications, and Sources
+    /// serve thumbnails from RAM with zero disk latency.
+    pub(crate) async fn warm_covers_from_disk(&self, max_entries: usize) {
+        let limit = i64::try_from(max_entries.clamp(1, 256)).unwrap_or(120);
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT key, content_type
+             FROM image_cache
+             WHERE is_cover = 1
+             ORDER BY last_access DESC
+             LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(self.db.pool())
+        .await
+        .unwrap_or_default();
+
+        for (key, content_type) in rows {
+            if self.cover_ram.contains_key(&key) {
+                continue;
+            }
+            if let Some(raw) = self.read_or_migrate_cover_file(&key).await {
+                let ct = if content_type.is_empty() {
+                    infer_content_type_from_bytes(&raw)
+                } else {
+                    content_type
+                };
+                self.cover_ram
+                    .insert(
+                        key,
+                        CachedImage {
+                            bytes: Bytes::from(raw),
+                            content_type: ct,
+                        },
+                    )
+                    .await;
+            }
+        }
+    }
+
+    /// Returns total bytes and file count currently stored across cached chapter pages and
+    /// persistent covers/icons so Storage stats reflect real disk usage.
+    ///
+    /// Note: default cache clear actions (`clear`, `clear_by_source`, `clear_by_manga`) still
+    /// strictly delete only transient chapter pages (`is_cover = 0`), keeping covers intact.
     ///
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on SQLite query failure.
     pub(crate) async fn info(&self) -> Result<CacheInfo, AppError> {
-        let (bytes, files): (i64, i64) = sqlx::query_as(
-            "SELECT COALESCE(SUM(size), 0), COUNT(*) FROM image_cache WHERE is_cover = 0",
-        )
-        .fetch_one(self.db.pool())
-        .await?;
+        let (bytes, files): (i64, i64) =
+            sqlx::query_as("SELECT COALESCE(SUM(size), 0), COUNT(*) FROM image_cache")
+                .fetch_one(self.db.pool())
+                .await?;
 
         Ok(CacheInfo {
             bytes: u64::try_from(bytes).unwrap_or(0),
@@ -1084,7 +1126,7 @@ impl ImageCache {
         })
     }
 
-    /// Returns transient page cache usage grouped by source site hostname.
+    /// Returns total cached image usage (covers, icons, and pages) grouped by source site hostname.
     ///
     /// # Errors
     ///
@@ -1095,7 +1137,6 @@ impl ImageCache {
                     COALESCE(SUM(size), 0) AS total_bytes,
                     COUNT(*) AS file_count
              FROM image_cache
-             WHERE is_cover = 0
              GROUP BY src
              ORDER BY total_bytes DESC",
         )
@@ -1112,7 +1153,7 @@ impl ImageCache {
             .collect())
     }
 
-    /// Returns transient page cache usage grouped by individual manga.
+    /// Returns total cached image usage (covers and pages) grouped by individual manga.
     ///
     /// # Errors
     ///
@@ -1126,7 +1167,7 @@ impl ImageCache {
                     COUNT(*) AS file_count
              FROM image_cache c
              LEFT JOIN manga m ON m.id = c.manga_id
-             WHERE c.manga_id IS NOT NULL AND c.is_cover = 0
+             WHERE c.manga_id IS NOT NULL
              GROUP BY c.manga_id
              ORDER BY total_bytes DESC",
         )
@@ -2049,15 +2090,15 @@ mod tests {
             .await;
         assert_eq!(
             cache.info().await.expect("info").files,
-            1,
-            "1 transient page"
+            2,
+            "1 persistent cover + 1 transient page reported in total storage"
         );
 
         cache.clear().await.expect("clear image cache");
         assert_eq!(
             cache.info().await.expect("info after clear").files,
-            0,
-            "pages cleared"
+            1,
+            "transient page cleared, persistent cover preserved"
         );
         assert_eq!(
             cache.cover_store_info().await.expect("cover info").files,

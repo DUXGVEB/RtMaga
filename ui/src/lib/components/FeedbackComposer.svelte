@@ -151,7 +151,7 @@
 
   function formatTs(unix: number): string {
     try {
-      return new Date(unix * 1000).toLocaleString();
+      return new Date(unix * 1000).toLocaleString(settingsStore.locale);
     } catch {
       return String(unix);
     }

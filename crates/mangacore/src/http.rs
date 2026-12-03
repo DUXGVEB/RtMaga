@@ -4,15 +4,15 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use dashmap::DashMap;
 use reqwest::cookie::Jar;
 use reqwest::header::{
-    ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, REFERER,
+    ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, ORIGIN, REFERER,
     RETRY_AFTER, USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
@@ -26,6 +26,9 @@ use crate::diagnostics::SourceErrorCode;
 use crate::doh::{DohConfig, DohResolver};
 use crate::error::{ClassifiedFailureDetail, ScrapeError};
 use crate::resolver::{ImageValidationError, inspect_image_bytes};
+use crate::source::jp::{
+    is_jp_portal_or_cdn_host, jp_portal_default_referer, jp_portal_required_headers,
+};
 use crate::throttle::{BandwidthLimiter, DEFAULT_MAX_CONCURRENT_PER_HOST, HostConcurrencyLimiter};
 
 /// Realistic desktop browser User-Agent used for page and image requests.
@@ -1377,12 +1380,12 @@ impl HttpClient {
         url: &Url,
         priority: RequestPriority,
     ) -> Result<FetchedPage, ScrapeError> {
-        dedup_inflight(
-            &self.inner.inflight_html,
-            url.as_str().to_owned(),
-            self.cancel.as_ref(),
-            || self.fetch_html_once_uncached(url, priority),
-        )
+        validate_public_http_url(url)?;
+        let empty = BTreeMap::new();
+        let key = canonical_inflight_key("html", url, None, &empty);
+        dedup_inflight(&self.inner.inflight_html, key, self.cancel.as_ref(), || {
+            self.fetch_html_once_uncached(url, priority)
+        })
         .await
     }
 
@@ -1454,7 +1457,12 @@ impl HttpClient {
         user_agent_override: Option<&str>,
         priority: RequestPriority,
     ) -> Result<FetchedPage, ScrapeError> {
-        let key = format!("json:{}:{url}", user_agent_override.unwrap_or(""));
+        validate_public_http_url(url)?;
+        let mut extra = BTreeMap::new();
+        if let Some(ua) = user_agent_override {
+            extra.insert("User-Agent".to_owned(), ua.to_owned());
+        }
+        let key = canonical_inflight_key("json", url, None, &extra);
         dedup_inflight(&self.inner.inflight_html, key, self.cancel.as_ref(), || {
             self.fetch_json_with_priority_uncached(url, service, user_agent_override, priority)
         })
@@ -1890,17 +1898,18 @@ impl HttpClient {
                 self.direct_client()?
             };
 
-            let mut req = client
+            let empty_headers = BTreeMap::new();
+            let resolved_headers =
+                resolve_request_headers(url, referer, &empty_headers, &self.inner.user_agent);
+            let req = client
                 .get(url.as_str())
                 .timeout(Duration::from_secs(4))
+                .headers(resolved_headers)
                 .header(
                     reqwest::header::ACCEPT,
                     "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
                 )
                 .header(reqwest::header::RANGE, format!("bytes=0-{}", cap - 1));
-            if let Some(ref_url) = referer {
-                req = req.header(reqwest::header::REFERER, ref_url.as_str());
-            }
 
             let mut resp = req.send().await.map_err(ScrapeError::Network)?;
             let status = resp.status();
@@ -1943,6 +1952,7 @@ impl HttpClient {
             cooldowns: &self.inner.host_cooldowns,
             host_429_until: &self.inner.host_429_until,
             session_domains: &self.inner.session_domains,
+            user_agent: &self.inner.user_agent,
             timeout_secs: self.inner.timeout.as_secs(),
         }
     }
@@ -2118,7 +2128,139 @@ struct FetchCtx<'a> {
     cooldowns: &'a DashMap<String, Instant>,
     host_429_until: &'a DashMap<String, Instant>,
     session_domains: &'a DashMap<String, usize>,
+    user_agent: &'a str,
     timeout_secs: u64,
+}
+
+static BACKOFF_JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn origin_only_for_url(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    })
+}
+
+fn origin_referer_for_url(url: &Url) -> Option<String> {
+    origin_only_for_url(url).map(|origin| format!("{origin}/"))
+}
+
+fn platform_default_referer(url: &Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if let Some(base) = jp_portal_default_referer(&host) {
+        return if base.ends_with('/') || base.matches('/').count() >= 3 {
+            Some(base.to_owned())
+        } else {
+            Some(format!("{base}/"))
+        };
+    }
+    if host == "uploads.mangadex.org"
+        || (host.len() > "mangadex.network".len()
+            && host.ends_with("mangadex.network")
+            && host.as_bytes()[host.len() - "mangadex.network".len() - 1] == b'.')
+    {
+        return Some("https://mangadex.org/".to_owned());
+    }
+    None
+}
+
+/// Resolves platform-required `Referer`, `User-Agent`, `Origin`, and portal-specific headers for
+/// an outbound request without ever overwriting explicit adapter-supplied headers.
+///
+/// Precedence:
+/// 1. Explicit adapter headers in `explicit_headers` (case-insensitive, safe headers only).
+/// 2. Explicit `referer` argument when no `Referer` header was supplied.
+/// 3. Canonical platform default referer (covering all 26 official JP portals, JP image CDNs,
+///    and known external CDNs) and `default_user_agent` / [`DEFAULT_USER_AGENT`].
+/// 4. Clean URL origin referer (`scheme://host[:port]/`).
+#[must_use]
+pub fn resolve_request_headers(
+    url: &Url,
+    referer: Option<&Url>,
+    explicit_headers: &BTreeMap<String, String>,
+    default_user_agent: &str,
+) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    for (k, v) in explicit_headers {
+        let key = k.trim();
+        let val = v.trim();
+        if !val.is_empty()
+            && is_safe_custom_header(key)
+            && let (Ok(name), Ok(hval)) = (
+                HeaderName::from_bytes(key.as_bytes()),
+                HeaderValue::from_str(val),
+            )
+        {
+            out.insert(name, hval);
+        }
+    }
+
+    if !out.contains_key(USER_AGENT) {
+        let ua = if default_user_agent.trim().is_empty() {
+            DEFAULT_USER_AGENT
+        } else {
+            default_user_agent.trim()
+        };
+        if let Ok(val) = HeaderValue::from_str(ua) {
+            out.insert(USER_AGENT, val);
+        }
+    }
+
+    if !out.contains_key(REFERER) {
+        if let Some(ref_url) = referer {
+            if let Ok(val) = HeaderValue::from_str(ref_url.as_str()) {
+                out.insert(REFERER, val);
+            }
+        } else if let Some(default_ref) = platform_default_referer(url) {
+            if let Ok(val) = HeaderValue::from_str(&default_ref) {
+                out.insert(REFERER, val);
+            }
+        } else if let Some(origin_ref) = origin_referer_for_url(url)
+            && let Ok(val) = HeaderValue::from_str(&origin_ref)
+        {
+            out.insert(REFERER, val);
+        }
+    }
+
+    let url_host = url.host_str().map(str::to_ascii_lowercase);
+    let ref_host = out
+        .get(REFERER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| Url::parse(s).ok())
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+
+    for host in [url_host.as_deref(), ref_host.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        for &(k, v) in jp_portal_required_headers(host) {
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) && !out.contains_key(&name)
+            {
+                out.insert(name, val);
+            }
+        }
+    }
+
+    let is_jp = url_host.as_deref().is_some_and(is_jp_portal_or_cdn_host)
+        || ref_host.as_deref().is_some_and(is_jp_portal_or_cdn_host);
+    if is_jp && !out.contains_key(ORIGIN) {
+        let origin_source = out
+            .get(REFERER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| Url::parse(s).ok())
+            .unwrap_or_else(|| url.clone());
+        if let Some(origin) = origin_only_for_url(&origin_source)
+            && let Ok(val) = HeaderValue::from_str(&origin)
+        {
+            out.insert(ORIGIN, val);
+        }
+    }
+
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2162,11 +2304,113 @@ fn extract_media_type(headers: &HeaderMap) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn parse_http_month(mon: &str) -> Option<u32> {
+    match mon.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut it = raw.split(':');
+    let h = it.next()?.parse::<u32>().ok()?;
+    let m = it.next()?.parse::<u32>().ok()?;
+    let s = it.next()?.parse::<u32>().ok()?;
+    if it.next().is_some() || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    Some((h, m, s.min(59)))
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Parses RFC 9110 HTTP-date strings (IMF-fixdate, RFC 850, and ANSI C `asctime`) into UTC Unix
+/// timestamps without external date crate dependencies.
+fn parse_http_date_unix_secs(raw: &str) -> Option<i64> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    let (year, month, day, hms) = match parts.as_slice() {
+        // IMF-fixdate: "Wed, 21 Oct 2026 07:28:00 GMT"
+        [_, day_s, mon_s, year_s, time_s, tz] if tz.eq_ignore_ascii_case("gmt") => (
+            year_s.parse::<i64>().ok()?,
+            parse_http_month(mon_s)?,
+            day_s.parse::<u32>().ok()?,
+            parse_hms(time_s)?,
+        ),
+        // RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT"
+        [_, dmy, time_s, tz] if tz.eq_ignore_ascii_case("gmt") => {
+            let mut segs = dmy.split('-');
+            let day = segs.next()?.parse::<u32>().ok()?;
+            let month = parse_http_month(segs.next()?)?;
+            let yy = segs.next()?.parse::<i64>().ok()?;
+            if segs.next().is_some() || !(0..=99).contains(&yy) {
+                return None;
+            }
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            (year, month, day, parse_hms(time_s)?)
+        }
+        // ANSI C asctime: "Sun Nov  6 08:49:37 1994"
+        [_, mon_s, day_s, time_s, year_s] => (
+            year_s.parse::<i64>().ok()?,
+            parse_http_month(mon_s)?,
+            day_s.parse::<u32>().ok()?,
+            parse_hms(time_s)?,
+        ),
+        _ => return None,
+    };
+
+    let days = days_from_civil(year, month, day)?;
+    Some(
+        days.saturating_mul(86_400)
+            .saturating_add(i64::from(hms.0) * 3_600)
+            .saturating_add(i64::from(hms.1) * 60)
+            .saturating_add(i64::from(hms.2)),
+    )
+}
+
+fn parse_retry_after_secs_at(headers: &HeaderMap, now: SystemTime) -> Option<u64> {
+    let raw = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    let target_unix = parse_http_date_unix_secs(raw)?;
+    let now_secs = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let now_i64 = i64::try_from(now_secs).ok()?;
+    let delta = target_unix.saturating_sub(now_i64);
+    if delta <= 0 {
+        Some(0)
+    } else {
+        u64::try_from(delta).ok()
+    }
+}
+
 fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+    parse_retry_after_secs_at(headers, SystemTime::now())
 }
 
 fn compute_rate_limit_delay(retry_after: Option<u64>, attempt: u8) -> Duration {
@@ -2175,6 +2419,50 @@ fn compute_rate_limit_delay(retry_after: Option<u64>, attempt: u8) -> Duration {
     }
     let exp_ms = 1_200_u64.saturating_mul(1_u64 << attempt.min(3));
     Duration::from_millis(exp_ms.min(MAX_RETRY_AFTER_SECS * 1_000))
+}
+
+fn mix_jitter_seed(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn next_jitter_seed(url: &Url, attempt: u8) -> u64 {
+    let seq = BACKOFF_JITTER_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = u64::from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos()),
+    );
+    let url_len = u64::try_from(url.as_str().len()).unwrap_or(0);
+    mix_jitter_seed(seq ^ nanos ^ url_len.rotate_left(13) ^ u64::from(attempt))
+}
+
+/// Computes bounded exponential backoff (or clamped `Retry-After` delay) with jitter so
+/// simultaneous retries against a throttled host spread out instead of stampeding together.
+fn compute_backoff_with_jitter(
+    retry_after: Option<u64>,
+    attempt: u8,
+    base_ms: u64,
+    jitter_seed: u64,
+) -> Duration {
+    let max_ms = MAX_RETRY_AFTER_SECS.saturating_mul(1_000);
+    let mixed = mix_jitter_seed(jitter_seed);
+    if retry_after.is_some() {
+        let base_retry_ms =
+            u64::try_from(compute_rate_limit_delay(retry_after, attempt).as_millis())
+                .unwrap_or(max_ms);
+        let jitter_ms = mixed % 251;
+        return Duration::from_millis(base_retry_ms.saturating_add(jitter_ms).min(max_ms));
+    }
+    let exp_ms = base_ms
+        .max(100)
+        .saturating_mul(1_u64 << attempt.min(4))
+        .min(max_ms);
+    let max_jitter = (exp_ms / 4).clamp(50, 500);
+    let jitter_ms = mixed % (max_jitter + 1);
+    Duration::from_millis(exp_ms.saturating_add(jitter_ms).min(max_ms))
 }
 
 fn record_host_429_penalty(host_429_until: &DashMap<String, Instant>, url: &Url) {
@@ -2314,11 +2602,14 @@ async fn fetch_html_with_client(
 ) -> Result<FetchedPage, ScrapeError> {
     let mut last_err: Option<ScrapeError> = None;
     let mut next_delay: Option<Duration> = None;
+    let empty_headers = BTreeMap::new();
     for attempt in 0..=MAX_RETRIES {
         sleep_before_attempt(attempt, &mut next_delay, url, ctx).await;
 
+        let resolved_headers = resolve_request_headers(url, None, &empty_headers, ctx.user_agent);
         let resp = client
             .get(url.as_str())
+            .headers(resolved_headers)
             .header(
                 ACCEPT,
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -2383,6 +2674,8 @@ async fn fetch_html_with_client(
                 let retryable = err.is_timeout() || err.is_connect();
                 let mapped = map_transport_err(err, proxy_ep, url, ctx.timeout_secs);
                 if retryable && attempt < MAX_RETRIES {
+                    let seed = next_jitter_seed(url, attempt);
+                    next_delay = Some(compute_backoff_with_jitter(None, attempt, 350, seed));
                     warn!(%mapped, attempt, "transient transport error, retrying");
                     last_err = Some(mapped);
                     continue;
@@ -2406,16 +2699,14 @@ async fn post_form_with_client(
     proxy_ep: Option<&ProxyEndpoint>,
     ctx: FetchCtx<'_>,
 ) -> Result<FetchedPage, ScrapeError> {
-    let mut req = client
+    let empty_headers = BTreeMap::new();
+    let resolved_headers = resolve_request_headers(url, referer, &empty_headers, ctx.user_agent);
+    let req = client
         .post(url.as_str())
+        .headers(resolved_headers)
         .header(ACCEPT, "*/*")
         .header("X-Requested-With", "XMLHttpRequest")
         .form(form);
-    if let Some(ref_url) = referer
-        && let Ok(val) = HeaderValue::from_str(ref_url.as_str())
-    {
-        req = req.header(REFERER, val);
-    }
 
     let resp = req
         .send()
@@ -2470,7 +2761,9 @@ async fn sleep_before_attempt(
     if let Some(delay) = next_delay.take() {
         tokio::time::sleep(delay).await;
     } else if attempt > 0 {
-        tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+        let seed = next_jitter_seed(url, attempt);
+        let delay = compute_backoff_with_jitter(None, attempt.saturating_sub(1), 300, seed);
+        tokio::time::sleep(delay).await;
     }
     if attempt > 0 {
         wait_for_host_cooldown(ctx.cooldowns, url).await;
@@ -2479,7 +2772,7 @@ async fn sleep_before_attempt(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal retry/cooldown helper avoids duplicating HTTP 429/5xx logic"
+    reason = "internal retry/cooldown helper avoids duplicating HTTP 429/503/5xx logic"
 )]
 fn should_retry_http_status(
     status: StatusCode,
@@ -2492,19 +2785,33 @@ fn should_retry_http_status(
     next_delay: &mut Option<Duration>,
     err: &ScrapeError,
 ) -> bool {
+    let seed = next_jitter_seed(final_url, attempt);
     if status == StatusCode::TOO_MANY_REQUESTS {
-        let delay = compute_rate_limit_delay(retry_after, attempt);
+        let delay = compute_backoff_with_jitter(retry_after, attempt, 1_200, seed);
         record_host_cooldown(ctx.cooldowns, req_url, delay);
         record_host_cooldown(ctx.cooldowns, final_url, delay);
         record_host_429_penalty(ctx.host_429_until, req_url);
         record_host_429_penalty(ctx.host_429_until, final_url);
         if attempt < max_retries {
-            warn!(%err, attempt, delay_ms = delay.as_millis(), "rate limited (HTTP 429), backing off");
+            warn!(%err, attempt, delay_ms = delay.as_millis(), "rate limited (HTTP 429), backing off with jitter");
+            *next_delay = Some(delay);
+            return true;
+        }
+    } else if status == StatusCode::SERVICE_UNAVAILABLE {
+        let delay = compute_backoff_with_jitter(retry_after, attempt, 800, seed);
+        if retry_after.is_some() {
+            record_host_cooldown(ctx.cooldowns, req_url, delay);
+            record_host_cooldown(ctx.cooldowns, final_url, delay);
+        }
+        if attempt < max_retries {
+            warn!(%err, attempt, delay_ms = delay.as_millis(), "service unavailable (HTTP 503), backing off with jitter");
             *next_delay = Some(delay);
             return true;
         }
     } else if status.is_server_error() && attempt < max_retries {
-        warn!(%err, attempt, "transient http status, retrying");
+        let delay = compute_backoff_with_jitter(None, attempt, 500, seed);
+        warn!(%err, attempt, delay_ms = delay.as_millis(), "transient 5xx http status, retrying with backoff");
+        *next_delay = Some(delay);
         return true;
     }
     false
@@ -2520,15 +2827,19 @@ async fn fetch_json_with_client(
 ) -> Result<FetchedPage, ScrapeError> {
     let mut last_err: Option<ScrapeError> = None;
     let mut next_delay: Option<Duration> = None;
+    let mut explicit_headers = BTreeMap::new();
+    if let Some(ua) = user_agent_override {
+        explicit_headers.insert("User-Agent".to_owned(), ua.to_owned());
+    }
     for attempt in 0..=MAX_RETRIES {
         sleep_before_attempt(attempt, &mut next_delay, url, ctx).await;
 
-        let mut req = client.get(url.as_str()).header(ACCEPT, "application/json");
-        if let Some(ua) = user_agent_override
-            && let Ok(val) = HeaderValue::from_str(ua)
-        {
-            req = req.header(USER_AGENT, val);
-        }
+        let resolved_headers =
+            resolve_request_headers(url, None, &explicit_headers, ctx.user_agent);
+        let req = client
+            .get(url.as_str())
+            .headers(resolved_headers)
+            .header(ACCEPT, "application/json");
 
         match req.send().await {
             Ok(response) => {
@@ -2578,6 +2889,8 @@ async fn fetch_json_with_client(
                 let retryable = err.is_timeout() || err.is_connect();
                 let mapped = map_transport_err(err, proxy_ep, url, ctx.timeout_secs);
                 if retryable && attempt < MAX_RETRIES {
+                    let seed = next_jitter_seed(url, attempt);
+                    next_delay = Some(compute_backoff_with_jitter(None, attempt, 350, seed));
                     warn!(%mapped, attempt, service, "transient api transport error, retrying");
                     last_err = Some(mapped);
                     continue;
@@ -2753,19 +3066,18 @@ async fn fetch_image_with_client(
         .map_or(ctx.timeout_secs, |d| d.as_secs().max(1));
     let mut last_err: Option<ScrapeError> = None;
     let mut next_delay: Option<Duration> = None;
+    let empty_headers = BTreeMap::new();
     for attempt in 0..=max_retries {
         sleep_before_attempt(attempt, &mut next_delay, url, ctx).await;
 
+        let resolved_headers =
+            resolve_request_headers(url, referer, &empty_headers, ctx.user_agent);
         let mut req = client
             .get(url.as_str())
+            .headers(resolved_headers)
             .header(ACCEPT, "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
         if let Some(custom_timeout) = options.timeout {
             req = req.timeout(custom_timeout);
-        }
-        if let Some(ref_url) = referer
-            && let Ok(val) = HeaderValue::from_str(ref_url.as_str())
-        {
-            req = req.header(REFERER, val);
         }
 
         match req.send().await {
@@ -2802,6 +3114,8 @@ async fn fetch_image_with_client(
                 let retryable = err.is_timeout() || err.is_connect();
                 let mapped = map_transport_err(err, proxy_ep, url, effective_timeout_secs);
                 if retryable && attempt < max_retries {
+                    let seed = next_jitter_seed(url, attempt);
+                    next_delay = Some(compute_backoff_with_jitter(None, attempt, 350, seed));
                     last_err = Some(mapped);
                     continue;
                 }
@@ -2835,20 +3149,13 @@ async fn fetch_text_headers_with_client(
 ) -> Result<FetchedPage, ScrapeError> {
     let mut last_err: Option<ScrapeError> = None;
     let mut next_delay: Option<Duration> = None;
+    let explicit_headers = headers_slice_to_map(headers);
     for attempt in 0..=MAX_RETRIES {
         sleep_before_attempt(attempt, &mut next_delay, url, ctx).await;
 
-        let mut req = client.get(url.as_str());
-        for &(k, v) in headers {
-            if is_safe_custom_header(k)
-                && let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(v),
-                )
-            {
-                req = req.header(name, val);
-            }
-        }
+        let resolved_headers =
+            resolve_request_headers(url, None, &explicit_headers, ctx.user_agent);
+        let req = client.get(url.as_str()).headers(resolved_headers);
 
         match req.send().await {
             Ok(response) => {
@@ -2897,6 +3204,8 @@ async fn fetch_text_headers_with_client(
                 let retryable = err.is_timeout() || err.is_connect();
                 let mapped = map_transport_err(err, proxy_ep, url, ctx.timeout_secs);
                 if retryable && attempt < MAX_RETRIES {
+                    let seed = next_jitter_seed(url, attempt);
+                    next_delay = Some(compute_backoff_with_jitter(None, attempt, 350, seed));
                     last_err = Some(mapped);
                     continue;
                 }
@@ -2921,47 +3230,74 @@ async fn fetch_api_bytes_with_client(
     proxy_ep: Option<&ProxyEndpoint>,
     ctx: FetchCtx<'_>,
 ) -> Result<FetchedBytes, ScrapeError> {
-    let mut req = client.get(url.as_str());
-    for &(k, v) in headers {
-        if is_safe_custom_header(k)
-            && let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(v),
-            )
-        {
-            req = req.header(name, val);
+    let mut last_err: Option<ScrapeError> = None;
+    let mut next_delay: Option<Duration> = None;
+    let explicit_headers = headers_slice_to_map(headers);
+    for attempt in 0..=MAX_RETRIES {
+        sleep_before_attempt(attempt, &mut next_delay, url, ctx).await;
+
+        let resolved_headers =
+            resolve_request_headers(url, None, &explicit_headers, ctx.user_agent);
+        let req = client.get(url.as_str()).headers(resolved_headers);
+
+        match req.send().await {
+            Ok(response) => {
+                let status = response.status();
+                if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                    return Err(ScrapeError::Proxy(
+                        "proxy authentication failed (HTTP 407)".to_owned(),
+                    ));
+                }
+                let retry_after = parse_retry_after_secs(response.headers());
+                let content_type = extract_media_type(response.headers())
+                    .unwrap_or_else(|| "application/octet-stream".to_owned());
+                let final_url = response.url().clone();
+                let bytes =
+                    read_bounded_bytes(response, MAX_HTML_BYTES, &final_url, ctx.limiter).await?;
+                if status.is_success() {
+                    return Ok(FetchedBytes {
+                        bytes,
+                        content_type,
+                    });
+                }
+                let snippet = String::from_utf8_lossy(&bytes).into_owned();
+                let err = map_api_error_status(service, status, &final_url, retry_after, &snippet);
+                if should_retry_http_status(
+                    status,
+                    retry_after,
+                    attempt,
+                    MAX_RETRIES,
+                    url,
+                    &final_url,
+                    &ctx,
+                    &mut next_delay,
+                    &err,
+                ) {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+            Err(err) => {
+                let retryable = err.is_timeout() || err.is_connect();
+                let mapped = map_transport_err(err, proxy_ep, url, ctx.timeout_secs);
+                if retryable && attempt < MAX_RETRIES {
+                    let seed = next_jitter_seed(url, attempt);
+                    next_delay = Some(compute_backoff_with_jitter(None, attempt, 350, seed));
+                    last_err = Some(mapped);
+                    continue;
+                }
+                return Err(mapped);
+            }
         }
     }
 
-    let response = req
-        .send()
-        .await
-        .map_err(|e| map_transport_err(e, proxy_ep, url, ctx.timeout_secs))?;
-    let status = response.status();
-    if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-        return Err(ScrapeError::Proxy(
-            "proxy authentication failed (HTTP 407)".to_owned(),
-        ));
-    }
-    let retry_after = parse_retry_after_secs(response.headers());
-    let content_type = extract_media_type(response.headers())
-        .unwrap_or_else(|| "application/octet-stream".to_owned());
-    let final_url = response.url().clone();
-    let bytes = read_bounded_bytes(response, MAX_HTML_BYTES, &final_url, ctx.limiter).await?;
-    if status.is_success() {
-        return Ok(FetchedBytes {
-            bytes,
-            content_type,
-        });
-    }
-    let snippet = String::from_utf8_lossy(&bytes).into_owned();
-    Err(map_api_error_status(
-        service,
-        status,
-        &final_url,
-        retry_after,
-        &snippet,
-    ))
+    Err(last_err.unwrap_or_else(|| ScrapeError::ApiFailure {
+        service: service.to_owned(),
+        url: url.as_str().to_owned(),
+        status: Some(500),
+        detail: "exhausted api retries".to_owned(),
+    }))
 }
 
 #[expect(
@@ -2987,26 +3323,16 @@ async fn fetch_image_headers_with_client(
     for attempt in 0..=max_retries {
         sleep_before_attempt(attempt, &mut next_delay, url, ctx).await;
 
-        let mut req = client
-            .get(url.as_str())
-            .header(ACCEPT, "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+        let mut resolved_headers = resolve_request_headers(url, referer, headers, ctx.user_agent);
+        if !resolved_headers.contains_key(ACCEPT) {
+            resolved_headers.insert(
+                ACCEPT,
+                HeaderValue::from_static("image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
+            );
+        }
+        let mut req = client.get(url.as_str()).headers(resolved_headers);
         if let Some(custom_timeout) = options.timeout {
             req = req.timeout(custom_timeout);
-        }
-        if let Some(ref_url) = referer
-            && let Ok(val) = HeaderValue::from_str(ref_url.as_str())
-        {
-            req = req.header(REFERER, val);
-        }
-        for (k, v) in headers {
-            if is_safe_custom_header(k)
-                && let (Ok(name), Ok(val)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(v),
-                )
-            {
-                req = req.header(name, val);
-            }
         }
 
         match req.send().await {
@@ -3052,6 +3378,8 @@ async fn fetch_image_headers_with_client(
                 let retryable = err.is_timeout() || err.is_connect();
                 let mapped = map_transport_err(err, proxy_ep, url, effective_timeout_secs);
                 if retryable && attempt < max_retries {
+                    let seed = next_jitter_seed(url, attempt);
+                    next_delay = Some(compute_backoff_with_jitter(None, attempt, 350, seed));
                     last_err = Some(mapped);
                     continue;
                 }
@@ -4255,6 +4583,309 @@ mod tests {
             .fetch_html(&url)
             .await
             .expect_err("pre-cancelled client must abort before touching network");
-        assert!(matches!(err, ScrapeError::Cancelled));
+        assert!(
+            matches!(err, ScrapeError::Cancelled),
+            "pre-cancelled fetch must return ScrapeError::Cancelled"
+        );
+    }
+
+    #[test]
+    fn parses_numeric_and_http_date_retry_after_and_computes_bounded_jittered_backoff() {
+        let mut h_num = HeaderMap::new();
+        h_num.insert(RETRY_AFTER, HeaderValue::from_static("7"));
+        let base_now = UNIX_EPOCH + Duration::from_secs(1_760_000_000);
+        assert_eq!(
+            parse_retry_after_secs_at(&h_num, base_now),
+            Some(7),
+            "numeric Retry-After must parse verbatim"
+        );
+
+        // RFC 9110 IMF-fixdate: 2015-10-21T07:28:00Z = 1_445_412_480
+        let rfc_now = UNIX_EPOCH + Duration::from_secs(1_445_412_472);
+        let mut h_date = HeaderMap::new();
+        h_date.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(
+            parse_retry_after_secs_at(&h_date, rfc_now),
+            Some(8),
+            "IMF-fixdate Retry-After must resolve delta seconds accurately"
+        );
+
+        // Past HTTP-date must clamp cleanly to 0 (then 1s minimum delay).
+        let later_now = UNIX_EPOCH + Duration::from_secs(1_445_412_500);
+        assert_eq!(
+            parse_retry_after_secs_at(&h_date, later_now),
+            Some(0),
+            "past HTTP-date Retry-After must return 0 delta"
+        );
+
+        // Invalid header yields None.
+        let mut h_bad = HeaderMap::new();
+        h_bad.insert(RETRY_AFTER, HeaderValue::from_static("not-a-date"));
+        assert_eq!(
+            parse_retry_after_secs_at(&h_bad, rfc_now),
+            None,
+            "malformed Retry-After must return None"
+        );
+
+        // Bounded exponential backoff with jitter: strictly within [base*2^attempt, min(15s, base*2^attempt + max_jitter)].
+        let d0 = compute_backoff_with_jitter(None, 0, 1_200, 11);
+        let d1 = compute_backoff_with_jitter(None, 1, 1_200, 11);
+        let d2 = compute_backoff_with_jitter(None, 2, 1_200, 11);
+        let d_cap = compute_backoff_with_jitter(None, 8, 1_200, 99);
+        assert!(
+            d0 >= Duration::from_millis(1_200) && d0 <= Duration::from_millis(1_500),
+            "attempt 0 jittered backoff must stay within [1200ms, 1500ms], got {d0:?}"
+        );
+        assert!(
+            d1 >= Duration::from_millis(2_400) && d1 <= Duration::from_millis(2_900),
+            "attempt 1 jittered backoff must double and stay bounded, got {d1:?}"
+        );
+        assert!(
+            d2 >= Duration::from_millis(4_800) && d2 <= Duration::from_millis(5_300),
+            "attempt 2 jittered backoff must stay bounded, got {d2:?}"
+        );
+        assert!(
+            d_cap <= Duration::from_secs(MAX_RETRY_AFTER_SECS),
+            "extreme attempts must clamp at MAX_RETRY_AFTER_SECS (15s), got {d_cap:?}"
+        );
+
+        let d_retry_cap = compute_backoff_with_jitter(Some(120), 0, 1_200, 42);
+        assert_eq!(
+            d_retry_cap,
+            Duration::from_secs(MAX_RETRY_AFTER_SECS),
+            "excessive Retry-After with jitter must never exceed 15s ceiling"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_503_with_retry_after_backs_off_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0_u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let resp: &[u8] = if idx == 0 {
+                        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                    };
+                    let _ = sock.write_all(resp).await;
+                }
+            }
+        });
+
+        let ep = ProxyEndpoint {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            username: None,
+            password: None,
+        };
+        let client = HttpClient::with_policy(HttpPolicy {
+            proxy: ProxyConfig {
+                enabled: true,
+                default_proxy: ep,
+                allow_direct_fallback: false,
+                domain_rules: Vec::new(),
+            },
+            ..HttpPolicy::default()
+        })
+        .unwrap();
+
+        let started = Instant::now();
+        let url = Url::parse("http://retry503.example.com/api/list").unwrap();
+        let fetched = client
+            .fetch_text_with_headers(&url, &[("Accept", "application/json")], "test_503")
+            .await
+            .expect("HTTP 503 with Retry-After must back off and recover");
+        assert_eq!(
+            fetched.html, "{\"ok\":true}",
+            "recovered 503 body must match"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(850),
+            "HTTP 503 Retry-After: 1 must honor backoff delay before retrying"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dedup_inflight_preserves_error_variants_and_keys_custom_headers() {
+        let url = Url::parse("https://example.com/api/title#frag").unwrap();
+        let url_no_frag = Url::parse("https://example.com/api/title").unwrap();
+        let h1 = headers_slice_to_map(&[("X-From", "https://ganma.jp/web")]);
+        let h2 = headers_slice_to_map(&[("x-from", "https://ganma.jp/web")]);
+        let h3 = headers_slice_to_map(&[("X-From", "https://other.example")]);
+
+        assert_eq!(
+            canonical_inflight_key("text", &url, None, &h1),
+            canonical_inflight_key("text", &url_no_frag, None, &h2),
+            "fragments and header name casing must normalize to identical single-flight keys"
+        );
+        assert_ne!(
+            canonical_inflight_key("text", &url, None, &h1),
+            canonical_inflight_key("text", &url, None, &h3),
+            "distinct custom header values must NOT coalesce onto the same flight"
+        );
+
+        let map: InFlightMap<String> = DashMap::new();
+        let target = Url::parse("https://example.com/missing").unwrap();
+        let run = || {
+            let map = &map;
+            let target = target.clone();
+            async move {
+                dedup_inflight(
+                    map,
+                    "html|https://example.com/missing".to_owned(),
+                    None,
+                    || async move {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        Err(ScrapeError::HttpStatus {
+                            status: 404,
+                            url: target,
+                        })
+                    },
+                )
+                .await
+            }
+        };
+        let (r1, r2) = tokio::join!(run(), run());
+        assert!(
+            matches!(r1, Err(ScrapeError::HttpStatus { status: 404, .. })),
+            "leader error must remain HttpStatus(404)"
+        );
+        assert!(
+            matches!(r2, Err(ScrapeError::HttpStatus { status: 404, .. })),
+            "coalesced follower must preserve HttpStatus(404) instead of degrading to Proxy"
+        );
+        assert!(
+            map.is_empty(),
+            "in-flight map must be empty after completion"
+        );
+    }
+
+    #[test]
+    fn resolve_request_headers_injects_platform_defaults_without_overwriting_explicit_adapter_headers()
+     {
+        // 1. All 26 built-in JP portals receive realistic UA, Referer, and Origin defaults.
+        for portal in crate::source::jp::jp_portal_catalog() {
+            let url = Url::parse(portal.base_url).expect("valid JP portal base_url");
+            let headers = resolve_request_headers(&url, None, &BTreeMap::new(), DEFAULT_USER_AGENT);
+            assert_eq!(
+                headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+                Some(DEFAULT_USER_AGENT),
+                "portal {} must receive DEFAULT_USER_AGENT when omitted",
+                portal.id
+            );
+            assert!(
+                headers.contains_key(REFERER),
+                "portal {} must receive default Referer",
+                portal.id
+            );
+            assert!(
+                headers.contains_key(ORIGIN),
+                "portal {} must receive default Origin",
+                portal.id
+            );
+        }
+
+        // 2. Platform-required extra headers are injected for pixiv Comic and GANMA! CDNs.
+        let pixiv_cdn = Url::parse("https://i.pximg.net/c/page01.jpg").unwrap();
+        let pixiv_headers =
+            resolve_request_headers(&pixiv_cdn, None, &BTreeMap::new(), DEFAULT_USER_AGENT);
+        assert_eq!(
+            pixiv_headers.get(REFERER).and_then(|v| v.to_str().ok()),
+            Some("https://comic.pixiv.net/"),
+            "pximg CDN must inherit comic.pixiv.net Referer"
+        );
+        assert_eq!(
+            pixiv_headers
+                .get("x-requested-with")
+                .and_then(|v| v.to_str().ok()),
+            Some("pixivcomic"),
+            "pximg CDN must receive X-Requested-With: pixivcomic"
+        );
+
+        let ganma_img = Url::parse("https://cdn.ganma.jp/pages/1.jpg").unwrap();
+        let ganma_headers =
+            resolve_request_headers(&ganma_img, None, &BTreeMap::new(), DEFAULT_USER_AGENT);
+        assert_eq!(
+            ganma_headers.get("x-from").and_then(|v| v.to_str().ok()),
+            Some("https://ganma.jp/web"),
+            "GANMA! CDN must receive X-From header"
+        );
+
+        // 3. Explicit adapter Referer and User-Agent must NEVER be overwritten.
+        let mut explicit = BTreeMap::new();
+        explicit.insert(
+            "Referer".to_owned(),
+            "https://custom-adapter.example/episode/42".to_owned(),
+        );
+        explicit.insert("User-Agent".to_owned(), "RtMaga-MangaDex/4.0".to_owned());
+        let api_url = Url::parse("https://api.mangadex.org/manga").unwrap();
+        let explicit_ref = Url::parse("https://ignored-fallback.example/").unwrap();
+        let resolved =
+            resolve_request_headers(&api_url, Some(&explicit_ref), &explicit, DEFAULT_USER_AGENT);
+        assert_eq!(
+            resolved.get(REFERER).and_then(|v| v.to_str().ok()),
+            Some("https://custom-adapter.example/episode/42"),
+            "explicit adapter Referer must never be overwritten"
+        );
+        assert_eq!(
+            resolved.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+            Some("RtMaga-MangaDex/4.0"),
+            "explicit adapter User-Agent must never be overwritten"
+        );
+
+        // 4. Generic external host falls back cleanly to origin Referer + DEFAULT_USER_AGENT.
+        let generic_url = Url::parse("https://cdn.generic-manga.org/ch1/01.webp").unwrap();
+        let generic_headers = resolve_request_headers(&generic_url, None, &BTreeMap::new(), "");
+        assert_eq!(
+            generic_headers.get(REFERER).and_then(|v| v.to_str().ok()),
+            Some("https://cdn.generic-manga.org/"),
+            "unknown host must fall back cleanly to origin Referer"
+        );
+        assert_eq!(
+            generic_headers
+                .get(USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+            Some(DEFAULT_USER_AGENT),
+            "empty policy UA must fall back cleanly to DEFAULT_USER_AGENT"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_client_enforces_conservative_per_host_image_concurrency_cap() {
+        let client = HttpClient::with_policy(HttpPolicy {
+            max_conn_per_host: 8,
+            ..HttpPolicy::default()
+        })
+        .expect("valid policy");
+        let jp_url = Url::parse("https://cdn-ak-img.shonenjumpplus.com/p1.jpg").unwrap();
+        let ext_url = Url::parse("https://images.example-manga.org/p1.jpg").unwrap();
+
+        assert_eq!(
+            client
+                .inner
+                .img_limiter
+                .effective_limit_for_host(jp_url.host_str().unwrap()),
+            crate::throttle::JP_PORTAL_MAX_CONCURRENT_PER_HOST,
+            "JP portal image fetches must clamp at 3 concurrent requests even when policy is higher"
+        );
+        assert_eq!(
+            client
+                .inner
+                .img_limiter
+                .effective_limit_for_host(ext_url.host_str().unwrap()),
+            DEFAULT_MAX_CONCURRENT_PER_HOST,
+            "external image fetches must clamp at 4 concurrent requests and never double to 8-12"
+        );
     }
 }

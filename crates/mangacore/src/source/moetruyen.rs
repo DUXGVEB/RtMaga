@@ -231,6 +231,17 @@ pub fn parse_catalog_html(
                 let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
                 if txt.is_empty() { None } else { Some(txt) }
             });
+        let chapter_count = latest_chapter
+            .as_deref()
+            .and_then(extract_chapter_number)
+            .and_then(moetruyen_chapter_count_u32);
+        let updated_at = card
+            .select(cached_sel("time, .time, .time-ago, .updated-at"))
+            .find_map(|el| {
+                let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
+                if txt.is_empty() { None } else { Some(txt) }
+            });
+        let genres = extract_moetruyen_card_genres(card);
 
         let source_id = extract_source_id(&resolved);
         entries.push(CatalogEntry {
@@ -240,10 +251,10 @@ pub fn parse_catalog_html(
             cover,
             latest_chapter,
             status: None,
-            genres: Vec::new(),
+            genres,
             source_id,
-            chapter_count: None,
-            updated_at: None,
+            chapter_count,
+            updated_at,
         });
     }
 
@@ -253,7 +264,9 @@ pub fn parse_catalog_html(
         .map(|(_, v)| v.trim().to_owned())
         .filter(|v| !v.is_empty());
 
-    if entries.is_empty() && query.is_none() {
+    let is_filtered_listing = is_moetruyen_filtered_listing(page_url, html);
+
+    if entries.is_empty() && query.is_none() && !is_filtered_listing {
         return Err(ScrapeError::NotRecognized {
             url: page_url.clone(),
             reason: "MoeTruyen catalog parser found no valid manga entries",
@@ -261,7 +274,7 @@ pub fn parse_catalog_html(
     }
 
     let pagination = extract_moetruyen_pagination(&doc, &base, page_url);
-    let filter_schema = crate::parse::filters::extract_generic_filter_schema(&doc, &base, None);
+    let filter_schema = moetruyen_filter_schema(&base, Some(&doc));
     let title = match &query {
         Some(q) => format!("MoeTruyen: {q}"),
         None if url_kind == UrlKind::WebsiteHome => "MoeTruyen".to_owned(),
@@ -281,6 +294,57 @@ pub fn parse_catalog_html(
         pagination,
         filter_schema,
     })
+}
+
+fn moetruyen_chapter_count_u32(val: f32) -> Option<u32> {
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped finite non-negative chapter number"
+    )]
+    Some(val.floor().min(f32::from(u16::MAX)) as u32)
+}
+
+fn extract_moetruyen_card_genres(card: ElementRef<'_>) -> Vec<String> {
+    let mut genres = Vec::new();
+    for g_el in card.select(cached_sel(
+        "a[href*='/genres/'], a[href*='/tags/'], .genre, .tag, .manga-tag",
+    )) {
+        let g = clean_text(&g_el.text().collect::<Vec<_>>().join(" "));
+        if g.len() >= 2
+            && g.len() <= 36
+            && !g.to_ascii_lowercase().starts_with("chap")
+            && !genres
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&g))
+        {
+            genres.push(g);
+            if genres.len() >= 12 {
+                break;
+            }
+        }
+    }
+    genres
+}
+
+fn is_moetruyen_filtered_listing(page_url: &Url, html: &str) -> bool {
+    let path_low = page_url.path().to_ascii_lowercase();
+    let has_filter_target = path_low.starts_with("/genres/")
+        || path_low.starts_with("/tags/")
+        || page_url.query_pairs().any(|(k, v)| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "genre" | "genres" | "tag" | "tags" | "status" | "sort" | "order"
+            ) && !v.trim().is_empty()
+        });
+    let has_shell = html.to_ascii_lowercase().contains("moetruyen")
+        || html.contains("/manga")
+        || html.contains("manga-grid");
+    has_filter_target && has_shell
 }
 
 fn find_card_ancestor(anchor: ElementRef<'_>) -> ElementRef<'_> {
@@ -1077,4 +1141,170 @@ impl Source for MoeTruyenSource {
         let page = http.fetch_html(url).await?;
         parse_chapter_html(&page.html, &page.final_url)
     }
+}
+
+/// Builds a `MoeTruyen` [`crate::parse::filters::SiteFilterSchema`], harvesting dynamic genre/tag
+/// links and `<form>` controls from `doc` when available and setting the `/manga` endpoint defaults.
+#[must_use]
+pub fn moetruyen_filter_schema(
+    base: &Url,
+    doc: Option<&Html>,
+) -> crate::parse::filters::SiteFilterSchema {
+    let origin = format!(
+        "{}://{}",
+        base.scheme(),
+        base.host_str().unwrap_or("moetruyen.net")
+    );
+    let mut schema = doc.map_or_else(crate::parse::filters::SiteFilterSchema::default, |d| {
+        crate::parse::filters::extract_generic_filter_schema(d, base, None)
+    });
+    if schema.filter_endpoint.is_none() {
+        schema.filter_endpoint = Some(format!("{origin}/manga"));
+    }
+    if schema.keyword_param.is_none() {
+        schema.keyword_param = Some("q".to_owned());
+    }
+    schema
+}
+
+fn resolve_moetruyen_tag_url(
+    origin: &str,
+    schema: &crate::parse::filters::SiteFilterSchema,
+    raw_tag: &str,
+) -> Option<Url> {
+    let want_norm = crate::parse::filters::normalize_tag_token(raw_tag);
+    schema
+        .tags
+        .iter()
+        .find(|t| {
+            t.id.eq_ignore_ascii_case(raw_tag)
+                || t.label.eq_ignore_ascii_case(raw_tag)
+                || (!want_norm.is_empty()
+                    && (crate::parse::filters::normalize_tag_token(&t.id) == want_norm
+                        || crate::parse::filters::normalize_tag_token(&t.label) == want_norm))
+        })
+        .and_then(|t| t.url.as_deref())
+        .and_then(|u| Url::parse(u).ok())
+        .or_else(|| {
+            let slug = want_norm.replace(' ', "-");
+            if slug.is_empty() {
+                None
+            } else {
+                Url::parse(&format!("{origin}/genres/{slug}")).ok()
+            }
+        })
+}
+
+/// Builds a `MoeTruyen` filtered catalog/tag/search URL with clean unfiltered reset when empty.
+pub(crate) fn build_moetruyen_filtered_url(
+    base_url: &Url,
+    current_url: Option<&Url>,
+    schema: &crate::parse::filters::SiteFilterSchema,
+    clean_q: Option<&str>,
+    filters: &crate::parse::filters::CatalogFilterQuery,
+    page_num: u32,
+) -> Result<(Url, crate::parse::filters::UnhandledFilterMask), ScrapeError> {
+    let origin = format!(
+        "{}://{}",
+        base_url.scheme(),
+        base_url.host_str().unwrap_or("moetruyen.net")
+    );
+    let mut unhandled = crate::parse::filters::UnhandledFilterMask {
+        include_tags: !filters.include_tags.is_empty(),
+        exclude_tags: !filters.exclude_tags.is_empty(),
+        min_chapters: filters.min_chapters.unwrap_or(0) > 0,
+        updated_within: filters.updated_within != crate::parse::filters::UpdatedWithinFilter::Any,
+    };
+
+    if filters.is_empty() && clean_q.is_none() {
+        let mut u = match current_url {
+            Some(cur) if cur.path() == "/" || cur.path().eq_ignore_ascii_case("/manga") => {
+                let mut clean = cur.clone();
+                clean.set_query(None);
+                clean
+            }
+            _ => Url::parse(&format!("{origin}/manga"))
+                .map_err(|e| ScrapeError::InvalidUrl(e.to_string()))?,
+        };
+        if page_num > 1 {
+            u.query_pairs_mut()
+                .append_pair("page", &page_num.to_string());
+        }
+        return Ok((u, unhandled));
+    }
+
+    if schema.include_tag_param.is_none()
+        && !filters.include_tags.is_empty()
+        && clean_q.is_none()
+        && let Some(mut tag_url) =
+            resolve_moetruyen_tag_url(&origin, schema, &filters.include_tags[0])
+    {
+        if filters.include_tags.len() == 1 {
+            unhandled.include_tags = false;
+        }
+        if page_num > 1 {
+            tag_url
+                .query_pairs_mut()
+                .append_pair("page", &page_num.to_string());
+        }
+        return Ok((tag_url, unhandled));
+    }
+
+    let mut target = schema
+        .filter_endpoint
+        .as_deref()
+        .and_then(|ep| Url::parse(ep).ok())
+        .or_else(|| Url::parse(&format!("{origin}/manga")).ok())
+        .unwrap_or_else(|| base_url.clone());
+    target.set_query(None);
+
+    {
+        let mut qp = target.query_pairs_mut();
+        if let Some(q) = clean_q {
+            let kw = schema.keyword_param.as_deref().unwrap_or("q");
+            qp.append_pair(kw, q);
+        }
+        if !filters.include_tags.is_empty()
+            && let Some(param) = schema.include_tag_param.as_deref()
+        {
+            if schema.comma_joined_tags {
+                qp.append_pair(param, &filters.include_tags.join(","));
+            } else {
+                for t in &filters.include_tags {
+                    qp.append_pair(param, t);
+                }
+            }
+            unhandled.include_tags = false;
+        }
+        if !filters.exclude_tags.is_empty()
+            && let Some(param) = schema.exclude_tag_param.as_deref()
+        {
+            if schema.comma_joined_tags {
+                qp.append_pair(param, &filters.exclude_tags.join(","));
+            } else {
+                for t in &filters.exclude_tags {
+                    qp.append_pair(param, t);
+                }
+            }
+            unhandled.exclude_tags = false;
+        }
+        if let Some(min_ch) = filters.min_chapters.filter(|&n| n > 0)
+            && let Some(param) = schema.min_chapters_param.as_deref()
+        {
+            qp.append_pair(param, &min_ch.to_string());
+            unhandled.min_chapters = false;
+        }
+        for (k, vals) in &filters.extra {
+            for v in vals {
+                if !v.trim().is_empty() {
+                    qp.append_pair(k, v.trim());
+                }
+            }
+        }
+        if page_num > 1 {
+            qp.append_pair("page", &page_num.to_string());
+        }
+    }
+
+    Ok((target, unhandled))
 }

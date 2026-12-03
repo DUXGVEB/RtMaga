@@ -10,7 +10,7 @@ use rand::Rng;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -59,6 +59,29 @@ pub(crate) struct UpdateProgress {
 pub(crate) struct UpdateSummary {
     pub checked: usize,
     pub found: Vec<FoundUpdate>,
+    pub cancelled: bool,
+}
+
+/// Immediately cancels any active manual or scheduled chapter-update check.
+pub(crate) fn cancel_update_check(app: &AppHandle, state: &AppState) -> u64 {
+    let next = state
+        .update_cancel_gen
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    let _ = state.update_cancel_tx.send_replace(next);
+    let _ = app.emit("updates://progress", UpdateProgress { done: 0, total: 0 });
+    next
+}
+
+async fn wait_for_update_cancel(cancel_rx: &mut watch::Receiver<u64>, expected_gen: u64) {
+    loop {
+        if *cancel_rx.borrow() != expected_gen {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Spawns or restarts the background update loop according to current [`crate::settings::Settings`].
@@ -107,6 +130,10 @@ impl Drop for RunGuard<'_> {
 /// # Errors
 ///
 /// Returns [`AppError::Db`] if reading history cannot be queried.
+#[expect(
+    clippy::too_many_lines,
+    reason = "runs multi-host update check with cancellation guard, per-host bucket scheduling, and progress emissions"
+)]
 pub(crate) async fn run_update_check(
     app: &AppHandle,
     state: &Arc<AppState>,
@@ -121,9 +148,12 @@ pub(crate) async fn run_update_check(
         return Ok(UpdateSummary {
             checked: 0,
             found: Vec::new(),
+            cancelled: false,
         });
     }
     let _guard = RunGuard(&state.update_check_running);
+    let run_gen = state.update_cancel_gen.load(Ordering::Acquire);
+    let mut cancel_rx = state.update_cancel_tx.subscribe();
 
     let settings = state.current_settings().await;
     let now = now_unix_secs();
@@ -144,6 +174,7 @@ pub(crate) async fn run_update_check(
         return Ok(UpdateSummary {
             checked: 0,
             found: Vec::new(),
+            cancelled: false,
         });
     }
 
@@ -178,21 +209,61 @@ pub(crate) async fn run_update_check(
         let state_ref = Arc::clone(state);
         let app_clone = app.clone();
         let done_ref = Arc::clone(&done_counter);
+        let task_cancel_rx = cancel_rx.clone();
         set.spawn(async move {
-            let Ok(_permit) = sem.acquire().await else {
-                return (Vec::new(), 0_usize);
+            let mut sem_cancel_rx = task_cancel_rx.clone();
+            let permit = tokio::select! {
+                biased;
+                () = wait_for_update_cancel(&mut sem_cancel_rx, run_gen) => return (Vec::new(), 0_usize),
+                res = sem.acquire() => match res {
+                    Ok(p) => p,
+                    Err(_) => return (Vec::new(), 0_usize),
+                }
             };
-            check_host_bucket(&app_clone, &state_ref, bucket, &done_ref, total).await
+            let _permit = permit;
+            check_host_bucket(
+                &app_clone,
+                &state_ref,
+                bucket,
+                &done_ref,
+                total,
+                task_cancel_rx,
+                run_gen,
+            )
+            .await
         });
     }
 
     let mut found = Vec::new();
     let mut created_notifications = 0_usize;
-    while let Some(res) = set.join_next().await {
-        if let Ok((host_found, host_notifs)) = res {
-            found.extend(host_found);
-            created_notifications += host_notifs;
+    let mut cancelled = false;
+    loop {
+        tokio::select! {
+            biased;
+            () = wait_for_update_cancel(&mut cancel_rx, run_gen) => {
+                set.abort_all();
+                cancelled = true;
+                break;
+            }
+            next = set.join_next() => {
+                let Some(res) = next else {
+                    break;
+                };
+                if let Ok((host_found, host_notifs)) = res {
+                    found.extend(host_found);
+                    created_notifications += host_notifs;
+                }
+            }
         }
+    }
+
+    if cancelled || state.update_cancel_gen.load(Ordering::Acquire) != run_gen {
+        let _ = app.emit("updates://progress", UpdateProgress { done: 0, total: 0 });
+        return Ok(UpdateSummary {
+            checked: done_counter.load(Ordering::Relaxed),
+            found: Vec::new(),
+            cancelled: true,
+        });
     }
 
     let _ = app.emit("updates://progress", UpdateProgress { done: total, total });
@@ -212,6 +283,7 @@ pub(crate) async fn run_update_check(
     Ok(UpdateSummary {
         checked: total,
         found,
+        cancelled: false,
     })
 }
 
@@ -221,26 +293,41 @@ async fn check_host_bucket(
     bucket: Vec<MangaRow>,
     done_counter: &AtomicUsize,
     total: usize,
+    mut cancel_rx: watch::Receiver<u64>,
+    run_gen: u64,
 ) -> (Vec<FoundUpdate>, usize) {
     let mut found = Vec::new();
     let mut created_notifications = 0_usize;
 
     for (idx, manga_row) in bucket.into_iter().enumerate() {
+        if *cancel_rx.borrow() != run_gen {
+            break;
+        }
         if idx > 0 {
             let jitter_ms = rand::thread_rng().gen_range(600_u64..=1200_u64);
-            tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+            tokio::select! {
+                biased;
+                () = wait_for_update_cancel(&mut cancel_rx, run_gen) => break,
+                () = tokio::time::sleep(Duration::from_millis(jitter_ms)) => {}
+            }
         }
 
         // Background updater NEVER launches headless Chromium and always yields to foreground traffic.
-        match state
-            .registry
-            .resolve_with_priority(
+        let resolved_opt = tokio::select! {
+            biased;
+            () = wait_for_update_cancel(&mut cancel_rx, run_gen) => break,
+            res = state.registry.resolve_with_priority(
                 &manga_row.url,
                 HeadlessPolicy::Disabled,
                 RequestPriority::Background,
-            )
-            .await
-        {
+            ) => res,
+        };
+
+        if *cancel_rx.borrow() != run_gen {
+            break;
+        }
+
+        match resolved_opt {
             Ok(resolved) => {
                 if let Some(resolved_manga) = resolved.as_manga()
                     && let Ok(discovered) = state

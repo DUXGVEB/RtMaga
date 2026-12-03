@@ -12,6 +12,7 @@
   } from "lucide-svelte";
   import { onMount } from "svelte";
   import { api } from "../api";
+  import { localizeDohProfileLabel } from "../i18n";
   import { collapseReveal, popoverPop } from "../motion";
   import { settingsStore } from "../stores/settings.svelte";
   import { toasts } from "../stores/toast.svelte";
@@ -215,9 +216,9 @@
                   onclick={() => selectProfile(profile.id)}
                   class="net-pill gpu-press"
                   class:net-pill-active={doh.profileId === profile.id}
-                  title={profile.description}
+                  title={settingsStore.value.language === "en" ? profile.description : localizeDohProfileLabel(selectedProvider.id, profile.id, profile.label, t)}
                 >
-                  {profile.label}
+                  {localizeDohProfileLabel(selectedProvider.id, profile.id, profile.label, t)}
                 </button>
               {/each}
             </div>
@@ -226,7 +227,9 @@
           {#if selectedProvider.requiresAccountId}
             <div transition:collapseReveal|local class="flex flex-col gap-1">
               <label class="text-xs font-medium" for="doh-account-id">
-                {selectedProvider.accountIdLabel ?? t.netAccountIdLabel}
+                {selectedProvider.id === "nextdns"
+                  ? t.netNextDnsProfileIdLabel
+                  : t.netAccountIdLabel}
               </label>
               <input
                 id="doh-account-id"
@@ -238,7 +241,7 @@
                     d.doh.customProfileId = val || null;
                   }, 250);
                 }}
-                placeholder="e.g. a1b2c3"
+                placeholder={t.netAccountIdPlaceholder}
                 class="rounded-lg border px-3 py-1.5 text-xs outline-none"
                 style="background-color: var(--surface); border-color: var(--border); color: var(--text);"
               />

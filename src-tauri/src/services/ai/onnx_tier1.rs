@@ -74,6 +74,7 @@ struct OrtTier1Runtime {
     env: ort::environment::Environment,
     det_session: ort::session::Session,
     rec_session: Option<ort::session::Session>,
+    rec_init_error: Option<String>,
     dict: Vec<String>,
     nmt_sessions: HashMap<String, OpusMtSession>,
 }
@@ -330,13 +331,29 @@ impl Tier1OnnxBackend {
                 })
                 .collect();
 
+            if detect_only && valid_groups.is_empty() {
+                drop(tmp_file);
+                let rgb = req.page.rgb.clone();
+                let boxes =
+                    tokio::task::spawn_blocking(move || detect_speech_bubbles_fallback(&rgb))
+                        .await
+                        .map_err(|e| AppError::Internal {
+                            message: format!("bubble detector task failed: {e}"),
+                        })?;
+                return Ok(Some(BackendPageResult {
+                    regions: fallback_boxes_to_regions(boxes),
+                    missing_nmt_packs: Vec::new(),
+                    error: None,
+                }));
+            }
+
             if valid_groups.is_empty() || detect_only {
                 drop(tmp_file);
                 let regions = valid_groups
                     .into_iter()
                     .enumerate()
                     .map(|(idx, g)| TranslatedRegionView {
-                        id: u32::try_from(idx).unwrap_or(u32::MAX),
+                        id: u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX),
                         text: String::new(),
                         source_text: None,
                         bbox: g.bbox,
@@ -555,13 +572,14 @@ impl Tier1OnnxBackend {
     ) -> Result<Option<BackendPageResult>, AppError> {
         let mut regions: Vec<TranslatedRegionView> = groups
             .iter()
-            .map(|(bbox, _)| TranslatedRegionView {
+            .enumerate()
+            .map(|(idx, (bbox, _))| TranslatedRegionView {
                 text: String::new(),
                 source_text: None,
                 bbox: *bbox,
                 confidence: 0.88,
-                id: 0,
-                rect: crate::services::ai::NormalizedRect::default(),
+                id: u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX),
+                rect: crate::services::ai::clustering::bbox_u16_to_normalized_rect(*bbox),
                 role: crate::services::ai::BubbleRole::default(),
             })
             .collect();
@@ -756,6 +774,19 @@ fn desktop_extract_ocr_boxes(
     let Some(rt) = guard.as_mut() else {
         return Ok(Vec::new());
     };
+    if rt.rec_session.is_none() {
+        return Err(AppError::Internal {
+            message: rt.rec_init_error.clone().unwrap_or_else(|| {
+                "OCR recognition model (ai-lite/rec.onnx) failed to load".to_owned()
+            }),
+        });
+    }
+    if rt.dict.len() <= 2 {
+        return Err(AppError::Internal {
+            message: "OCR character dictionary (ai-lite/inference.yml) is missing or empty"
+                .to_owned(),
+        });
+    }
     let line_boxes = run_ort_dbnet_det(&mut rt.det_session, rgb)?;
     let groups = group_line_boxes_into_bubble_groups(&line_boxes, focus_y);
     let mut out = Vec::with_capacity(groups.len());
@@ -1125,13 +1156,14 @@ fn is_cjk_or_kana(ch: char) -> bool {
 fn fallback_boxes_to_regions(boxes: Vec<[u16; 4]>) -> Vec<TranslatedRegionView> {
     boxes
         .into_iter()
-        .map(|bbox| TranslatedRegionView {
+        .enumerate()
+        .map(|(idx, bbox)| TranslatedRegionView {
             text: String::new(),
             source_text: None,
             bbox,
             confidence: 0.78,
-            id: 0,
-            rect: crate::services::ai::NormalizedRect::default(),
+            id: u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX),
+            rect: crate::services::ai::clustering::bbox_u16_to_normalized_rect(bbox),
             role: crate::services::ai::BubbleRole::default(),
         })
         .collect()
@@ -1539,10 +1571,19 @@ fn try_init_ort_runtime(model_dir: &Path) -> Result<OrtTier1Runtime, AppError> {
     let det_session = create_ort_session(&env, &det_path)?;
 
     let rec_path = model_dir.join("rec.onnx");
-    let rec_session = if rec_path.is_file() {
-        create_ort_session(&env, &rec_path).ok()
+    let (rec_session, rec_init_error) = if rec_path.is_file() {
+        match create_ort_session(&env, &rec_path) {
+            Ok(session) => (Some(session), None),
+            Err(err) => (None, Some(err.to_string())),
+        }
     } else {
-        None
+        (
+            None,
+            Some(format!(
+                "OCR recognition model not found at '{}'",
+                rec_path.display()
+            )),
+        )
     };
 
     let dict_path = model_dir.join("inference.yml");
@@ -1554,6 +1595,7 @@ fn try_init_ort_runtime(model_dir: &Path) -> Result<OrtTier1Runtime, AppError> {
         env,
         det_session,
         rec_session,
+        rec_init_error,
         dict,
         nmt_sessions: HashMap::new(),
     })

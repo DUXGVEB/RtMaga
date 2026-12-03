@@ -280,8 +280,8 @@
       onclick={() => {
         feedbackDraft.setPrefill({
           kind: "bug",
-          title: `[Source] ${report?.domain || targetUrl || error.code || "Error"}: ${error.title}`,
-          description: `URL: ${targetUrl || "-"}\nCode: ${error.code ?? "-"}\nDetail: ${error.detail}`,
+          title: `[${t.diagSourceReportPrefix}] ${report?.domain || targetUrl || error.code || t.errGenericTitle}: ${error.title}`,
+          description: `URL: ${targetUrl || "-"}\n${t.errTechCode}: ${error.code ?? "-"}\n${t.feedbackDescLabel}: ${error.detail}`,
           attachLogs: true,
         });
         router.goSettings("sources", "feedback");
@@ -347,7 +347,7 @@
                 {#each report.strategiesAttempted as st, i (`${st.strategy}-${i}`)}
                   <li>
                     {st.strategy}{st.adapterId ? ` (${st.adapterId})` : ""}: {st.outcome} ·
-                    cand={st.candidatesFound}, ok={st.validatedCount} ({st.durationMs}ms)
+                    {t.errTechStrategyStats(st.candidatesFound, st.validatedCount, st.durationMs)}
                   </li>
                 {/each}
               </ul>

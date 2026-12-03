@@ -19,15 +19,18 @@ use crate::services::ai::protocol::{GlossaryTerm, apply_glossary_substitution};
 pub(crate) const GG_BATCH_DELIMITER: &str = "\n|||\n";
 
 const GG_ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
+const GG_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 const MAX_ATTEMPTS: u32 = 3;
 const BASE_BACKOFF_MS: u64 = 400;
 const MAX_PROXY_CLIENTS: usize = 8;
+const MAX_BATCH_CHARS: usize = 3200;
+const MAX_GET_FALLBACK_CHARS: usize = 1200;
 
 static DIRECT_GG_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
-        .user_agent("Mozilla/5.0")
+        .user_agent(GG_USER_AGENT)
         .build()
         .map_err(|e| format!("failed to build direct google translate HTTP client: {e}"))
 });
@@ -38,19 +41,33 @@ static DELIM_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\s*[|｜](?:\s*[|｜]){1,2}\s*").expect("gg delimiter regex is valid")
 });
 
-/// Translates a slice of [`ClusteredBubble`]s in a single batched Google Translate request.
+/// Maps `RtMaga` UI language codes to Google Translate `tl` parameters.
+pub(crate) fn normalize_gg_target_lang(raw: &str) -> &str {
+    match raw.trim() {
+        "zh" | "ZH" | "zh-cn" | "zh-CN" | "zh_CN" | "zh-Hans" => "zh-CN",
+        "zh-tw" | "zh-TW" | "zh_TW" | "zh-Hant" => "zh-TW",
+        other => {
+            let trimmed = other.trim();
+            if trimmed.is_empty() { "en" } else { trimmed }
+        }
+    }
+}
+
+/// Translates a slice of [`ClusteredBubble`]s via batched Google Translate requests (chunked
+/// safely for long pages, with POST + GET fallback and strict JSON/non-empty validation).
 ///
 /// Returns `Ok(None)` immediately if `cancel_rx` changes away from `expected_gen`.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::Network`] if the HTTP client cannot be built or all retry attempts fail.
+/// Returns [`AppError::Network`] if the HTTP client cannot be built, the upstream returns an
+/// error or invalid payload, or all retry attempts fail.
 pub(crate) async fn translate_bubbles_gg(
     proxy: Option<&ProxyConfig>,
     bubbles: &[ClusteredBubble],
     target_lang: &str,
     glossary: &[GlossaryTerm],
-    mut cancel_rx: watch::Receiver<u64>,
+    cancel_rx: watch::Receiver<u64>,
     expected_gen: u64,
 ) -> Result<Option<Vec<String>>, AppError> {
     if *cancel_rx.borrow() != expected_gen {
@@ -60,28 +77,91 @@ pub(crate) async fn translate_bubbles_gg(
         return Ok(Some(Vec::new()));
     }
 
-    let joined = bubbles
-        .iter()
-        .map(|b| b.source_text.trim())
-        .collect::<Vec<_>>()
-        .join(GG_BATCH_DELIMITER);
-
+    let tl = normalize_gg_target_lang(target_lang);
     let mut url = url::Url::parse(GG_ENDPOINT).map_err(|e| AppError::Network {
         message: format!("invalid google translate url: {e}"),
     })?;
     url.query_pairs_mut()
         .append_pair("client", "gtx")
         .append_pair("sl", "auto")
-        .append_pair("tl", target_lang)
+        .append_pair("tl", tl)
         .append_pair("dt", "t");
 
     let client = resolve_gg_client(proxy, &url)?;
+
+    let mut all_results = Vec::with_capacity(bubbles.len());
+    let mut chunk_start = 0_usize;
+    while chunk_start < bubbles.len() {
+        let mut chunk_end = chunk_start;
+        let mut chunk_chars = 0_usize;
+        while chunk_end < bubbles.len() {
+            let add_len = bubbles[chunk_end].source_text.trim().chars().count()
+                + usize::from(chunk_end > chunk_start) * GG_BATCH_DELIMITER.len();
+            if chunk_end > chunk_start && chunk_chars + add_len > MAX_BATCH_CHARS {
+                break;
+            }
+            chunk_chars += add_len;
+            chunk_end += 1;
+        }
+
+        let chunk = &bubbles[chunk_start..chunk_end];
+        let Some(mut translated_chunk) = translate_chunk_gg(
+            &client,
+            &url,
+            chunk,
+            glossary,
+            cancel_rx.clone(),
+            expected_gen,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        all_results.append(&mut translated_chunk);
+        chunk_start = chunk_end;
+    }
+
+    Ok(Some(all_results))
+}
+
+async fn translate_chunk_gg(
+    client: &Client,
+    base_url: &url::Url,
+    bubbles: &[ClusteredBubble],
+    glossary: &[GlossaryTerm],
+    mut cancel_rx: watch::Receiver<u64>,
+    expected_gen: u64,
+) -> Result<Option<Vec<String>>, AppError> {
+    let joined = bubbles
+        .iter()
+        .map(|b| b.source_text.trim())
+        .collect::<Vec<_>>()
+        .join(GG_BATCH_DELIMITER);
+
+    if joined.trim().is_empty() {
+        return Ok(Some(vec![String::new(); bubbles.len()]));
+    }
 
     let mut last_err = String::new();
     for attempt in 0..MAX_ATTEMPTS {
         if *cancel_rx.borrow() != expected_gen {
             return Ok(None);
         }
+
+        // First attempt uses POST; if POST fails on a short payload, retry via GET as fallback.
+        let use_get = attempt > 0 && joined.len() <= MAX_GET_FALLBACK_CHARS;
+        let req = if use_get {
+            let mut get_url = base_url.clone();
+            get_url.query_pairs_mut().append_pair("q", &joined);
+            client
+                .get(get_url)
+                .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
+        } else {
+            client
+                .post(base_url.clone())
+                .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
+                .form(&[("q", joined.as_str())])
+        };
 
         let resp_res = tokio::select! {
             biased;
@@ -91,10 +171,7 @@ pub(crate) async fn translate_bubbles_gg(
                 }
                 continue;
             }
-            res = client
-                .post(url.clone())
-                .form(&[("q", joined.as_str())])
-                .send() => res,
+            res = req.send() => res,
         };
 
         match resp_res {
@@ -105,19 +182,25 @@ pub(crate) async fn translate_bubbles_gg(
                 if *cancel_rx.borrow() != expected_gen {
                     return Ok(None);
                 }
-                let translated = parse_gg_response(&body);
-                let results = split_and_apply_glossary(&translated, bubbles, glossary);
-                return Ok(Some(results));
+                match parse_gg_response(&body) {
+                    Ok(translated) => {
+                        let results = split_and_apply_glossary(&translated, bubbles, glossary);
+                        return Ok(Some(results));
+                    }
+                    Err(parse_err) => {
+                        last_err = parse_err.to_string();
+                    }
+                }
             }
             Ok(resp) => {
                 let status = resp.status();
-                last_err = format!("google translate HTTP {status}");
-                if status.as_u16() != 429 && !status.is_server_error() {
+                last_err = format!("Google Translate HTTP {status}");
+                if status.as_u16() != 429 && !status.is_server_error() && !use_get && attempt > 0 {
                     return Err(AppError::Network { message: last_err });
                 }
             }
             Err(e) => {
-                last_err = format!("google translate request failed: {e}");
+                last_err = format!("Google Translate request failed: {e}");
             }
         }
 
@@ -180,7 +263,7 @@ fn get_or_build_proxy_client(ep: &ProxyEndpoint) -> Result<Client, AppError> {
     let built = Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
-        .user_agent("Mozilla/5.0")
+        .user_agent(GG_USER_AGENT)
         .proxy(req_proxy)
         .build()
         .map_err(|e| AppError::Network {
@@ -194,12 +277,23 @@ fn get_or_build_proxy_client(ep: &ProxyEndpoint) -> Result<Client, AppError> {
     Ok(built)
 }
 
-fn parse_gg_response(body: &str) -> String {
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
-        return String::new();
-    };
+fn parse_gg_response(body: &str) -> Result<String, AppError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Network {
+            message: "Google Translate returned an empty response".to_owned(),
+        });
+    }
+    let json =
+        serde_json::from_str::<serde_json::Value>(trimmed).map_err(|e| AppError::Network {
+            message: format!(
+                "Google Translate returned invalid JSON (possible rate limit/block): {e}"
+            ),
+        })?;
     let Some(sentences) = json.get(0).and_then(serde_json::Value::as_array) else {
-        return String::new();
+        return Err(AppError::Network {
+            message: "Google Translate response missing translation array".to_owned(),
+        });
     };
     let mut out = String::new();
     for item in sentences {
@@ -207,7 +301,12 @@ fn parse_gg_response(body: &str) -> String {
             out.push_str(chunk);
         }
     }
-    out
+    if out.trim().is_empty() {
+        return Err(AppError::Network {
+            message: "Google Translate returned empty translated text".to_owned(),
+        });
+    }
+    Ok(out)
 }
 
 fn split_and_apply_glossary(
@@ -251,7 +350,7 @@ mod tests {
     #[test]
     fn parses_gg_json_and_splits_with_glossary() {
         let body = r#"[[["Hello ||| ", "こんにちは ||| "], ["Akira!", "アキラ!"]], null, "ja"]"#;
-        let parsed = parse_gg_response(body);
+        let parsed = parse_gg_response(body).expect("valid gg json parses");
         let bubbles = vec![sample_bubble(1, "こんにちは"), sample_bubble(2, "アキラ")];
         let glossary = vec![GlossaryTerm {
             raw_name: "Akira!".to_owned(),
@@ -265,6 +364,14 @@ mod tests {
             vec!["Hello", "Akira-kun!"],
             "batch split and glossary applied"
         );
+    }
+
+    #[test]
+    fn rejects_html_or_empty_gg_responses_and_normalizes_zh() {
+        assert!(parse_gg_response("<html>429 Too Many Requests</html>").is_err());
+        assert!(parse_gg_response("").is_err());
+        assert_eq!(normalize_gg_target_lang("zh"), "zh-CN");
+        assert_eq!(normalize_gg_target_lang("vi"), "vi");
     }
 
     #[test]

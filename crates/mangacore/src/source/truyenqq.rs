@@ -258,7 +258,24 @@ pub fn parse_catalog_html(
         .map(|(_, v)| v.trim().to_owned())
         .filter(|v| !v.is_empty());
 
-    if entries.is_empty() && query.is_none() {
+    let is_filtered_listing = page_url
+        .path()
+        .to_ascii_lowercase()
+        .contains("tim-kiem-nang-cao")
+        || page_url.path().to_ascii_lowercase().contains("/the-loai/")
+        || page_url.query_pairs().any(|(k, v)| {
+            matches!(
+                k.as_ref(),
+                "category" | "notcategory" | "minchapter" | "status" | "country"
+            ) && !v.trim().is_empty()
+        });
+    let has_truyenqq_shell = html.contains("list_grid")
+        || html.contains("story-list")
+        || html.contains("main_content")
+        || html.contains("tim-kiem")
+        || html.to_ascii_lowercase().contains("truyenqq");
+
+    if entries.is_empty() && query.is_none() && !(is_filtered_listing && has_truyenqq_shell) {
         return Err(ScrapeError::NotRecognized {
             url: page_url.clone(),
             reason: "TruyenQQ catalog parser found no valid manga entries",
@@ -728,10 +745,10 @@ pub fn parse_detail_html(html: &str, page_url: &Url) -> Result<Manga, ScrapeErro
         .select(cached_sel(".list01 a, .book_other .list01 li a"))
         .filter_map(|a| {
             let g = clean_text(&a.text().collect::<Vec<_>>().join(" "));
-            if g.is_empty() { None } else { Some(g) }
+            crate::parse::meta::sanitize_tag_label(&g)
         })
         .fold(Vec::new(), |mut acc, g| {
-            if !acc.contains(&g) {
+            if !acc.iter().any(|e| e.eq_ignore_ascii_case(&g)) {
                 acc.push(g);
             }
             acc
@@ -1236,6 +1253,67 @@ pub fn truyenqq_filter_schema(
     }
 }
 
+fn resolve_truyenqq_tag_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(trimmed.to_owned());
+    }
+    let norm = crate::parse::filters::normalize_tag_token(trimmed);
+    if norm.is_empty() {
+        return None;
+    }
+    TRUYENQQ_DEFAULT_GENRES
+        .iter()
+        .find_map(|(id, slug, label)| {
+            (crate::parse::filters::normalize_tag_token(slug) == norm
+                || crate::parse::filters::normalize_tag_token(label) == norm)
+                .then(|| (*id).to_owned())
+        })
+}
+
+fn is_default_truyenqq_extra(key: &str, value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("all") || v.eq_ignore_ascii_case("any") {
+        return true;
+    }
+    match key {
+        "status" => v == "-1",
+        "country" | "sort" => v == "0",
+        _ => false,
+    }
+}
+
+fn is_truyenqq_filtered_or_search_url(url: &Url) -> bool {
+    let path_low = url.path().to_ascii_lowercase();
+    if path_low.contains("tim-kiem") {
+        return true;
+    }
+    url.query_pairs().any(|(k, v)| {
+        matches!(
+            k.as_ref(),
+            "category" | "notcategory" | "minchapter" | "status" | "country" | "sort" | "q"
+        ) && !v.trim().is_empty()
+    })
+}
+
+fn resolve_truyenqq_tag_id_list(tags: &[String]) -> (Vec<String>, bool) {
+    let mut ids = Vec::with_capacity(tags.len());
+    let mut unresolved = false;
+    for raw in tags {
+        if let Some(id) = resolve_truyenqq_tag_id(raw) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        } else {
+            unresolved = true;
+        }
+    }
+    (ids, unresolved)
+}
+
 /// Builds a native `TruyenQQ` filtered catalog/search/pagination URL.
 pub(crate) fn build_truyenqq_filtered_url(
     base_url: &Url,
@@ -1251,17 +1329,22 @@ pub(crate) fn build_truyenqq_filtered_url(
         origin.host_str().unwrap_or("truyenqq.com.vn")
     );
 
-    let has_adv = !filters.include_tags.is_empty()
-        || !filters.exclude_tags.is_empty()
+    let (inc_ids, unresolved_inc) = resolve_truyenqq_tag_id_list(&filters.include_tags);
+    let (exc_ids, unresolved_exc) = resolve_truyenqq_tag_id_list(&filters.exclude_tags);
+
+    let has_active_extra = filters.extra.iter().any(|(k, vals)| {
+        vals.iter()
+            .any(|v| !is_default_truyenqq_extra(k.as_str(), v))
+    });
+
+    let has_adv = !inc_ids.is_empty()
+        || !exc_ids.is_empty()
         || filters.min_chapters.unwrap_or(0) > 0
-        || filters
-            .extra
-            .values()
-            .any(|vals| vals.iter().any(|v| !v.trim().is_empty()));
+        || has_active_extra;
 
     let unhandled = UnhandledFilterMask {
-        include_tags: false,
-        exclude_tags: false,
+        include_tags: unresolved_inc,
+        exclude_tags: unresolved_exc,
         min_chapters: false,
         updated_within: filters.updated_within != UpdatedWithinFilter::Any,
     };
@@ -1288,11 +1371,11 @@ pub(crate) fn build_truyenqq_filtered_url(
         let mut u = Url::parse(&path).map_err(|e| ScrapeError::InvalidUrl(e.to_string()))?;
         {
             let mut qp = u.query_pairs_mut();
-            if !filters.include_tags.is_empty() {
-                qp.append_pair("category", &filters.include_tags.join(","));
+            if !inc_ids.is_empty() {
+                qp.append_pair("category", &inc_ids.join(","));
             }
-            if !filters.exclude_tags.is_empty() {
-                qp.append_pair("notcategory", &filters.exclude_tags.join(","));
+            if !exc_ids.is_empty() {
+                qp.append_pair("notcategory", &exc_ids.join(","));
             }
             let status = filters
                 .extra
@@ -1324,15 +1407,17 @@ pub(crate) fn build_truyenqq_filtered_url(
                 }
             }
         }
-        let mut mask = unhandled;
-        if clean_q.is_some() {
-            mask.include_tags = false;
-        }
-        return Ok((u, mask));
+        return Ok((u, unhandled));
     }
 
-    let base_listing = current_url.unwrap_or(&origin);
-    let target = build_truyenqq_page_url(base_listing, page_num);
+    let base_listing = match current_url {
+        Some(cur) if !is_truyenqq_filtered_or_search_url(cur) => cur,
+        _ => &origin,
+    };
+    let mut target = build_truyenqq_page_url(base_listing, page_num);
+    if is_truyenqq_filtered_or_search_url(&target) {
+        target.set_query(None);
+    }
     Ok((target, unhandled))
 }
 

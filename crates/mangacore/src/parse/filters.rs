@@ -101,12 +101,16 @@ pub enum UpdatedWithinFilter {
     #[default]
     Any,
     /// Updated within the last 24 hours.
+    #[serde(rename = "last_24h", alias = "hours24", alias = "24h")]
     Hours24,
     /// Updated within the last 7 days.
+    #[serde(rename = "last_7d", alias = "days7", alias = "7d")]
     Days7,
     /// Updated within the last 30 days.
+    #[serde(rename = "last_30d", alias = "days30", alias = "30d")]
     Days30,
     /// Updated within the last 365 days.
+    #[serde(rename = "last_365d", alias = "days365", alias = "365d")]
     Days365,
 }
 
@@ -120,6 +124,18 @@ impl UpdatedWithinFilter {
             Self::Days7 => Some(24 * 7),
             Self::Days30 => Some(24 * 30),
             Self::Days365 => Some(24 * 365),
+        }
+    }
+
+    /// Canonical wire/cache representation shared with the frontend.
+    #[must_use]
+    pub const fn as_canonical_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Hours24 => "last_24h",
+            Self::Days7 => "last_7d",
+            Self::Days30 => "last_30d",
+            Self::Days365 => "last_365d",
         }
     }
 }
@@ -158,30 +174,188 @@ pub struct CatalogFilterQuery {
     /// Optional keyword query.
     pub query: Option<String>,
     /// Tag IDs that must be included (`✓`).
+    #[serde(
+        alias = "include_tags",
+        alias = "tags",
+        alias = "genres",
+        deserialize_with = "deserialize_string_vec_or_null"
+    )]
     pub include_tags: Vec<String>,
     /// Tag IDs that must be excluded (`✕`).
+    #[serde(
+        alias = "exclude_tags",
+        deserialize_with = "deserialize_string_vec_or_null"
+    )]
     pub exclude_tags: Vec<String>,
     /// Minimum chapter count (`None` or `0` = any).
+    #[serde(alias = "min_chapters")]
     pub min_chapters: Option<u32>,
     /// Relative update time window.
+    #[serde(
+        alias = "updated_within",
+        deserialize_with = "deserialize_updated_within_or_null"
+    )]
     pub updated_within: UpdatedWithinFilter,
     /// Dynamic extra axis values keyed by `FilterAxis::key`.
+    /// Accepts both `Record<string, string>` (single-select UI) and `Record<string, string[]>`
+    /// over JSON/IPC.
+    #[serde(deserialize_with = "deserialize_extra_map")]
     pub extra: BTreeMap<String, Vec<String>>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ExtraFieldValue {
+    Null,
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+fn deserialize_string_vec_or_null<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_updated_within_or_null<'de, D>(
+    deserializer: D,
+) -> Result<UpdatedWithinFilter, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<UpdatedWithinFilter>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_extra_map<'de, D>(deserializer: D) -> Result<BTreeMap<String, Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(raw) = Option::<BTreeMap<String, ExtraFieldValue>>::deserialize(deserializer)? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let key = k.trim().to_owned();
+        if key.is_empty() {
+            continue;
+        }
+        let vals: Vec<String> = match v {
+            ExtraFieldValue::Null => Vec::new(),
+            ExtraFieldValue::Single(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![trimmed.to_owned()]
+                }
+            }
+            ExtraFieldValue::Multiple(list) => list
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
+        if !vals.is_empty() {
+            out.insert(key, vals);
+        }
+    }
+    Ok(out)
+}
+
+fn dedup_trimmed_tags(tags: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(tags.len());
+    for raw in tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
 impl CatalogFilterQuery {
+    /// Returns a normalized copy with trimmed/deduplicated tags, `None` for blank queries or
+    /// `Some(0)` minimum chapters, and cleaned non-empty `extra` values.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        let query = self
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let include_tags = dedup_trimmed_tags(&self.include_tags);
+        let exclude_tags = dedup_trimmed_tags(&self.exclude_tags);
+        let min_chapters = self.min_chapters.filter(|&n| n > 0);
+        let mut extra = BTreeMap::new();
+        for (k, vals) in &self.extra {
+            let clean_key = k.trim();
+            if clean_key.is_empty() {
+                continue;
+            }
+            let clean_vals = dedup_trimmed_tags(vals);
+            if !clean_vals.is_empty() {
+                extra.insert(clean_key.to_owned(), clean_vals);
+            }
+        }
+        Self {
+            query,
+            include_tags,
+            exclude_tags,
+            min_chapters,
+            updated_within: self.updated_within,
+            extra,
+        }
+    }
+
+    /// Returns a canonical, order-independent cache signature so filtered and unfiltered queries
+    /// never collide and equivalent tag orderings share the same cache entry.
+    #[must_use]
+    pub fn canonical_cache_key(&self) -> String {
+        let norm = self.normalized();
+        let mut inc: Vec<String> = norm
+            .include_tags
+            .iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        inc.sort();
+        let mut exc: Vec<String> = norm
+            .exclude_tags
+            .iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        exc.sort();
+        let mut extra_canon: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (k, mut vals) in norm.extra {
+            vals.sort();
+            extra_canon.insert(k, vals);
+        }
+        serde_json::json!({
+            "q": norm.query,
+            "inc": inc,
+            "exc": exc,
+            "minCh": norm.min_chapters,
+            "upd": norm.updated_within.as_canonical_str(),
+            "extra": extra_canon,
+        })
+        .to_string()
+    }
+
     /// Returns `true` when no filter or search criterion is active.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.query.as_deref().is_none_or(|q| q.trim().is_empty())
-            && self.include_tags.is_empty()
-            && self.exclude_tags.is_empty()
-            && self.min_chapters.unwrap_or(0) == 0
-            && self.updated_within == UpdatedWithinFilter::Any
-            && self
-                .extra
-                .values()
-                .all(|vals| vals.iter().all(|v| v.trim().is_empty()))
+        let norm = self.normalized();
+        norm.query.is_none()
+            && norm.include_tags.is_empty()
+            && norm.exclude_tags.is_empty()
+            && norm.min_chapters.is_none()
+            && norm.updated_within == UpdatedWithinFilter::Any
+            && norm.extra.is_empty()
     }
 }
 
@@ -209,6 +383,33 @@ impl UnhandledFilterMask {
     pub const fn any(self) -> bool {
         self.include_tags || self.exclude_tags || self.min_chapters || self.updated_within
     }
+}
+
+/// Parses raw HTML and extracts a website's dynamic [`SiteFilterSchema`] (using dedicated adapter
+/// extractors when `page_url` matches a known host, falling back to generic HTML discovery).
+#[must_use]
+pub fn extract_filter_schema_from_html(
+    html: &str,
+    page_url: &Url,
+    cms_kind: Option<CmsKind>,
+) -> SiteFilterSchema {
+    let doc = Html::parse_document(html);
+    let base = crate::parse::dom::effective_base_url(&doc, page_url);
+    let host = base.host_str().unwrap_or("").to_ascii_lowercase();
+    if crate::source::moetruyen::is_moetruyen_host(&host) {
+        return crate::source::moetruyen::moetruyen_filter_schema(&base, Some(&doc));
+    }
+    if crate::source::truyenqq::is_truyenqq_host(&host) {
+        let desktop = crate::source::truyenqq::canonical_desktop_url(&base);
+        let origin = format!(
+            "{}://{}",
+            desktop.scheme(),
+            desktop.host_str().unwrap_or("truyenqq.com.vn")
+        );
+        return crate::source::truyenqq::truyenqq_filter_schema(&origin, Some(&doc), Some(&base));
+    }
+    let detected = cms_kind.or_else(|| crate::cms::detect_cms_from_html(&doc, html));
+    extract_generic_filter_schema(&doc, &base, detected)
 }
 
 /// Dynamically extracts a website's filter schema (tags, `<form>` endpoints, `<select>` dropdowns,
@@ -347,7 +548,15 @@ pub fn extract_generic_filter_schema(
         if label.len() < 2 || label.len() > 40 {
             continue;
         }
-        if !seen_labels.insert(label.to_ascii_lowercase()) {
+        let lower_label = label.to_ascii_lowercase();
+        if !seen_labels.insert(lower_label.clone()) {
+            if let Some(existing) = schema
+                .tags
+                .iter_mut()
+                .find(|t| t.label.eq_ignore_ascii_case(&label) && t.url.is_none())
+            {
+                existing.url = Some(u.into());
+            }
             continue;
         }
         let slug = u
@@ -568,6 +777,10 @@ fn ensure_default_madara_axes(axes: &mut Vec<FilterAxis>) {
             kind: FilterAxisKind::MultiSelect,
             options: vec![
                 FilterOptionItem {
+                    value: String::new(),
+                    label: "All".to_owned(),
+                },
+                FilterOptionItem {
                     value: "on-going".to_owned(),
                     label: "Ongoing".to_owned(),
                 },
@@ -653,11 +866,9 @@ pub fn build_filtered_catalog_url(
     page: u32,
 ) -> Result<(Url, UnhandledFilterMask), ScrapeError> {
     let page_num = page.max(1);
-    let clean_q = filters
-        .query
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let normalized = filters.normalized();
+    let filters = &normalized;
+    let clean_q = filters.query.as_deref();
 
     // Delegate to dedicated first-party adapter filter routing when applicable.
     if let Some(res) = crate::source::try_build_builtin_filtered_url(
@@ -671,6 +882,21 @@ pub fn build_filtered_catalog_url(
         return res;
     }
 
+    if parser_ref == Some("moetruyen")
+        || base_url
+            .host_str()
+            .is_some_and(|h| crate::source::moetruyen::is_moetruyen_host(&h.to_ascii_lowercase()))
+    {
+        return crate::source::moetruyen::build_moetruyen_filtered_url(
+            base_url,
+            current_url,
+            schema,
+            clean_q,
+            filters,
+            page_num,
+        );
+    }
+
     let mut unhandled = UnhandledFilterMask {
         include_tags: !filters.include_tags.is_empty(),
         exclude_tags: !filters.exclude_tags.is_empty(),
@@ -682,10 +908,7 @@ pub fn build_filtered_catalog_url(
     if schema.include_tag_param.is_none()
         && !filters.include_tags.is_empty()
         && clean_q.is_none()
-        && let Some(tag_opt) = schema
-            .tags
-            .iter()
-            .find(|t| t.id.eq_ignore_ascii_case(&filters.include_tags[0]))
+        && let Some(tag_opt) = find_schema_tag(schema, &filters.include_tags[0])
         && let Some(tag_url_str) = tag_opt.url.as_deref()
         && let Ok(mut tag_url) = Url::parse(tag_url_str)
     {
@@ -721,12 +944,25 @@ pub fn build_filtered_catalog_url(
     {
         u
     } else if let Some(cur) = current_url {
-        cur.clone()
+        if filters.is_empty() && is_filtered_or_tag_url(cur, schema) {
+            base_url.clone()
+        } else {
+            cur.clone()
+        }
     } else {
         base_url.clone()
     };
 
-    {
+    // Strip stale pagination path segment on Madara/Themesia URLs before rebuilding page target.
+    if matches!(kind, CmsKind::Madara | CmsKind::MangaThemesia) {
+        strip_wp_page_segment(&mut target);
+    }
+
+    // Strip stale filter/pagination query params while preserving static endpoint params
+    // (such as Madara's `post_type=wp-manga` and empty `s=` when no keyword is provided).
+    if !filters.is_empty() {
+        let kw_to_replace = clean_q.map(|_| schema.keyword_param.as_deref().unwrap_or("s"));
+        strip_managed_query_params(&mut target, schema, filters, kw_to_replace);
         let mut pairs = target.query_pairs_mut();
         if let Some(q) = clean_q {
             let kw = schema.keyword_param.as_deref().unwrap_or("s");
@@ -778,6 +1014,143 @@ pub fn build_filtered_catalog_url(
     Ok((target, unhandled))
 }
 
+fn find_schema_tag<'a>(schema: &'a SiteFilterSchema, raw: &str) -> Option<&'a FilterTagOption> {
+    let want = raw.trim();
+    if want.is_empty() {
+        return None;
+    }
+    if let Some(exact) = schema
+        .tags
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(want) || t.label.eq_ignore_ascii_case(want))
+    {
+        return Some(exact);
+    }
+    let want_norm = normalize_tag_token(want);
+    if want_norm.is_empty() {
+        return None;
+    }
+    schema.tags.iter().find(|t| {
+        normalize_tag_token(&t.id) == want_norm || normalize_tag_token(&t.label) == want_norm
+    })
+}
+
+fn is_filtered_or_tag_url(url: &Url, schema: &SiteFilterSchema) -> bool {
+    let path_low = url.path().to_ascii_lowercase();
+    if [
+        "/genre/",
+        "/genres/",
+        "/the-loai/",
+        "/manga-genre/",
+        "/tag/",
+        "/tags/",
+        "/category/",
+        "/danh-muc/",
+        "/tim-kiem",
+        "/tim-truyen-nang-cao",
+        "/search",
+    ]
+    .iter()
+    .any(|seg| path_low.contains(seg))
+    {
+        return true;
+    }
+    let managed: Vec<&str> = [
+        schema.include_tag_param.as_deref(),
+        schema.exclude_tag_param.as_deref(),
+        schema.min_chapters_param.as_deref(),
+        schema.keyword_param.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    url.query_pairs().any(|(k, v)| {
+        let kl = k.to_ascii_lowercase();
+        let has_val = !v.trim().is_empty();
+        has_val
+            && (managed.iter().any(|m| m.eq_ignore_ascii_case(&k))
+                || matches!(
+                    kl.as_str(),
+                    "genre[]"
+                        | "genre"
+                        | "genres"
+                        | "notgenres"
+                        | "tag"
+                        | "tags"
+                        | "category"
+                        | "notcategory"
+                        | "includedtags[]"
+                        | "excludedtags[]"
+                        | "minchapter"
+                        | "s"
+                        | "q"
+                ))
+    })
+}
+
+fn strip_wp_page_segment(url: &mut Url) {
+    let path = url.path().to_owned();
+    if let Some(idx) = path.to_ascii_lowercase().find("/page/") {
+        let prefix = path[..idx].trim_end_matches('/');
+        if prefix.is_empty() {
+            url.set_path("/");
+        } else {
+            url.set_path(&format!("{prefix}/"));
+        }
+    }
+}
+
+fn strip_managed_query_params(
+    url: &mut Url,
+    schema: &SiteFilterSchema,
+    filters: &CatalogFilterQuery,
+    keyword_override: Option<&str>,
+) {
+    if url.query().is_none() {
+        return;
+    }
+    let kept: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| {
+            let matches_inc = schema
+                .include_tag_param
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(k));
+            let matches_exc = schema
+                .exclude_tag_param
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(k));
+            let matches_min = schema
+                .min_chapters_param
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(k));
+            let matches_kw = keyword_override.is_some_and(|kw| kw.eq_ignore_ascii_case(k));
+            let matches_page = k.eq_ignore_ascii_case("page") || k.eq_ignore_ascii_case("paged");
+            let matches_extra = filters.extra.keys().any(|ek| ek.eq_ignore_ascii_case(k))
+                || schema
+                    .extra_axes
+                    .iter()
+                    .any(|ax| ax.key.eq_ignore_ascii_case(k));
+            !(matches_inc
+                || matches_exc
+                || matches_min
+                || matches_kw
+                || matches_page
+                || matches_extra)
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        url.set_query(None);
+    } else {
+        let mut qp = url.query_pairs_mut();
+        qp.clear();
+        for (k, v) in &kept {
+            qp.append_pair(k, v);
+        }
+    }
+}
+
 fn append_generic_page(url: &mut Url, kind: CmsKind, page_num: u32) {
     if page_num <= 1 {
         return;
@@ -814,13 +1187,13 @@ pub fn filter_entries_client_side(
         return;
     }
 
-    let inc_labels: Vec<String> = if unhandled.include_tags {
-        resolve_tag_labels(schema, &filters.include_tags)
+    let inc_groups: Vec<Vec<String>> = if unhandled.include_tags {
+        resolve_tag_candidate_groups(schema, &filters.include_tags)
     } else {
         Vec::new()
     };
-    let exc_labels: Vec<String> = if unhandled.exclude_tags {
-        resolve_tag_labels(schema, &filters.exclude_tags)
+    let exc_groups: Vec<Vec<String>> = if unhandled.exclude_tags {
+        resolve_tag_candidate_groups(schema, &filters.exclude_tags)
     } else {
         Vec::new()
     };
@@ -828,35 +1201,37 @@ pub fn filter_entries_client_side(
     let max_age_hours = filters.updated_within.max_hours();
 
     entries.retain(|entry| {
-        if !inc_labels.is_empty() {
+        if !inc_groups.is_empty() {
             if entry.genres.is_empty() {
                 return false;
             }
             let entry_genres: Vec<String> = entry
                 .genres
                 .iter()
-                .map(|g| g.to_ascii_lowercase())
+                .map(|g| normalize_tag_token(g))
+                .filter(|g| !g.is_empty())
                 .collect();
-            let all_present = inc_labels.iter().all(|req| {
-                entry_genres
+            let all_present = inc_groups.iter().all(|cands| {
+                cands
                     .iter()
-                    .any(|eg| eg.contains(req) || req.contains(eg))
+                    .any(|req| entry_genres.iter().any(|eg| tag_tokens_match(eg, req)))
             });
             if !all_present {
                 return false;
             }
         }
 
-        if !exc_labels.is_empty() && !entry.genres.is_empty() {
+        if !exc_groups.is_empty() && !entry.genres.is_empty() {
             let entry_genres: Vec<String> = entry
                 .genres
                 .iter()
-                .map(|g| g.to_ascii_lowercase())
+                .map(|g| normalize_tag_token(g))
+                .filter(|g| !g.is_empty())
                 .collect();
-            let any_excluded = exc_labels.iter().any(|exc| {
-                entry_genres
+            let any_excluded = exc_groups.iter().any(|cands| {
+                cands
                     .iter()
-                    .any(|eg| eg.contains(exc) || exc.contains(eg))
+                    .any(|exc| entry_genres.iter().any(|eg| tag_tokens_match(eg, exc)))
             });
             if any_excluded {
                 return false;
@@ -910,19 +1285,118 @@ pub fn filter_entries_client_side(
     });
 }
 
-fn resolve_tag_labels(schema: &SiteFilterSchema, ids: &[String]) -> Vec<String> {
+fn resolve_tag_candidate_groups(schema: &SiteFilterSchema, ids: &[String]) -> Vec<Vec<String>> {
     ids.iter()
-        .map(|id| {
-            schema
-                .tags
-                .iter()
-                .find(|t| t.id.eq_ignore_ascii_case(id))
-                .map_or_else(
-                    || id.replace('-', " ").to_ascii_lowercase(),
-                    |t| t.label.to_ascii_lowercase(),
-                )
+        .filter_map(|id| {
+            let mut cands = Vec::new();
+            if let Some(opt) = find_schema_tag(schema, id) {
+                let lbl = normalize_tag_token(&opt.label);
+                if !lbl.is_empty() {
+                    cands.push(lbl);
+                }
+                let slug = normalize_tag_token(&opt.id);
+                if !slug.is_empty()
+                    && !is_opaque_tag_id(&opt.id)
+                    && !cands.iter().any(|c| c == &slug)
+                {
+                    cands.push(slug);
+                }
+            } else {
+                let fallback = normalize_tag_token(id);
+                if !fallback.is_empty() {
+                    cands.push(fallback);
+                }
+            }
+            if cands.is_empty() { None } else { Some(cands) }
         })
         .collect()
+}
+
+fn is_opaque_tag_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.bytes().all(|b| b.is_ascii_digit()) || crate::source::mangadex::is_uuid(trimmed)
+}
+
+fn tag_tokens_match(entry_norm: &str, req_norm: &str) -> bool {
+    if entry_norm.is_empty() || req_norm.is_empty() {
+        return false;
+    }
+    if entry_norm == req_norm {
+        return true;
+    }
+    let entry_compact = entry_norm.replace(' ', "");
+    let req_compact = req_norm.replace(' ', "");
+    if entry_compact == req_compact {
+        return true;
+    }
+    // Whole-word sequence match (requires >=3 chars so short tokens like "man" never match "romance").
+    let (shorter, longer) = if req_norm.len() <= entry_norm.len() {
+        (req_norm, entry_norm)
+    } else {
+        (entry_norm, req_norm)
+    };
+    if shorter.chars().count() < 3 {
+        return false;
+    }
+    has_word_boundary_match(longer, shorter)
+}
+
+fn has_word_boundary_match(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || haystack.as_bytes().get(idx - 1) == Some(&b' ');
+        let right_ok = end == haystack.len() || haystack.as_bytes().get(end) == Some(&b' ');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+        while start < haystack.len() && !haystack.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+/// Normalizes a genre/tag label or slug for diacritic- and punctuation-insensitive comparison.
+pub(crate) fn normalize_tag_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        for lower in ch.to_lowercase() {
+            let folded = fold_latin_diacritic(lower);
+            if folded.is_alphanumeric() {
+                out.push(folded);
+                prev_space = false;
+            } else if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        }
+    }
+    out.trim().to_owned()
+}
+
+const fn fold_latin_diacritic(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ' | 'ẩ'
+        | 'ẫ' | 'ậ' | 'ä' | 'å' => 'a',
+        'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' | 'ë' => {
+            'e'
+        }
+        'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' | 'î' | 'ï' => 'i',
+        'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ' | 'ở'
+        | 'ỡ' | 'ợ' | 'ö' | 'ø' => 'o',
+        'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' | 'û' | 'ü' => {
+            'u'
+        }
+        'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' | 'ÿ' => 'y',
+        'đ' => 'd',
+        'ñ' => 'n',
+        'ç' => 'c',
+        other => other,
+    }
 }
 
 /// Estimates age in hours from common Vietnamese, English, or `DD/MM/YYYY` / `YYYY-MM-DD` update strings.
@@ -1100,5 +1574,321 @@ mod tests {
         .unwrap();
         assert_eq!(u2.as_str(), "https://example.com/genre/action");
         assert!(mask2.include_tags);
+    }
+
+    #[test]
+    fn catalog_filter_query_deserializes_frontend_extra_strings_and_updated_within() {
+        let frontend_json = r#"{
+            "query": "  dragon  ",
+            "includeTags": ["26", "30", "26"],
+            "excludeTags": ["44"],
+            "minChapters": 50,
+            "updatedWithin": "last_7d",
+            "extra": {
+                "status": "0",
+                "order": "createdAt",
+                "emptyAxis": ""
+            }
+        }"#;
+        let parsed: CatalogFilterQuery =
+            serde_json::from_str(frontend_json).expect("frontend JSON must deserialize cleanly");
+        assert_eq!(parsed.query.as_deref(), Some("  dragon  "));
+        assert_eq!(parsed.include_tags, vec!["26", "30", "26"]);
+        assert_eq!(parsed.exclude_tags, vec!["44"]);
+        assert_eq!(parsed.min_chapters, Some(50));
+        assert_eq!(parsed.updated_within, UpdatedWithinFilter::Days7);
+        assert_eq!(
+            parsed.extra.get("status").map(Vec::as_slice),
+            Some(&["0".to_owned()][..])
+        );
+        assert_eq!(
+            parsed.extra.get("order").map(Vec::as_slice),
+            Some(&["createdAt".to_owned()][..])
+        );
+        assert!(!parsed.extra.contains_key("emptyAxis"));
+
+        // Also accepts legacy/snake_case and array-valued extra maps.
+        let legacy_json = r#"{
+            "include_tags": ["action"],
+            "updated_within": "hours24",
+            "extra": { "status[]": ["ongoing", "completed"] }
+        }"#;
+        let legacy: CatalogFilterQuery =
+            serde_json::from_str(legacy_json).expect("legacy JSON must still deserialize");
+        assert_eq!(legacy.include_tags, vec!["action"]);
+        assert_eq!(legacy.updated_within, UpdatedWithinFilter::Hours24);
+        assert_eq!(
+            legacy.extra.get("status[]").map(Vec::as_slice),
+            Some(&["ongoing".to_owned(), "completed".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn canonical_cache_key_isolates_filters_and_coalesces_tag_order() {
+        let empty_a = CatalogFilterQuery::default();
+        let empty_b = CatalogFilterQuery {
+            query: Some("   ".to_owned()),
+            min_chapters: Some(0),
+            ..CatalogFilterQuery::default()
+        };
+        assert_eq!(empty_a.canonical_cache_key(), empty_b.canonical_cache_key());
+
+        let inc_ab = CatalogFilterQuery {
+            include_tags: vec!["action".to_owned(), "comedy".to_owned()],
+            ..CatalogFilterQuery::default()
+        };
+        let inc_ba = CatalogFilterQuery {
+            include_tags: vec!["Comedy".to_owned(), "action".to_owned()],
+            ..CatalogFilterQuery::default()
+        };
+        assert_eq!(inc_ab.canonical_cache_key(), inc_ba.canonical_cache_key());
+        assert_ne!(empty_a.canonical_cache_key(), inc_ab.canonical_cache_key());
+
+        let only_exc_action = CatalogFilterQuery {
+            exclude_tags: vec!["action".to_owned()],
+            ..CatalogFilterQuery::default()
+        };
+        let only_inc_action = CatalogFilterQuery {
+            include_tags: vec!["action".to_owned()],
+            ..CatalogFilterQuery::default()
+        };
+        assert_ne!(
+            only_exc_action.canonical_cache_key(),
+            only_inc_action.canonical_cache_key()
+        );
+    }
+
+    #[test]
+    fn build_filtered_url_clears_stale_params_and_resets_filtered_url_on_deselect() {
+        let base = Url::parse("https://madara.example/").expect("valid url");
+        let schema = SiteFilterSchema {
+            filter_endpoint: Some("https://madara.example/?s=&post_type=wp-manga".to_owned()),
+            include_tag_param: Some("genre[]".to_owned()),
+            keyword_param: Some("s".to_owned()),
+            ..SiteFilterSchema::default()
+        };
+        let filtered_cur =
+            Url::parse("https://madara.example/genre/action/page/3/?genre[]=action&page=3")
+                .expect("valid url");
+
+        // Applying keyword + tag on Madara must not duplicate `s=`.
+        let q = CatalogFilterQuery {
+            query: Some("hero".to_owned()),
+            include_tags: vec!["comedy".to_owned()],
+            ..CatalogFilterQuery::default()
+        };
+        let (built, mask) = build_filtered_catalog_url(
+            &base,
+            Some(&filtered_cur),
+            CmsKind::Madara,
+            None,
+            None,
+            &schema,
+            &q,
+            1,
+        )
+        .expect("build url");
+        assert!(!mask.include_tags);
+        let s_vals: Vec<String> = built
+            .query_pairs()
+            .filter(|(k, _)| k == "s")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        assert_eq!(s_vals, vec!["hero"]);
+        assert!(built.as_str().contains("genre%5B%5D=comedy"));
+
+        // Deselecting all tags resets filtered current_url back to unfiltered base_url.
+        let (reset_url, reset_mask) = build_filtered_catalog_url(
+            &base,
+            Some(&filtered_cur),
+            CmsKind::Madara,
+            None,
+            None,
+            &schema,
+            &CatalogFilterQuery::default(),
+            1,
+        )
+        .expect("reset url");
+        assert_eq!(reset_url.as_str(), "https://madara.example/");
+        assert!(!reset_mask.any());
+    }
+
+    #[test]
+    fn client_side_tag_matching_handles_vietnamese_diacritics_and_avoids_false_substrings() {
+        let schema = SiteFilterSchema {
+            tags: vec![
+                FilterTagOption {
+                    id: "ngon-tinh".to_owned(),
+                    label: "Ngôn Tình".to_owned(),
+                    url: None,
+                },
+                FilterTagOption {
+                    id: "man".to_owned(),
+                    label: "Man".to_owned(),
+                    url: None,
+                },
+            ],
+            ..SiteFilterSchema::default()
+        };
+        let filters = CatalogFilterQuery {
+            include_tags: vec!["ngon-tinh".to_owned()],
+            exclude_tags: vec!["man".to_owned()],
+            ..CatalogFilterQuery::default()
+        };
+        let unhandled = UnhandledFilterMask {
+            include_tags: true,
+            exclude_tags: true,
+            ..UnhandledFilterMask::default()
+        };
+        let mut entries = vec![
+            sample_entry("romance-ngon-tinh", vec!["Ngôn Tình", "Romance"]),
+            sample_entry("unaccented-match", vec!["Ngon Tinh", "Comedy"]),
+            sample_entry("excluded-man", vec!["Ngôn Tình", "Man"]),
+        ];
+        filter_entries_client_side(&mut entries, &schema, &filters, unhandled);
+        let titles: Vec<&str> = entries.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["romance-ngon-tinh", "unaccented-match"],
+            "excluding 'man' must not falsely exclude 'Romance', while diacritics must match"
+        );
+    }
+
+    #[test]
+    fn mangadex_and_truyenqq_adapters_route_and_deselect_tags() {
+        // 1. MangaDex: resolves tag labels to UUIDs, pushes updatedAtSince, respects order=createdAt
+        let md_base = Url::parse("https://mangadex.org").expect("valid url");
+        let md_schema = crate::source::mangadex::mangadex_filter_schema();
+        assert_eq!(md_schema.extra_axes[0].options[0].value, "");
+        let mut md_extra = BTreeMap::new();
+        md_extra.insert("order".to_owned(), vec!["createdAt".to_owned()]);
+        let md_filters = CatalogFilterQuery {
+            include_tags: vec!["Action".to_owned(), "Isekai".to_owned()],
+            exclude_tags: vec!["Horror".to_owned()],
+            updated_within: UpdatedWithinFilter::Days7,
+            extra: md_extra,
+            ..CatalogFilterQuery::default()
+        };
+        let (md_url, md_mask) = build_filtered_catalog_url(
+            &md_base,
+            None,
+            CmsKind::BuiltInAdapter,
+            Some("mangadex"),
+            None,
+            &md_schema,
+            &md_filters,
+            1,
+        )
+        .expect("mangadex filtered url");
+        assert!(!md_mask.include_tags && !md_mask.exclude_tags && !md_mask.updated_within);
+        assert!(
+            md_url
+                .as_str()
+                .contains("includedTags%5B%5D=391b0423-d847-456f-aff0-8b0cfc03066b")
+        );
+        assert!(
+            md_url
+                .as_str()
+                .contains("includedTags%5B%5D=ace04997-f6bd-436e-b261-779182193d3d")
+        );
+        assert!(md_url.as_str().contains("order=createdAt"));
+        assert!(md_url.as_str().contains("updatedAtSince="));
+
+        // 2. TruyenQQ: status="0" (Ongoing) stays active, deselection resets filtered URL
+        let tqq_base = Url::parse("https://truyenqq.com.vn").expect("valid url");
+        let tqq_schema =
+            crate::source::truyenqq::truyenqq_filter_schema("https://truyenqq.com.vn", None, None);
+        let mut tqq_extra = BTreeMap::new();
+        tqq_extra.insert("status".to_owned(), vec!["0".to_owned()]);
+        let tqq_ongoing = CatalogFilterQuery {
+            include_tags: vec!["action".to_owned()],
+            extra: tqq_extra,
+            ..CatalogFilterQuery::default()
+        };
+        let (tqq_url, _) = build_filtered_catalog_url(
+            &tqq_base,
+            None,
+            CmsKind::BuiltInAdapter,
+            Some("truyenqq"),
+            None,
+            &tqq_schema,
+            &tqq_ongoing,
+            1,
+        )
+        .expect("truyenqq filtered url");
+        assert!(tqq_url.as_str().contains("category=26"));
+        assert!(tqq_url.as_str().contains("status=0"));
+
+        let (tqq_reset, _) = build_filtered_catalog_url(
+            &tqq_base,
+            Some(&tqq_url),
+            CmsKind::BuiltInAdapter,
+            Some("truyenqq"),
+            None,
+            &tqq_schema,
+            &CatalogFilterQuery::default(),
+            1,
+        )
+        .expect("truyenqq reset url");
+        assert_eq!(
+            tqq_reset.as_str(),
+            "https://truyenqq.com.vn/truyen-moi-cap-nhat.html"
+        );
+    }
+
+    #[test]
+    fn moetruyen_and_generic_adapters_route_tags_and_extract_card_genres() {
+        // 3. MoeTruyen: routes single tag to /genres/<slug> and resets cleanly to /manga
+        let moe_base = Url::parse("https://moetruyen.net").expect("valid url");
+        let moe_schema = crate::source::moetruyen::moetruyen_filter_schema(&moe_base, None);
+        let moe_tag = CatalogFilterQuery {
+            include_tags: vec!["action".to_owned()],
+            ..CatalogFilterQuery::default()
+        };
+        let (moe_url, moe_mask) = build_filtered_catalog_url(
+            &moe_base,
+            None,
+            CmsKind::BuiltInAdapter,
+            Some("moetruyen"),
+            None,
+            &moe_schema,
+            &moe_tag,
+            1,
+        )
+        .expect("moetruyen tag url");
+        assert_eq!(moe_url.as_str(), "https://moetruyen.net/genres/action");
+        assert!(!moe_mask.include_tags);
+
+        let (moe_reset, _) = build_filtered_catalog_url(
+            &moe_base,
+            Some(&moe_url),
+            CmsKind::BuiltInAdapter,
+            Some("moetruyen"),
+            None,
+            &moe_schema,
+            &CatalogFilterQuery::default(),
+            1,
+        )
+        .expect("moetruyen reset url");
+        assert_eq!(moe_reset.as_str(), "https://moetruyen.net/manga");
+
+        // 4. GenericSource: extracts card genres and accepts 1-3 entries on filtered tag pages
+        let filtered_html = r#"<html><body>
+          <div class="manga-card">
+            <a href="/manga/alpha" title="Alpha"><img src="/covers/a.jpg" /></a>
+            <div class="genres"><a href="/genre/action">Action</a><a href="/genre/mecha">Mecha</a></div>
+            <span class="latest-chapter">Chapter 42</span>
+          </div>
+        </body></html>"#;
+        let generic_tag_url = Url::parse("https://demo.example/genre/action").expect("valid url");
+        let parsed = crate::source::generic::GenericSource::parse_catalog_html(
+            filtered_html,
+            &generic_tag_url,
+            crate::recognize::UrlKind::CatalogPage,
+        )
+        .expect("filtered page with 1 card must parse");
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].genres, vec!["Action", "Mecha"]);
+        assert_eq!(parsed.entries[0].chapter_count, Some(42));
     }
 }

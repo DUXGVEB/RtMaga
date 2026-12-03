@@ -67,7 +67,6 @@
   <SettingAccordion
     id="settings-feedback"
     title={t.feedbackSectionTitle}
-    description={t.feedbackSectionDesc}
     bind:open={feedbackOpen}
   >
     <FeedbackComposer />
@@ -77,7 +76,6 @@
   <SettingAccordion
     id="settings-diagnostics"
     title={t.diagnosticsSection}
-    description={t.diagnosticsDesc}
     bind:open={diagnosticsOpen}
   >
     <DiagnosticsPanel />
@@ -87,7 +85,6 @@
   <SettingGroup id="settings-reset-all">
     <SettingRow
       label={t.resetAllSection}
-      description={t.resetAllDesc}
       danger={true}
       layout="responsive"
     >

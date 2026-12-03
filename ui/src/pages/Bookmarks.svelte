@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { ArrowDown, Bookmark, BookOpen, CheckCircle2, Dices, Play, Sparkles, Trash2, ZoomIn } from "lucide-svelte";
   import { flip } from "svelte/animate";
   import { api, imgProxyUrl } from "../lib/api";
@@ -70,7 +71,9 @@
 
   $effect(() => {
     void updatesStore.lastFound;
-    void load(backendSort, !libraryCache.bookmarksLoaded[backendSort]);
+    const sort = backendSort;
+    const showSkeleton = untrack(() => !libraryCache.bookmarksLoaded[sort]);
+    void load(sort, showSkeleton);
   });
 
   async function removeBookmark(mangaId: number, e: MouseEvent) {
@@ -320,22 +323,6 @@
                 <Trash2 size={13} />
               </button>
 
-              {#if item.coverToken && !failedCovers[item.mangaId]}
-                <button
-                  type="button"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    if (item.coverToken) zoomTarget = { coverToken: item.coverToken, title: item.title };
-                  }}
-                  title={t.viewOriginalCover}
-                  aria-label={t.viewOriginalCover}
-                  class="btn-3d absolute left-2 bottom-2 inline-flex h-7 w-7 items-center justify-center rounded-xl text-white opacity-95 backdrop-blur-md sm:opacity-0 sm:group-hover:opacity-100"
-                  style="background-color: rgba(11, 11, 15, 0.78);"
-                >
-                  <ZoomIn size={13} />
-                </button>
-              {/if}
-
               <button
                 type="button"
                 onclick={(e) => goMangaWithHero(item, e.currentTarget)}
@@ -344,22 +331,6 @@
               >
                 {t.chaptersBtn}
               </button>
-
-              {#if item.coverToken && !failedCovers[item.mangaId]}
-                <button
-                  type="button"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    if (item.coverToken) zoomTarget = { coverToken: item.coverToken, title: item.title };
-                  }}
-                  title={t.viewOriginalCover}
-                  aria-label={t.viewOriginalCover}
-                  class="btn-3d absolute left-2 bottom-2 inline-flex h-7 w-7 items-center justify-center rounded-xl text-white opacity-95 backdrop-blur-md sm:opacity-0 sm:group-hover:opacity-100"
-                  style="background-color: rgba(11, 11, 15, 0.78);"
-                >
-                  <ZoomIn size={13} />
-                </button>
-              {/if}
             </div>
 
             <div class="card-body flex flex-1 flex-col gap-1.5 p-3">
@@ -372,21 +343,6 @@
                 {item.title}
               </button>
 
-              {#if item.coverToken && !failedCovers[item.mangaId]}
-                <button
-                  type="button"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    if (item.coverToken) zoomTarget = { coverToken: item.coverToken, title: item.title };
-                  }}
-                  title={t.viewOriginalCover}
-                  aria-label={t.viewOriginalCover}
-                  class="btn-3d absolute left-2 bottom-2 inline-flex h-7 w-7 items-center justify-center rounded-xl text-white opacity-95 backdrop-blur-md sm:opacity-0 sm:group-hover:opacity-100"
-                  style="background-color: rgba(11, 11, 15, 0.78);"
-                >
-                  <ZoomIn size={13} />
-                </button>
-              {/if}
               <div class="card-meta flex items-center gap-1 truncate" style="color: var(--text-muted);">
                 {#if item.chapterName}
                   <Play size={10} class="shrink-0" />

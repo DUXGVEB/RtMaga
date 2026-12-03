@@ -354,6 +354,16 @@ pub(crate) async fn check_updates_now(
     updater::run_update_check(&app, &state, CheckScope::ManualNow).await
 }
 
+/// Immediately cancels any active chapter-update check and aborts in-flight update fetches.
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri::command macro passes AppHandle and State by value for sync commands"
+)]
+pub(crate) fn cancel_update_check(app: AppHandle, state: State<'_, Arc<AppState>>) -> u64 {
+    updater::cancel_update_check(&app, &state)
+}
+
 /// Returns the current application settings.
 #[tauri::command]
 pub(crate) async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<Settings, AppError> {
@@ -1636,7 +1646,16 @@ pub(crate) async fn ai_delete_nmt_pack(
     state.ai.delete_nmt_pack(Some(&app), &pack_id).await
 }
 
-/// Cancels any active Tier 2 AI model download immediately and cleans up partial temp files.
+/// Pauses an active Tier 2 AI model download while keeping `.part` files on disk for resume.
+#[tauri::command]
+pub(crate) async fn ai_pause_download(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AiStatusView, AppError> {
+    Ok(state.ai.pause_download(Some(&app)).await)
+}
+
+/// Cancels any active or paused Tier 2 AI model download completely and cleans up partial temp files.
 #[tauri::command]
 pub(crate) async fn ai_cancel_download(
     app: AppHandle,
@@ -1676,6 +1695,7 @@ pub(crate) async fn ai_translate_page(
     page_index: Option<i64>,
     layout: Option<crate::services::ai::ReadingLayoutMode>,
     engine_override: Option<crate::settings::TranslationEngine>,
+    force_refresh: Option<bool>,
     on_progress: Channel<PageAiResultView>,
 ) -> Result<PageAiResultView, AppError> {
     let mode = if detect_only.unwrap_or(false) {
@@ -1702,6 +1722,7 @@ pub(crate) async fn ai_translate_page(
             page_index,
             layout,
             engine_override,
+            force_refresh.unwrap_or(false),
             Some(&state.db),
             Some(&proxy),
         )
@@ -2131,4 +2152,13 @@ pub(crate) async fn copy_flex_card_to_clipboard(
     request: tauri::ipc::Request<'_>,
 ) -> Result<flex_card::FlexCardClipboardResult, AppError> {
     flex_card::copy_flex_card_to_clipboard(&app, &request).await
+}
+
+/// Shares a rendered Flex Card PNG or Radiant GIF via native OS share sheet (Android `ACTION_SEND` / desktop clipboard fallback).
+#[tauri::command]
+pub(crate) async fn share_flex_card_media(
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<flex_card::FlexCardShareResult, AppError> {
+    flex_card::share_flex_card_media(&app, &request).await
 }

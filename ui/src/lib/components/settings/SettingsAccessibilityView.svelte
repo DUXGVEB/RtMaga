@@ -51,29 +51,12 @@
   );
   const tier2Supported = $derived(aiTranslateStore.tier2Supported);
   const tier2Ready = $derived(aiTranslateStore.tier2Ready);
-  const isFallbackToGg = $derived(activeEngine === "ai_local" && !tier2Ready);
   const newCharPromptOn = $derived(s.accessibility.newCharacterPromptEnabled ?? true);
-
-  const runningEngineBadge = $derived(
-    isFallbackToGg
-      ? t.aiPillGgFallbackBadge
-      : activeEngine === "ai_local"
-        ? t.aiPillLocalBadge
-        : t.aiPillGgBadge
-  );
 
   const translateToggleLabel = $derived(
     activeEngine === "ai_local"
       ? t.a11yLocalAiTranslateToggleTitle
       : t.a11yGgTranslateToggleTitle
-  );
-
-  const translateToggleDesc = $derived(
-    activeEngine === "gg_translate"
-      ? t.a11yTranslationToggleDescGg
-      : isFallbackToGg
-        ? t.a11yTranslationToggleDescLocalFallback
-        : t.a11yTranslationToggleDescLocalReady
   );
 
   async function selectEngine(engine: TranslationEngine) {
@@ -129,11 +112,7 @@
       </SettingRow>
     {/if}
 
-    <SettingRow
-      label={t.a11yTranslationEngineTitle}
-      description={t.aiStatusActiveEngine(runningEngineBadge)}
-      layout="responsive"
-    >
+    <SettingRow label={t.a11yTranslationEngineTitle} layout="responsive">
       <div
         class="inline-grid w-full grid-cols-2 gap-1 rounded-xl border p-1 sm:w-auto sm:min-w-[16rem]"
         style="border-color: var(--border); background-color: var(--surface-subtle);"
@@ -149,7 +128,6 @@
           class:engine-seg-btn-active={activeEngine === "gg_translate"}
         >
           <span class="truncate font-semibold">{t.aiEngineGgLabel}</span>
-          <span class="truncate text-[10px] opacity-75">{t.aiEngineGgDesc}</span>
         </button>
 
         <button
@@ -167,12 +145,11 @@
               <Download size={10} style="color: var(--accent);" aria-hidden="true" />
             {/if}
           </span>
-          <span class="truncate text-[10px] opacity-75">{t.aiEngineLocalDesc}</span>
         </button>
       </div>
     </SettingRow>
 
-    <SettingRow label={translateToggleLabel} description={translateToggleDesc}>
+    <SettingRow label={translateToggleLabel}>
       <ToggleSwitch
         checked={s.accessibility.aiTranslationOverlay}
         ariaLabel={translateToggleLabel}
@@ -188,16 +165,18 @@
       />
     </SettingRow>
 
-    <SettingRow label={t.aiNewCharPromptToggle}>
-      <ToggleSwitch
-        checked={newCharPromptOn}
-        ariaLabel={t.aiNewCharPromptToggle}
-        onchange={(checked) =>
-          onPatch((d) => {
-            d.accessibility.newCharacterPromptEnabled = checked;
-          })}
-      />
-    </SettingRow>
+    {#if activeEngine === "ai_local"}
+      <SettingRow label={t.aiNewCharPromptToggle}>
+        <ToggleSwitch
+          checked={newCharPromptOn}
+          ariaLabel={t.aiNewCharPromptToggle}
+          onchange={(checked) =>
+            onPatch((d) => {
+              d.accessibility.newCharacterPromptEnabled = checked;
+            })}
+        />
+      </SettingRow>
+    {/if}
 
     <SettingRow label={t.a11yTargetLangTitle} forId="a11y-target-lang" layout="responsive">
       <select

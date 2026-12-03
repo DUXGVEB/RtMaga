@@ -1,6 +1,6 @@
 //! 3-Stream Context pipeline for extracting and locking series-level AI translation context.
 //!
-//! - **Stream 1**: Strip boilerplate from `manga.description` (`<= 280` chars).
+//! - **Stream 1**: Strip boilerplate from `manga.description` (`<= 3000` chars).
 //! - **Stream 2**: Lightweight, cancellable 1-pass chapter OCR summary (noise & SFX `< 2` chars stripped).
 //! - **Stream 3**: Manual user input (empty by default; editable via Settings/Reader).
 
@@ -12,8 +12,8 @@ use crate::services::ai::SeriesContextView;
 use crate::services::ai::clustering::{ClusteredBubble, filter_context_scan_text};
 use crate::services::ai::protocol::strip_synopsis_boilerplate;
 
-/// Maximum character length for `main_context` stored in `series_ai_context`.
-pub(crate) const MAX_MAIN_CONTEXT_CHARS: usize = 280;
+/// Maximum character length for `main_context` stored in `series_ai_context` (~500+ words).
+pub(crate) const MAX_MAIN_CONTEXT_CHARS: usize = 3000;
 
 /// Truncates `text` to at most `max_chars` Unicode scalar values.
 pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {

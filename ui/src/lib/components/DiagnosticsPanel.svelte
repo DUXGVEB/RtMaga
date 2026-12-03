@@ -318,19 +318,19 @@
               style="border-color: var(--border); color: var(--text-muted); background-color: var(--surface-subtle);"
             >
               {#if entry.failedUrl}
-                <div>Failed URL: {entry.failedUrl}</div>
+                <div>{t.diagFailedUrlLabel}: {entry.failedUrl}</div>
               {/if}
               {#if entry.resolvedUrl && entry.resolvedUrl !== entry.failedUrl}
-                <div>Resolved URL: {entry.resolvedUrl}</div>
+                <div>{t.diagResolvedUrlLabel}: {entry.resolvedUrl}</div>
               {/if}
               {#if entry.chapterUrl}
-                <div>Chapter URL: {entry.chapterUrl}</div>
+                <div>{t.diagChapterUrlLabel}: {entry.chapterUrl}</div>
               {/if}
               {#if entry.parsingStage}
-                <div>Stage: {entry.parsingStage}</div>
+                <div>{t.diagStageLabel}: {entry.parsingStage}</div>
               {/if}
               {#if entry.apiError}
-                <div>API Error: {entry.apiError}</div>
+                <div>{t.diagApiErrorLabel}: {entry.apiError}</div>
               {/if}
               {#if entry.detail}
                 <div class="mt-1">{entry.detail}</div>
@@ -339,7 +339,7 @@
                 <div class="mt-1 opacity-85">{entry.stackTrace}</div>
               {/if}
               {#if !entry.failedUrl && !entry.chapterUrl && !entry.parsingStage && !entry.apiError && !entry.detail && !entry.stackTrace}
-                <div>(no additional detail)</div>
+                <div>{t.diagNoAdditionalDetail}</div>
               {/if}
             </div>
           {/if}

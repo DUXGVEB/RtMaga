@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Selector};
 use url::Url;
 
 use crate::ExtractionStrategyKind;
@@ -40,6 +40,20 @@ static SEARCH_FORM_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("form").expect("valid static selector"));
 static INPUT_NAME_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("input[name]").expect("valid static selector"));
+static CARD_GENRE_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(
+        "a[href*='/genre/'], a[href*='/genres/'], a[href*='/the-loai/'], a[href*='/manga-genre/'], a[href*='/tag/'], a[href*='/tags/'], .genre, .genres a, .tag, .tags a, .list-tags a, .meta-tags a",
+    )
+    .expect("valid static selector")
+});
+static CARD_CHAPTER_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(".chapter, .latest-chapter, .last-chapter, .epxs, .chapter-item a, .chap")
+        .expect("valid static selector")
+});
+static CARD_TIME_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("time, .time, .date, .post-on, .time-ago, .updated-at")
+        .expect("valid static selector")
+});
 
 /// Generic heuristic manga source for websites without a dedicated adapter.
 #[derive(Debug, Default, Clone, Copy)]
@@ -246,24 +260,45 @@ impl GenericSource {
                 continue;
             }
 
+            let card = find_generic_card_ancestor(a);
+            let genres = extract_generic_card_genres(card);
+            let latest_chapter = extract_generic_card_latest_chapter(card);
+            let chapter_count = latest_chapter
+                .as_deref()
+                .and_then(extract_chapter_number)
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .map(|n| {
+                    #[expect(
+                        clippy::as_conversions,
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "clamped finite non-negative chapter number"
+                    )]
+                    let floored = n.floor().min(f32::from(u16::MAX)) as u32;
+                    floored
+                });
+            let updated_at = extract_generic_card_updated_at(card);
+
             entries.push(CatalogEntry {
                 url,
                 title,
                 alt_titles: Vec::new(),
                 cover,
-                latest_chapter: None,
+                latest_chapter,
                 status: None,
-                genres: Vec::new(),
+                genres,
                 source_id: None,
-                chapter_count: None,
-                updated_at: None,
+                chapter_count,
+                updated_at,
             });
             if entries.len() >= 120 {
                 break;
             }
         }
 
-        if entries.len() < 4 {
+        let is_filtered_or_search = is_filtered_or_search_catalog_url(page_url, url_kind);
+        let min_required = if is_filtered_or_search { 1 } else { 4 };
+        if entries.len() < min_required {
             return Err(ScrapeError::NotRecognized {
                 url: page_url.clone(),
                 reason: "generic parser found too few catalog manga entries",
@@ -540,4 +575,122 @@ fn discover_category_links(doc: &Html, base: &Url, host: &str) -> Vec<NavLink> {
         }
     }
     out
+}
+
+fn find_generic_card_ancestor(anchor: ElementRef<'_>) -> ElementRef<'_> {
+    let mut cur = anchor;
+    for _ in 0..3 {
+        let Some(parent) = cur.parent().and_then(ElementRef::wrap) else {
+            break;
+        };
+        let tag = parent.value().name();
+        if matches!(tag, "main" | "body" | "section" | "ul" | "ol" | "html") {
+            break;
+        }
+        if matches!(tag, "article" | "li") {
+            return parent;
+        }
+        if let Some(cls) = parent.value().attr("class") {
+            let low = cls.to_ascii_lowercase();
+            if low.contains("card")
+                || low.contains("item")
+                || low.contains("manga")
+                || low.contains("series")
+                || low.contains("comic")
+                || low.contains("entry")
+            {
+                return parent;
+            }
+        }
+        cur = parent;
+    }
+    anchor
+}
+
+fn extract_generic_card_genres(card: ElementRef<'_>) -> Vec<String> {
+    let mut genres = Vec::new();
+    for el in card.select(&CARD_GENRE_SEL) {
+        let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
+        if txt.len() < 2 || txt.len() > 36 {
+            continue;
+        }
+        if txt.to_ascii_lowercase().starts_with("chap") {
+            continue;
+        }
+        if !genres
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&txt))
+        {
+            genres.push(txt);
+            if genres.len() >= 12 {
+                break;
+            }
+        }
+    }
+    genres
+}
+
+fn extract_generic_card_latest_chapter(card: ElementRef<'_>) -> Option<String> {
+    card.select(&CARD_CHAPTER_SEL).find_map(|el| {
+        let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
+        if txt.is_empty() || txt.len() > 48 {
+            None
+        } else {
+            Some(txt)
+        }
+    })
+}
+
+fn extract_generic_card_updated_at(card: ElementRef<'_>) -> Option<String> {
+    card.select(&CARD_TIME_SEL).find_map(|el| {
+        let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
+        if txt.is_empty() || txt.len() > 40 {
+            None
+        } else {
+            Some(txt)
+        }
+    })
+}
+
+fn is_filtered_or_search_catalog_url(page_url: &Url, url_kind: UrlKind) -> bool {
+    if url_kind == UrlKind::SearchPage {
+        return true;
+    }
+    let path_low = page_url.path().to_ascii_lowercase();
+    if [
+        "/genre/",
+        "/genres/",
+        "/the-loai/",
+        "/manga-genre/",
+        "/tag/",
+        "/tags/",
+        "/category/",
+        "/danh-muc/",
+        "/search",
+        "/tim-kiem",
+        "/tim-truyen-nang-cao",
+    ]
+    .iter()
+    .any(|seg| path_low.contains(seg))
+    {
+        return true;
+    }
+    page_url.query_pairs().any(|(k, v)| {
+        !v.trim().is_empty()
+            && matches!(
+                k.to_ascii_lowercase().as_str(),
+                "genre"
+                    | "genre[]"
+                    | "genres"
+                    | "notgenres"
+                    | "tag"
+                    | "tags"
+                    | "category"
+                    | "notcategory"
+                    | "s"
+                    | "q"
+                    | "keyword"
+                    | "minchapter"
+            )
+    })
 }

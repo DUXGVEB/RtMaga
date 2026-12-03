@@ -17,7 +17,7 @@ use crate::cache::ImageCache;
 use crate::cache::image::{CacheEntryMeta, compress_cover_thumbnail};
 use crate::error::AppError;
 use crate::image_proxy::{
-    encode_cover_token, encode_page_token, prefetch_page_token, resolve_image_bytes,
+    encode_cover_token, encode_page_token, prefetch_page_token_for_generation, resolve_image_bytes,
 };
 use crate::repo::diagnostics::NewDiagnosticLog;
 use crate::repo::manga::ChapterRow;
@@ -258,6 +258,14 @@ pub(crate) async fn get_chapter(
     known_manga_id: Option<i64>,
     priority: ChapterLoadPriority,
 ) -> Result<ChapterView, AppError> {
+    let chapter_seq = if priority == ChapterLoadPriority::Primary {
+        let next = state.chapter_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = state.chapter_cancel_tx.send(next);
+        next
+    } else {
+        state.chapter_load_seq.load(Ordering::Acquire)
+    };
+
     if crate::services::comics::is_tachibk_url(raw_url.trim()) {
         return Err(AppError::NotFound {
             message: "This chapter is a metadata-only entry imported from a .tachibk backup with no local comic files linked yet. Attach local CBZ/CBR/PDF/folder files on the manga page to read offline.".to_owned(),
@@ -303,7 +311,8 @@ pub(crate) async fn get_chapter(
         cached
     } else {
         let policy = state.current_settings().await.headless_policy();
-        let scrape_res = fetch_chapter_respecting_cancel(state, &url, policy, priority).await?;
+        let scrape_res =
+            fetch_chapter_respecting_cancel(state, &url, policy, priority, chapter_seq).await?;
         let fetched = match scrape_res {
             Ok((c, report)) => {
                 if c.images.is_empty()
@@ -381,8 +390,12 @@ pub(crate) async fn get_chapter(
     let view = build_chapter_view_with_context(state, &chapter, &ctx);
 
     // When prefetching the next chapter, warm its first few page images in the background at
-    // Prefetch priority so flipping chapters paints page 1 immediately from RAM.
-    if priority == ChapterLoadPriority::Prefetch && !view.images.is_empty() {
+    // Prefetch priority so flipping chapters paints page 1 immediately from RAM, aborting
+    // immediately if the user navigates to a newer chapter or leaves the reader.
+    if priority == ChapterLoadPriority::Prefetch
+        && !view.images.is_empty()
+        && state.chapter_load_seq.load(Ordering::Acquire) == chapter_seq
+    {
         let tokens: Vec<String> = view
             .images
             .iter()
@@ -391,11 +404,21 @@ pub(crate) async fn get_chapter(
             .collect();
         let state_ref = Arc::clone(state);
         tokio::spawn(async move {
-            let Ok(_permit) = NEXT_CHAPTER_WARM_SEM.acquire().await else {
-                return;
+            let mut cancel_rx = state_ref.chapter_cancel_tx.subscribe();
+            let permit = tokio::select! {
+                biased;
+                () = wait_until_seq_superseded(&mut cancel_rx, chapter_seq) => return,
+                res = NEXT_CHAPTER_WARM_SEM.acquire() => match res {
+                    Ok(p) => p,
+                    Err(_) => return,
+                },
             };
+            let _permit = permit;
             for tok in tokens {
-                prefetch_page_token(&state_ref, &tok).await;
+                if state_ref.chapter_load_seq.load(Ordering::Acquire) != chapter_seq {
+                    break;
+                }
+                prefetch_page_token_for_generation(&state_ref, &tok, chapter_seq).await;
             }
         });
     }
@@ -409,11 +432,23 @@ pub(crate) fn cancel_chapter_fetches(state: &AppState) {
     let _ = state.chapter_cancel_tx.send(next_seq);
 }
 
+async fn wait_until_seq_superseded(rx: &mut tokio::sync::watch::Receiver<u64>, expected_seq: u64) {
+    loop {
+        if *rx.borrow() != expected_seq {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn fetch_chapter_respecting_cancel(
     state: &AppState,
     url: &url::Url,
     policy: mangacore::HeadlessPolicy,
     priority: ChapterLoadPriority,
+    my_seq: u64,
 ) -> Result<
     Result<
         (mangacore::Chapter, mangacore::SourceDiagnosticReport),
@@ -421,36 +456,34 @@ async fn fetch_chapter_respecting_cancel(
     >,
     AppError,
 > {
-    if priority != ChapterLoadPriority::Primary {
-        return Ok(state
-            .registry
-            .chapter_with_diagnostics_and_priority(url, policy, RequestPriority::Prefetch)
-            .await);
+    if state.chapter_load_seq.load(Ordering::Acquire) != my_seq {
+        return Err(AppError::Internal {
+            message: "chapter load cancelled because user switched chapters".to_owned(),
+        });
     }
 
-    let my_seq = state.chapter_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
-    let _ = state.chapter_cancel_tx.send(my_seq);
+    let req_priority = match priority {
+        ChapterLoadPriority::Primary => RequestPriority::Foreground,
+        ChapterLoadPriority::Prefetch => RequestPriority::Prefetch,
+    };
     let mut rx = state.chapter_cancel_tx.subscribe();
     let cancel_token = CancellationToken::new();
     let cancel_for_watcher = cancel_token.clone();
 
     tokio::select! {
-        res = state.registry.chapter_with_diagnostics_and_cancel(
-            url,
-            policy,
-            RequestPriority::Foreground,
-            Some(cancel_token),
-        ) => Ok(res),
+        biased;
         () = async move {
-            while rx.changed().await.is_ok() {
-                if *rx.borrow() != my_seq {
-                    cancel_for_watcher.cancel();
-                    break;
-                }
-            }
+            wait_until_seq_superseded(&mut rx, my_seq).await;
+            cancel_for_watcher.cancel();
         } => Err(AppError::Internal {
             message: "chapter load cancelled because user switched chapters".to_owned(),
         }),
+        res = state.registry.chapter_with_diagnostics_and_cancel(
+            url,
+            policy,
+            req_priority,
+            Some(cancel_token),
+        ) => Ok(res),
     }
 }
 
@@ -739,7 +772,7 @@ mod tests {
 
     use super::{
         StoredChapterContext, build_locked_chapter_view, find_neighbor_free_urls,
-        is_paywall_or_locked_failure,
+        is_paywall_or_locked_failure, wait_until_seq_superseded,
     };
     use crate::repo::manga::ChapterRow;
 
@@ -945,5 +978,19 @@ mod tests {
             page.referer.as_str(),
             "reader token registration must forward page.referer"
         );
+    }
+
+    #[tokio::test]
+    async fn superseded_chapter_generation_cancels_stale_prefetch_waiters_immediately() {
+        let (tx, mut rx) = tokio::sync::watch::channel(1_u64);
+        let waiter = tokio::spawn(async move {
+            wait_until_seq_superseded(&mut rx, 1).await;
+        });
+
+        let _ = tx.send(2);
+        tokio::time::timeout(std::time::Duration::from_millis(500), waiter)
+            .await
+            .expect("stale chapter prefetch watcher must cancel promptly when newer chapter opens")
+            .expect("watcher task must not panic");
     }
 }

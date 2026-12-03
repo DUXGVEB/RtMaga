@@ -273,7 +273,7 @@
               type="button"
               onclick={() => (showPassword = !showPassword)}
               class="gpu-press absolute right-2 opacity-70 hover:opacity-100"
-              aria-label="Toggle password visibility"
+              aria-label={t.proxyTogglePasswordVisibility}
             >
               {#if showPassword}
                 <EyeOff size={14} />
@@ -338,7 +338,7 @@
               <span>{t.proxyTestOk(testResult.latencyMs, testResult.statusCode)}</span>
             {:else}
               <XCircle size={14} class="mt-0.5 shrink-0" />
-              <span>{t.proxyTestFailed(testResult.error ?? "Unknown error")}</span>
+              <span>{t.proxyTestFailed(testResult.error ?? t.proxyUnknownError)}</span>
             {/if}
           </div>
         {/if}

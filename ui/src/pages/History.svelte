@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { BookOpen, CheckCircle2, Clock, Sparkles, Trash2, ZoomIn } from "lucide-svelte";
   import { flip } from "svelte/animate";
   import { api, imgProxyUrl } from "../lib/api";
@@ -53,7 +54,8 @@
 
   $effect(() => {
     void updatesStore.lastFound;
-    void load(!libraryCache.historyLoaded);
+    const showSkeleton = untrack(() => !libraryCache.historyLoaded);
+    void load(showSkeleton);
   });
 
   function goMangaWithHero(item: HistoryItemView, triggerEl?: HTMLElement | null) {
@@ -255,7 +257,7 @@
                   {@const decoded = coverCache.isDecoded(item.mangaId, item.coverToken)}
                   <img
                     src={imgProxyUrl(item.coverToken)}
-                    alt={item.title}
+                    alt=""
                     loading={decoded ? "eager" : "lazy"}
                     decoding={decoded ? "sync" : "async"}
                     onload={() => {
@@ -289,38 +291,38 @@
                 {/if}
               </div>
 
-              <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-2">
+              <div class="min-w-0 flex-1 overflow-hidden">
+                <div class="flex min-w-0 flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onclick={(e) => goMangaWithHero(item, e.currentTarget)}
-                    class="truncate text-left text-sm font-semibold hover:underline"
+                    class="max-w-full truncate text-left text-sm font-semibold hover:underline"
                   >
                     {item.title}
                   </button>
                   {#if item.hasNew}
                     <span
-                      class="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                      class="inline-flex min-w-0 max-w-full items-center gap-1 overflow-hidden rounded-full px-2 py-0.5 text-[10px] font-semibold"
                       style="background-color: var(--accent); color: var(--accent-fg);"
                     >
-                      <Sparkles size={10} />
-                      {item.latestChapterName ?? t.badgeNew}
+                      <Sparkles size={10} class="shrink-0" />
+                      <span class="truncate">{item.latestChapterName ?? t.badgeNew}</span>
                     </span>
                   {:else if completedOnly}
                     <span
-                      class="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                      class="inline-flex min-w-0 max-w-full items-center gap-1 overflow-hidden rounded-full px-2 py-0.5 text-[10px] font-semibold"
                       style="background-color: rgba(16, 185, 129, 0.14); color: #10b981;"
                     >
-                      <CheckCircle2 size={10} />
-                      {t.badgeCompleted}
+                      <CheckCircle2 size={10} class="shrink-0" />
+                      <span class="truncate">{t.badgeCompleted}</span>
                     </span>
                   {/if}
                   {#if isTachibkCatalogSite(item.site)}
                     <span
-                      class="inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                      class="inline-flex min-w-0 max-w-full items-center overflow-hidden rounded-full px-2 py-0.5 text-[10px] font-semibold"
                       style="background-color: var(--accent-soft); color: var(--accent);"
                     >
-                      {t.tachibkCatalogShortBadge}
+                      <span class="truncate">{t.tachibkCatalogShortBadge}</span>
                     </span>
                   {/if}
                   {#if item.unreadCount > 0}
@@ -332,10 +334,9 @@
                     </span>
                   {/if}
                 </div>
-                <div class="mt-0.5 flex flex-wrap items-center gap-2 text-xs" style="color: var(--text-muted);">
-                  <span>{item.chapterName}</span>
-                  <span>·</span>
-                  <span>{formatTime(item.readAt)}</span>
+                <div class="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs" style="color: var(--text-muted);">
+                  <span class="min-w-0 truncate">{item.chapterName}</span>
+                  <span class="shrink-0 whitespace-nowrap opacity-80">{formatTime(item.readAt)}</span>
                 </div>
               </div>
 

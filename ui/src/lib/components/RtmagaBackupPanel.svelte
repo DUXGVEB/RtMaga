@@ -98,7 +98,7 @@
         timeStyle: "short",
       }).format(new Date(ms));
     } catch {
-      return new Date(ms).toLocaleString();
+      return new Date(ms).toLocaleString(locale);
     }
   }
 
@@ -436,13 +436,13 @@
         <div class="flex items-center justify-between gap-2">
           <span style="color: var(--text-muted);">{t.rtmagaBackupDeviceLabel}</span>
           <span class="truncate font-medium">
-            {preview.deviceName || "—"} · v{preview.appVersion} (fmt v{preview.formatVersion})
+            {preview.deviceName || "—"} · v{preview.appVersion} ({t.rtmagaBackupFormatVersion(preview.formatVersion)})
           </span>
         </div>
         <div class="flex items-center justify-between gap-2">
           <span style="color: var(--text-muted);">{t.rtmagaBackupArchiveSizeLabel}</span>
           <span class="font-mono text-[11px] font-medium">
-            {formatBytes(preview.fileSizeBytes)} ({formatBytes(preview.uncompressedBytes)} raw)
+            {formatBytes(preview.fileSizeBytes)} ({t.rtmagaBackupUncompressedSize(formatBytes(preview.uncompressedBytes))})
           </span>
         </div>
         <div class="flex items-center justify-between gap-2 pt-0.5">

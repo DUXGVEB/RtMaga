@@ -366,7 +366,7 @@
       {:else}
         <Laptop size={12} />
       {/if}
-      <span>{t.syncDeviceLabel(status?.localDeviceName ?? (isPhone ? "Android" : "PC"))}</span>
+      <span>{t.syncDeviceLabel(status?.localDeviceName ?? (isPhone ? t.syncDevicePhoneFallback : t.syncDevicePcFallback))}</span>
     </span>
   </div>
 
@@ -386,7 +386,7 @@
       </div>
       <p class="text-xs leading-relaxed">
         {t.syncConfirmSendDesc(
-          status.peerName ?? "Unknown",
+          status.peerName ?? t.syncUnknownPeer,
           status.peerIp ?? "-",
           status.mangaCount
         )}
@@ -429,7 +429,7 @@
       </div>
       <p class="text-xs leading-relaxed">
         {t.syncConfirmReceiveDesc(
-          status.peerName ?? "Unknown",
+          status.peerName ?? t.syncUnknownPeer,
           status.peerIp ?? "-",
           status.mangaCount
         )}
@@ -536,7 +536,7 @@
 
       {#if status.mode === "pc_qr" && qrDataUrl}
         <div in:popoverPop|local={{ duration: 180, y: 6 }} class="rounded-2xl bg-white p-3 shadow-sm">
-          <img src={qrDataUrl} alt="RtMaga LAN Sync QR" class="h-52 w-52" />
+          <img src={qrDataUrl} alt={t.syncQrAlt} class="h-52 w-52" />
         </div>
         {#if status.compactCode}
           <button

@@ -36,6 +36,7 @@ import type {
   FeedbackReportRequest,
   FlexCardClipboardResult,
   FlexCardMediaSaveResult,
+  FlexCardShareResult,
   FormattedAppError,
   FormattedFeedbackReport,
   FoundUpdate,
@@ -331,9 +332,15 @@ export function formatAppError(
         };
     }
   }
+  const fallbackDetail =
+    err instanceof Error
+      ? err.message.trim()
+      : typeof err === "string"
+        ? err.trim()
+        : "";
   return {
     title: t.errGenericTitle,
-    detail: String(err),
+    detail: fallbackDetail || t.errGenericTitle,
   };
 }
 
@@ -358,15 +365,9 @@ export function formatExtensionError(err: unknown, lang: Language = "en"): Forma
     const e = err as ExtensionError;
     switch (e.kind) {
       case "invalid_or_unsupported": {
-        const msg = e.message?.trim();
-        const extra = e.detail?.trim();
-        const detail =
-          msg && extra
-            ? `${msg} (${extra})`
-            : msg || t.extErrInvalidDetail;
         return {
           title: t.extErrInvalidTitle,
-          detail,
+          detail: t.extErrInvalidDetail,
         };
       }
       case "unsupported_host_os":
@@ -377,19 +378,19 @@ export function formatExtensionError(err: unknown, lang: Language = "en"): Forma
       case "network":
         return {
           title: t.extErrNetworkTitle,
-          detail: e.message?.trim() || t.errNetworkTitle,
+          detail: lang === "en" && e.message?.trim() ? e.message.trim() : t.errNetworkTitle,
           retryable: true,
         };
       case "not_found":
         return {
           title: t.errNotFoundTitle,
-          detail: e.message,
+          detail: lang === "en" && e.message?.trim() ? e.message.trim() : t.errNotFoundTitle,
         };
       case "db":
       case "internal":
         return {
           title: t.errAppTitle,
-          detail: e.message,
+          detail: lang === "en" && e.message?.trim() ? e.message.trim() : t.errAppTitle,
         };
     }
   }
@@ -455,6 +456,7 @@ export const api = {
   clearNotifications: () => invoke<void>("clear_notifications"),
 
   checkUpdatesNow: () => invoke<UpdateSummary>("check_updates_now"),
+  cancelUpdatesCheck: () => invoke<number>("cancel_update_check"),
   getSettings: () => invoke<Settings>("get_settings"),
   setSettings: (settings: Settings) => invoke<Settings>("set_settings", { settings }),
   resetSettingsSection: (section: SettingsSection) =>
@@ -756,6 +758,7 @@ export const api = {
     return invoke<AiStatusView>("ai_download_nmt_packs", { packIds, onProgress: channel });
   },
   aiDeleteNmtPack: (packId: string) => invoke<AiStatusView>("ai_delete_nmt_pack", { packId }),
+  aiPauseDownload: () => invoke<AiStatusView>("ai_pause_download"),
   aiCancelDownload: () => invoke<AiStatusView>("ai_cancel_download"),
   aiDeleteTier2: () => invoke<AiStatusView>("ai_delete_tier2"),
   aiTranslatePage: (
@@ -770,6 +773,7 @@ export const api = {
       pageIndex?: number | null;
       layout?: ReadingLayoutMode | null;
       engineOverride?: TranslationEngine | null;
+      forceRefresh?: boolean | null;
     },
     onProgress?: (partial: PageAiResultView) => void
   ) => {
@@ -788,6 +792,7 @@ export const api = {
       pageIndex: params.pageIndex ?? null,
       layout: params.layout ?? null,
       engineOverride: params.engineOverride ?? null,
+      forceRefresh: params.forceRefresh ?? null,
       onProgress: channel,
     });
   },
@@ -889,6 +894,8 @@ export const api = {
     invoke<FlexCardMediaSaveResult>("save_flex_card_media", packedEnvelope),
   copyFlexCardToClipboard: (packedEnvelope: Uint8Array | ArrayBuffer) =>
     invoke<FlexCardClipboardResult>("copy_flex_card_to_clipboard", packedEnvelope),
+  shareFlexCardMedia: (packedEnvelope: Uint8Array | ArrayBuffer) =>
+    invoke<FlexCardShareResult>("share_flex_card_media", packedEnvelope),
 
   onAiDownloadProgress: (cb: (ev: AiDownloadProgressEvent) => void): Promise<UnlistenFn> =>
     listen<AiDownloadProgressEvent>("ai://download-progress", (e) => cb(e.payload)),

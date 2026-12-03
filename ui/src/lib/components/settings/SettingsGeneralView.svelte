@@ -23,7 +23,7 @@
     X,
   } from "lucide-svelte";
   import { flip } from "svelte/animate";
-  import { LANGUAGE_OPTIONS, type FullDictionary } from "../../i18n";
+  import { LANGUAGE_OPTIONS, localizeAccentPreset, type FullDictionary } from "../../i18n";
   import { badgePop, collapseReveal, flipDuration, viewReveal } from "../../motion";
   import { appReleaseStore } from "../../stores/appRelease.svelte";
   import { deviceEnv } from "../../stores/deviceEnv.svelte";
@@ -253,7 +253,6 @@
   <SettingAccordion
     id="settings-accent"
     title={t.accentColorTitle}
-    description={t.accentColorDesc}
     badge={activeAccentHex.toUpperCase()}
     badgeColor={activeAccentHex}
     bind:open={accentOpen}
@@ -300,11 +299,12 @@
         {#each editedAccentPresets as preset (preset.hex)}
           {@const selected = editedAccentHex === preset.hex}
           {@const swatchFg = computeAccentTokens(preset.hex, editingAccentMode).accentFg}
+          {@const presetTitle = localizeAccentPreset(preset.label, s.language)}
           <button
             type="button"
             onclick={() => updateAccentForMode(editingAccentMode, preset.hex)}
-            title={preset.label}
-            aria-label={preset.label}
+            title={presetTitle}
+            aria-label={presetTitle}
             aria-pressed={selected}
             class="gpu-press flex h-8 w-8 shrink-0 items-center justify-center rounded-full border"
             style="background-color: {preset.hex}; color: {swatchFg}; border-color: {selected
@@ -355,7 +355,6 @@
   <SettingAccordion
     id="settings-navigation"
     title={t.navOrderSection}
-    description={t.navOrderDesc}
     bind:open={navOrderOpen}
   >
     <div class="flex flex-col gap-2.5">
@@ -434,18 +433,19 @@
   <!-- Chapter Updates & Notifications -->
   <SettingGroup id="settings-updates" title={t.updatesSection}>
     {#snippet headerAction()}
+      {@const checkingAny = updatesStore.checking || appReleaseStore.checking}
       <button
         type="button"
-        onclick={() => updatesStore.checkNow()}
-        disabled={updatesStore.checking || appReleaseStore.checking}
+        onclick={() => updatesStore.toggleCheck()}
         class="setting-btn"
+        style={checkingAny ? "border-color: var(--accent); color: var(--accent);" : undefined}
       >
         <RefreshCw
           size={12}
           aria-hidden="true"
-          class={updatesStore.checking || appReleaseStore.checking ? "animate-spin" : ""}
+          class={checkingAny ? "animate-spin" : ""}
         />
-        <span>{t.checkNow}</span>
+        <span>{checkingAny ? t.cancel : t.checkNow}</span>
       </button>
       <button
         type="button"
@@ -459,7 +459,7 @@
       </button>
     {/snippet}
 
-    <SettingRow label={t.autoCheckLabel} description={t.autoCheckDesc}>
+    <SettingRow label={t.autoCheckLabel}>
       <ToggleSwitch
         checked={s.updates.enabled}
         ariaLabel={t.autoCheckLabel}
@@ -477,13 +477,13 @@
             class:setting-chip-active={s.updates.intervalHours === hrs}
             title={t.everyHours(hrs)}
           >
-            {hrs}h
+            {t.hoursShort(hrs)}
           </button>
         {/each}
       </div>
     </SettingRow>
 
-    <SettingRow label={t.notificationsLabel} description={t.notificationsDesc}>
+    <SettingRow label={t.notificationsLabel}>
       {#if deviceEnv.isAndroid && !notifPerm.granted}
         <button
           type="button"
@@ -517,7 +517,7 @@
       </button>
     {/snippet}
 
-    <SettingRow label={t.readingNotifEnableLabel} description={t.readingNotifEnableDesc}>
+    <SettingRow label={t.readingNotifEnableLabel}>
       {#if deviceEnv.isAndroid && !notifPerm.granted}
         <button
           type="button"
@@ -560,7 +560,6 @@
 
         <SettingRow
           label={t.readingNotifPrivacyLabel}
-          description={t.readingNotifPrivacyDesc}
           layout="responsive"
         >
           <div

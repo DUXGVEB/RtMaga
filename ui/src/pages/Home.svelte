@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ArrowDown, BookOpen, CheckCircle2, Dices, Play, RotateCcw, Sparkles, X } from "lucide-svelte";
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { api } from "../lib/api";
   import CbzDropZone from "../lib/components/CbzDropZone.svelte";
@@ -96,7 +96,8 @@
 
   $effect(() => {
     void updatesStore.lastFound;
-    void loadHistory(!libraryCache.historyLoaded);
+    const showSkeleton = untrack(() => !libraryCache.historyLoaded);
+    void loadHistory(showSkeleton);
   });
 
   // Partition history strictly without duplicates and sort according to user preference:

@@ -11,8 +11,8 @@ use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http::{Response, StatusCode};
 use mangacore::{
-    DescrambleSpec, ImageFetchOptions, ImageValidationMode, PageImage, RequestPriority,
-    ScrapeError, descramble_image, inspect_image_bytes,
+    CancellationToken, DescrambleSpec, ImageFetchOptions, ImageValidationMode, PageImage,
+    RequestPriority, ScrapeError, descramble_image, inspect_image_bytes,
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -222,15 +222,19 @@ async fn fetch_and_descramble_candidate(
     headers: &BTreeMap<String, String>,
     descramble: Option<&DescrambleSpec>,
     opts: ImageFetchOptions,
+    cancel: Option<CancellationToken>,
 ) -> Result<(Bytes, String), ScrapeError> {
     let validation = if matches!(descramble, Some(DescrambleSpec::XorMask { .. })) {
         ImageValidationMode::DeferredForDescramble
     } else {
         ImageValidationMode::StrictMagicBytes
     };
-    let fetched = state
-        .registry
-        .http()
+    let base_http = state.registry.http();
+    let http = match cancel {
+        Some(token) => base_http.with_cancellation(token),
+        None => base_http.clone(),
+    };
+    let fetched = http
         .fetch_image_with_headers(candidate_url, referer, headers, validation, opts)
         .await?;
     if fetched.bytes.is_empty() {
@@ -290,6 +294,23 @@ pub(crate) async fn resolve_image_bytes(
         });
     }
 
+    // Coalesce with any concurrent `img://` protocol or prefetch download + descramble for the
+    // exact same cache key (which already incorporates `DescrambleSpec`).
+    let _flight_guard = {
+        let guard = state.images.begin_single_flight(&cache_key).await;
+        if guard.is_none() {
+            let cached_after_wait = if verified.is_cover {
+                state.images.get_cover(&cache_key, meta.clone()).await
+            } else {
+                state.images.get(&cache_key, meta.clone()).await
+            };
+            if let Some(hit) = cached_after_wait {
+                return Ok((hit.bytes.to_vec(), hit.content_type, verified));
+            }
+        }
+        guard
+    };
+
     let referer = Url::parse(&verified.referer).ok();
     let max_mb = state.max_cache_mb.load(Ordering::Relaxed);
 
@@ -311,6 +332,7 @@ pub(crate) async fn resolve_image_bytes(
             &verified.headers,
             verified.descramble.as_ref(),
             ImageFetchOptions::default(),
+            None,
         )
         .await
         {
@@ -349,9 +371,23 @@ enum ResponseCachePolicy {
     NoStorePage,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheLookupMode {
+    UseCache,
+    BypassCache,
+}
+
 /// Pre-warms a chapter page image at [`RequestPriority::Prefetch`] priority into hot RAM and
-/// disk cache (used when preloading the leading pages of the next chapter).
-pub(crate) async fn prefetch_page_token(state: &AppState, token: &str) {
+/// disk cache, aborting immediately if `state.chapter_load_seq` advances past `expected_seq`
+/// (e.g. when the user opens a newer chapter or leaves the reader).
+pub(crate) async fn prefetch_page_token_for_generation(
+    state: &AppState,
+    token: &str,
+    expected_seq: u64,
+) {
+    if state.chapter_load_seq.load(Ordering::Acquire) != expected_seq {
+        return;
+    }
     let Some(payload) = decode_and_verify(token, &state.proxy_key) else {
         return;
     };
@@ -359,53 +395,96 @@ pub(crate) async fn prefetch_page_token(state: &AppState, token: &str) {
         return;
     }
     let cache_key = cache_key_for_token(&payload.u, payload.d.as_ref());
-    if payload.d.is_none() && state.images.has_cached_url(&payload.u) {
-        return;
-    }
-    let Some(_flight_guard) = state.images.begin_single_flight(&cache_key).await else {
-        return;
-    };
-    if payload.d.is_none() && state.images.has_cached_url(&payload.u) {
-        return;
-    }
-    let referer = Url::parse(&payload.r).ok();
-    let max_mb = state.max_cache_mb.load(Ordering::Relaxed);
     let meta = CacheEntryMeta {
         site: payload.s.as_deref(),
         manga_id: payload.m,
         is_cover: false,
         chapter_url: payload.ch.as_deref(),
     };
-    let opts = ImageFetchOptions {
-        priority: RequestPriority::Prefetch,
-        max_retries: Some(0),
-        timeout: Some(Duration::from_secs(10)),
-    };
-    let mut urls_to_try = Vec::with_capacity(1 + payload.f.len());
-    urls_to_try.push(payload.u.as_str());
-    for fb in &payload.f {
-        urls_to_try.push(fb.as_str());
+    if is_page_already_cached(state, &payload, &cache_key, &meta).await {
+        return;
     }
-    for candidate_str in urls_to_try {
-        let Ok(candidate_url) = Url::parse(candidate_str) else {
-            continue;
+
+    let mut cancel_rx = state.chapter_cancel_tx.subscribe();
+    let cancel_token = CancellationToken::new();
+    let cancel_for_watcher = cancel_token.clone();
+
+    let prefetch_fut = async {
+        let Some(_flight_guard) = state.images.begin_single_flight(&cache_key).await else {
+            return;
         };
-        if let Ok((bytes, content_type)) = fetch_and_descramble_candidate(
-            state,
-            &candidate_url,
-            referer.as_ref(),
-            &payload.h,
-            payload.d.as_ref(),
-            opts,
-        )
-        .await
-        {
-            state
-                .images
-                .put_write_behind(&cache_key, bytes, content_type, max_mb, meta)
-                .await;
+        if state.chapter_load_seq.load(Ordering::Acquire) != expected_seq {
             return;
         }
+        if is_page_already_cached(state, &payload, &cache_key, &meta).await {
+            return;
+        }
+        let referer = Url::parse(&payload.r).ok();
+        let max_mb = state.max_cache_mb.load(Ordering::Relaxed);
+        let opts = ImageFetchOptions {
+            priority: RequestPriority::Prefetch,
+            max_retries: Some(0),
+            timeout: Some(Duration::from_secs(10)),
+        };
+        let mut urls_to_try = Vec::with_capacity(1 + payload.f.len());
+        urls_to_try.push(payload.u.as_str());
+        for fb in &payload.f {
+            urls_to_try.push(fb.as_str());
+        }
+        for candidate_str in urls_to_try {
+            if state.chapter_load_seq.load(Ordering::Acquire) != expected_seq {
+                return;
+            }
+            let Ok(candidate_url) = Url::parse(candidate_str) else {
+                continue;
+            };
+            if let Ok((bytes, content_type)) = fetch_and_descramble_candidate(
+                state,
+                &candidate_url,
+                referer.as_ref(),
+                &payload.h,
+                payload.d.as_ref(),
+                opts,
+                Some(cancel_token.clone()),
+            )
+            .await
+            {
+                state
+                    .images
+                    .put_write_behind(&cache_key, bytes, content_type, max_mb, meta.clone())
+                    .await;
+                return;
+            }
+        }
+    };
+
+    tokio::select! {
+        biased;
+        () = async move {
+            loop {
+                if *cancel_rx.borrow() != expected_seq {
+                    cancel_for_watcher.cancel();
+                    break;
+                }
+                if cancel_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {}
+        () = prefetch_fut => {}
+    }
+}
+
+async fn is_page_already_cached(
+    state: &AppState,
+    payload: &TokenPayload,
+    cache_key: &str,
+    meta: &CacheEntryMeta<'_>,
+) -> bool {
+    if payload.d.is_none() {
+        state.images.has_cached_url(&payload.u)
+    } else {
+        state.images.get(cache_key, meta.clone()).await.is_some()
     }
 }
 
@@ -476,7 +555,12 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
                 None => error_response(StatusCode::NOT_FOUND, "local comic cover not found"),
             };
         }
-        return fetch_full_cover_image(state, &payload, &cache_key, bypass_cache).await;
+        let lookup = if bypass_cache {
+            CacheLookupMode::BypassCache
+        } else {
+            CacheLookupMode::UseCache
+        };
+        return fetch_full_cover_image(state, &payload, &cache_key, lookup).await;
     }
 
     // Always check persistent shared cover store first for cover requests (`payload.c == true`)
@@ -517,16 +601,28 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
     fetch_and_cache_image(state, &payload, &cache_key, meta, policy, priority).await
 }
 
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "internal cover fetch helper with bypass_cache flag"
-)]
+fn build_full_cover_candidates<'a>(
+    payload: &'a TokenPayload,
+    upgraded: Option<&'a str>,
+) -> Vec<&'a str> {
+    let mut urls_to_try: Vec<&'a str> = Vec::with_capacity(2 + payload.f.len());
+    if let Some(high_res) = upgraded {
+        urls_to_try.push(high_res);
+    }
+    urls_to_try.push(payload.u.as_str());
+    for fb in &payload.f {
+        urls_to_try.push(fb.as_str());
+    }
+    urls_to_try
+}
+
 async fn fetch_full_cover_image(
     state: &AppState,
     payload: &TokenPayload,
     cache_key: &str,
-    bypass_cache: bool,
+    lookup: CacheLookupMode,
 ) -> Response<Vec<u8>> {
+    let bypass_cache = lookup == CacheLookupMode::BypassCache;
     if !bypass_cache && let Some(hit) = state.images.get_full_cover_ram(cache_key).await {
         return image_ok_response(
             hit.bytes.to_vec(),
@@ -555,14 +651,7 @@ async fn fetch_full_cover_image(
     let referer = Url::parse(&payload.r).ok();
     // Upgrade resized thumbnail cover URLs to full-resolution original artwork when supported by the source adapter.
     let upgraded = mangacore::upgrade_original_cover_url(&payload.u);
-    let mut urls_to_try: Vec<&str> = Vec::with_capacity(2 + payload.f.len());
-    if let Some(ref high_res) = upgraded {
-        urls_to_try.push(high_res.as_str());
-    }
-    urls_to_try.push(payload.u.as_str());
-    for fb in &payload.f {
-        urls_to_try.push(fb.as_str());
-    }
+    let urls_to_try = build_full_cover_candidates(payload, upgraded.as_deref());
 
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_detail = "failed to fetch full cover image".to_owned();
@@ -580,7 +669,13 @@ async fn fetch_full_cover_image(
         match state
             .registry
             .http()
-            .fetch_image_with_options(&candidate_url, referer.as_ref(), opts)
+            .fetch_image_with_headers(
+                &candidate_url,
+                referer.as_ref(),
+                &payload.h,
+                ImageValidationMode::StrictMagicBytes,
+                opts,
+            )
             .await
         {
             Ok(fetched) if !fetched.bytes.is_empty() => {
@@ -669,6 +764,7 @@ async fn fetch_and_cache_image(
             &payload.h,
             payload.d.as_ref(),
             opts,
+            None,
         )
         .await
         {
@@ -790,6 +886,7 @@ fn error_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
         .status(status)
         .header("Content-Type", "text/plain; charset=utf-8")
         .header("Cache-Control", "no-store")
+        .header("Access-Control-Allow-Origin", "*")
         .body(msg.as_bytes().to_vec())
         .expect("valid static error response")
 }
@@ -960,6 +1057,37 @@ mod tests {
             unmasked_bytes.as_ref(),
             plain_png.as_slice(),
             "XOR unmasking must recover byte-exact original PNG"
+        );
+    }
+
+    #[test]
+    fn descrambled_cache_keys_isolate_distinct_specs_for_single_flight_coalescing() {
+        let url = "https://cdn.example.invalid/episode/page-01.jpg";
+        let plain_key = cache_key_for_token(url, None);
+        let gv_spec = DescrambleSpec::GigaViewerGrid {
+            cols: 4,
+            rows: 4,
+            divide_num: 4,
+            multiple: 8,
+        };
+        let xor_spec = DescrambleSpec::XorMask {
+            key_hex: "0123456789abcdef".to_owned(), // gitleaks:allow synthetic XOR key in unit test
+        };
+        let gv_key_a = cache_key_for_token(url, Some(&gv_spec));
+        let gv_key_b = cache_key_for_token(url, Some(&gv_spec));
+        let xor_key = cache_key_for_token(url, Some(&xor_spec));
+
+        assert_eq!(
+            gv_key_a, gv_key_b,
+            "identical descrambled tokens must map to the exact same single-flight & cache key"
+        );
+        assert_ne!(
+            plain_key, gv_key_a,
+            "descrambled image key must differ from raw image key"
+        );
+        assert_ne!(
+            gv_key_a, xor_key,
+            "distinct descramble specs must not collide in single-flight or cache"
         );
     }
 }

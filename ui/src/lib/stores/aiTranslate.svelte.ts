@@ -67,9 +67,11 @@ class AiTranslateStore {
   status = $state<AiStatusView | null>(null);
   loadingStatus = $state(false);
   downloadProgress = $state<AiDownloadProgressEvent | null>(null);
-  busyAction = $state<"tier" | "download" | "cancel" | "delete" | null>(null);
+  busyAction = $state<"tier" | "download" | "pause" | "cancel" | "delete" | null>(null);
   downloadingNmtPackId = $state<string | null>(null);
   lastError = $state<string | null>(null);
+  private lastErrorToastAt = 0;
+  private lastErrorToastMsg = "";
 
   firstUseModalOpen = $state(false);
   pendingEnableMode = $state<"translate" | "bubble" | null>(null);
@@ -79,7 +81,7 @@ class AiTranslateStore {
   lastFallbackFromAiLocal = $state(false);
 
   peekOriginal = $state(false);
-  generation = $state(0);
+  generation = 0;
   /** Incremented only on explicit user config changes (engine/tier/lang/resume) to avoid $effect loops with cancelJobs(). */
   configVersion = $state(0);
   pageCache = $state<Record<string, PageAiResultView>>({});
@@ -98,11 +100,21 @@ class AiTranslateStore {
   private completedKeys = new Set<string>();
   private cacheOrder: string[] = [];
   private purgePromise: Promise<void> | null = null;
+  private cancelJobsPromise: Promise<void> | null = null;
   private dismissedNmtPromptSig = "";
   private scheduler = new AiJobScheduler({
     maxConcurrent: 1,
     onCancelBackendJobs: () => {
-      void api.aiCancelJobs().catch(() => {});
+      const p = api.aiCancelJobs().then(
+        () => undefined,
+        () => undefined
+      );
+      this.cancelJobsPromise = p;
+      void p.finally(() => {
+        if (this.cancelJobsPromise === p) {
+          this.cancelJobsPromise = null;
+        }
+      });
     },
   });
 
@@ -122,18 +134,20 @@ class AiTranslateStore {
   ocrReady = $derived(this.status?.ocrReady ?? this.tier1Ready);
   tier2Supported = $derived(this.status?.tier2Supported ?? true);
   tier2Ready = $derived(this.status?.tier2Ready ?? false);
-  effectiveEngine = $derived<TranslationEngine>(
-    this.activeEngine === "ai_local" && !this.tier2Ready
-      ? "gg_translate"
-      : (this.lastEffectiveEngine ?? this.activeEngine)
-  );
-  isFallbackToGg = $derived(
-    (this.activeEngine === "ai_local" && !this.tier2Ready) || this.lastFallbackFromAiLocal
-  );
+  effectiveEngine = $derived<TranslationEngine>(this.activeEngine);
+  isFallbackToGg = $derived(false);
   nmtPacks = $derived<AiNmtPackView[]>(this.status?.nmtPacks ?? []);
 
   downloading = $derived(
     Boolean(this.status?.downloading) || this.busyAction === "download"
+  );
+
+  tier2PartialBytes = $derived(this.status?.tier2PartialBytes ?? 0);
+
+  downloadPaused = $derived(
+    !this.tier2Ready &&
+      !this.downloading &&
+      (Boolean(this.status?.downloadPaused) || this.tier2PartialBytes > 0)
   );
 
   isDownloadingNmtPack = $derived(
@@ -141,11 +155,11 @@ class AiTranslateStore {
   );
 
   liteModel = $derived<AiModelEntryView | null>(
-    this.status?.models.find((m) => m.tier === "lite") ?? FALLBACK_STATUS.models[0]
+    this.status?.models?.find((m) => m.tier === "lite") ?? FALLBACK_STATUS.models[0]
   );
 
   tier2Model = $derived<AiModelEntryView | null>(
-    this.status?.models.find((m) => m.tier === "qwen3_vl_2b") ?? FALLBACK_STATUS.models[1]
+    this.status?.models?.find((m) => m.tier === "qwen3_vl_2b") ?? FALLBACK_STATUS.models[1]
   );
 
   isTranslating = $derived(Object.keys(this.inFlightPages).length > 0);
@@ -156,7 +170,12 @@ class AiTranslateStore {
     await this.refreshStatus();
     try {
       await api.onAiDownloadProgress((ev) => {
-        if (ev.stage === "completed" || ev.stage === "cancelled" || ev.stage === "failed") {
+        if (
+          ev.stage === "completed" ||
+          ev.stage === "paused" ||
+          ev.stage === "cancelled" ||
+          ev.stage === "failed"
+        ) {
           this.downloadProgress = null;
           this.downloadingNmtPackId = null;
           void this.refreshStatus();
@@ -330,10 +349,17 @@ class AiTranslateStore {
   }
 
   requestToggleBubbleZoom(next: boolean) {
+    if (next) {
+      this.translationPaused = false;
+      this.lastError = null;
+    }
     settingsStore.update((d) => {
       d.accessibility.bubbleAutoZoom = next;
     });
-    if (!next && !settingsStore.value.accessibility.aiTranslationOverlay) {
+    if (next) {
+      this.configVersion += 1;
+      void this.refreshStatus();
+    } else if (!settingsStore.value.accessibility.aiTranslationOverlay) {
       void this.disableAndPurge();
     }
   }
@@ -455,20 +481,26 @@ class AiTranslateStore {
     this.busyAction = "download";
     this.downloadingNmtPackId = null;
     this.lastError = null;
+    const reqBytes = this.tier2Model?.requiredBytes ?? DEFAULT_TIER2_REQUIRED_BYTES;
+    const initBytes = Math.min(reqBytes, this.tier2PartialBytes);
     this.downloadProgress = {
       stage: "starting",
       assetId: "qwen3-vl-2b",
       fileIndex: 0,
       fileCount: 2,
-      downloadedBytes: 0,
-      totalBytes: this.tier2Model?.requiredBytes ?? DEFAULT_TIER2_REQUIRED_BYTES,
-      percent: 0,
+      downloadedBytes: initBytes,
+      totalBytes: reqBytes,
+      percent: reqBytes > 0 ? (initBytes / reqBytes) * 100 : 0,
       speedBytesPerSec: 0,
       message: null,
     };
     try {
       const next = await api.aiDownloadTier2((ev) => {
-        this.downloadProgress = ev;
+        if (ev.stage === "paused" || ev.stage === "cancelled") {
+          this.downloadProgress = null;
+        } else {
+          this.downloadProgress = ev;
+        }
       });
       this.status = next;
       this.downloadProgress = null;
@@ -487,7 +519,7 @@ class AiTranslateStore {
       this.downloadProgress = null;
       const f = formatAppError(err, settingsStore.value.language);
       const msg = f.detail || f.title;
-      if (!/cancel/i.test(msg)) {
+      if (!/cancel|pause/i.test(msg)) {
         this.lastError = msg;
         toasts.push(msg, "error", 3600);
       }
@@ -577,8 +609,31 @@ class AiTranslateStore {
     }
   }
 
-  async cancelDownload() {
+  async pauseDownload() {
     if (!this.downloading && this.busyAction !== "download") return;
+    this.busyAction = "pause";
+    try {
+      const next = await api.aiPauseDownload();
+      this.status = next;
+      this.downloadProgress = null;
+      toasts.push(settingsStore.t.a11yDownloadPausedToast, "info", 2200);
+    } catch (err) {
+      const f = formatAppError(err, settingsStore.value.language);
+      toasts.push(f.detail || f.title, "error", 3000);
+    } finally {
+      this.busyAction = null;
+    }
+  }
+
+  async cancelDownload() {
+    if (
+      !this.downloading &&
+      this.busyAction !== "download" &&
+      !this.downloadPaused &&
+      this.tier2PartialBytes <= 0
+    ) {
+      return;
+    }
     this.busyAction = "cancel";
     try {
       const next = await api.aiCancelDownload();
@@ -748,6 +803,7 @@ class AiTranslateStore {
       chapterId?: string | null;
       pageIndex?: number | null;
       layout?: ReadingLayoutMode | null;
+      engineOverride?: TranslationEngine | null;
     }
   ): Promise<PageAiResultView | null> {
     return this.retranslateCurrentPage(pageToken, opts);
@@ -760,11 +816,20 @@ class AiTranslateStore {
       chapterId?: string | null;
       pageIndex?: number | null;
       layout?: ReadingLayoutMode | null;
+      engineOverride?: TranslationEngine | null;
     }
   ): Promise<PageAiResultView | null> {
     if (!pageToken) return null;
+    this.translationPaused = false;
+    if (!settingsStore.value.accessibility.aiTranslationOverlay) {
+      settingsStore.update((d) => {
+        d.accessibility.firstAiPromptSeen = true;
+        d.accessibility.aiTranslationOverlay = true;
+      });
+    }
+    const targetEngine = opts?.engineOverride ?? this.activeEngine;
     // Invalidate Tier 3 translation only; keep Tier 2 detectOnly cache intact.
-    const fullKey = this.cacheKey(pageToken, false);
+    const fullKey = this.cacheKey(pageToken, false, targetEngine);
     const nextCache = { ...this.pageCache };
     delete nextCache[fullKey];
     this.completedKeys.delete(fullKey);
@@ -777,11 +842,14 @@ class AiTranslateStore {
       chapterId: opts?.chapterId,
       pageIndex: opts?.pageIndex,
       layout: opts?.layout,
+      engineOverride: targetEngine,
+      forceRefresh: true,
     });
   }
 
   async retryPage(pageToken: string, detectOnly: boolean): Promise<PageAiResultView | null> {
     if (!pageToken) return null;
+    this.translationPaused = false;
     const fullKey = this.cacheKey(pageToken, false);
     const detectKey = this.cacheKey(pageToken, true);
     const nextCache = { ...this.pageCache };
@@ -793,7 +861,11 @@ class AiTranslateStore {
     this.clearPageError(pageToken);
     this.clearPageMissingPacks(pageToken);
     this.dismissedNmtPromptSig = "";
-    return this.processPage(pageToken, { detectOnly });
+    return this.processPage(pageToken, {
+      detectOnly,
+      engineOverride: this.activeEngine,
+      forceRefresh: true,
+    });
   }
 
   isPageDone(pageToken: string, detectOnly: boolean): boolean {
@@ -844,6 +916,7 @@ class AiTranslateStore {
       pageIndex?: number | null;
       layout?: ReadingLayoutMode | null;
       engineOverride?: TranslationEngine | null;
+      forceRefresh?: boolean;
       signal?: AbortSignal;
     }
   ): Promise<PageAiResultView | null> {
@@ -854,18 +927,19 @@ class AiTranslateStore {
     }
 
     const effectiveDetectOnly = opts.detectOnly || !a11y.aiTranslationOverlay;
-    const fullKey = this.cacheKey(pageToken, false, opts.engineOverride);
-    if (this.completedKeys.has(fullKey) && this.pageCache[fullKey]) {
+    const targetEngine = opts.engineOverride ?? this.activeEngine;
+    const fullKey = this.cacheKey(pageToken, false, targetEngine);
+    if (!opts.forceRefresh && this.completedKeys.has(fullKey) && this.pageCache[fullKey]) {
       return this.pageCache[fullKey];
     }
 
-    const key = this.cacheKey(pageToken, effectiveDetectOnly, opts.engineOverride);
-    if (this.completedKeys.has(key) && this.pageCache[key]) {
+    const key = this.cacheKey(pageToken, effectiveDetectOnly, targetEngine);
+    if (!opts.forceRefresh && this.completedKeys.has(key) && this.pageCache[key]) {
       return this.pageCache[key];
     }
 
     const existing = this.inFlightPromises.get(key);
-    if (existing) return existing;
+    if (existing && !opts.forceRefresh) return existing;
 
     const gen = this.generation;
     const targetLang = this.effectiveTargetLang;
@@ -875,10 +949,22 @@ class AiTranslateStore {
     this.clearPageMissingPacks(pageToken);
     this.inFlightPages = { ...this.inFlightPages, [pageToken]: true };
 
+    const notifyErrorOnce = (msg: string) => {
+      const now = Date.now();
+      if (msg !== this.lastErrorToastMsg || now - this.lastErrorToastAt > 4000) {
+        this.lastErrorToastMsg = msg;
+        this.lastErrorToastAt = now;
+        toasts.push(msg, "error", 3600);
+      }
+    };
+
     const promise = (async (): Promise<PageAiResultView | null> => {
       try {
         if (this.purgePromise) {
           await this.purgePromise;
+        }
+        if (this.cancelJobsPromise) {
+          await this.cancelJobsPromise;
         }
         const beforeInvoke = settingsStore.value.accessibility;
         if (
@@ -899,7 +985,8 @@ class AiTranslateStore {
             chapterId: opts.chapterId ?? null,
             pageIndex: opts.pageIndex ?? null,
             layout: opts.layout ?? null,
-            engineOverride: opts.engineOverride ?? null,
+            engineOverride: targetEngine,
+            forceRefresh: Boolean(opts.forceRefresh),
           },
           (partial) => {
             const cur = settingsStore.value.accessibility;
@@ -918,6 +1005,7 @@ class AiTranslateStore {
         );
         const cur = settingsStore.value.accessibility;
         if (
+          !res ||
           opts.signal?.aborted ||
           res.cancelled ||
           res.aborted ||
@@ -939,11 +1027,12 @@ class AiTranslateStore {
         if (res.engineUsed) {
           this.lastEffectiveEngine = res.engineUsed;
         }
-        this.lastFallbackFromAiLocal = Boolean(res.fallbackFromAiLocal);
+        this.lastFallbackFromAiLocal = false;
 
         if (res.error) {
           this.pageErrors = { ...this.pageErrors, [pageToken]: res.error };
           this.lastError = res.error;
+          notifyErrorOnce(res.error);
           if (res.regions.length > 0) {
             this.putCache(key, res);
           }
@@ -951,8 +1040,11 @@ class AiTranslateStore {
         }
 
         this.putCache(key, res);
-        this.completedKeys.add(key);
+        if (res.regions.length > 0) {
+          this.completedKeys.add(key);
+        }
         if (
+          targetEngine === "ai_local" &&
           settingsStore.value.accessibility.newCharacterPromptEnabled &&
           res.newCharacters &&
           res.newCharacters.length > 0
@@ -970,6 +1062,7 @@ class AiTranslateStore {
           const msg = f.detail || f.title;
           this.pageErrors = { ...this.pageErrors, [pageToken]: msg };
           this.lastError = msg;
+          notifyErrorOnce(msg);
         }
         return null;
       } finally {

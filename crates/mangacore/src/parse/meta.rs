@@ -354,10 +354,70 @@ pub fn detect_adult_signals(url: &Url, html: &str, genres: &[String], tags: &[St
     false
 }
 
-fn clean_tag_label(raw: &str) -> Option<String> {
+static TAG_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:https?://|www\.|//|\bt\.me/|\bbit\.ly/|\btinyurl\.com/|\bdiscord\.gg/)")
+        .expect("tag url regex is valid")
+});
+
+static TAG_DOMAIN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:^|[\s/(\[\{-])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:com|net|org|vip|bet|club|win|top|xyz|io|vn|cc|tv|me|pro|site|live|online|app|link|click|gg|fun|icu|pw|ru|info|biz|co|us|uk|asia|store|shop|world|mobi|la|to|mx|sh|de|fr|jp|kr|cn|tw|hk|in|id|ph|th)(?:$|[\s/)\]\},:;!?])",
+    )
+    .expect("tag domain regex is valid")
+});
+
+static TAG_PHONE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:\+?\d[\s.-]?){9,13}").expect("tag phone regex is valid"));
+
+const TAG_SPAM_KEYWORDS: &[&str] = &[
+    "nha cai",
+    "nhà cái",
+    "ca cuoc",
+    "cá cược",
+    "casino",
+    "xoc dia",
+    "xóc đĩa",
+    "tai xiu",
+    "tài xỉu",
+    "lo de",
+    "lô đề",
+    "no hu",
+    "nổ hũ",
+    "ban ca",
+    "bắn cá",
+    "khuyen mai",
+    "khuyến mãi",
+    "nap rut",
+    "nạp rút",
+    "keo nha cai",
+    "kèo nhà cái",
+    "soi keo",
+    "soi kèo",
+    "co bac",
+    "cờ bạc",
+    "da ga",
+    "đá gà",
+    "game bai",
+    "game bài",
+    "dang ky nhan",
+    "đăng ký nhận",
+    "telegram",
+    "zalo",
+    "hotline",
+    "cskh",
+];
+
+/// Sanitizes a single scraped genre or tag label, rejecting URLs, bare domain names, phone
+/// numbers, placeholder labels, and gambling/ad spam injected into third-party manga sites.
+#[must_use]
+pub fn sanitize_tag_label(raw: &str) -> Option<String> {
     let stripped = TRAILING_COUNT_RE.replace(raw.trim(), "");
     let cleaned = clean_text(&stripped);
-    if cleaned.len() < 2 || cleaned.len() > 48 {
+    let char_len = cleaned.chars().count();
+    if !(2..=48).contains(&char_len) {
+        return None;
+    }
+    if cleaned.starts_with('@') || cleaned.contains("://") {
         return None;
     }
     if cleaned
@@ -366,12 +426,81 @@ fn clean_tag_label(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let low = cleaned.to_ascii_lowercase();
+    if TAG_URL_RE.is_match(&cleaned)
+        || TAG_DOMAIN_RE.is_match(&cleaned)
+        || TAG_PHONE_RE.is_match(&cleaned)
+    {
+        return None;
+    }
+    let low = cleaned.to_lowercase();
     if matches!(
         low.as_str(),
         "all" | "more" | "view all" | "updating" | "unknown" | "n/a" | "..."
     ) {
         return None;
     }
+    if TAG_SPAM_KEYWORDS.iter().any(|kw| low.contains(kw)) {
+        return None;
+    }
     Some(cleaned)
+}
+
+/// Filters and deduplicates a slice of scraped genres or tags using [`sanitize_tag_label`].
+#[must_use]
+pub fn sanitize_tag_list(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        if let Some(clean) = sanitize_tag_label(item)
+            && seen.insert(clean.to_lowercase())
+        {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+fn clean_tag_label(raw: &str) -> Option<String> {
+    sanitize_tag_label(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sanitize_tag_label, sanitize_tag_list};
+
+    #[test]
+    fn sanitize_tag_label_rejects_urls_domains_and_gambling_spam() {
+        assert_eq!(sanitize_tag_label("https://example-bet.vip/promo"), None);
+        assert_eq!(sanitize_tag_label("http://spam.com"), None);
+        assert_eq!(sanitize_tag_label("www.nhacai88.bet"), None);
+        assert_eq!(sanitize_tag_label("kubet88.vip"), None);
+        assert_eq!(sanitize_tag_label("Nhà cái uy tín"), None);
+        assert_eq!(sanitize_tag_label("Tài xỉu nổ hũ"), None);
+        assert_eq!(sanitize_tag_label("t.me/spamchannel"), None);
+        assert_eq!(sanitize_tag_label("@spamhandle"), None);
+        assert_eq!(sanitize_tag_label("0987.654.321"), None);
+    }
+
+    #[test]
+    fn sanitize_tag_label_preserves_legitimate_genres_and_deduplicates() {
+        assert_eq!(sanitize_tag_label("Action"), Some("Action".to_owned()));
+        assert_eq!(
+            sanitize_tag_label("Chuyển Sinh (123)"),
+            Some("Chuyển Sinh".to_owned())
+        );
+        assert_eq!(sanitize_tag_label("18+"), Some("18+".to_owned()));
+        assert_eq!(
+            sanitize_tag_label("Slice of Life"),
+            Some("Slice of Life".to_owned())
+        );
+
+        let cleaned = sanitize_tag_list(&[
+            "Action".to_owned(),
+            "https://junk.bet".to_owned(),
+            "action".to_owned(),
+            "Romance".to_owned(),
+            "casino online".to_owned(),
+        ]);
+        assert_eq!(cleaned, vec!["Action", "Romance"]);
+    }
 }
