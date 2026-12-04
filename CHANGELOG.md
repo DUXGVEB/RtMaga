@@ -2,6 +2,11 @@
 
 All notable changes to **RtMaga** are documented in this file.
 
+## [4.1.2-beta.1] - 2026-12-04
+
+### Fixed
+- **Android Release Build & Vulkan NDK Packaging:** fixed Gradle Kotlin DSL `ZipFile` shadowing in `app/build.gradle.kts`, synthesized NDK `SPIRV-HeadersConfig.cmake` and matched `Vulkan-Hpp` (`v1.3.275`) for `GGML_VULKAN=ON`, added runtime `dlsym` `vkGetPhysicalDeviceFeatures2` shim for Android API 24–28 compatibility, and enabled hidden visibility, `--exclude-libs,ALL`, `--icf=safe`, and `-Oz -flto=thin` on JNI control-plane targets so the signed ARM64 APK stays within the 50 MB AI footprint budget.
+
 ## [4.1.2-beta] - 2026-12-04
 
 ### Added & Improved

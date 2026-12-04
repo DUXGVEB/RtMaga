@@ -1,6 +1,6 @@
 {
   "name": "rtmaga-workspace",
-  "version": "4.1.2-beta",
+  "version": "4.1.2-beta.1",
   "private": true,
   "scripts": {
     "tauri": "tauri",
