@@ -27,6 +27,51 @@
 #include "mtmd-helper.h"
 #endif
 
+#if defined(__ANDROID__) && (__ANDROID_API__ < 29) && defined(RTMAGA_VULKAN_COMPILED) && RTMAGA_VK_PROBE_ENABLED
+// Android NDK API 24-28 libvulkan.so stubs only export Vulkan 1.0 symbols, while ggml-vulkan
+// calls vkGetPhysicalDeviceFeatures2 directly. Resolve it from libvulkan.so at runtime so
+// minSdk 24 stays intact and Vulkan 1.1+ devices dispatch natively.
+extern "C" __attribute__((visibility("hidden"))) void vkGetPhysicalDeviceFeatures2(
+    VkPhysicalDevice physicalDevice,
+    VkPhysicalDeviceFeatures2* pFeatures
+) {
+    if (pFeatures == nullptr) {
+        return;
+    }
+    struct VulkanFeatures2Dispatch {
+        PFN_vkGetPhysicalDeviceFeatures2 features2 = nullptr;
+        PFN_vkGetPhysicalDeviceFeatures features1 = nullptr;
+
+        VulkanFeatures2Dispatch() {
+            void* lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+            if (lib == nullptr) {
+                return;
+            }
+            features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                dlsym(lib, "vkGetPhysicalDeviceFeatures2")
+            );
+            if (features2 == nullptr) {
+                features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                    dlsym(lib, "vkGetPhysicalDeviceFeatures2KHR")
+                );
+            }
+            features1 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+                dlsym(lib, "vkGetPhysicalDeviceFeatures")
+            );
+        }
+    };
+    static const VulkanFeatures2Dispatch dispatch;
+    if (dispatch.features2 != nullptr) {
+        dispatch.features2(physicalDevice, pFeatures);
+        return;
+    }
+    std::memset(&pFeatures->features, 0, sizeof(pFeatures->features));
+    if (dispatch.features1 != nullptr) {
+        dispatch.features1(physicalDevice, &pFeatures->features);
+    }
+}
+#endif
+
 namespace {
 
 constexpr const char* kLogTag = "RtMagaLlamaJni";

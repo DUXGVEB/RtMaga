@@ -1,6 +1,7 @@
 import java.io.File
 import java.util.Locale
 import java.util.Properties
+import java.util.zip.ZipFile
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.provider.Property
@@ -239,7 +240,7 @@ abstract class VerifyApkMaxSizeTask : DefaultTask() {
                         "APK size budget exceeded: ${apk.name} is $sizeMb MB (hard ceiling: 125.00 MB)"
                     )
                 }
-                java.util.zip.ZipFile(apk).use { zip ->
+                ZipFile(apk).use { zip ->
                     var aiCompressedBytes = 0L
                     val entries = zip.entries()
                     while (entries.hasMoreElements()) {
