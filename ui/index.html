@@ -7,6 +7,34 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover"
     />
     <title>RtMaga</title>
+    <style>
+      html,
+      body,
+      #app {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background-color: #f5f4f0;
+      }
+      @media (prefers-color-scheme: dark) {
+        html,
+        body,
+        #app {
+          background-color: #0b0b0f;
+        }
+      }
+      :root[data-theme="light"],
+      :root[data-theme="light"] body,
+      :root[data-theme="light"] #app {
+        background-color: #f5f4f0;
+      }
+      :root[data-theme="dark"],
+      :root[data-theme="dark"] body,
+      :root[data-theme="dark"] #app {
+        background-color: #0b0b0f;
+      }
+    </style>
   </head>
   <body>
     <div id="app"></div>

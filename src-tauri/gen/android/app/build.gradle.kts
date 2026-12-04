@@ -55,9 +55,13 @@ android {
             cmake {
                 targets += listOf("llama_mtmd_jni")
                 cppFlags += listOf("-std=c++17", "-O3", "-fvisibility=hidden", "-Wall", "-Wextra")
+                val androidVulkan = providers.environmentVariable("RTMAGA_ANDROID_VULKAN").orNull
+                    ?: providers.gradleProperty("rtmagaAndroidVulkan").orNull
+                    ?: "ON"
                 arguments += listOf(
                     "-DANDROID_STL=c++_static",
-                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+                    "-DRTMAGA_ANDROID_VULKAN=$androidVulkan"
                 )
                 val llamaCppDir = providers.environmentVariable("LLAMA_CPP_DIR").orNull
                     ?: providers.gradleProperty("llamaCppDir").orNull
@@ -223,6 +227,7 @@ abstract class VerifyApkMaxSizeTask : DefaultTask() {
     @TaskAction
     fun verifySize() {
         val maxApkBytes = 125L * 1024L * 1024L
+        val maxAiCompressedBytes = 50L * 1024L * 1024L
         val outDir = File(apkOutputsDir.get())
         if (!outDir.exists()) return
         outDir.walkTopDown()
@@ -233,6 +238,30 @@ abstract class VerifyApkMaxSizeTask : DefaultTask() {
                     throw GradleException(
                         "APK size budget exceeded: ${apk.name} is $sizeMb MB (hard ceiling: 125.00 MB)"
                     )
+                }
+                java.util.zip.ZipFile(apk).use { zip ->
+                    var aiCompressedBytes = 0L
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        val lower = entry.name.replace('\\', '/').lowercase(Locale.US)
+                        if (lower.endsWith(".gguf")) {
+                            throw GradleException(
+                                "APK budget violation: forbidden .gguf bundled in ${apk.name} (${entry.name})"
+                            )
+                        }
+                        if (lower.startsWith("assets/ai-lite/") ||
+                            Regex("^lib/[^/]+/(libonnxruntime.*\\.so|libllama.*\\.so|libmtmd.*\\.so)$").matches(lower)
+                        ) {
+                            aiCompressedBytes += entry.compressedSize.coerceAtLeast(0L)
+                        }
+                    }
+                    if (aiCompressedBytes > maxAiCompressedBytes) {
+                        val aiMb = String.format(Locale.US, "%.2f", aiCompressedBytes / (1024.0 * 1024.0))
+                        throw GradleException(
+                            "APK AI budget exceeded: ${apk.name} compressed AI footprint is $aiMb MB (limit: 50.00 MB)"
+                        )
+                    }
                 }
             }
     }

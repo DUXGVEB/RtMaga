@@ -159,7 +159,7 @@ impl Database {
     ) -> Result<Option<SavedSourceRow>, AppError> {
         if let Some(sk) = source_key.map(str::trim).filter(|s| !s.is_empty())
             && let Some(row) = sqlx::query_as::<_, SavedSourceRow>(
-                "SELECT * FROM saved_source WHERE source_key = ? OR parser_ref = ? LIMIT 1",
+                "SELECT * FROM saved_source WHERE is_enabled = 1 AND (source_key = ? OR parser_ref = ?) LIMIT 1",
             )
             .bind(sk)
             .bind(sk)
@@ -170,13 +170,16 @@ impl Database {
         }
 
         if let Some(h) = host.map(str::trim).filter(|s| !s.is_empty()) {
-            let bare = h.trim_start_matches("www.").to_ascii_lowercase();
+            let bare = normalize_host_key(h);
             let all = self.list_saved_sources(VisibilityFilter::All).await?;
             for row in all {
+                if row.is_enabled == 0 {
+                    continue;
+                }
                 if let Ok(parsed) = url::Url::parse(&row.base_url)
                     && let Some(rh) = parsed.host_str()
                 {
-                    let rbare = rh.trim_start_matches("www.").to_ascii_lowercase();
+                    let rbare = normalize_host_key(rh);
                     if rbare == bare {
                         return Ok(Some(row));
                     }
@@ -501,10 +504,12 @@ impl Database {
 }
 
 fn normalize_host_key(host: &str) -> String {
-    host.trim()
-        .trim_start_matches("www.")
-        .trim_start_matches("m.")
-        .to_ascii_lowercase()
+    let lower = host.trim().to_ascii_lowercase();
+    let without_www = lower.strip_prefix("www.").unwrap_or(&lower);
+    without_www
+        .strip_prefix("m.")
+        .unwrap_or(without_www)
+        .to_owned()
 }
 
 fn merge_optional_schema_json(

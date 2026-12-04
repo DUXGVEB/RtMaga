@@ -7,7 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(LLAMA_CPP_DIR "" CACHE PATH "Optional local path to llama.cpp checkout for direct static linking")
 option(RTMAGA_SKIP_LLAMA_FETCH "Skip automatic FetchContent download of llama.cpp b12808" OFF)
-option(RTMAGA_ANDROID_VULKAN "Enable GGML_VULKAN on Android when host shader toolchain is available" OFF)
+option(RTMAGA_ANDROID_VULKAN "Enable GGML_VULKAN on Android when host shader toolchain is available" ON)
 
 add_library(llama_mtmd_jni SHARED
     llama_mtmd_jni.cpp
@@ -78,6 +78,7 @@ if(RTMAGA_LLAMA_SRC AND EXISTS "${RTMAGA_LLAMA_SRC}/CMakeLists.txt")
     set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
     set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
 
+    set(RTMAGA_VULKAN_ENABLED OFF)
     if(RTMAGA_ANDROID_VULKAN AND Vulkan_FOUND)
         if(NOT Vulkan_GLSLC_EXECUTABLE AND DEFINED ANDROID_NDK)
             find_program(RTMAGA_NDK_GLSLC
@@ -92,8 +93,14 @@ if(RTMAGA_LLAMA_SRC AND EXISTS "${RTMAGA_LLAMA_SRC}/CMakeLists.txt")
                 set(Vulkan_GLSLC_EXECUTABLE "${RTMAGA_NDK_GLSLC}" CACHE FILEPATH "" FORCE)
             endif()
         endif()
-        set(GGML_VULKAN ON CACHE BOOL "" FORCE)
-        message(STATUS "RtMaga JNI: GGML_VULKAN=ON")
+        if(Vulkan_GLSLC_EXECUTABLE)
+            set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+            set(RTMAGA_VULKAN_ENABLED ON)
+            message(STATUS "RtMaga JNI: GGML_VULKAN=ON (glslc=${Vulkan_GLSLC_EXECUTABLE})")
+        else()
+            set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
+            message(STATUS "RtMaga JNI: glslc not found; falling back to ARM64 CPU backend (GGML_VULKAN=OFF)")
+        endif()
     else()
         set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
         message(STATUS "RtMaga JNI: Building optimized ARM64 CPU backend (GGML_VULKAN=OFF)")
@@ -102,6 +109,9 @@ if(RTMAGA_LLAMA_SRC AND EXISTS "${RTMAGA_LLAMA_SRC}/CMakeLists.txt")
     add_subdirectory("${RTMAGA_LLAMA_SRC}" "${CMAKE_BINARY_DIR}/llama_cpp" EXCLUDE_FROM_ALL)
 
     target_compile_definitions(llama_mtmd_jni PRIVATE RTMAGA_HAS_LLAMA_CPP=1)
+    if(RTMAGA_VULKAN_ENABLED)
+        target_compile_definitions(llama_mtmd_jni PRIVATE RTMAGA_VULKAN_COMPILED=1)
+    endif()
     target_include_directories(llama_mtmd_jni PRIVATE
         "${RTMAGA_LLAMA_SRC}/include"
         "${RTMAGA_LLAMA_SRC}/ggml/include"
@@ -113,7 +123,7 @@ if(RTMAGA_LLAMA_SRC AND EXISTS "${RTMAGA_LLAMA_SRC}/CMakeLists.txt")
         ${ANDROID_LOG_LIB}
         ${DL_LIB}
     )
-    if(RTMAGA_ANDROID_VULKAN AND Vulkan_FOUND)
+    if(RTMAGA_VULKAN_ENABLED)
         target_link_libraries(llama_mtmd_jni PRIVATE Vulkan::Vulkan)
     endif()
 else()

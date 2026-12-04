@@ -2,6 +2,7 @@
 //! bubble detection and translation results, with total hard-purge on disable or reader exit.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
 use sha2::{Digest, Sha256};
@@ -20,13 +21,23 @@ pub(crate) struct AiCachePurgeStats {
     pub disk_files_removed: usize,
 }
 
+/// Monotonic counter for race-free temp filenames during concurrent atomic disk writes.
+static TMP_FILE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+struct RamCacheEntry {
+    value: PageAiResultView,
+    last_used_seq: u64,
+}
+
 /// Dual-layer RAM + disk cache scoped exclusively to `<data_dir>/cache/ai/`.
 ///
 /// Never touches downloaded model weights under `ai_models/`.
 #[derive(Debug)]
 pub(crate) struct AiResultCache {
     cache_dir: PathBuf,
-    ram: DashMap<String, PageAiResultView>,
+    ram: DashMap<String, RamCacheEntry>,
+    access_seq: AtomicU64,
 }
 
 impl AiResultCache {
@@ -35,6 +46,7 @@ impl AiResultCache {
         Self {
             cache_dir: data_dir.join("cache").join("ai"),
             ram: DashMap::new(),
+            access_seq: AtomicU64::new(1),
         }
     }
 
@@ -115,8 +127,9 @@ impl AiResultCache {
 
     /// Looks up a cached page result in RAM first, then disk (`<data_dir>/cache/ai/<key>.json`).
     pub(crate) async fn get(&self, key: &str) -> Option<PageAiResultView> {
-        if let Some(hit) = self.ram.get(key) {
-            let mut result = hit.value().clone();
+        if let Some(mut hit) = self.ram.get_mut(key) {
+            hit.last_used_seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
+            let mut result = hit.value.clone();
             result.from_cache = true;
             return Some(result);
         }
@@ -143,7 +156,9 @@ impl AiResultCache {
             return;
         };
         let dest = self.entry_path(key);
-        let tmp = self.cache_dir.join(format!(".{key}.tmp"));
+        let nonce = TMP_FILE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp = self.cache_dir.join(format!(".{key}.{pid}.{nonce}.tmp"));
         if tokio::fs::write(&tmp, &json).await.is_ok() {
             if tokio::fs::rename(&tmp, &dest).await.is_err() {
                 let _ = tokio::fs::remove_file(&dest).await;
@@ -175,12 +190,24 @@ impl AiResultCache {
     }
 
     fn insert_ram_bounded(&self, key: String, value: PageAiResultView) {
+        let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
         if self.ram.len() >= MAX_RAM_ENTRIES
-            && let Some(first_key) = self.ram.iter().next().map(|entry| entry.key().clone())
+            && !self.ram.contains_key(&key)
+            && let Some(lru_key) = self
+                .ram
+                .iter()
+                .min_by_key(|entry| entry.value().last_used_seq)
+                .map(|entry| entry.key().clone())
         {
-            let _ = self.ram.remove(&first_key);
+            let _ = self.ram.remove(&lru_key);
         }
-        self.ram.insert(key, value);
+        self.ram.insert(
+            key,
+            RamCacheEntry {
+                value,
+                last_used_seq: seq,
+            },
+        );
     }
 
     fn entry_path(&self, key: &str) -> PathBuf {

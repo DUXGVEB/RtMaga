@@ -170,6 +170,19 @@ test("genre extraction, filtering, slug derivation, and responsive stage scaling
     [1, 2]
   );
 
+  // Sanitized tags extracted by extractGenreStats (collapsed whitespace) must always match in filterItemsByGenre.
+  const messyItems = [
+    makeItem(10, ["  Slice   of   Life  ", "  Action\tAdventure "]),
+    makeItem(11, ["Drama"]),
+  ];
+  const messyStats = extractGenreStats(messyItems);
+  const solStat = messyStats.find((s) => s.name === "Slice of Life");
+  assert.ok(solStat, "expected sanitized Slice of Life genre");
+  assert.deepEqual(
+    filterItemsByGenre(messyItems, solStat.name).map((x) => x.id),
+    [10]
+  );
+
   assert.equal(deriveSlug("https://example.com/manga/one-piece/", "One Piece"), "one-piece");
   assert.equal(deriveSlug("", "Solo Leveling!"), "solo-leveling");
 

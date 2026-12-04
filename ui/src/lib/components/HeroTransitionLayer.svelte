@@ -60,11 +60,11 @@
     }
 
     const selector = `[data-hero-cover-target="manga-${flight.mangaId}"]`;
-    // Wall-clock deadline (340ms) plus minimum frame count ensures 120Hz/144Hz/240Hz
-    // desktop displays get the exact same target-discovery window as 60Hz mobile screens.
+    // Bounded target-discovery window (180ms max) so missing targets on error or redirect
+    // never leave a ~0.5s stalled ghost cover on screen.
     const startedAt = performance.now();
-    const MAX_TARGET_WAIT_MS = 340;
-    const MIN_ATTEMPTS = 16;
+    const MAX_TARGET_WAIT_MS = 180;
+    const MIN_ATTEMPTS = 6;
     let attempts = 0;
 
     node.style.willChange = "transform, opacity";
@@ -142,7 +142,7 @@
           { opacity: 1, transform: "scale(1)" },
           { opacity: 0, transform: "scale(0.96)" },
         ],
-        { duration: 110, easing: MOTION_EASING.snappyCss, fill: "forwards" }
+        { duration: 90, easing: MOTION_EASING.snappyCss, fill: "forwards" }
       );
       activeAnim = fadeAnim;
       const done = () => {

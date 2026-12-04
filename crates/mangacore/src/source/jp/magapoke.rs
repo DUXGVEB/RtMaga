@@ -19,8 +19,9 @@ use crate::recognize::UrlKind;
 use crate::source::jp::{
     classify_jp_access_state, extract_episode_number_jp, extract_jp_catalog_page,
     extract_og_description, extract_og_image, extract_og_title, extract_script_json_by_id,
-    finalize_chapter_order, gigaviewer, host_in_domains, jp_image_headers, json_bool, json_str,
-    json_u64, normalize_jp_age_rating, path_segments, paywall_error, portal_by_id,
+    finalize_chapter_order, find_matching_chapter_ref, gigaviewer, host_in_domains,
+    jp_image_headers, json_bool, json_str, json_u64, normalize_jp_age_rating, path_segments,
+    paywall_error, portal_by_id,
 };
 use crate::source::{AdapterAuthSupport, AdapterMetadata, Source};
 
@@ -156,8 +157,52 @@ fn parse_magapoke_episodes(
     out
 }
 
-/// Parses a `Magapoke` episode viewer JSON payload into [`Chapter`] with 4×4 seeded
-/// `TilePermutation` descrambling metadata.
+fn parse_grid_dim(val: &Value, keys: &[&str], fallback: u32) -> u32 {
+    json_u64(val, keys)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0 && n <= 32)
+        .unwrap_or(fallback)
+}
+
+fn build_magapoke_descramble(
+    page: &Value,
+    default_cols: u32,
+    default_rows: u32,
+    default_seed: Option<u64>,
+) -> Option<DescrambleSpec> {
+    let cols = parse_grid_dim(
+        page,
+        &["cols", "divide_num", "scramble_cols", "grid_cols"],
+        default_cols,
+    );
+    let rows = parse_grid_dim(
+        page,
+        &["rows", "divide_num", "scramble_rows", "grid_rows"],
+        default_rows,
+    );
+    let page_seed = json_u64(page, &["scramble_seed", "seed"]).or(default_seed);
+    json_str(page, &["scramble", "order"])
+        .and_then(|s| parse_comici_tile_order(s, cols, rows))
+        .map(|order| DescrambleSpec::TilePermutation {
+            cols,
+            rows,
+            order,
+            tile_width: None,
+            tile_height: None,
+        })
+        .or_else(|| {
+            page_seed.map(|seed| DescrambleSpec::TilePermutation {
+                cols,
+                rows,
+                order: seeded_tile_order(seed, cols, rows),
+                tile_width: None,
+                tile_height: None,
+            })
+        })
+}
+
+/// Parses a `Magapoke` episode viewer JSON payload into [`Chapter`] with seeded
+/// `TilePermutation` descrambling metadata (reading `cols`/`rows` with 4×4 fallback).
 ///
 /// # Errors
 ///
@@ -187,6 +232,16 @@ pub fn parse_episode_viewer_json(
     );
 
     let default_seed = json_u64(root, &["scramble_seed", "seed"]);
+    let default_cols = parse_grid_dim(
+        root,
+        &["cols", "divide_num", "scramble_cols", "grid_cols"],
+        4,
+    );
+    let default_rows = parse_grid_dim(
+        root,
+        &["rows", "divide_num", "scramble_rows", "grid_rows"],
+        4,
+    );
     let pages = root
         .get("page_list")
         .or_else(|| root.get("pages"))
@@ -205,25 +260,8 @@ pub fn parse_episode_viewer_json(
             let Some(img_url) = abs_url(episode_url, url_str) else {
                 continue;
             };
-            let page_seed = json_u64(page, &["scramble_seed", "seed"]).or(default_seed);
-            let descramble = json_str(page, &["scramble", "order"])
-                .and_then(|s| parse_comici_tile_order(s, 4, 4))
-                .map(|order| DescrambleSpec::TilePermutation {
-                    cols: 4,
-                    rows: 4,
-                    order,
-                    tile_width: None,
-                    tile_height: None,
-                })
-                .or_else(|| {
-                    page_seed.map(|seed| DescrambleSpec::TilePermutation {
-                        cols: 4,
-                        rows: 4,
-                        order: seeded_tile_order(seed, 4, 4),
-                        tile_width: None,
-                        tile_height: None,
-                    })
-                });
+            let descramble =
+                build_magapoke_descramble(page, default_cols, default_rows, default_seed);
             images.push(PageImage {
                 url: img_url,
                 fallbacks: Vec::new(),
@@ -246,6 +284,14 @@ pub fn parse_episode_viewer_json(
         });
     }
 
+    let segs = path_segments(episode_url);
+    let manga_url = json_str(root, &["title_url"])
+        .and_then(|u| abs_url(episode_url, u))
+        .or_else(|| match segs.as_slice() {
+            ["title", id, ..] if !id.is_empty() => abs_url(episode_url, &format!("/title/{id}")),
+            _ => None,
+        });
+
     Ok(Chapter {
         url: episode_url.clone(),
         name: json_str(root, &["episode_name", "title", "name"])
@@ -254,8 +300,52 @@ pub fn parse_episode_viewer_json(
         images,
         prev: json_str(root, &["prev_episode_url"]).and_then(|u| abs_url(episode_url, u)),
         next: json_str(root, &["next_episode_url"]).and_then(|u| abs_url(episode_url, u)),
-        manga_url: json_str(root, &["title_url"]).and_then(|u| abs_url(episode_url, u)),
+        manga_url,
     })
+}
+
+async fn resolve_magapoke_chapter_with_parent(
+    http: &HttpClient,
+    ch: Chapter,
+    final_url: &Url,
+    og_img: Option<Url>,
+    og_desc: Option<String>,
+) -> Resolved {
+    let ch_ref = ChapterRef::simple(
+        final_url.clone(),
+        ch.name.clone(),
+        extract_episode_number_jp(&ch.name),
+    );
+    if let Some(ref series_url) = ch.manga_url
+        && let Ok(series_page) = http.fetch_html(series_url).await
+    {
+        let series_next = {
+            let sdoc = Html::parse_document(&series_page.html);
+            extract_script_json_by_id(&sdoc, "__NEXT_DATA__")
+        };
+        if let Some(snext) = series_next
+            && let Ok(manga) = parse_title_json(&snext.to_string(), &series_page.final_url)
+        {
+            let at = find_matching_chapter_ref(&manga.chapters, final_url, ch_ref);
+            return Resolved::Chapter {
+                manga: Box::new(manga),
+                at: Box::new(at),
+            };
+        }
+    }
+    let mut manga = Manga::minimal(
+        ch.manga_url.unwrap_or_else(|| final_url.clone()),
+        SiteId::known("magapoke"),
+        ch.name,
+        og_img,
+        vec![ch_ref.clone()],
+    );
+    manga.description = og_desc;
+    manga.language = Some("ja".to_owned());
+    Resolved::Chapter {
+        manga: Box::new(manga),
+        at: Box::new(ch_ref),
+    }
 }
 
 #[async_trait]
@@ -288,7 +378,6 @@ impl Source for MagapokeSource {
     async fn resolve(&self, http: &HttpClient, url: &Url) -> Result<Resolved, ScrapeError> {
         let kind = classify_url(url);
         let page = http.fetch_html(url).await?;
-        let doc = Html::parse_document(&page.html);
         let portal = portal_by_id("magapoke").expect("magapoke portal registered");
 
         if let Ok(gv) = gigaviewer::parse_episode_html(&page.html, &page.final_url, portal) {
@@ -314,7 +403,32 @@ impl Source for MagapokeSource {
             return Ok(Resolved::Manga(Box::new(gv.manga)));
         }
 
-        if let Some(next) = extract_script_json_by_id(&doc, "__NEXT_DATA__") {
+        let (next_opt, og_title, og_img, og_desc, fallback_cat) = {
+            let doc = Html::parse_document(&page.html);
+            let next_opt = extract_script_json_by_id(&doc, "__NEXT_DATA__");
+            let og_title = extract_og_title(&doc);
+            let og_img = extract_og_image(&doc, &page.final_url);
+            let og_desc = extract_og_description(&doc);
+            let mut cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
+                p.starts_with("/title/") || p.starts_with("/episode/")
+            });
+            if cat.entries.is_empty()
+                && let Some(ref next) = next_opt
+            {
+                cat.entries = crate::source::jp::extract_jp_catalog_entries_from_json(
+                    next,
+                    &page.final_url,
+                    "magapoke",
+                    &["title_id", "id"],
+                    &["title_name", "title", "name"],
+                    &["thumbnail_image_url", "cover_url", "image_url"],
+                    |id| format!("/title/{id}"),
+                );
+            }
+            (next_opt, og_title, og_img, og_desc, cat)
+        };
+
+        if let Some(next) = next_opt {
             let text = next.to_string();
             if kind == UrlKind::MangaDetail
                 && let Ok(manga) = parse_title_json(&text, &page.final_url)
@@ -324,65 +438,39 @@ impl Source for MagapokeSource {
             if kind == UrlKind::ChapterPage
                 && let Ok(ch) = parse_episode_viewer_json(&text, &page.final_url)
             {
-                let ch_ref = ChapterRef::simple(
-                    page.final_url.clone(),
-                    ch.name.clone(),
-                    extract_episode_number_jp(&ch.name),
-                );
-                let mut manga = Manga::minimal(
-                    ch.manga_url.unwrap_or_else(|| page.final_url.clone()),
-                    SiteId::known("magapoke"),
-                    ch.name,
-                    extract_og_image(&doc, &page.final_url),
-                    vec![ch_ref.clone()],
-                );
-                manga.description = extract_og_description(&doc);
-                manga.language = Some("ja".to_owned());
-                return Ok(Resolved::Chapter {
-                    manga: Box::new(manga),
-                    at: Box::new(ch_ref),
-                });
+                return Ok(resolve_magapoke_chapter_with_parent(
+                    http,
+                    ch,
+                    &page.final_url,
+                    og_img,
+                    og_desc,
+                )
+                .await);
             }
         }
 
         if kind == UrlKind::MangaDetail
-            && let Some(title) = extract_og_title(&doc)
+            && let Some(title) = og_title
         {
             let mut manga = Manga::minimal(
                 page.final_url.clone(),
                 SiteId::known("magapoke"),
                 title,
-                extract_og_image(&doc, &page.final_url),
+                og_img,
                 Vec::new(),
             );
-            manga.description = extract_og_description(&doc);
+            manga.description = og_desc;
             manga.language = Some("ja".to_owned());
             return Ok(Resolved::Manga(Box::new(manga)));
         }
 
-        let mut cat = extract_jp_catalog_page(&doc, &page.final_url, portal, kind, |p| {
-            p.starts_with("/title/") || p.starts_with("/episode/")
-        });
-        if cat.entries.is_empty()
-            && let Some(next) = extract_script_json_by_id(&doc, "__NEXT_DATA__")
-        {
-            cat.entries = crate::source::jp::extract_jp_catalog_entries_from_json(
-                &next,
-                &page.final_url,
-                "magapoke",
-                &["title_id", "id"],
-                &["title_name", "title", "name"],
-                &["thumbnail_image_url", "cover_url", "image_url"],
-                |id| format!("/title/{id}"),
-            );
-        }
-        if cat.entries.is_empty() && kind != UrlKind::SearchPage {
+        if fallback_cat.entries.is_empty() && kind != UrlKind::SearchPage {
             return Err(ScrapeError::NotRecognized {
                 url: page.final_url,
                 reason: "empty_magapoke_catalog",
             });
         }
-        Ok(Resolved::Catalog(Box::new(cat)))
+        Ok(Resolved::Catalog(Box::new(fallback_cat)))
     }
 
     async fn chapter(&self, http: &HttpClient, url: &Url) -> Result<Chapter, ScrapeError> {

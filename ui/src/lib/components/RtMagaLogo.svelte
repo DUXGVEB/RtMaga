@@ -1,9 +1,11 @@
 <script lang="ts">
   let {
     size = 32,
+    flat = false,
     class: className = "",
   }: {
     size?: number;
+    flat?: boolean;
     class?: string;
   } = $props();
 </script>
@@ -17,6 +19,7 @@
   role="img"
   aria-label="RtMaga"
   class="rtmaga-logo {className}"
+  class:rtmaga-logo-flat={flat}
 >
   <!-- Theme-adaptive squircle container -->
   <rect
@@ -64,6 +67,11 @@
     border-radius: 24%;
     overflow: visible;
     filter: drop-shadow(0 2px 4px rgba(22, 22, 26, 0.14));
+  }
+
+  .rtmaga-logo-flat,
+  :global(:root[data-theme="dark"]) .rtmaga-logo-flat {
+    filter: none;
   }
 
   .rtmaga-logo-bg {

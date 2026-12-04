@@ -19,13 +19,18 @@
   } = $props();
 
   const t = $derived(settingsStore.t);
+  let fullImgEl = $state<HTMLImageElement | null>(null);
   let fullLoaded = $state(false);
   let fullFailed = $state(false);
+  let thumbFailed = $state(false);
 
   $effect(() => {
-    if (open && coverToken) {
-      fullLoaded = false;
+    const isOpen = open;
+    const tok = coverToken;
+    if (isOpen && tok) {
+      thumbFailed = false;
       fullFailed = false;
+      fullLoaded = Boolean(fullImgEl && fullImgEl.complete && fullImgEl.naturalWidth > 0);
     }
   });
 
@@ -83,15 +88,19 @@
       transition:modalScale|local={{ duration: 185, start: 0.94, y: 8 }}
       class="relative z-10 flex max-h-[88dvh] max-w-[92vw] items-center justify-center"
     >
-      <img
-        src={imgProxyUrl(coverToken)}
-        alt={title}
-        class="max-h-[88dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl transition-opacity duration-200 {fullLoaded && !fullFailed
-          ? 'opacity-0'
-          : 'opacity-100'}"
-      />
+      {#if !thumbFailed}
+        <img
+          src={imgProxyUrl(coverToken)}
+          alt={title}
+          onerror={() => {
+            thumbFailed = true;
+          }}
+          class="max-h-[88dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl"
+        />
+      {/if}
       {#if !fullFailed}
         <img
+          bind:this={fullImgEl}
           src={imgProxyUrl(coverToken, false, { full: true })}
           alt={title}
           onload={() => {
@@ -100,7 +109,7 @@
           onerror={() => {
             fullFailed = true;
           }}
-          class="absolute inset-0 m-auto max-h-[88dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl transition-opacity duration-200 {fullLoaded
+          class="{thumbFailed ? 'relative' : 'absolute inset-0 m-auto'} max-h-[88dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl transition-opacity duration-200 {fullLoaded
             ? 'opacity-100'
             : 'opacity-0'}"
         />

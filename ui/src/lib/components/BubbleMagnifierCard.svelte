@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ChevronLeft, ChevronRight, Languages, ScanSearch, X } from "lucide-svelte";
   import { backdropFade, popoverPop } from "../motion";
+  import { router } from "../stores/router.svelte";
   import { settingsStore } from "../stores/settings.svelte";
   import type { TranslatedRegionView } from "../types";
 
@@ -30,6 +31,10 @@
   const region = $derived<TranslatedRegionView | null>(regions[safeIndex] ?? null);
 
   $effect(() => {
+    const unregisterBack = router.registerBackInterceptor(() => {
+      onClose();
+      return true;
+    });
     const onKeydown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       e.preventDefault();
@@ -37,10 +42,13 @@
       onClose();
     };
     window.addEventListener("keydown", onKeydown, { capture: true });
-    return () => window.removeEventListener("keydown", onKeydown, { capture: true });
+    return () => {
+      unregisterBack();
+      window.removeEventListener("keydown", onKeydown, { capture: true });
+    };
   });
 
-  const primaryText = $derived(() => {
+  const primaryText = $derived.by(() => {
     if (!region) return "";
     const translated = region.text.trim();
     const source = (region.sourceText ?? "").trim();
@@ -49,9 +57,9 @@
     return source;
   });
 
-  const secondarySourceText = $derived(() => {
+  const secondarySourceText = $derived.by(() => {
     if (!region) return "";
-    const primary = primaryText();
+    const primary = primaryText;
     const source = (region.sourceText ?? "").trim();
     if (!source || source === primary) return "";
     return source;
@@ -65,50 +73,65 @@
     const current = region;
     cropRendered = false;
 
-    if (!canvas || !img || !current || !img.complete || img.naturalWidth < 8 || img.naturalHeight < 8) {
+    if (!canvas || !img || !current) {
       return;
     }
 
-    const [bx1, by1, bx2, by2] = current.bbox;
-    // Slight normalized padding so bubble outlines and edge characters remain crisp.
-    const padX = Math.max(10, Math.round((bx2 - bx1) * 0.08));
-    const padY = Math.max(10, Math.round((by2 - by1) * 0.08));
-    const nx1 = Math.max(0, bx1 - padX);
-    const ny1 = Math.max(0, by1 - padY);
-    const nx2 = Math.min(1000, bx2 + padX);
-    const ny2 = Math.min(1000, by2 + padY);
+    const drawCrop = () => {
+      if (!img.complete || img.naturalWidth < 8 || img.naturalHeight < 8) {
+        return;
+      }
 
-    const sx = Math.floor((nx1 / 1000) * img.naturalWidth);
-    const sy = Math.floor((ny1 / 1000) * img.naturalHeight);
-    const sw = Math.max(8, Math.ceil(((nx2 - nx1) / 1000) * img.naturalWidth));
-    const sh = Math.max(8, Math.ceil(((ny2 - ny1) / 1000) * img.naturalHeight));
+      const [bx1, by1, bx2, by2] = current.bbox;
+      // Slight normalized padding so bubble outlines and edge characters remain crisp.
+      const padX = Math.max(10, Math.round((bx2 - bx1) * 0.08));
+      const padY = Math.max(10, Math.round((by2 - by1) * 0.08));
+      const nx1 = Math.max(0, bx1 - padX);
+      const ny1 = Math.max(0, by1 - padY);
+      const nx2 = Math.min(1000, bx2 + padX);
+      const ny2 = Math.min(1000, by2 + padY);
 
-    const maxDisplayW = Math.min(340, Math.max(220, window.innerWidth - 56));
-    const maxDisplayH = Math.min(260, Math.max(150, Math.round(window.innerHeight * 0.34)));
-    // Magnify small speech bubbles cleanly (up to 2.6x) while fitting comfortably inside the card.
-    const desiredScale = Math.min(2.6, maxDisplayW / sw, maxDisplayH / sh);
-    const cssW = Math.max(120, Math.round(sw * desiredScale));
-    const cssH = Math.max(64, Math.round(sh * desiredScale));
-    const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+      const sx = Math.floor((nx1 / 1000) * img.naturalWidth);
+      const sy = Math.floor((ny1 / 1000) * img.naturalHeight);
+      const sw = Math.max(8, Math.ceil(((nx2 - nx1) / 1000) * img.naturalWidth));
+      const sh = Math.max(8, Math.ceil(((ny2 - ny1) / 1000) * img.naturalHeight));
 
-    canvas.width = Math.max(1, Math.round(cssW * dpr));
-    canvas.height = Math.max(1, Math.round(cssH * dpr));
-    canvas.style.width = `${cssW}px`;
-    canvas.style.height = `${cssH}px`;
+      const maxDisplayW = Math.min(340, Math.max(220, window.innerWidth - 56));
+      const maxDisplayH = Math.min(260, Math.max(150, Math.round(window.innerHeight * 0.34)));
+      // Magnify small speech bubbles cleanly (up to 2.6x) while fitting comfortably inside the card.
+      const desiredScale = Math.min(2.6, maxDisplayW / sw, maxDisplayH / sh);
+      const cssW = Math.max(120, Math.round(sw * desiredScale));
+      const cssH = Math.max(64, Math.round(sh * desiredScale));
+      const dpr = Math.min(2.5, window.devicePixelRatio || 1);
 
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, cssW, cssH);
-    try {
-      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, cssW, cssH);
-      cropRendered = true;
-    } catch {
-      cropRendered = false;
+      canvas.width = Math.max(1, Math.round(cssW * dpr));
+      canvas.height = Math.max(1, Math.round(cssH * dpr));
+      canvas.style.width = `${cssW}px`;
+      canvas.style.height = `${cssH}px`;
+
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, cssW, cssH);
+      try {
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, cssW, cssH);
+        cropRendered = true;
+      } catch {
+        cropRendered = false;
+      }
+    };
+
+    if (img.complete && img.naturalWidth >= 8 && img.naturalHeight >= 8) {
+      drawCrop();
+      return;
     }
+
+    const onLoad = () => drawCrop();
+    img.addEventListener("load", onLoad, { once: true });
+    return () => img.removeEventListener("load", onLoad);
   });
 
   function stopEvt(e: Event) {
@@ -186,14 +209,14 @@
             class="block max-w-full rounded-lg shadow-sm"
             style="display: {cropRendered ? 'block' : 'none'};"
           ></canvas>
-          {#if !cropRendered && !primaryText()}
+          {#if !cropRendered && !primaryText}
             <div class="py-6 text-xs" style="color: var(--text-muted);">
               {t.a11yDetectingBubblesStatus}
             </div>
           {/if}
         </div>
 
-        {#if primaryText()}
+        {#if primaryText}
           <div
             class="flex flex-col gap-1.5 rounded-xl border px-3.5 py-3 select-text"
             style="border-color: color-mix(in srgb, var(--accent) 32%, var(--border)); background-color: var(--surface);"
@@ -208,14 +231,14 @@
               </div>
             {/if}
             <p class="text-[17px] leading-relaxed font-semibold break-words sm:text-[18px]">
-              {primaryText()}
+              {primaryText}
             </p>
-            {#if secondarySourceText()}
+            {#if secondarySourceText}
               <p
                 class="border-t pt-1.5 text-xs leading-relaxed break-words"
                 style="border-color: var(--border); color: var(--text-muted);"
               >
-                {secondarySourceText()}
+                {secondarySourceText}
               </p>
             {/if}
           </div>

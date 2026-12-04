@@ -215,9 +215,11 @@ class ReadingProgressPlugin(private val activity: Activity) : Plugin(activity) {
         alarmMgr.set(AlarmManager.RTC, System.currentTimeMillis() + timeoutMs, pi)
       }
     }
-  }
 
-  private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+      Thread(runnable, "rtmaga-reading-progress-io").apply { isDaemon = true }
+    }
+  }
 
   private fun ensureSilentChannel(channelName: String, channelDescription: String) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return

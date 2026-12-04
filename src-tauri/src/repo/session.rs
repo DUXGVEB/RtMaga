@@ -44,6 +44,8 @@ impl Database {
         let clamped_page = page_index.max(0);
         let clean_mode = match reading_mode.trim() {
             "horizontal" => "horizontal",
+            "vertical_strip" => "vertical_strip",
+            "vertical_grouped" => "vertical_grouped",
             _ => "vertical",
         };
 

@@ -39,6 +39,9 @@ class CoverCacheStore {
     const existing = this.entries.get(seriesId);
     if (existing) {
       this.totalBytes -= existing.bytes;
+      if (existing.coverToken !== coverToken) {
+        this.decodedTokens.delete(existing.coverToken);
+      }
       this.entries.delete(seriesId);
     }
 

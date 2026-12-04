@@ -182,8 +182,6 @@
   let detailsShellEl = $state<HTMLDivElement | null>(null);
   let detailsScrimEl = $state<HTMLDivElement | null>(null);
   let mangaCoverEl = $state<HTMLDivElement | null>(null);
-  let coverFullLoaded = $state(false);
-  let coverFullFailed = $state(false);
   let errorState = $state<FormattedAppError | null>(null);
   let refreshErrorState = $state<FormattedAppError | null>(null);
   let coverError = $state(false);
@@ -262,10 +260,6 @@
         closeFlexShare();
         return true;
       }
-      if (coverLightboxOpen) {
-        coverLightboxOpen = false;
-        return true;
-      }
       if (lockedModalChapter) {
         lockedModalChapter = null;
         return true;
@@ -293,12 +287,12 @@
           closeFlexShare();
           return;
         }
-        if (coverLightboxOpen) {
-          coverLightboxOpen = false;
-          return;
-        }
         if (lockedModalChapter) {
           lockedModalChapter = null;
+          return;
+        }
+        if (showDeleteModal && !deleting) {
+          showDeleteModal = false;
           return;
         }
         if (titleMenuOpen) {
@@ -352,14 +346,11 @@
   function openCoverLightbox() {
     if (!manga?.coverToken || coverError || !coverLightboxGuard.canAct()) return;
     coverLightboxGuard.lock();
-    coverFullLoaded = false;
-    coverFullFailed = false;
     coverLightboxOpen = true;
   }
 
   function closeCoverLightbox() {
-    if (!coverLightboxGuard.canAct()) return;
-    coverLightboxGuard.lock();
+    coverLightboxGuard.reset();
     coverLightboxOpen = false;
   }
 
@@ -562,8 +553,6 @@
     flexShareMounted = false;
     flexShareAnchorRect = null;
     handleFlexMorphProgress(0);
-    coverFullLoaded = false;
-    coverFullFailed = false;
     descExpanded = false;
     tagsExpanded = false;
 

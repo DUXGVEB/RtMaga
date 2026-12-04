@@ -34,6 +34,7 @@
     isChapterAccessLocked,
     isPaywallAppError,
   } from "../lib/api";
+  import { shouldIgnoreChapterLoadFailure } from "../lib/chapterLoadRace";
   import BubbleMagnifierCard from "../lib/components/BubbleMagnifierCard.svelte";
   import ChapterAccessBadge from "../lib/components/ChapterAccessBadge.svelte";
   import ChapterLockState from "../lib/components/ChapterLockState.svelte";
@@ -87,6 +88,7 @@
     resolveHorizontalWheelProgress,
   } from "../lib/smoothReaderScroll";
   import { aiTranslateStore } from "../lib/stores/aiTranslate.svelte";
+  import { coverCache } from "../lib/stores/coverCache.svelte";
   import { deviceEnv } from "../lib/stores/deviceEnv.svelte";
   import { libraryCache } from "../lib/stores/libraryCache.svelte";
   import { readingNotificationStore } from "../lib/stores/readingNotification.svelte";
@@ -353,7 +355,7 @@
   let suppressAutoHideUntil = 0;
   let scrubbing = false;
   let closingReader = false;
-  let loadSeq = 0;
+  let loadGeneration = 0;
 
   function normUrl(u: string): string {
     return u.endsWith("/") ? u.slice(0, -1) : u;
@@ -2231,7 +2233,7 @@
     const controller = new AbortController();
     chapterLoadController = controller;
     const { signal } = controller;
-    const seq = ++loadSeq;
+    const seq = ++loadGeneration;
     verticalChapterTransitionKey += 1;
     closingReader = false;
     clearPendingTimers(true);
@@ -2271,11 +2273,11 @@
       if (cachedManga) {
         manga = cachedManga;
         chapterData = await api.getChapter(targetUrl, mangaId);
-        if (signal.aborted || seq !== loadSeq) return;
+        if (signal.aborted || seq !== loadGeneration) return;
         void api
           .getManga(mangaId)
           .then((fresh) => {
-            if (!signal.aborted && seq === loadSeq) {
+            if (!signal.aborted && seq === loadGeneration) {
               manga = fresh;
               libraryCache.setMangaDetail(fresh);
             }
@@ -2286,7 +2288,7 @@
           api.getManga(mangaId).catch(() => null),
           api.getChapter(targetUrl, mangaId),
         ]);
-        if (signal.aborted || seq !== loadSeq) return;
+        if (signal.aborted || seq !== loadGeneration) return;
         if (mangaData) {
           libraryCache.setMangaDetail(mangaData);
         }
@@ -2309,13 +2311,13 @@
       }
 
       await tick();
-      if (signal.aborted || seq !== loadSeq) return;
+      if (signal.aborted || seq !== loadGeneration) return;
 
       if ((pageIndex > 0 || scrollRatio > 0.02) && scrollEl) {
         applyScrollRestore(scrollRatio, pageIndex, chapterData.url);
         restoreTimer = window.setTimeout(() => {
           restoreTimer = null;
-          if (seq === loadSeq && scrollEl && !isUserScrollingBeforeRestore) {
+          if (seq === loadGeneration && scrollEl && !isUserScrollingBeforeRestore) {
             applyScrollRestore(scrollRatio, pageIndex, chapterData.url);
           }
           restoredInitialScroll = true;
@@ -2330,7 +2332,7 @@
         }
         initialScrollVerifyRaf = window.requestAnimationFrame(() => {
           initialScrollVerifyRaf = null;
-          if (seq === loadSeq && scrollEl && scrollRatio <= 0.02 && lastScrollOffset === 0) {
+          if (seq === loadGeneration && scrollEl && scrollRatio <= 0.02 && lastScrollOffset === 0) {
             scrollToStartOfContainer();
             updateFocusNow();
           }
@@ -2371,7 +2373,7 @@
         void api
           .detectChapterLayout(mangaId, probeTokens)
           .then((verdict) => {
-            if (seq !== loadSeq || !verdict.decided) return;
+            if (seq !== loadGeneration || !verdict.decided) return;
             if (verdict.layout === "manual_override") {
               webtoonDecidedForChapter = true;
               return;
@@ -2409,7 +2411,7 @@
       wakeFloatingControls();
       scheduleToolbarAutoHide();
     } catch (err) {
-      if (seq !== loadSeq) return;
+      if (shouldIgnoreChapterLoadFailure(err, seq, loadGeneration)) return;
       errorState = formatAppError(err, settingsStore.value.language);
       loadingInitial = false;
     }
@@ -2494,12 +2496,11 @@
 
     return () => {
       closingReader = true;
-      loadSeq += 1;
+      loadGeneration += 1;
       chapterLoadController?.abort();
       chapterLoadController = null;
       abortPendingImagePreloads();
       prefetchingUrls.clear();
-      void api.cancelChapterFetch().catch(() => {});
       captureCurrentProgressNow(false);
       clearPendingTimers(true, false);
       void aiTranslateStore.disableAndPurge();
@@ -2588,12 +2589,11 @@
       void loadInitial(url, ratio, page);
     });
     return () => {
-      loadSeq += 1;
+      loadGeneration += 1;
       chapterLoadController?.abort();
       chapterLoadController = null;
       abortPendingImagePreloads();
       prefetchingUrls.clear();
-      void api.cancelChapterFetch().catch(() => {});
       clearPendingTimers(true, !closingReader);
     };
   });
@@ -2837,12 +2837,12 @@
     ) {
       return;
     }
-    const seq = loadSeq;
+    const seq = loadGeneration;
     const signal = chapterLoadController?.signal;
     prefetchingUrls.add(normNext);
     try {
       const data = await api.getChapter(nextUrl, mangaId, "prefetch");
-      if (seq === loadSeq && !signal?.aborted) {
+      if (seq === loadGeneration && !signal?.aborted) {
         if (prefetched.size >= 3) {
           const oldestKey = prefetched.keys().next().value;
           if (oldestKey) prefetched.delete(oldestKey);
@@ -2863,12 +2863,12 @@
     const normNext = normUrl(tail.next);
     if (strip.some((c) => normUrl(c.url) === normNext)) return;
 
-    const seq = loadSeq;
+    const seq = loadGeneration;
     appendingNext = true;
     try {
       const nextChap =
         prefetched.get(normNext) ?? (await api.getChapter(tail.next, mangaId, "prefetch"));
-      if (seq !== loadSeq) return;
+      if (seq !== loadGeneration) return;
       prefetched.delete(normNext);
 
       if (strip.some((c) => normUrl(c.url) === normUrl(nextChap.url))) {
@@ -2895,7 +2895,7 @@
       }
 
       await tick();
-      if (seq === loadSeq && scrollEl) {
+      if (seq === loadGeneration && scrollEl) {
         const targetTop = shouldTrimOldest
           ? Math.max(0, Math.round(anchorScrollTop - removedHeight))
           : anchorScrollTop;
@@ -2906,7 +2906,7 @@
         }
         appendAdjustRaf = window.requestAnimationFrame(() => {
           appendAdjustRaf = null;
-          if (seq === loadSeq && scrollEl && Math.abs(scrollEl.scrollTop - targetTop) > 120) {
+          if (seq === loadGeneration && scrollEl && Math.abs(scrollEl.scrollTop - targetTop) > 120) {
             scrollEl.scrollTop = targetTop;
             lastScrollOffset = targetTop;
           }
@@ -2914,11 +2914,10 @@
         });
       }
     } catch (err) {
-      if (seq === loadSeq) {
-        toasts.push(formatAppError(err, settingsStore.value.language).title, "error");
-      }
+      if (shouldIgnoreChapterLoadFailure(err, seq, loadGeneration)) return;
+      toasts.push(formatAppError(err, settingsStore.value.language).title, "error");
     } finally {
-      if (seq === loadSeq) {
+      if (seq === loadGeneration) {
         appendingNext = false;
       }
     }
@@ -3257,6 +3256,7 @@
         manga = { ...manga, coverToken: res.coverToken };
       }
       libraryCache.updateMangaCover(mangaId, res.coverToken);
+      coverCache.invalidate(mangaId);
       libraryCache.invalidate();
       imageMenuTarget = null;
       toasts.push(t.readerImgCoverUpdatedToast, "success", 2600);
@@ -4525,7 +4525,7 @@
       } else if (aiPillOpen) {
         aiPillOpen = false;
       } else if (aiTranslateStore.pendingNewCharacters.length > 0) {
-        aiTranslateStore.dismissNewCharacter(aiTranslateStore.pendingNewCharacters[0].rawName);
+        aiTranslateStore.dismissNewCharacter(aiTranslateStore.pendingNewCharacters[0].charId);
       } else if (chapterJumpOpen) {
         chapterJumpOpen = false;
       } else if (quickFloatConfig !== null) {

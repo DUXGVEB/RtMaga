@@ -226,7 +226,7 @@ fn normalize_title_for_compare(raw: &str) -> String {
     raw.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 fn levenshtein_chars(a: &[char], b: &[char]) -> usize {
@@ -249,4 +249,17 @@ fn levenshtein_chars(a: &[char], b: &[char]) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::within_edit_ratio;
+
+    #[test]
+    fn title_similarity_folds_unicode_case_for_vietnamese_and_accented_titles() {
+        assert!(
+            within_edit_ratio("ĐẠI HẢI TRÌNH", "đại hải trình", 0.0),
+            "Unicode case folding must match Vietnamese titles at zero edit distance"
+        );
+    }
 }

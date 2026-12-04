@@ -21,9 +21,9 @@ use crate::parse::dom::{abs_url, clean_text};
 use crate::recognize::UrlKind;
 use crate::source::jp::{
     classify_jp_access_state, extract_episode_number_jp, extract_jp_catalog_page,
-    extract_og_description, extract_og_image, extract_og_title, finalize_chapter_order,
-    jp_image_headers, json_str, normalize_jp_age_rating, path_segments, paywall_error,
-    portal_by_id,
+    extract_og_description, extract_og_image, extract_og_title, extract_prev_next_from_doc,
+    finalize_chapter_order, find_matching_chapter_ref, jp_image_headers, json_str,
+    normalize_jp_age_rating, path_segments, paywall_error, portal_by_id,
 };
 use crate::source::{AdapterAuthSupport, AdapterMetadata, Source};
 
@@ -229,12 +229,16 @@ pub fn parse_chapter_html(html: &str, chapter_url: &Url) -> Result<Chapter, Scra
         _ => None,
     };
 
+    let (prev, next) = extract_prev_next_from_doc(&doc, chapter_url, |p| {
+        p.starts_with("/manga/official/") && p.contains("/episode/")
+    });
+
     Ok(Chapter {
         url: chapter_url.clone(),
         name: extract_og_title(&doc).unwrap_or_else(|| "Episode".to_owned()),
         images,
-        prev: None,
-        next: None,
+        prev,
+        next,
         manga_url,
     })
 }
@@ -276,6 +280,16 @@ impl Source for AlphaPolisSource {
                     chapter.name.clone(),
                     extract_episode_number_jp(&chapter.name),
                 );
+                if let Some(ref series_url) = chapter.manga_url
+                    && let Ok(series_page) = http.fetch_html(series_url).await
+                    && let Ok(manga) = parse_series_html(&series_page.html, &series_page.final_url)
+                {
+                    let at = find_matching_chapter_ref(&manga.chapters, &page.final_url, ch_ref);
+                    return Ok(Resolved::Chapter {
+                        manga: Box::new(manga),
+                        at: Box::new(at),
+                    });
+                }
                 let mut manga = Manga::minimal(
                     chapter.manga_url.unwrap_or_else(|| page.final_url.clone()),
                     SiteId::known("alphapolis"),

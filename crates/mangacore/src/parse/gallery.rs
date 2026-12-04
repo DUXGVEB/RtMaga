@@ -243,9 +243,12 @@ fn build_pages_from_gallery_value(
     let name = extract_title(doc).unwrap_or_else(|| format!("Full Gallery ({} pages)", out.len()));
     let fallback_cover = out.first().map(|p| p.url.clone());
 
+    let mut chapter_url = page_url.clone();
+    chapter_url.set_fragment(Some("rtmaga-gallery"));
+
     Some(ExtractedGallery {
         chapter: Chapter {
-            url: page_url.clone(),
+            url: chapter_url,
             name,
             images: out,
             prev: None,
@@ -349,9 +352,12 @@ fn extract_from_thumbnail_grid(doc: &Html, page_url: &Url, base: &Url) -> Option
         .unwrap_or_else(|| format!("Full Gallery ({} pages)", pages.len()));
     let fallback_cover = pages.first().map(|p| p.url.clone());
 
+    let mut chapter_url = page_url.clone();
+    chapter_url.set_fragment(Some("rtmaga-gallery"));
+
     Some(ExtractedGallery {
         chapter: Chapter {
-            url: page_url.clone(),
+            url: chapter_url,
             name: title,
             images: pages,
             prev: None,

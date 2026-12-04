@@ -1,16 +1,19 @@
 package com.rtmaga.reader
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -62,9 +65,10 @@ class FlexSharePlugin(private val activity: Activity) : Plugin(activity) {
     )
     private val GIF89_MAGIC = byteArrayOf(0x47, 0x49, 0x46, 0x38, 0x39, 0x61)
     private val GIF87_MAGIC = byteArrayOf(0x47, 0x49, 0x46, 0x38, 0x37, 0x61)
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+      Thread(runnable, "rtmaga-flex-share-io").apply { isDaemon = true }
+    }
   }
-
-  private val ioExecutor = Executors.newSingleThreadExecutor()
 
   private fun isInsideCacheDir(file: File): Boolean {
     val cacheRoot = activity.cacheDir.canonicalFile
@@ -165,11 +169,21 @@ class FlexSharePlugin(private val activity: Activity) : Plugin(activity) {
             res.put("uri", itemUri.toString())
             invoke.resolve(res)
           } else {
+            val hasWritePerm = ContextCompat.checkSelfPermission(
+              activity,
+              Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
             @Suppress("DEPRECATION")
-            val picsDir = File(
-              Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-              "RtMaga"
-            )
+            val picsDir = if (hasWritePerm) {
+              File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                "RtMaga"
+              )
+            } else {
+              val appExternal = activity.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+                ?: File(activity.filesDir, "Pictures")
+              File(appExternal, "RtMaga")
+            }
             if (!picsDir.exists()) {
               picsDir.mkdirs()
             }
@@ -180,12 +194,14 @@ class FlexSharePlugin(private val activity: Activity) : Plugin(activity) {
                 out.flush()
               }
             }
-            MediaScannerConnection.scanFile(
-              activity,
-              arrayOf(dest.absolutePath),
-              arrayOf(mime),
-              null
-            )
+            if (hasWritePerm) {
+              MediaScannerConnection.scanFile(
+                activity,
+                arrayOf(dest.absolutePath),
+                arrayOf(mime),
+                null
+              )
+            }
             val res = JSObject()
             res.put("savedPath", dest.absolutePath)
             res.put("uri", Uri.fromFile(dest).toString())

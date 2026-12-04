@@ -103,18 +103,9 @@ class ReadingProgressActionReceiver : BroadcastReceiver() {
       return AndroidOem.AOSP
     }
 
-    private fun querySupportsMultiWindowReflective(context: Context): Boolean? {
-      return try {
-        val atmClass = Class.forName("android.app.ActivityTaskManager")
-        val method = atmClass.getMethod("supportsMultiWindow", Context::class.java)
-        method.invoke(null, context) as? Boolean
-      } catch (_: Throwable) {
-        null
-      }
-    }
-
     /**
      * Resolves the best floating/pop-up or split-screen launch strategy supported by the host OS.
+     * Uses public Android APIs only (never hidden-API reflection blocked on Android 9+/10+).
      * Returns [PopupStrategy.UNSUPPORTED] on restricted / low-RAM / TV / Watch / Auto environments
      * so the notification cleanly omits the `Open Pop-up` action.
      */
@@ -133,11 +124,6 @@ class ReadingProgressActionReceiver : BroadcastReceiver() {
 
       val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
       if (am?.isLowRamDevice == true) {
-        return PopupStrategy.UNSUPPORTED
-      }
-
-      val supportsMultiWindow = querySupportsMultiWindowReflective(context)
-      if (supportsMultiWindow == false) {
         return PopupStrategy.UNSUPPORTED
       }
 
@@ -160,12 +146,13 @@ class ReadingProgressActionReceiver : BroadcastReceiver() {
             Settings.Global.getInt(context.contentResolver, "force_resizable_activities", 0) == 1
           }.getOrDefault(false)
 
+          // Android N+ non-low-RAM phones/tablets support split-screen via FLAG_ACTIVITY_LAUNCH_ADJACENT.
           if (hasFreeformFeature ||
             hasSecondaryDisplayFeature ||
             inMultiWindow ||
             globalFreeform ||
             forceResizable ||
-            supportsMultiWindow == true
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
           ) {
             PopupStrategy.AOSP_SPLIT_SCREEN
           } else {
@@ -245,13 +232,6 @@ class ReadingProgressActionReceiver : BroadcastReceiver() {
       val opts = ActivityOptions.makeBasic()
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
         opts.setLaunchBounds(bounds)
-      }
-      runCatching {
-        val setMode = ActivityOptions::class.java.getMethod(
-          "setLaunchWindowingMode",
-          Int::class.javaPrimitiveType
-        )
-        setMode.invoke(opts, WINDOWING_MODE_FREEFORM)
       }
       return opts
     }

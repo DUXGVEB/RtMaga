@@ -201,3 +201,26 @@ test("localization helpers standardize manga status, accent presets, and DoH pro
     "Ad & Tracker Blocking"
   );
 });
+
+test("zh/ja/ru/ko/th locales provide localized V5-V10 dictionaries without falling back to English", () => {
+  const en = getDict("en");
+  const sentinelKeys = [
+    "browseTitle", // V5
+    "accentColorTitle", // V6
+    "sourcesPageTitle", // V7
+    "landscapeAutoSpreadLabel", // V8
+    "rtmagaBackupExportBtn", // V9
+    "randomMangaSpinBtn", // V10
+  ] as const;
+
+  for (const lang of ["zh", "ja", "ru", "ko", "th"] as const) {
+    const dict = getDict(lang);
+    for (const key of sentinelKeys) {
+      assert.notEqual(
+        dict[key],
+        en[key],
+        `Locale "${lang}" key "${key}" unexpectedly fell back to English ("${en[key]}")`
+      );
+    }
+  }
+});

@@ -37,8 +37,12 @@ static DIRECT_GG_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
 
 static PROXY_GG_CLIENTS: LazyLock<DashMap<String, Client>> = LazyLock::new(DashMap::new);
 
-static DELIM_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\s*[|｜](?:\s*[|｜]){1,2}\s*").expect("gg delimiter regex is valid")
+static DELIM_SPLIT_STRICT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\s*[|｜]\s*[|｜]\s*[|｜]\s*").expect("gg strict delimiter regex is valid")
+});
+
+static DELIM_SPLIT_RELAXED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\s*[|｜](?:\s*[|｜]){1,2}\s*").expect("gg relaxed delimiter regex is valid")
 });
 
 /// Maps `RtMaga` UI language codes to Google Translate `tl` parameters.
@@ -148,8 +152,9 @@ async fn translate_chunk_gg(
             return Ok(None);
         }
 
-        // First attempt uses POST; if POST fails on a short payload, retry via GET as fallback.
-        let use_get = attempt > 0 && joined.len() <= MAX_GET_FALLBACK_CHARS;
+        // First attempt uses POST; if POST fails on a short payload (measured in chars, not UTF-8
+        // bytes), retry via GET as fallback.
+        let use_get = attempt > 0 && joined.chars().count() <= MAX_GET_FALLBACK_CHARS;
         let req = if use_get {
             let mut get_url = base_url.clone();
             get_url.query_pairs_mut().append_pair("q", &joined);
@@ -176,19 +181,31 @@ async fn translate_chunk_gg(
 
         match resp_res {
             Ok(resp) if resp.status().is_success() => {
-                let body = resp.text().await.map_err(|e| AppError::Network {
-                    message: format!("failed to read google translate response: {e}"),
-                })?;
+                let body_res = tokio::select! {
+                    biased;
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() != expected_gen {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    res = resp.text() => res,
+                };
                 if *cancel_rx.borrow() != expected_gen {
                     return Ok(None);
                 }
-                match parse_gg_response(&body) {
-                    Ok(translated) => {
-                        let results = split_and_apply_glossary(&translated, bubbles, glossary);
-                        return Ok(Some(results));
-                    }
-                    Err(parse_err) => {
-                        last_err = parse_err.to_string();
+                match body_res {
+                    Ok(body) => match parse_gg_response(&body) {
+                        Ok(translated) => {
+                            let results = split_and_apply_glossary(&translated, bubbles, glossary);
+                            return Ok(Some(results));
+                        }
+                        Err(parse_err) => {
+                            last_err = parse_err.to_string();
+                        }
+                    },
+                    Err(read_err) => {
+                        last_err = format!("failed to read google translate response: {read_err}");
                     }
                 }
             }
@@ -314,7 +331,18 @@ fn split_and_apply_glossary(
     bubbles: &[ClusteredBubble],
     glossary: &[GlossaryTerm],
 ) -> Vec<String> {
-    let parts: Vec<&str> = DELIM_SPLIT_RE.split(translated).map(str::trim).collect();
+    let strict_parts: Vec<&str> = DELIM_SPLIT_STRICT_RE
+        .split(translated)
+        .map(str::trim)
+        .collect();
+    let parts = if strict_parts.len() >= bubbles.len() {
+        strict_parts
+    } else {
+        DELIM_SPLIT_RELAXED_RE
+            .split(translated)
+            .map(str::trim)
+            .collect()
+    };
     bubbles
         .iter()
         .enumerate()
@@ -387,6 +415,13 @@ mod tests {
             vec!["One", "Two", "Three"],
             "fullwidth and spaced pipes split into exact bubble count"
         );
+    }
+
+    #[test]
+    fn preserves_double_pipe_inside_bubble_text_when_triple_pipe_present() {
+        let bubbles = vec![sample_bubble(1, "A || B"), sample_bubble(2, "C")];
+        let out = split_and_apply_glossary("A || B ||| C", &bubbles, &[]);
+        assert_eq!(out, vec!["A || B", "C"]);
     }
 
     #[tokio::test]

@@ -1578,18 +1578,6 @@
     const onVisibilityChange = () => {
       pageVisible = !document.hidden;
     };
-    const reducedMql =
-      typeof window !== "undefined" && typeof window.matchMedia === "function"
-        ? window.matchMedia("(prefers-reduced-motion: reduce)")
-        : null;
-    const onReducedMotionChange = (ev: MediaQueryListEvent) => {
-      reducedMotion = ev.matches;
-      if (ev.matches) {
-        setTiltTarget(0, 0, true);
-        driveMorphTarget(effectiveOpen ? 1 : 0);
-      }
-    };
-
     const unregisterBack = router.registerBackInterceptor(() => {
       if (effectiveOpen && exportingAction === null) {
         handleRequestClose();
@@ -1608,14 +1596,12 @@
     window.addEventListener("resize", onResize, { passive: true });
     window.addEventListener("keydown", onKeydown, { capture: true });
     document.addEventListener("visibilitychange", onVisibilityChange);
-    reducedMql?.addEventListener("change", onReducedMotionChange);
 
     return () => {
       unregisterBack();
       window.removeEventListener("resize", onResize);
       window.removeEventListener("keydown", onKeydown, { capture: true });
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      reducedMql?.removeEventListener("change", onReducedMotionChange);
       if (gyroListenerAttached) {
         window.removeEventListener("deviceorientation", onDeviceOrientation);
         gyroListenerAttached = false;

@@ -27,6 +27,7 @@
   import RtMagaLogo from "./lib/components/RtMagaLogo.svelte";
   import RtMagaWordmark from "./lib/components/RtMagaWordmark.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
+  import SplashOverlay from "./lib/components/SplashOverlay.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
   import UpdatePromptModal from "./lib/components/UpdatePromptModal.svelte";
   import {
@@ -45,6 +46,7 @@
   import { readingNotificationStore } from "./lib/stores/readingNotification.svelte";
   import { router } from "./lib/stores/router.svelte";
   import { settingsStore } from "./lib/stores/settings.svelte";
+  import { splashTransitionStore } from "./lib/stores/splashTransition.svelte";
   import { updatesStore } from "./lib/stores/updates.svelte";
   import { normalizeNavOrder } from "./lib/themeAccent";
   import type { FloatingScreenKey } from "./lib/types";
@@ -59,11 +61,18 @@
 
   let mainEl = $state<HTMLElement | null>(null);
   let showMainScrollTop = $state(false);
+  let resolveBootReady: (() => void) | null = null;
+  const bootReadyPromise = new Promise<void>((resolve) => {
+    resolveBootReady = resolve;
+  });
 
   onMount(() => {
     router.installBackBridge();
-    void deviceEnv.init();
-    void settingsStore.init();
+    const coreInit = Promise.allSettled([deviceEnv.init(), settingsStore.init()]);
+    void coreInit.finally(() => {
+      resolveBootReady?.();
+      resolveBootReady = null;
+    });
     void aiTranslateStore.init();
     void updatesStore.init();
     void notificationsStore.init();
@@ -136,6 +145,8 @@
     window.addEventListener("unhandledrejection", onUnhandledRejection);
     window.addEventListener("keydown", onGlobalKeydown);
     return () => {
+      resolveBootReady?.();
+      resolveBootReady = null;
       stopReadingNotifDeepLinks();
       window.removeEventListener("error", onWindowError);
       window.removeEventListener("unhandledrejection", onUnhandledRejection);
@@ -199,7 +210,10 @@
   }
 </script>
 
-<div class="app-canvas flex h-full w-full flex-col overflow-hidden md:flex-row">
+<div
+  class="app-canvas flex h-full w-full flex-col overflow-hidden md:flex-row"
+  data-splash-phase={splashTransitionStore.phase}
+>
   {#if !isReader}
     <Sidebar />
   {/if}
@@ -218,13 +232,15 @@
           onclick={() => router.goHome()}
           class="gpu-press flex min-h-[40px] min-w-0 shrink items-center overflow-hidden rounded-xl px-1 text-left"
         >
-          <RtMagaLogo size={26} class="relative z-10 shrink-0" />
+          <span data-splash-logo-target="header" class="relative z-10 inline-flex shrink-0">
+            <RtMagaLogo size={26} class="shrink-0" />
+          </span>
           <div class="min-w-0 truncate leading-tight">
             <RtMagaWordmark />
           </div>
         </button>
 
-        <div class="flex shrink-0 items-center gap-0.5 {oneHandedMode === 'left' ? 'flex-row-reverse' : ''}">
+        <div data-splash-reveal class="flex shrink-0 items-center gap-0.5 {oneHandedMode === 'left' ? 'flex-row-reverse' : ''}">
           <button
             type="button"
             onclick={() => randomMangaStore.open(router.current.name === "bookmarks" ? "bookmarks" : "all")}
@@ -318,6 +334,7 @@
 
     <main
       bind:this={mainEl}
+      data-splash-reveal
       onscroll={handleMainScroll}
       class="relative min-h-0 min-w-0 flex-1 {isReader
         ? 'overflow-hidden overscroll-none'
@@ -430,6 +447,7 @@
 
     <!-- Compact Portrait & Narrow Desktop Bottom Navigation (< 768px): ergonomic >=44px targets, zero overflow at 340px -->
     <nav
+      data-splash-reveal
       aria-label={t.navOrderSection}
       class="glass-chrome fixed right-0 bottom-0 left-0 z-20 flex items-center overflow-hidden border-t pt-1.5 md:hidden {oneHandedMode === 'left'
         ? 'justify-start'
@@ -555,4 +573,8 @@
   {/if}
 
   <ToastContainer />
+
+  {#if splashTransitionStore.active}
+    <SplashOverlay readyPromise={bootReadyPromise} />
+  {/if}
 </div>

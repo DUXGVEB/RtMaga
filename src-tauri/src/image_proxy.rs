@@ -2,12 +2,17 @@
 //! scoped source/manga cache ownership, and structured diagnostic logging.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
+use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use http::{Response, StatusCode};
 use mangacore::{
@@ -16,6 +21,7 @@ use mangacore::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use tokio::sync::{Semaphore, watch};
 use tracing::warn;
 use url::Url;
 
@@ -25,6 +31,425 @@ use crate::repo::diagnostics::NewDiagnosticLog;
 use crate::state::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Failure classes that justify a short negative cache entry and a per-host cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageFailureKind {
+    RateLimited,
+    Challenge,
+    InvalidHtml,
+}
+
+const NEGATIVE_TTL: Duration = Duration::from_secs(45);
+const DEFAULT_HOST_COOLDOWN: Duration = Duration::from_secs(20);
+const MAX_HOST_COOLDOWN: Duration = Duration::from_secs(300);
+const DIAGNOSTIC_COOLDOWN: Duration = Duration::from_secs(45);
+
+/// Shareable outcome of one upstream image fetch (success or classified failure).
+#[derive(Clone)]
+struct ImageFetchOutcome {
+    bytes: Option<Bytes>,
+    content_type: String,
+    status: StatusCode,
+    detail: String,
+    failure: Option<ImageFailureKind>,
+    retry_after_secs: Option<u64>,
+}
+
+impl ImageFetchOutcome {
+    fn ok(bytes: Bytes, content_type: String) -> Self {
+        Self {
+            bytes: Some(bytes),
+            content_type,
+            status: StatusCode::OK,
+            detail: String::new(),
+            failure: None,
+            retry_after_secs: None,
+        }
+    }
+
+    fn from_error(err: &ScrapeError) -> Self {
+        let (status, _) = classify_image_fetch_err(err);
+        let retry_after_secs = match err {
+            ScrapeError::RateLimited {
+                retry_after_secs, ..
+            } => *retry_after_secs,
+            _ => None,
+        };
+        Self {
+            bytes: None,
+            content_type: String::new(),
+            status,
+            detail: err.to_string(),
+            failure: image_failure_kind(err),
+            retry_after_secs,
+        }
+    }
+
+    fn failed(
+        status: StatusCode,
+        detail: impl Into<String>,
+        failure: Option<ImageFailureKind>,
+    ) -> Self {
+        Self {
+            bytes: None,
+            content_type: String::new(),
+            status,
+            detail: detail.into(),
+            failure,
+            retry_after_secs: None,
+        }
+    }
+
+    fn into_result(self, url: Url) -> Result<(Bytes, String), ScrapeError> {
+        if let Some(bytes) = self.bytes {
+            return Ok((bytes, self.content_type));
+        }
+        let status = self.status.as_u16();
+        Err(match self.failure {
+            Some(ImageFailureKind::RateLimited) => ScrapeError::RateLimited {
+                url: url.to_string(),
+                retry_after_secs: self.retry_after_secs,
+            },
+            Some(ImageFailureKind::InvalidHtml) => ScrapeError::InvalidImageFormat {
+                url,
+                detail: self.detail,
+            },
+            Some(ImageFailureKind::Challenge) | None => ScrapeError::HttpStatus { status, url },
+        })
+    }
+}
+
+/// Detects rate-limit, anti-bot challenge, and non-image HTML responses on the image path.
+fn image_failure_kind(err: &ScrapeError) -> Option<ImageFailureKind> {
+    match err {
+        ScrapeError::RateLimited { .. } | ScrapeError::HttpStatus { status: 429, .. } => {
+            Some(ImageFailureKind::RateLimited)
+        }
+        ScrapeError::HttpStatus { status: 415, .. } => Some(ImageFailureKind::InvalidHtml),
+        ScrapeError::InvalidImageFormat { detail, .. }
+            if detail.contains("text/html") || detail.contains("edge/challenge") =>
+        {
+            Some(ImageFailureKind::InvalidHtml)
+        }
+        _ => {
+            let text = err.to_string().to_ascii_lowercase();
+            if text.contains("edge/challenge")
+                || mangacore::http::looks_like_challenge(StatusCode::FORBIDDEN, &text)
+                || mangacore::http::looks_like_challenge(StatusCode::SERVICE_UNAVAILABLE, &text)
+            {
+                Some(ImageFailureKind::Challenge)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Once a host is challenged or rate-limited, trying mirrors only multiplies the storm.
+fn should_halt_fallbacks(failure: Option<ImageFailureKind>) -> bool {
+    matches!(
+        failure,
+        Some(
+            ImageFailureKind::RateLimited
+                | ImageFailureKind::Challenge
+                | ImageFailureKind::InvalidHtml
+        )
+    )
+}
+
+fn host_cooldown_duration(retry_after_secs: Option<u64>) -> Duration {
+    match retry_after_secs {
+        Some(secs) => Duration::from_secs(secs.clamp(1, MAX_HOST_COOLDOWN.as_secs())),
+        None => DEFAULT_HOST_COOLDOWN,
+    }
+}
+
+fn host_key(url: &Url) -> Option<String> {
+    url.host_str()
+        .map(|host| host.trim_start_matches("www.").to_ascii_lowercase())
+}
+
+static IMAGE_FLIGHTS: LazyLock<DashMap<String, watch::Sender<Option<Arc<ImageFetchOutcome>>>>> =
+    LazyLock::new(DashMap::new);
+static IMAGE_NEGATIVE_CACHE: LazyLock<DashMap<String, (Arc<ImageFetchOutcome>, Instant)>> =
+    LazyLock::new(DashMap::new);
+static HOST_COOLDOWNS: LazyLock<DashMap<String, Instant>> = LazyLock::new(DashMap::new);
+static HOST_FETCH_PERMITS: LazyLock<DashMap<String, Arc<Semaphore>>> = LazyLock::new(DashMap::new);
+static DIAGNOSTIC_LAST_SEEN: LazyLock<DashMap<String, Instant>> = LazyLock::new(DashMap::new);
+
+/// Canonical URL identity: strip fragments and common tracking parameters.
+fn normalized_url_string(url: &Url) -> String {
+    let without_fragment = url
+        .as_str()
+        .split('#')
+        .next()
+        .unwrap_or(url.as_str())
+        .to_owned();
+    let Some((base, query)) = without_fragment.split_once('?') else {
+        return without_fragment;
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+            !matches!(
+                key.as_str(),
+                "utm_source"
+                    | "utm_medium"
+                    | "utm_campaign"
+                    | "utm_term"
+                    | "utm_content"
+                    | "fbclid"
+                    | "gclid"
+            )
+        })
+        .collect();
+    if kept.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    }
+}
+
+/// Singleflight identity: normalized URL plus the safe request-shaping headers that affect bytes.
+fn normalized_image_key(
+    url: &Url,
+    referer: Option<&Url>,
+    headers: &BTreeMap<String, String>,
+    descramble: Option<&DescrambleSpec>,
+) -> String {
+    let mut parts = vec![format!("img:{}", normalized_url_string(url))];
+    if let Some(referer) = referer {
+        parts.push(format!("ref:{}", normalized_url_string(referer)));
+    }
+    for (key, value) in headers {
+        let key = key.to_ascii_lowercase();
+        // Never put credentials or cookies into a cache key.
+        if matches!(key.as_str(), "user-agent" | "origin" | "accept") {
+            parts.push(format!("{key}={value}"));
+        }
+    }
+    if let Some(spec) = descramble {
+        parts.push(format!("descramble:{spec:?}"));
+    }
+    parts.join("|")
+}
+
+fn negative_cached_image(key: &str) -> Option<Arc<ImageFetchOutcome>> {
+    let expired = IMAGE_NEGATIVE_CACHE
+        .get(key)
+        .is_some_and(|entry| entry.1 <= Instant::now());
+    if expired {
+        IMAGE_NEGATIVE_CACHE.remove(key);
+        return None;
+    }
+    IMAGE_NEGATIVE_CACHE
+        .get(key)
+        .map(|entry| Arc::clone(&entry.0))
+}
+
+fn remember_negative_image(key: String, outcome: &Arc<ImageFetchOutcome>) {
+    if outcome.failure.is_some() {
+        IMAGE_NEGATIVE_CACHE.insert(key, (Arc::clone(outcome), Instant::now() + NEGATIVE_TTL));
+    }
+}
+
+fn record_host_cooldown(url: &Url, retry_after_secs: Option<u64>, failure: ImageFailureKind) {
+    let Some(host) = host_key(url) else {
+        return;
+    };
+    let duration = match failure {
+        ImageFailureKind::RateLimited => host_cooldown_duration(retry_after_secs),
+        ImageFailureKind::Challenge | ImageFailureKind::InvalidHtml => DEFAULT_HOST_COOLDOWN,
+    };
+    let until = Instant::now() + duration;
+    HOST_COOLDOWNS
+        .entry(host)
+        .and_modify(|current| {
+            if *current < until {
+                *current = until;
+            }
+        })
+        .or_insert(until);
+}
+
+fn host_is_cooling_down(url: &Url) -> Option<Duration> {
+    let host = host_key(url)?;
+    let remaining = HOST_COOLDOWNS
+        .get(&host)?
+        .saturating_duration_since(Instant::now());
+    (!remaining.is_zero()).then_some(remaining)
+}
+
+fn host_fetch_permit(url: &Url) -> Arc<Semaphore> {
+    let host = host_key(url).unwrap_or_else(|| "unknown".to_owned());
+    let permits = mangacore::http::proxy_image_max_in_flight(url);
+    let entry = HOST_FETCH_PERMITS
+        .entry(host)
+        .or_insert_with(|| Arc::new(Semaphore::new(permits)));
+    Arc::clone(entry.value())
+}
+
+/// Runs one fetch per key; concurrent callers await the leader and receive its exact outcome.
+async fn dedup_image_fetch<F, Fut>(key: String, fetch: F) -> Arc<ImageFetchOutcome>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ImageFetchOutcome>,
+{
+    for _ in 0..3 {
+        let (tx, initial_rx) = watch::channel(None);
+        let leader = match IMAGE_FLIGHTS.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(occupied) => {
+                let leader_tx = occupied.get().clone();
+                drop(occupied);
+                drop(initial_rx);
+                Some(leader_tx)
+            }
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                vacant.insert(tx.clone());
+                None
+            }
+        };
+
+        if let Some(leader_tx) = leader {
+            let mut rx = leader_tx.subscribe();
+            loop {
+                if let Some(outcome) = (*rx.borrow()).clone() {
+                    return outcome;
+                }
+                if leader_tx.is_closed() {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let outcome = Arc::new(fetch().await);
+        let _ = tx.send(Some(Arc::clone(&outcome)));
+        IMAGE_FLIGHTS.remove_if(&key, |_, current| current.same_channel(&tx));
+        return outcome;
+    }
+
+    Arc::new(ImageFetchOutcome::failed(
+        StatusCode::BAD_GATEWAY,
+        "image fetch could not be coalesced",
+        None,
+    ))
+}
+
+/// Delegates host-specific canonical `Referer` and `User-Agent` overrides to `mangacore::http`.
+fn proxy_request_headers(
+    url: &Url,
+    referer: Option<&Url>,
+    headers: &BTreeMap<String, String>,
+) -> (Option<Url>, BTreeMap<String, String>) {
+    mangacore::http::resolve_proxy_image_headers(url, referer, headers)
+}
+
+/// Coalesced, negatively cached, host-throttled image fetch used by every proxy path.
+async fn fetch_image_candidate_dedup(
+    state: &AppState,
+    candidate_url: &Url,
+    referer: Option<&Url>,
+    headers: &BTreeMap<String, String>,
+    descramble: Option<&DescrambleSpec>,
+    opts: ImageFetchOptions,
+    cancel: Option<CancellationToken>,
+) -> Result<(Bytes, String), ScrapeError> {
+    let (effective_referer, effective_headers) =
+        proxy_request_headers(candidate_url, referer, headers);
+    let key = normalized_image_key(
+        candidate_url,
+        effective_referer.as_ref(),
+        &effective_headers,
+        descramble,
+    );
+
+    if let Some(cached) = negative_cached_image(&key) {
+        return (*cached).clone().into_result(candidate_url.clone());
+    }
+    if let Some(remaining) = host_is_cooling_down(candidate_url) {
+        return ImageFetchOutcome::failed(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!(
+                "host cooldown active for {} more seconds",
+                remaining.as_secs()
+            ),
+            Some(ImageFailureKind::RateLimited),
+        )
+        .into_result(candidate_url.clone());
+    }
+
+    let fetch_state = state;
+    let fetch_referer = effective_referer;
+    let fetch_headers = effective_headers;
+    let fetch_descramble = descramble.cloned();
+    let outcome = dedup_image_fetch(key.clone(), move || {
+        let fetch_url = candidate_url.clone();
+        let fetch_referer = fetch_referer.clone();
+        let fetch_headers = fetch_headers.clone();
+        let fetch_descramble = fetch_descramble.clone();
+        async move {
+            let permit = host_fetch_permit(&fetch_url);
+            let Ok(_permit) = permit.acquire().await else {
+                return ImageFetchOutcome::failed(
+                    StatusCode::BAD_GATEWAY,
+                    "host fetch permit closed",
+                    None,
+                );
+            };
+            match fetch_and_descramble_candidate(
+                fetch_state,
+                &fetch_url,
+                fetch_referer.as_ref(),
+                &fetch_headers,
+                fetch_descramble.as_ref(),
+                opts,
+                cancel,
+            )
+            .await
+            {
+                Ok((bytes, content_type)) => ImageFetchOutcome::ok(bytes, content_type),
+                Err(err) => {
+                    let outcome = ImageFetchOutcome::from_error(&err);
+                    if let Some(failure) = outcome.failure {
+                        record_host_cooldown(&fetch_url, outcome.retry_after_secs, failure);
+                    }
+                    outcome
+                }
+            }
+        }
+    })
+    .await;
+
+    if outcome.failure.is_some() {
+        remember_negative_image(key, &outcome);
+    }
+    (*outcome).clone().into_result(candidate_url.clone())
+}
+
+/// Suppresses repeated `(url, error_code)` diagnostic entries during a cooldown window.
+fn should_record_diagnostic(key: String) -> bool {
+    let now = Instant::now();
+    match DIAGNOSTIC_LAST_SEEN.entry(key) {
+        dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+            if now.duration_since(*entry.get()) < DIAGNOSTIC_COOLDOWN {
+                false
+            } else {
+                entry.insert(now);
+                true
+            }
+        }
+        dashmap::mapref::entry::Entry::Vacant(entry) => {
+            entry.insert(now);
+            true
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct TokenPayload {
@@ -251,6 +676,10 @@ async fn fetch_and_descramble_candidate(
 /// # Errors
 ///
 /// Returns [`crate::error::AppError`] if the token is invalid or fetching the image fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolves local, cached, and network image paths with fallback cancellation"
+)]
 pub(crate) async fn resolve_image_bytes(
     state: &AppState,
     token: &str,
@@ -325,7 +754,7 @@ pub(crate) async fn resolve_image_bytes(
         let Ok(candidate_url) = Url::parse(candidate_str) else {
             continue;
         };
-        match fetch_and_descramble_candidate(
+        match fetch_image_candidate_dedup(
             state,
             &candidate_url,
             referer.as_ref(),
@@ -353,7 +782,11 @@ pub(crate) async fn resolve_image_bytes(
                 return Ok((bytes.to_vec(), content_type, verified));
             }
             Err(err) => {
+                let halt = should_halt_fallbacks(image_failure_kind(&err));
                 last_err = Some(crate::error::AppError::from(err));
+                if halt {
+                    break;
+                }
             }
         }
     }
@@ -438,7 +871,7 @@ pub(crate) async fn prefetch_page_token_for_generation(
             let Ok(candidate_url) = Url::parse(candidate_str) else {
                 continue;
             };
-            if let Ok((bytes, content_type)) = fetch_and_descramble_candidate(
+            match fetch_image_candidate_dedup(
                 state,
                 &candidate_url,
                 referer.as_ref(),
@@ -449,11 +882,15 @@ pub(crate) async fn prefetch_page_token_for_generation(
             )
             .await
             {
-                state
-                    .images
-                    .put_write_behind(&cache_key, bytes, content_type, max_mb, meta.clone())
-                    .await;
-                return;
+                Ok((bytes, content_type)) => {
+                    state
+                        .images
+                        .put_write_behind(&cache_key, bytes, content_type, max_mb, meta.clone())
+                        .await;
+                    return;
+                }
+                Err(err) if should_halt_fallbacks(image_failure_kind(&err)) => return,
+                Err(_) => {}
             }
         }
     };
@@ -666,32 +1103,31 @@ async fn fetch_full_cover_image(
             max_retries: Some(if total > 1 && idx + 1 < total { 1 } else { 2 }),
             timeout: Some(Duration::from_secs(15)),
         };
-        match state
-            .registry
-            .http()
-            .fetch_image_with_headers(
-                &candidate_url,
-                referer.as_ref(),
-                &payload.h,
-                ImageValidationMode::StrictMagicBytes,
-                opts,
-            )
-            .await
+        match fetch_image_candidate_dedup(
+            state,
+            &candidate_url,
+            referer.as_ref(),
+            &payload.h,
+            None,
+            opts,
+            None,
+        )
+        .await
         {
-            Ok(fetched) if !fetched.bytes.is_empty() => {
+            Ok((bytes, content_type)) if !bytes.is_empty() => {
                 state
                     .images
                     .put_full_cover_ram(
                         cache_key,
                         CachedImage {
-                            bytes: fetched.bytes.clone(),
-                            content_type: fetched.content_type.clone(),
+                            bytes: bytes.clone(),
+                            content_type: content_type.clone(),
                         },
                     )
                     .await;
                 return image_ok_response(
-                    fetched.bytes.to_vec(),
-                    &fetched.content_type,
+                    bytes.to_vec(),
+                    &content_type,
                     ResponseCachePolicy::Cover,
                 );
             }
@@ -701,8 +1137,12 @@ async fn fetch_full_cover_image(
             }
             Err(err) => {
                 let (st, _) = classify_image_fetch_err(&err);
+                let halt = should_halt_fallbacks(image_failure_kind(&err));
                 last_status = st;
                 last_detail = err.to_string();
+                if halt {
+                    break;
+                }
             }
         }
     }
@@ -757,7 +1197,7 @@ async fn fetch_and_cache_image(
             max_retries: Some(if has_more_mirrors { 1 } else { 2 }),
             timeout: Some(Duration::from_secs(if has_more_mirrors { 12 } else { 16 })),
         };
-        match fetch_and_descramble_candidate(
+        match fetch_image_candidate_dedup(
             state,
             &candidate_url,
             referer.as_ref(),
@@ -797,29 +1237,39 @@ async fn fetch_and_cache_image(
             }
             Err(err) => {
                 warn!(%candidate_url, %err, "failed to fetch or descramble image candidate");
+                let halt = should_halt_fallbacks(image_failure_kind(&err));
                 let (st, cat) = classify_image_fetch_err(&err);
                 last_status = st;
                 last_category = cat;
                 last_detail = err.to_string();
+                if halt {
+                    break;
+                }
             }
         }
     }
 
-    let _ = state
-        .db
-        .record_diagnostic_log(&NewDiagnosticLog {
-            level: "warn".to_owned(),
-            category: last_category.to_owned(),
-            message: "Image failed to load after fallback attempts".to_owned(),
-            detail: Some(last_detail.clone()),
-            source: payload.s.clone(),
-            chapter_url: Some(payload.r.clone()),
-            failed_url: Some(payload.u.clone()),
-            http_status: Some(i64::from(last_status.as_u16())),
-            parsing_stage: Some("image_proxy_fetch".to_owned()),
-            ..NewDiagnosticLog::default()
-        })
-        .await;
+    let dedup_key = Url::parse(&payload.u).map_or_else(
+        |_| format!("{}|{}", payload.u, last_category),
+        |url| format!("{}|{}", normalized_url_string(&url), last_category),
+    );
+    if should_record_diagnostic(dedup_key) {
+        let _ = state
+            .db
+            .record_diagnostic_log(&NewDiagnosticLog {
+                level: "warn".to_owned(),
+                category: last_category.to_owned(),
+                message: "Image failed to load after fallback attempts".to_owned(),
+                detail: Some(last_detail.clone()),
+                source: payload.s.clone(),
+                chapter_url: Some(payload.r.clone()),
+                failed_url: Some(payload.u.clone()),
+                http_status: Some(i64::from(last_status.as_u16())),
+                parsing_stage: Some("image_proxy_fetch".to_owned()),
+                ..NewDiagnosticLog::default()
+            })
+            .await;
+    }
 
     error_response(last_status, &last_detail)
 }
@@ -1088,6 +1538,193 @@ mod tests {
         assert_ne!(
             gv_key_a, xor_key,
             "distinct descramble specs must not collide in single-flight or cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_fetches_for_same_url_coalesce_to_one_upstream_request() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key =
+            "img:https://cdn.example.invalid/shared/page-01.jpg|ref:https://example.invalid/reader"
+                .to_owned();
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let calls = Arc::clone(&calls);
+            let key = key.clone();
+            tasks.push(tokio::spawn(async move {
+                dedup_image_fetch(key, move || {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        ImageFetchOutcome::ok(
+                            Bytes::from_static(b"synthetic-image"),
+                            "image/jpeg".to_owned(),
+                        )
+                    }
+                })
+                .await
+            }));
+        }
+        for task in tasks {
+            let outcome = task.await.expect("coalesced fetch task must complete");
+            assert_eq!(
+                outcome.bytes.as_deref(),
+                Some(b"synthetic-image".as_slice())
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "concurrent mounts must share a single upstream fetch"
+        );
+    }
+
+    #[test]
+    fn negative_cache_and_host_cooldown_honor_retry_after_and_expire() {
+        let key = "img:https://cdn.example.invalid/negative/page-02.jpg".to_owned();
+        let outcome = Arc::new(ImageFetchOutcome::failed(
+            StatusCode::TOO_MANY_REQUESTS,
+            "429 rate limited",
+            Some(ImageFailureKind::RateLimited),
+        ));
+        remember_negative_image(key.clone(), &outcome);
+        assert!(negative_cached_image(&key).is_some());
+        IMAGE_NEGATIVE_CACHE.insert(
+            key.clone(),
+            (
+                outcome,
+                Instant::now()
+                    .checked_sub(NEGATIVE_TTL)
+                    .expect("test TTL is representable"),
+            ),
+        );
+        assert!(
+            negative_cached_image(&key).is_none(),
+            "expired negative entries must be discarded"
+        );
+
+        let generic_key = "img:https://cdn.example.invalid/generic.jpg".to_owned();
+        let generic = Arc::new(ImageFetchOutcome::failed(
+            StatusCode::BAD_GATEWAY,
+            "transient",
+            None,
+        ));
+        remember_negative_image(generic_key.clone(), &generic);
+        assert!(
+            negative_cached_image(&generic_key).is_none(),
+            "genuine transient failures must not be negatively cached"
+        );
+
+        assert_eq!(host_cooldown_duration(Some(7)), Duration::from_secs(7));
+        let default_cooldown = host_cooldown_duration(None);
+        assert!(default_cooldown >= Duration::from_secs(15));
+        assert!(default_cooldown <= Duration::from_secs(30));
+
+        let url = Url::parse("https://cdn.example.invalid/data/abc/page.jpg")
+            .expect("valid synthetic CDN url");
+        record_host_cooldown(&url, Some(7), ImageFailureKind::RateLimited);
+        assert!(host_is_cooling_down(&url).is_some());
+        HOST_COOLDOWNS.remove("cdn.example.invalid");
+    }
+
+    #[test]
+    fn challenge_and_html_failures_halt_fallbacks_and_set_cooldown() {
+        let html_err = ScrapeError::InvalidImageFormat {
+            url: Url::parse("https://cdn.example.invalid/edge/challenge")
+                .expect("valid synthetic url"),
+            detail: "non-image MIME type 'text/html'".to_owned(),
+        };
+        let status_415 = ScrapeError::HttpStatus {
+            status: 415,
+            url: Url::parse("https://cdn.example.invalid/data/page.jpg")
+                .expect("valid synthetic url"),
+        };
+        let rate_err = ScrapeError::RateLimited {
+            url: "https://cdn.example.invalid/data/page.jpg".to_owned(),
+            retry_after_secs: Some(9),
+        };
+        let generic_err = ScrapeError::CorruptedData {
+            detail: "truncated payload".to_owned(),
+        };
+
+        assert_eq!(
+            image_failure_kind(&html_err),
+            Some(ImageFailureKind::InvalidHtml)
+        );
+        assert_eq!(
+            image_failure_kind(&status_415),
+            Some(ImageFailureKind::InvalidHtml)
+        );
+        assert_eq!(
+            image_failure_kind(&rate_err),
+            Some(ImageFailureKind::RateLimited)
+        );
+        assert_eq!(image_failure_kind(&generic_err), None);
+        assert!(should_halt_fallbacks(image_failure_kind(&html_err)));
+        assert!(should_halt_fallbacks(image_failure_kind(&rate_err)));
+        assert!(!should_halt_fallbacks(image_failure_kind(&generic_err)));
+
+        let url = Url::parse("https://cdn.example.invalid/edge/challenge")
+            .expect("valid synthetic challenge url");
+        record_host_cooldown(&url, None, ImageFailureKind::Challenge);
+        assert!(host_is_cooling_down(&url).is_some());
+        HOST_COOLDOWNS.remove("cdn.example.invalid");
+    }
+
+    #[test]
+    fn generic_cdn_proxy_requests_preserve_signed_referer_and_headers() {
+        let other =
+            Url::parse("https://cdn.example.invalid/page.jpg").expect("valid synthetic url");
+        let signed =
+            Url::parse("https://reader.example.invalid/chapter/1").expect("valid synthetic url");
+        let mut headers = BTreeMap::new();
+        headers.insert("Accept".to_owned(), "image/webp,*/*".to_owned());
+
+        let (other_referer, resolved_headers) =
+            proxy_request_headers(&other, Some(&signed), &headers);
+        assert_eq!(
+            other_referer.as_ref().map(Url::as_str),
+            Some("https://reader.example.invalid/chapter/1"),
+            "generic image hosts must keep their signed referer"
+        );
+        assert_eq!(
+            resolved_headers.get("Accept").map(String::as_str),
+            Some("image/webp,*/*"),
+            "generic image hosts must preserve explicit headers"
+        );
+    }
+
+    #[test]
+    fn normalized_image_key_ignores_tracking_parameters_and_fragments() {
+        let a = Url::parse("https://cdn.example.invalid/p.jpg?utm_source=x&v=1#frag")
+            .expect("valid synthetic url");
+        let b = Url::parse("https://cdn.example.invalid/p.jpg?v=1").expect("valid synthetic url");
+        assert_eq!(
+            normalized_image_key(&a, None, &BTreeMap::new(), None),
+            normalized_image_key(&b, None, &BTreeMap::new(), None)
+        );
+    }
+
+    #[test]
+    fn diagnostic_logs_are_coalesced_per_url_and_error_code() {
+        let key = "https://cdn.example.invalid/dup.jpg|http_error".to_owned();
+        assert!(should_record_diagnostic(key.clone()));
+        assert!(
+            !should_record_diagnostic(key.clone()),
+            "duplicate (url, error_code) must be suppressed"
+        );
+        DIAGNOSTIC_LAST_SEEN.insert(
+            key.clone(),
+            Instant::now()
+                .checked_sub(DIAGNOSTIC_COOLDOWN)
+                .expect("test cooldown is representable"),
+        );
+        assert!(
+            should_record_diagnostic(key),
+            "a fresh entry must be recorded after the cooldown window"
         );
     }
 }

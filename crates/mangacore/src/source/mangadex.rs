@@ -40,8 +40,12 @@ const MANGADEX_USER_AGENT: &str = concat!(
 /// Page size for catalog and search listings.
 const CATALOG_LIMIT: u32 = 24;
 
-/// Maximum chapter feed pages fetched per manga detail request (`500 * 4 = 2000` chapters).
-const MAX_FEED_PAGES: u32 = 4;
+/// Maximum chapter feed pages fetched per manga detail request (`500 * 40 = 20_000` chapters).
+const MAX_FEED_PAGES: u32 = 40;
+
+/// Bounded concurrency for multi-page `MangaDex` chapter feed fetches so upstream rate limits
+/// (`~5 req/s`) are respected even on very long multilingual series.
+const FEED_PAGE_CONCURRENCY: usize = 4;
 
 /// Dedicated source adapter for `MangaDex` (`mangadex.org` and `api.mangadex.org`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -241,6 +245,8 @@ struct MdMangaAttrs {
     updated_at: Option<String>,
     #[serde(default)]
     original_language: Option<String>,
+    #[serde(default)]
+    content_rating: Option<String>,
     #[serde(default)]
     available_translated_languages: Vec<Option<String>>,
     #[serde(default)]
@@ -463,6 +469,8 @@ pub fn parse_manga_detail_json(body: &str, request_url: &Url) -> Result<Manga, S
         .collect();
     available_languages.sort();
 
+    let age_rating = normalize_mangadex_content_rating(entity.attributes.content_rating.as_deref());
+
     Ok(Manga {
         canonical_url: Some(url.clone()),
         url,
@@ -483,7 +491,7 @@ pub fn parse_manga_detail_json(body: &str, request_url: &Url) -> Result<Manga, S
         language: entity.attributes.original_language,
         available_languages,
         chapter_count: None,
-        age_rating: None,
+        age_rating,
         scanlation_group: None,
     })
 }
@@ -539,6 +547,9 @@ pub fn parse_chapter_feed_json(
             (None, None) => "Oneshot".to_owned(),
         };
 
+        let groups = extract_rel_names(&item.relationships, "scanlation_group");
+        let scanlation_group = (!groups.is_empty()).then(|| groups.join(", "));
+
         chapters.push(ChapterRef {
             url: ch_url,
             name: base_label,
@@ -554,7 +565,7 @@ pub fn parse_chapter_feed_json(
                 .filter(|l| !l.trim().is_empty()),
             source_id: Some(format!("mangadex:{}", item.id)),
             access_state: ChapterAccessState::Free,
-            scanlation_group: None,
+            scanlation_group,
             wait_free_at: None,
         });
     }
@@ -827,15 +838,151 @@ pub fn parse_at_home_json(
     Ok(images)
 }
 
-/// Extracts `(parent_manga_uuid, chapter_label)` from a `MangaDex` `/chapter/{id}?includes[]=manga` JSON response.
-///
-/// # Errors
-///
-/// Returns [`ScrapeError::ApiFailure`] if the JSON structure is malformed.
-pub fn parse_chapter_meta_json(
-    body: &str,
-    request_url: &Url,
-) -> Result<(Option<String>, String, Option<f32>), ScrapeError> {
+fn normalize_mangadex_content_rating(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(if trimmed == "pornographic" {
+        "18+".to_owned()
+    } else {
+        trimmed
+    })
+}
+
+fn cmp_opt_str_last(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(sa), Some(sb)) => sa.cmp(sb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Sorts `MangaDex` chapters in stable ascending reading order: numeric chapter ascending,
+/// then `published_at` ascending, then language and canonical URL as deterministic tiebreakers.
+pub fn sort_mangadex_chapters(chapters: &mut [ChapterRef]) {
+    chapters.sort_by(|a, b| match (a.number, b.number) {
+        (Some(na), Some(nb)) => na
+            .partial_cmp(&nb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| cmp_opt_str_last(a.published_at.as_deref(), b.published_at.as_deref()))
+            .then_with(|| a.language.cmp(&b.language))
+            .then_with(|| a.url.as_str().cmp(b.url.as_str())),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => cmp_opt_str_last(a.published_at.as_deref(), b.published_at.as_deref())
+            .then_with(|| a.language.cmp(&b.language))
+            .then_with(|| a.url.as_str().cmp(b.url.as_str())),
+    });
+}
+
+/// Extracts `(prev_chapter_url, next_chapter_url)` adjacent to `current_ch_id` from a `MangaDex`
+/// `/manga/{id}/aggregate` JSON payload.
+#[must_use]
+pub fn parse_aggregate_neighbors(body: &str, current_ch_id: &str) -> (Option<Url>, Option<Url>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return (None, None);
+    };
+    if val.get("result").and_then(serde_json::Value::as_str) != Some("ok") {
+        return (None, None);
+    }
+    let Some(volumes) = val.get("volumes") else {
+        return (None, None);
+    };
+
+    let mut entries: Vec<(Option<f32>, String, String, Vec<String>)> = Vec::new();
+    let collect_chapters =
+        |chapters_val: &serde_json::Value,
+         out: &mut Vec<(Option<f32>, String, String, Vec<String>)>| {
+            let iter: Vec<&serde_json::Value> = match chapters_val {
+                serde_json::Value::Object(map) => map.values().collect(),
+                serde_json::Value::Array(arr) => arr.iter().collect(),
+                _ => Vec::new(),
+            };
+            for ch in iter {
+                let Some(id) = ch.get("id").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                if !is_uuid(id) {
+                    continue;
+                }
+                let ch_label = ch
+                    .get("chapter")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let ch_num = ch_label.parse::<f32>().ok().filter(|n| n.is_finite());
+                let others: Vec<String> = ch
+                    .get("others")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_ascii_lowercase)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push((ch_num, ch_label, id.to_ascii_lowercase(), others));
+            }
+        };
+
+    match volumes {
+        serde_json::Value::Object(vmap) => {
+            for vol in vmap.values() {
+                if let Some(ch_val) = vol.get("chapters") {
+                    collect_chapters(ch_val, &mut entries);
+                }
+            }
+        }
+        serde_json::Value::Array(varr) => {
+            for vol in varr {
+                if let Some(ch_val) = vol.get("chapters") {
+                    collect_chapters(ch_val, &mut entries);
+                }
+            }
+        }
+        _ => return (None, None),
+    }
+
+    entries.sort_by(|a, b| match (a.0, b.0) {
+        (Some(na), Some(nb)) => na
+            .partial_cmp(&nb)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)),
+    });
+
+    let target = current_ch_id.to_ascii_lowercase();
+    let Some(idx) = entries
+        .iter()
+        .position(|(_, _, id, others)| id == &target || others.iter().any(|o| o == &target))
+    else {
+        return (None, None);
+    };
+
+    let prev = idx
+        .checked_sub(1)
+        .and_then(|i| entries.get(i))
+        .and_then(|(_, _, id, _)| canonical_chapter_url(id).ok());
+    let next = entries
+        .get(idx + 1)
+        .and_then(|(_, _, id, _)| canonical_chapter_url(id).ok());
+    (prev, next)
+}
+
+struct ChapterMetaExt {
+    parent_id: Option<String>,
+    name: String,
+    number: Option<f32>,
+    translated_lang: Option<String>,
+}
+
+fn parse_chapter_meta_ext(body: &str, request_url: &Url) -> Result<ChapterMetaExt, ScrapeError> {
     let resp: MdResponse<MdEntity<MdChapterAttrs>> =
         serde_json::from_str(body).map_err(|e| ScrapeError::ApiFailure {
             service: "mangadex".to_owned(),
@@ -866,7 +1013,31 @@ pub fn parse_chapter_meta_json(
         (None, Some(t)) => t.to_owned(),
         (None, None) => "Chapter".to_owned(),
     };
-    Ok((parent_id, name, number))
+    let translated_lang = resp
+        .data
+        .attributes
+        .translated_language
+        .filter(|l| !l.trim().is_empty());
+    Ok(ChapterMetaExt {
+        parent_id,
+        name,
+        number,
+        translated_lang,
+    })
+}
+
+/// Extracts `(parent_manga_uuid, chapter_label, chapter_number)` from a `MangaDex`
+/// `/chapter/{id}?includes[]=manga` JSON response.
+///
+/// # Errors
+///
+/// Returns [`ScrapeError::ApiFailure`] if the JSON structure is malformed.
+pub fn parse_chapter_meta_json(
+    body: &str,
+    request_url: &Url,
+) -> Result<(Option<String>, String, Option<f32>), ScrapeError> {
+    let meta = parse_chapter_meta_ext(body, request_url)?;
+    Ok((meta.parent_id, meta.name, meta.number))
 }
 
 impl MangaDexSource {
@@ -877,6 +1048,7 @@ impl MangaDexSource {
             .query_pairs_mut()
             .append_pair("limit", "500")
             .append_pair("offset", &offset.to_string())
+            .append_pair("includes[]", "scanlation_group")
             .append_pair("order[volume]", "asc")
             .append_pair("order[chapter]", "asc")
             .append_pair("contentRating[]", "safe")
@@ -910,49 +1082,71 @@ impl MangaDexSource {
 
         if !first_empty && total > 500 {
             let pages_needed = total.div_ceil(500).min(MAX_FEED_PAGES);
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(FEED_PAGE_CONCURRENCY));
             let mut set = tokio::task::JoinSet::new();
             for page_idx in 1..pages_needed {
                 let offset = page_idx * 500;
-                if let Ok(feed_url) = Self::build_feed_url(id, offset) {
-                    let http_clone = http.clone();
-                    set.spawn(async move {
-                        let resp = http_clone
-                            .fetch_json(&feed_url, "mangadex", Some(MANGADEX_USER_AGENT))
-                            .await?;
-                        parse_chapter_feed_json(&resp.html, &feed_url).map(|(batch, _)| batch)
-                    });
+                let feed_url = Self::build_feed_url(id, offset)?;
+                let http_clone = http.clone();
+                let sem_clone = std::sync::Arc::clone(&sem);
+                set.spawn(async move {
+                    let Ok(_permit) = sem_clone.acquire_owned().await else {
+                        return (offset, Err(ScrapeError::Cancelled));
+                    };
+                    let res = match http_clone
+                        .fetch_json(&feed_url, "mangadex", Some(MANGADEX_USER_AGENT))
+                        .await
+                    {
+                        Ok(resp) => {
+                            parse_chapter_feed_json(&resp.html, &feed_url).map(|(batch, _)| batch)
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (offset, res)
+                });
+            }
+
+            let mut retry_offsets = Vec::new();
+            while let Some(res) = set.join_next().await {
+                match res {
+                    Ok((_, Ok(batch))) => all_chapters.extend(batch),
+                    Ok((_, Err(ScrapeError::Cancelled))) => {
+                        set.abort_all();
+                        return Err(ScrapeError::Cancelled);
+                    }
+                    Ok((offset, Err(_))) => retry_offsets.push(offset),
+                    Err(join_err) => {
+                        set.abort_all();
+                        return Err(ScrapeError::ApiFailure {
+                            service: "mangadex".to_owned(),
+                            url: first_feed_url.as_str().to_owned(),
+                            status: None,
+                            detail: format!("MangaDex chapter feed task failed: {join_err}"),
+                        });
+                    }
                 }
             }
-            while let Some(res) = set.join_next().await {
-                if let Ok(Ok(batch)) = res {
-                    all_chapters.extend(batch);
-                }
+
+            retry_offsets.sort_unstable();
+            for offset in retry_offsets {
+                let feed_url = Self::build_feed_url(id, offset)?;
+                let resp = http
+                    .fetch_json(&feed_url, "mangadex", Some(MANGADEX_USER_AGENT))
+                    .await?;
+                let (batch, _) = parse_chapter_feed_json(&resp.html, &feed_url)?;
+                all_chapters.extend(batch);
             }
         }
 
         // Preserve stable reading order (numeric chapter ascending, then published_at).
-        all_chapters.sort_by(|a, b| match (a.number, b.number) {
-            (Some(na), Some(nb)) => na
-                .partial_cmp(&nb)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.language.cmp(&b.language))
-                .then_with(|| a.url.as_str().cmp(b.url.as_str())),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.url.as_str().cmp(b.url.as_str()),
-        });
+        sort_mangadex_chapters(&mut all_chapters);
 
         manga.chapter_count = u32::try_from(all_chapters.len()).ok();
         manga.chapters = all_chapters;
         Ok(manga)
     }
 
-    async fn fetch_catalog(
-        &self,
-        http: &HttpClient,
-        url: &Url,
-        url_kind: UrlKind,
-    ) -> Result<CatalogPage, ScrapeError> {
+    pub(crate) fn build_catalog_api_url(url: &Url) -> Result<(Url, Option<String>), ScrapeError> {
         let page = page_number_from_url(url);
         let offset = page.saturating_sub(1).saturating_mul(CATALOG_LIMIT);
         let query = query_param(url, "q").or_else(|| query_param(url, "title"));
@@ -967,9 +1161,28 @@ impl MangaDexSource {
             pairs.append_pair("offset", &offset.to_string());
             pairs.append_pair("includes[]", "cover_art");
             pairs.append_pair("hasAvailableChapters", "true");
-            pairs.append_pair("contentRating[]", "safe");
-            pairs.append_pair("contentRating[]", "suggestive");
-            pairs.append_pair("contentRating[]", "erotica");
+
+            let mut explicit_ratings = BTreeSet::new();
+            for (k, v) in url.query_pairs() {
+                if matches!(k.as_ref(), "contentRating[]" | "contentRating") {
+                    let norm = v.trim().to_ascii_lowercase();
+                    if matches!(
+                        norm.as_str(),
+                        "safe" | "suggestive" | "erotica" | "pornographic"
+                    ) {
+                        explicit_ratings.insert(norm);
+                    }
+                }
+            }
+            if explicit_ratings.is_empty() {
+                pairs.append_pair("contentRating[]", "safe");
+                pairs.append_pair("contentRating[]", "suggestive");
+                pairs.append_pair("contentRating[]", "erotica");
+            } else {
+                for rating in explicit_ratings {
+                    pairs.append_pair("contentRating[]", &rating);
+                }
+            }
 
             if let Some(q) = query.as_deref() {
                 pairs.append_pair("title", q);
@@ -1033,7 +1246,16 @@ impl MangaDexSource {
                 }
             }
         }
+        Ok((api_url, query))
+    }
 
+    async fn fetch_catalog(
+        &self,
+        http: &HttpClient,
+        url: &Url,
+        url_kind: UrlKind,
+    ) -> Result<CatalogPage, ScrapeError> {
+        let (api_url, query) = Self::build_catalog_api_url(url)?;
         let resp = http
             .fetch_json(&api_url, "mangadex", Some(MANGADEX_USER_AGENT))
             .await?;
@@ -1175,12 +1397,39 @@ impl Source for MangaDexSource {
 
         let mut name = "Chapter".to_owned();
         let mut manga_url = None;
+        let mut parent_id_opt = None;
+        let mut translated_lang = None;
         if let Some((ref m_url, Ok(meta_resp))) = meta_res
-            && let Ok((parent_id, parsed_name, _)) = parse_chapter_meta_json(&meta_resp.html, m_url)
+            && let Ok(meta) = parse_chapter_meta_ext(&meta_resp.html, m_url)
         {
-            name = parsed_name;
-            if let Some(pid) = parent_id {
+            name = meta.name;
+            translated_lang = meta.translated_lang;
+            if let Some(pid) = meta.parent_id {
                 manga_url = canonical_manga_url(&pid).ok();
+                parent_id_opt = Some(pid);
+            }
+        }
+
+        let (mut prev, mut next) = (None, None);
+        if let Some(ref pid) = parent_id_opt
+            && let Ok(mut agg_url) = Url::parse(&format!("{API_BASE}/manga/{pid}/aggregate"))
+        {
+            if let Some(ref lang) = translated_lang {
+                agg_url
+                    .query_pairs_mut()
+                    .append_pair("translatedLanguage[]", lang);
+            }
+            match http
+                .fetch_json(&agg_url, "mangadex", Some(MANGADEX_USER_AGENT))
+                .await
+            {
+                Ok(agg_resp) => {
+                    let (p, n) = parse_aggregate_neighbors(&agg_resp.html, &ch_id);
+                    prev = p;
+                    next = n;
+                }
+                Err(ScrapeError::Cancelled) => return Err(ScrapeError::Cancelled),
+                Err(_) => {}
             }
         }
 
@@ -1188,8 +1437,8 @@ impl Source for MangaDexSource {
             url: canon_ch_url,
             name,
             images,
-            prev: None,
-            next: None,
+            prev,
+            next,
             manga_url,
         })
     }
@@ -1285,6 +1534,7 @@ pub fn mangadex_filter_schema() -> SiteFilterSchema {
                 },
             ],
         },
+        mangadex_content_rating_axis(),
     ];
 
     SiteFilterSchema {
@@ -1296,6 +1546,36 @@ pub fn mangadex_filter_schema() -> SiteFilterSchema {
         keyword_param: Some("q".to_owned()),
         tags,
         extra_axes,
+    }
+}
+
+fn mangadex_content_rating_axis() -> FilterAxis {
+    FilterAxis {
+        key: "contentRating[]".to_owned(),
+        label: "Content Rating".to_owned(),
+        kind: FilterAxisKind::MultiSelect,
+        options: vec![
+            FilterOptionItem {
+                value: String::new(),
+                label: "Default (SFW–Erotica)".to_owned(),
+            },
+            FilterOptionItem {
+                value: "safe".to_owned(),
+                label: "Safe".to_owned(),
+            },
+            FilterOptionItem {
+                value: "suggestive".to_owned(),
+                label: "Suggestive".to_owned(),
+            },
+            FilterOptionItem {
+                value: "erotica".to_owned(),
+                label: "Erotica".to_owned(),
+            },
+            FilterOptionItem {
+                value: "pornographic".to_owned(),
+                label: "18+ (Pornographic)".to_owned(),
+            },
+        ],
     }
 }
 
@@ -1432,3 +1712,126 @@ const MANGADEX_DEFAULT_TAGS: &[(&str, &str)] = &[
     ("3e2b8dae-350e-4ab8-a8ce-016e844b9f0d", "Long Strip"),
     ("0bc90acb-ccc1-44ca-a34a-b9f3a73259d0", "Reincarnation"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mangadex_parses_content_rating_scanlation_group_and_aggregate_neighbors() {
+        let req = Url::parse("https://api.mangadex.org/manga/11111111-2222-3333-4444-555555555555")
+            .unwrap();
+        let detail = r#"{
+            "result": "ok",
+            "data": {
+                "id": "11111111-2222-3333-4444-555555555555",
+                "attributes": {
+                    "title": {"en": "Synthetic Rating Test"},
+                    "contentRating": "pornographic"
+                },
+                "relationships": []
+            }
+        }"#;
+        let manga = parse_manga_detail_json(detail, &req).unwrap();
+        assert_eq!(manga.age_rating.as_deref(), Some("18+"));
+
+        let feed = r#"{
+            "result": "ok",
+            "total": 2,
+            "data": [
+                {
+                    "id": "aaaaaaaa-2222-3333-4444-555555555555",
+                    "attributes": {
+                        "chapter": "1",
+                        "title": "Late Release",
+                        "translatedLanguage": "en",
+                        "publishAt": "2026-02-10T00:00:00+00:00",
+                        "pages": 10
+                    },
+                    "relationships": [
+                        {"id": "99991111-2222-3333-4444-555555555555", "type": "scanlation_group", "attributes": {"name": "Group Beta"}}
+                    ]
+                },
+                {
+                    "id": "bbbbbbbb-2222-3333-4444-555555555555",
+                    "attributes": {
+                        "chapter": "1",
+                        "title": "Early Release",
+                        "translatedLanguage": "vi",
+                        "publishAt": "2026-01-05T00:00:00+00:00",
+                        "pages": 10
+                    },
+                    "relationships": [
+                        {"id": "88881111-2222-3333-4444-555555555555", "type": "scanlation_group", "attributes": {"name": "Group Alpha"}}
+                    ]
+                }
+            ]
+        }"#;
+        let (mut chapters, _) = parse_chapter_feed_json(feed, &req).unwrap();
+        assert_eq!(chapters[0].scanlation_group.as_deref(), Some("Group Beta"));
+        assert_eq!(chapters[1].scanlation_group.as_deref(), Some("Group Alpha"));
+        // [5.6] Tie-break same chapter number by published_at ascending (2026-01-05 before 2026-02-10).
+        sort_mangadex_chapters(&mut chapters);
+        assert_eq!(chapters[0].published_at.as_deref(), Some("2026-01-05"));
+        assert_eq!(chapters[1].published_at.as_deref(), Some("2026-02-10"));
+    }
+
+    #[test]
+    fn mangadex_resolves_aggregate_neighbors_and_optin_catalog_ratings() {
+        // [4.6] Aggregate neighbors resolve prev/next.
+        let agg = r#"{
+            "result": "ok",
+            "volumes": {
+                "1": {
+                    "chapters": {
+                        "1": {"chapter": "1", "id": "11111111-1111-1111-1111-111111111111", "others": []},
+                        "2": {"chapter": "2", "id": "22222222-2222-2222-2222-222222222222", "others": ["22222222-2222-2222-2222-222222222229"]},
+                        "3": {"chapter": "3", "id": "33333333-3333-3333-3333-333333333333", "others": []}
+                    }
+                }
+            }
+        }"#;
+        let (prev, next) = parse_aggregate_neighbors(agg, "22222222-2222-2222-2222-222222222229");
+        assert_eq!(
+            prev.as_ref().map(Url::as_str),
+            Some("https://mangadex.org/chapter/11111111-1111-1111-1111-111111111111")
+        );
+        assert_eq!(
+            next.as_ref().map(Url::as_str),
+            Some("https://mangadex.org/chapter/33333333-3333-3333-3333-333333333333")
+        );
+
+        // [5.5] Catalog omits pornographic by default and includes it on explicit opt-in.
+        let default_url = Url::parse("https://mangadex.org/titles").unwrap();
+        let (default_api, _) = MangaDexSource::build_catalog_api_url(&default_url).unwrap();
+        let default_ratings: Vec<String> = default_api
+            .query_pairs()
+            .filter(|(k, _)| k == "contentRating[]")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        assert!(!default_ratings.contains(&"pornographic".to_owned()));
+        assert!(default_ratings.contains(&"safe".to_owned()));
+
+        let optin_url = Url::parse(
+            "https://mangadex.org/titles?contentRating[]=safe&contentRating[]=pornographic",
+        )
+        .unwrap();
+        let (optin_api, _) = MangaDexSource::build_catalog_api_url(&optin_url).unwrap();
+        let optin_ratings: Vec<String> = optin_api
+            .query_pairs()
+            .filter(|(k, _)| k == "contentRating[]")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        assert!(optin_ratings.contains(&"pornographic".to_owned()));
+        assert!(optin_ratings.contains(&"safe".to_owned()));
+
+        // [4.7] build_feed_url includes scanlation_group.
+        let feed_url =
+            MangaDexSource::build_feed_url("11111111-2222-3333-4444-555555555555", 0).unwrap();
+        assert!(
+            feed_url
+                .query_pairs()
+                .any(|(k, v)| k == "includes[]" && v == "scanlation_group")
+        );
+    }
+}

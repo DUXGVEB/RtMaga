@@ -471,17 +471,21 @@ export function extractGenreStats(items: readonly RandomMangaItem[]): GenreStat[
 }
 
 /**
- * Filters library items by a selected genre label (case-insensitive).
+ * Filters library items by a selected genre label (case-insensitive, matching `extractGenreStats`
+ * sanitization so tag clicks with normalized labels always match raw source genres).
  */
 export function filterItemsByGenre(
   items: readonly RandomMangaItem[],
   genre: string | null
 ): RandomMangaItem[] {
   if (!genre || genre === "__all__") return [...items];
-  const target = genre.trim().toLowerCase();
+  const target = (sanitizeTagLabel(genre) || genre.trim()).toLowerCase();
   if (!target) return [...items];
   return items.filter((item) =>
-    item.genres.some((g) => g.trim().toLowerCase() === target)
+    item.genres.some((g) => {
+      const clean = sanitizeTagLabel(g);
+      return (clean ? clean.toLowerCase() : g.trim().toLowerCase()) === target;
+    })
   );
 }
 

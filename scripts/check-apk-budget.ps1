@@ -3,10 +3,10 @@
     Verifies RtMaga Android APK size and AI asset budget compliance.
 .DESCRIPTION
     Asserts:
-      1. Total APK size <= 100 MB (104,857,600 bytes)
+      1. Total APK size <= 125 MB (131,072,000 bytes, aligned with build.gradle.kts)
       2. Zero *.gguf files bundled anywhere inside the APK
       3. Combined Tier 1 assets (`assets/ai-lite/*`) + native AI libs
-         (`libonnxruntime*.so`, `libllama*.so`, `libmtmd*.so`) < 35 MB
+         (`libonnxruntime*.so`, `libllama*.so`, `libmtmd*.so`) <= 50 MB compressed
 #>
 [CmdletBinding()]
 param(
@@ -42,8 +42,8 @@ if (-not (Test-Path -LiteralPath $ApkPath -PathType Leaf)) {
     throw "APK not found at '$ApkPath'."
 }
 
-$MaxApkBytes = 100L * 1024L * 1024L
-$MaxAiFootprintBytes = 35L * 1024L * 1024L
+$MaxApkBytes = 125L * 1024L * 1024L
+$MaxAiFootprintBytes = 50L * 1024L * 1024L
 
 $ApkSize = (Get-Item -LiteralPath $ApkPath).Length
 $ApkMb = [Math]::Round($ApkSize / 1MB, 2)
@@ -82,22 +82,22 @@ $AiCompressedTotal = $Tier1AssetCompressed + $NativeAiCompressed
 $AiUncompressedTotal = $Tier1AssetUncompressed + $NativeAiUncompressed
 
 Write-Host "APK: $ApkPath"
-Write-Host ("Total APK size     : {0:N0} B ({1} MB / 100 MB limit)" -f $ApkSize, $ApkMb)
+Write-Host ("Total APK size     : {0:N0} B ({1} MB / 125 MB limit)" -f $ApkSize, $ApkMb)
 Write-Host ("Tier 1 assets      : {0:N0} B compressed / {1:N0} B raw" -f $Tier1AssetCompressed, $Tier1AssetUncompressed)
 Write-Host ("Native AI .so libs : {0:N0} B compressed / {1:N0} B raw" -f $NativeAiCompressed, $NativeAiUncompressed)
-Write-Host ("Combined AI budget : {0:N0} B compressed ({1} MB) / {2:N0} B raw ({3} MB) (< 35 MB limit)" -f `
+Write-Host ("Combined AI budget : {0:N0} B compressed ({1} MB) / {2:N0} B raw ({3} MB) (<= 50 MB limit)" -f `
     $AiCompressedTotal, [Math]::Round($AiCompressedTotal / 1MB, 2), `
     $AiUncompressedTotal, [Math]::Round($AiUncompressedTotal / 1MB, 2))
 
 $Failures = New-Object System.Collections.Generic.List[string]
 if ($ApkSize -gt $MaxApkBytes) {
-    $Failures.Add("APK size ($ApkSize B) exceeds 100 MB limit ($MaxApkBytes B).")
+    $Failures.Add("APK size ($ApkSize B) exceeds 125 MB limit ($MaxApkBytes B).")
 }
 if ($GgufEntries.Count -gt 0) {
     $Failures.Add("Forbidden .gguf model weights bundled in APK: $($GgufEntries -join ', ').")
 }
-if ($AiCompressedTotal -ge $MaxAiFootprintBytes) {
-    $Failures.Add("Combined AI compressed footprint ($AiCompressedTotal B) exceeds 35 MB budget ($MaxAiFootprintBytes B).")
+if ($AiCompressedTotal -gt $MaxAiFootprintBytes) {
+    $Failures.Add("Combined AI compressed footprint ($AiCompressedTotal B) exceeds 50 MB budget ($MaxAiFootprintBytes B).")
 }
 
 if ($Failures.Count -gt 0) {

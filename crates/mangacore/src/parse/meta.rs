@@ -296,7 +296,6 @@ pub fn detect_adult_signals(url: &Url, html: &str, genres: &[String], tags: &[St
         "nguoi lon",
         "nsfw",
         "sexual content",
-        "yao",
         "yaoi",
         "yuri",
         "bara",
@@ -305,10 +304,13 @@ pub fn detect_adult_signals(url: &Url, html: &str, genres: &[String], tags: &[St
     ];
 
     for label in genres.iter().chain(tags.iter()) {
-        let low = label.trim().to_ascii_lowercase();
+        let low = label.trim().to_lowercase();
+        if low.is_empty() || low == "young adult" {
+            continue;
+        }
         if ADULT_TOKENS
             .iter()
-            .any(|tok| low == *tok || low.contains(tok))
+            .any(|tok| matches_adult_token(&low, tok))
         {
             return true;
         }
@@ -351,6 +353,32 @@ pub fn detect_adult_signals(url: &Url, html: &str, genres: &[String], tags: &[St
         }
     }
 
+    false
+}
+
+fn matches_adult_token(label_lower: &str, token: &str) -> bool {
+    if label_lower == token {
+        return true;
+    }
+    let mut start = 0_usize;
+    while let Some(rel) = label_lower[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let left_ok = idx == 0
+            || !label_lower[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let right_ok = end == label_lower.len()
+            || !label_lower[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = end;
+    }
     false
 }
 
@@ -502,5 +530,22 @@ mod tests {
             "casino online".to_owned(),
         ]);
         assert_eq!(cleaned, vec!["Action", "Romance"]);
+    }
+
+    #[test]
+    fn detect_adult_signals_avoids_yao_and_young_adult_false_positives() {
+        let url = url::Url::parse("https://example.com/manga/xiaoyao").unwrap();
+        assert!(!super::detect_adult_signals(
+            &url,
+            "<html><body><h1>Xiaoyao</h1></body></html>",
+            &["Xiaoyao".to_owned(), "Young Adult".to_owned()],
+            &["Yao Guai".to_owned()],
+        ));
+        assert!(super::detect_adult_signals(
+            &url,
+            "<html><body></body></html>",
+            &["Yaoi".to_owned()],
+            &[],
+        ));
     }
 }

@@ -160,9 +160,9 @@ fn minimal_avif(width: u32, height: u32) -> Vec<u8> {
 }
 
 #[test]
-fn error_taxonomy_covers_all_27_codes_and_stays_compact() {
+fn error_taxonomy_covers_all_28_codes_and_stays_compact() {
     let all = SourceErrorCode::all();
-    assert_eq!(all.len(), 27, "taxonomy must expose exactly 27 error codes");
+    assert_eq!(all.len(), 28, "taxonomy must expose exactly 28 error codes");
     for code in all {
         let desc = describe_error_code(*code);
         assert!(

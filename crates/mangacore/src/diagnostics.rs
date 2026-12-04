@@ -63,6 +63,8 @@ pub enum SourceErrorCode {
     AdapterOutdated,
     /// Site-specific adapter encountered an internal execution failure or panic (contained safely).
     AdapterExecutionFailed,
+    /// Request was cancelled by the caller (e.g. rapid chapter switch or unmount).
+    RequestCancelled,
     /// Unclassified source failure where exact root cause could not be determined.
     UnknownSourceError,
 }
@@ -98,6 +100,7 @@ impl SourceErrorCode {
             Self::ServerError,
             Self::AdapterOutdated,
             Self::AdapterExecutionFailed,
+            Self::RequestCancelled,
             Self::UnknownSourceError,
         ]
     }
@@ -333,7 +336,8 @@ impl SourceDiagnosticReport {
         self.user_interaction_required = desc.user_interaction_required;
         self.browser_reading_available =
             matches!(can_open_browser, BrowserFallbackAvailability::Available)
-                && code != SourceErrorCode::InvalidUrl;
+                && code != SourceErrorCode::InvalidUrl
+                && code != SourceErrorCode::RequestCancelled;
         self.recovery_actions = desc.actions;
         if !self.browser_reading_available {
             self.recovery_actions.retain(|a| {
@@ -490,6 +494,7 @@ pub fn describe_error_code(code: SourceErrorCode) -> ErrorCodeDescriptor {
         | SourceErrorCode::ServerError
         | SourceErrorCode::AdapterOutdated
         | SourceErrorCode::AdapterExecutionFailed
+        | SourceErrorCode::RequestCancelled
         | SourceErrorCode::UnknownSourceError => describe_network_and_adapter_code(code),
     }
 }
@@ -918,6 +923,7 @@ fn describe_network_and_adapter_code(code: SourceErrorCode) -> ErrorCodeDescript
                 RecoveryActionKind::ExportDiagnostics,
             ],
         },
+        SourceErrorCode::RequestCancelled => describe_request_cancelled_code(),
         _ => ErrorCodeDescriptor {
             group: FailureCategoryGroup::Network,
             title_vi: "Lỗi nguồn chưa xác định được nguyên nhân cụ thể",
@@ -934,5 +940,20 @@ fn describe_network_and_adapter_code(code: SourceErrorCode) -> ErrorCodeDescript
                 RecoveryActionKind::ExportDiagnostics,
             ],
         },
+    }
+}
+
+fn describe_request_cancelled_code() -> ErrorCodeDescriptor {
+    ErrorCodeDescriptor {
+        group: FailureCategoryGroup::Network,
+        title_vi: "Yêu cầu đã được hủy",
+        explanation_vi: "Yêu cầu tải trước đó đã được hủy do người dùng chuyển trang hoặc đóng trình đọc.",
+        title_en: "Request cancelled",
+        explanation_en: "The in-flight request was cancelled because navigation moved elsewhere.",
+        suggested_action_vi: "Không cần thao tác thêm.",
+        suggested_action_en: "No action needed.",
+        retryable: false,
+        user_interaction_required: false,
+        actions: Vec::new(),
     }
 }

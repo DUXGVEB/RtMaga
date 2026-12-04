@@ -378,7 +378,7 @@ impl Tier1OnnxBackend {
                 .iter()
                 .enumerate()
                 .map(|(idx, g)| TranslatedRegionView {
-                    id: u32::try_from(idx).unwrap_or(u32::MAX),
+                    id: u32::try_from(idx.saturating_add(1)).unwrap_or(u32::MAX),
                     text: String::new(),
                     source_text: None,
                     bbox: g.bbox,

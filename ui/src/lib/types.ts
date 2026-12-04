@@ -78,6 +78,7 @@ export interface AccessibilitySettings {
   newCharacterPromptEnabled?: boolean;
   translationTargetLang: Language | null;
   firstAiPromptSeen: boolean;
+  reduceMotion?: boolean;
 }
 
 export type SettingsSection =
@@ -430,6 +431,7 @@ export type SourceErrorCode =
   | "SERVER_ERROR"
   | "ADAPTER_OUTDATED"
   | "ADAPTER_EXECUTION_FAILED"
+  | "REQUEST_CANCELLED"
   | "UNKNOWN_SOURCE_ERROR";
 
 export type FailureCategoryGroup =
@@ -1015,6 +1017,7 @@ export type AppError =
       message: string;
       report: SourceDiagnosticReport;
     }
+  | { kind: "cancelled"; code?: string; message?: string }
   | { kind: "internal"; message: string };
 
 export type TachibkMatchKind = "none" | "local_library" | "web_library" | "catalog_entry";
@@ -1349,6 +1352,7 @@ export type ExtensionError =
   | { kind: "network"; message: string }
   | { kind: "not_found"; message: string }
   | { kind: "db"; message: string }
+  | { kind: "cancelled"; code?: string; message?: string }
   | { kind: "internal"; message: string };
 
 export interface ExtensionCatalogItem {

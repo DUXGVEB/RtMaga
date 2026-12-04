@@ -19,9 +19,11 @@ import {
   isReadingCompleted,
   packGifBinaryEnvelope,
   packMediaBinaryEnvelope,
+  renderFlexCardToContext,
   resolveFlexCardRenderState,
   resolveGifDimensions,
   resolveStaticDimensions,
+  type FlexCanvasContext,
   type FlexCardComposerState,
 } from "../src/lib/flexCard.ts";
 
@@ -291,4 +293,116 @@ test("resolution presets, palette extraction, cover crop, and binary IPC envelop
   const meta = JSON.parse(new TextDecoder().decode(mediaEnv.slice(4, 4 + metaLen)));
   assert.equal(meta.fileName, "rtmaga_solo_leveling_flex.png");
   assert.equal(meta.mimeType, "image/png");
+});
+
+test("renderFlexCardToContext preserves personalNote within bounds at textScale=1.25 and avoids getImageData readbacks", () => {
+  const renderedTexts: { text: string; y: number }[] = [];
+  let getImageDataCalls = 0;
+
+  const stubGradient = { addColorStop() {} };
+  const mockCtx = {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    font: "16px sans-serif",
+    textAlign: "left",
+    textBaseline: "alphabetic",
+    shadowColor: "transparent",
+    shadowBlur: 0,
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
+    globalCompositeOperation: "source-over",
+    globalAlpha: 1,
+    save() {},
+    restore() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    quadraticCurveTo() {},
+    bezierCurveTo() {},
+    arcTo() {},
+    arc() {},
+    clip() {},
+    fill() {},
+    stroke() {},
+    rect() {},
+    fillRect() {},
+    clearRect() {},
+    drawImage() {},
+    translate() {},
+    scale() {},
+    measureText(text: string) {
+      const m = this.font.match(/(\d+(?:\.\d+)?)px/);
+      const size = m ? Number(m[1]) : 16;
+      return { width: text.length * size * 0.56 };
+    },
+    fillText(text: string, _x: number, y: number) {
+      renderedTexts.push({ text, y });
+    },
+    createLinearGradient() {
+      return stubGradient;
+    },
+    createRadialGradient() {
+      return stubGradient;
+    },
+    getImageData() {
+      getImageDataCalls += 1;
+      throw new Error("getImageData must not be invoked during Flex Card rendering");
+    },
+    putImageData() {
+      throw new Error("putImageData must not be invoked during Flex Card rendering");
+    },
+  } as unknown as FlexCanvasContext;
+
+  const denseState = makeSampleState({
+    aspectRatio: "4:5",
+    textScale: 1.25,
+    title: "Extremely Long Synthetic Manga Title For Dense Flex Card Overflow Verification",
+    selectedTags: [
+      "Fantasy",
+      "Adventure",
+      "Drama",
+      "Action",
+      "Mystery",
+      "Psychological",
+      "Supernatural",
+      "Historical",
+    ],
+    personalNote: "SENTINEL_NOTE_VISIBLE_AT_MAX_SCALE",
+    showPersonalNote: true,
+    showChapterStats: true,
+    showStatus: true,
+    showScanlationGroup: true,
+    showAgeRating: true,
+  });
+
+  const resolved = resolveFlexCardRenderState(denseState, "static");
+  const width = 1080;
+  const height = 1350;
+  renderFlexCardToContext(
+    mockCtx,
+    { naturalWidth: 800, naturalHeight: 1200 },
+    {
+      resolved,
+      width,
+      height,
+      labels: {
+        chaptersUnit: "chapters",
+        completedBadge: "Completed",
+        agePrefix: "Rated",
+        statusLabel: "Ongoing",
+      },
+    }
+  );
+
+  assert.equal(getImageDataCalls, 0, "Chromatic edge baking must not call CPU getImageData");
+  const noteDraw = renderedTexts.find((entry) =>
+    entry.text.includes("SENTINEL_NOTE_VISIBLE_AT_MAX_SCALE")
+  );
+  assert.ok(noteDraw, "personalNote must remain rendered even at textScale=1.25 with all badges/tags");
+  assert.ok(
+    noteDraw.y < height - 20,
+    `personalNote y=${noteDraw.y} must remain strictly inside card bottom (${height})`
+  );
 });

@@ -696,6 +696,8 @@ pub(crate) struct AccessibilitySettings {
     pub translation_target_lang: Option<String>,
     /// Tracks whether the user has acknowledged the first-time AI feature disclosure prompt.
     pub first_ai_prompt_seen: bool,
+    /// Force motion off inside the app regardless of the platform setting.
+    pub reduce_motion: bool,
 }
 
 impl Default for AccessibilitySettings {
@@ -709,6 +711,7 @@ impl Default for AccessibilitySettings {
             new_character_prompt_enabled: true,
             translation_target_lang: None,
             first_ai_prompt_seen: false,
+            reduce_motion: false,
         }
     }
 }

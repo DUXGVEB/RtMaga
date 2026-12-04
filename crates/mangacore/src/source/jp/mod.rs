@@ -67,6 +67,16 @@ static OG_DESC_SEL: LazyLock<Selector> = LazyLock::new(|| {
         .expect("static meta desc selector is valid")
 });
 
+static REL_PREV_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(r#"link[rel="prev"][href], a[rel="prev"][href]"#)
+        .expect("static rel prev selector is valid")
+});
+
+static REL_NEXT_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(r#"link[rel="next"][href], a[rel="next"][href]"#)
+        .expect("static rel next selector is valid")
+});
+
 /// Internal engine classification for built-in Japanese official manga portals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1055,4 +1065,150 @@ pub(crate) fn json_bool(val: &Value, keys: &[&str]) -> Option<bool> {
         }
     }
     None
+}
+
+fn normalized_url_key(url: &Url) -> String {
+    url.as_str().trim_end_matches('/').to_owned()
+}
+
+/// Extracts `(prev, next)` chapter navigation URLs from HTML `<link rel="prev|next">` or anchor
+/// controls whose path satisfies `is_chapter_path`.
+#[must_use]
+pub(crate) fn extract_prev_next_from_doc(
+    doc: &Html,
+    page_url: &Url,
+    is_chapter_path: impl Fn(&str) -> bool,
+) -> (Option<Url>, Option<Url>) {
+    let cur_key = normalized_url_key(page_url);
+    let mut prev = doc
+        .select(&REL_PREV_SEL)
+        .filter_map(|el| el.value().attr("href"))
+        .find_map(|href| abs_url(page_url, href))
+        .filter(|u| normalized_url_key(u) != cur_key && is_chapter_path(u.path()));
+    let mut next = doc
+        .select(&REL_NEXT_SEL)
+        .filter_map(|el| el.value().attr("href"))
+        .find_map(|href| abs_url(page_url, href))
+        .filter(|u| normalized_url_key(u) != cur_key && is_chapter_path(u.path()));
+
+    if prev.is_some() && next.is_some() {
+        return (prev, next);
+    }
+
+    for a in doc.select(&LINK_SEL) {
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        let Some(target) = abs_url(page_url, href) else {
+            continue;
+        };
+        if normalized_url_key(&target) == cur_key || !is_chapter_path(target.path()) {
+            continue;
+        }
+        let cls = a.value().attr("class").unwrap_or("").to_ascii_lowercase();
+        let id = a.value().attr("id").unwrap_or("").to_ascii_lowercase();
+        let rel = a.value().attr("rel").unwrap_or("").to_ascii_lowercase();
+        let aria = a.value().attr("aria-label").unwrap_or("");
+        let text = clean_text(&a.text().collect::<String>());
+        let combined_ascii = format!("{cls} {id} {rel} {}", text.to_ascii_lowercase());
+
+        if prev.is_none()
+            && (combined_ascii.contains("prev")
+                || aria.contains("前")
+                || text.contains("前の話")
+                || text.contains("前の巻")
+                || text.contains("前へ"))
+        {
+            prev = Some(target);
+        } else if next.is_none()
+            && (combined_ascii.contains("next")
+                || aria.contains("次")
+                || text.contains("次の話")
+                || text.contains("次の巻")
+                || text.contains("次へ"))
+        {
+            next = Some(target);
+        }
+
+        if prev.is_some() && next.is_some() {
+            break;
+        }
+    }
+
+    (prev, next)
+}
+
+/// Extracts `(prev, next)` chapter URLs from common JSON field names.
+#[must_use]
+pub(crate) fn extract_prev_next_from_json(
+    val: &Value,
+    page_url: &Url,
+) -> (Option<Url>, Option<Url>) {
+    let cur_key = normalized_url_key(page_url);
+    let prev = json_str(
+        val,
+        &[
+            "prevUrl",
+            "prev_url",
+            "prevEpisodeUrl",
+            "prev_episode_url",
+            "prevVolumeUrl",
+            "prevChapterUrl",
+            "prev",
+        ],
+    )
+    .and_then(|u| abs_url(page_url, u))
+    .filter(|u| normalized_url_key(u) != cur_key);
+    let next = json_str(
+        val,
+        &[
+            "nextUrl",
+            "next_url",
+            "nextEpisodeUrl",
+            "next_episode_url",
+            "nextVolumeUrl",
+            "nextChapterUrl",
+            "next",
+        ],
+    )
+    .and_then(|u| abs_url(page_url, u))
+    .filter(|u| normalized_url_key(u) != cur_key);
+    (prev, next)
+}
+
+/// Finds `(prev, next)` chapter URLs adjacent to `current_url` inside an ordered chapter list.
+#[must_use]
+pub(crate) fn find_prev_next_in_chapters(
+    chapters: &[ChapterRef],
+    current_url: &Url,
+) -> (Option<Url>, Option<Url>) {
+    let cur_key = normalized_url_key(current_url);
+    let Some(idx) = chapters
+        .iter()
+        .position(|c| normalized_url_key(&c.url) == cur_key)
+    else {
+        return (None, None);
+    };
+    let prev = idx
+        .checked_sub(1)
+        .and_then(|i| chapters.get(i))
+        .map(|c| c.url.clone());
+    let next = chapters.get(idx + 1).map(|c| c.url.clone());
+    (prev, next)
+}
+
+/// Returns the matching [`ChapterRef`] from `manga.chapters` when resolving a direct chapter URL,
+/// falling back to `fallback` if not listed.
+#[must_use]
+pub(crate) fn find_matching_chapter_ref(
+    chapters: &[ChapterRef],
+    chapter_url: &Url,
+    fallback: ChapterRef,
+) -> ChapterRef {
+    let cur_key = normalized_url_key(chapter_url);
+    chapters
+        .iter()
+        .find(|c| normalized_url_key(&c.url) == cur_key)
+        .cloned()
+        .unwrap_or(fallback)
 }

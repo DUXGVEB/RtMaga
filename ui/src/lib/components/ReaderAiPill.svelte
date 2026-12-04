@@ -78,13 +78,24 @@
   const pageError = $derived(anyActive ? aiTranslateStore.getPageError(activePageToken) : null);
 
   let contextDraft = $state("");
+  let contextDirty = $state(false);
+  let lastSyncedSeriesId = -1;
   let savingContext = $state(false);
   let rescanning = $state(false);
   let retranslatingGg = $state(false);
 
   $effect(() => {
+    const sid = seriesId;
     const serverCtx = aiTranslateStore.seriesContext?.mainContext ?? "";
-    contextDraft = serverCtx.slice(0, MAX_CONTEXT_CHARS);
+    if (sid !== lastSyncedSeriesId) {
+      lastSyncedSeriesId = sid;
+      contextDirty = false;
+      contextDraft = serverCtx.slice(0, MAX_CONTEXT_CHARS);
+      return;
+    }
+    if (!contextDirty) {
+      contextDraft = serverCtx.slice(0, MAX_CONTEXT_CHARS);
+    }
   });
 
   const pillLabel = $derived(
@@ -101,7 +112,7 @@
       : t.a11yGgTranslateToggleTitle
   );
 
-  const pausedPercent = $derived(() => {
+  const pausedPercent = $derived.by(() => {
     const req = tier2Model?.requiredBytes ?? 1_455_437_792;
     if (req <= 0 || tier2PartialBytes <= 0) return 0;
     return Math.min(99, Math.round((tier2PartialBytes / req) * 100));
@@ -134,6 +145,7 @@
     if (seriesId <= 0 || rescanning) return;
     rescanning = true;
     try {
+      contextDirty = false;
       await aiTranslateStore.rescanSeriesContext(seriesId);
     } finally {
       rescanning = false;
@@ -150,6 +162,7 @@
           contextDraft.slice(0, MAX_CONTEXT_CHARS),
           true
         );
+        contextDirty = false;
       }
       if (activePageToken) {
         await aiTranslateStore.retranslatePage(activePageToken, {
@@ -334,7 +347,7 @@
                 <span>{t.a11yDownloadBtn}</span>
               </button>
             {:else if downloadPaused}
-              <span class="font-semibold" style="color: var(--accent);">{t.a11yStatusPaused} ({pausedPercent()}%)</span>
+              <span class="font-semibold" style="color: var(--accent);">{t.a11yStatusPaused} ({pausedPercent}%)</span>
             {:else if downloading}
               <span class="font-semibold" style="color: var(--accent);">{t.a11yStatusDownloading}</span>
             {:else}
@@ -386,12 +399,12 @@
           >
             <div class="flex items-center justify-between tabular-nums">
               <span>{t.a11yStatusPaused}</span>
-              <span class="font-semibold" style="color: var(--accent);">{pausedPercent()}%</span>
+              <span class="font-semibold" style="color: var(--accent);">{pausedPercent}%</span>
             </div>
             <div class="h-1.5 w-full overflow-hidden rounded-full" style="background: var(--border);">
               <div
                 class="h-full w-full origin-left rounded-full"
-                style="transform: scaleX({Math.min(1, Math.max(0.03, pausedPercent() / 100))}); background: var(--accent);"
+                style="transform: scaleX({Math.min(1, Math.max(0.03, pausedPercent / 100))}); background: var(--accent);"
               ></div>
             </div>
             <div class="grid grid-cols-2 gap-1.5">
@@ -509,6 +522,9 @@
 
             <textarea
               bind:value={contextDraft}
+              oninput={() => {
+                contextDirty = true;
+              }}
               maxlength={MAX_CONTEXT_CHARS}
               rows={4}
               placeholder={t.aiMainContextPlaceholder}
@@ -578,7 +594,12 @@
             {#if activePageToken}
               <button
                 type="button"
-                onclick={() => void aiTranslateStore.retryPage(activePageToken, !translateOn)}
+                onclick={() =>
+                  void aiTranslateStore.retryPage(activePageToken, !translateOn, {
+                    seriesId,
+                    chapterId,
+                    pageIndex,
+                  })}
                 class="gpu-press flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border"
                 style="border-color: color-mix(in srgb, var(--danger) 35%, transparent); background: var(--surface);"
                 aria-label={t.retry}

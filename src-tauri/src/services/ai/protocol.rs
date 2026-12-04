@@ -50,6 +50,10 @@ pub(crate) struct ParsedXmlTranslation {
     pub translations: HashMap<u32, String>,
     /// Newly discovered character glossary candidates.
     pub new_characters: Vec<NewCharacterCandidate>,
+    /// Count of expected bubbles that received a direct XML translation from the model.
+    pub translated_count: usize,
+    /// Count of expected bubbles that fell back to raw OCR `source_text`.
+    pub fallback_count: usize,
 }
 
 /// Anti-hallucination check outcome.
@@ -153,11 +157,17 @@ pub(crate) fn parse_xml_translation_output(
         }
     }
 
-    // Per-id OCR fallback for any missing or empty bubble.
+    // Per-id OCR fallback for any missing or empty bubble, tracking real translation coverage
+    // so callers can distinguish genuine translations from untranslated raw-OCR fallback.
+    let mut translated_count = 0_usize;
+    let mut fallback_count = 0_usize;
     for bubble in expected_bubbles {
-        translations
-            .entry(bubble.id)
-            .or_insert_with(|| bubble.source_text.clone());
+        if let std::collections::hash_map::Entry::Vacant(entry) = translations.entry(bubble.id) {
+            fallback_count += 1;
+            entry.insert(bubble.source_text.clone());
+        } else {
+            translated_count += 1;
+        }
     }
 
     let mut new_characters = Vec::new();
@@ -181,6 +191,8 @@ pub(crate) fn parse_xml_translation_output(
     ParsedXmlTranslation {
         translations,
         new_characters,
+        translated_count,
+        fallback_count,
     }
 }
 
@@ -304,10 +316,21 @@ mod tests {
             Some("またね"),
             "missing id falls back to OCR source_text"
         );
+        assert_eq!(parsed.translated_count, 2, "two bubbles translated");
+        assert_eq!(parsed.fallback_count, 1, "one bubble fell back to raw OCR");
         assert_eq!(parsed.new_characters.len(), 1, "one character extracted");
         assert_eq!(
             parsed.new_characters[0].translated_name, "Akira",
             "character name matches"
+        );
+
+        let empty_raw = "Sorry, I cannot translate this.";
+        let fallback_only = parse_xml_translation_output(empty_raw, &bubbles);
+        assert_eq!(fallback_only.translated_count, 0, "no bubbles translated");
+        assert_eq!(
+            fallback_only.fallback_count,
+            bubbles.len(),
+            "all bubbles recorded as raw-OCR fallback"
         );
     }
 

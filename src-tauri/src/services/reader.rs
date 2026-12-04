@@ -337,6 +337,9 @@ pub(crate) async fn get_chapter(
             }
             Err(boxed) => {
                 let (err, report) = *boxed;
+                if matches!(err, mangacore::ScrapeError::Cancelled) {
+                    return Err(AppError::Cancelled { code: "cancelled" });
+                }
                 if is_paywall_or_locked_failure(&err, &report, ctx.access_state) {
                     let effective_state = if ctx.access_state == ChapterAccessState::WaitFree {
                         ChapterAccessState::WaitFree
@@ -457,9 +460,7 @@ async fn fetch_chapter_respecting_cancel(
     AppError,
 > {
     if state.chapter_load_seq.load(Ordering::Acquire) != my_seq {
-        return Err(AppError::Internal {
-            message: "chapter load cancelled because user switched chapters".to_owned(),
-        });
+        return Err(AppError::Cancelled { code: "cancelled" });
     }
 
     let req_priority = match priority {
@@ -475,9 +476,7 @@ async fn fetch_chapter_respecting_cancel(
         () = async move {
             wait_until_seq_superseded(&mut rx, my_seq).await;
             cancel_for_watcher.cancel();
-        } => Err(AppError::Internal {
-            message: "chapter load cancelled because user switched chapters".to_owned(),
-        }),
+        } => Err(AppError::Cancelled { code: "cancelled" }),
         res = state.registry.chapter_with_diagnostics_and_cancel(
             url,
             policy,

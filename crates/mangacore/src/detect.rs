@@ -34,6 +34,8 @@ static META_TYPE_SEL: LazyLock<Selector> = LazyLock::new(|| {
 });
 static TEXT_COUNT_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("article, p, main").expect("valid prose selector"));
+static BODY_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("body").expect("valid body selector"));
 static ROOT_SHELL_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("#__next, #__nuxt, #app, #root").expect("valid shell sel"));
 
@@ -316,8 +318,119 @@ fn has_embedded_reader_state(doc: &Html, lower_html: &str) -> bool {
     })
 }
 
+fn is_hidden_or_modal_element(el: ElementRef<'_>) -> bool {
+    let val = el.value();
+    if matches!(
+        val.name(),
+        "script" | "style" | "noscript" | "template" | "svg" | "head"
+    ) {
+        return true;
+    }
+    if val.attr("hidden").is_some()
+        || val
+            .attr("aria-hidden")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if let Some(style) = val.attr("style") {
+        let compact: String = style
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if compact.contains("display:none") || compact.contains("visibility:hidden") {
+            return true;
+        }
+    }
+    let mut ident = String::new();
+    if let Some(id) = val.attr("id") {
+        ident.push_str(id);
+        ident.push(' ');
+    }
+    if let Some(cls) = val.attr("class") {
+        ident.push_str(cls);
+    }
+    if !ident.is_empty() {
+        let low = ident.to_ascii_lowercase();
+        let modal_or_hidden_tokens = [
+            "modal",
+            "popup",
+            "popover",
+            "tooltip",
+            "dropdown",
+            "drawer",
+            "offcanvas",
+            "dialog",
+            "d-none",
+            "hidden",
+            "sr-only",
+        ];
+        if modal_or_hidden_tokens.iter().any(|tok| {
+            low.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .any(|part| {
+                    part == *tok
+                        || part.contains("modal")
+                        || part.contains("popup")
+                        || part.contains("tooltip")
+                })
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_hidden_or_chrome_subtree(el: ElementRef<'_>) -> bool {
+    if is_inside_chrome(el) || is_hidden_or_modal_element(el) {
+        return true;
+    }
+    el.ancestors()
+        .filter_map(ElementRef::wrap)
+        .any(is_hidden_or_modal_element)
+}
+
+fn collect_visible_main_text_rec(el: ElementRef<'_>, out: &mut String) {
+    if is_inside_chrome(el) || is_hidden_or_modal_element(el) {
+        return;
+    }
+    for child in el.children() {
+        match child.value() {
+            scraper::node::Node::Text(t) => {
+                let s = t.text.trim();
+                if !s.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(s);
+                }
+            }
+            scraper::node::Node::Element(_) => {
+                if let Some(child_el) = ElementRef::wrap(child) {
+                    collect_visible_main_text_rec(child_el, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_visible_main_text_lower(doc: &Html) -> String {
+    let mut buf = String::new();
+    if let Some(body) = doc.select(&BODY_SEL).next() {
+        collect_visible_main_text_rec(body, &mut buf);
+    } else {
+        for child in doc.root_element().children() {
+            if let Some(child_el) = ElementRef::wrap(child) {
+                collect_visible_main_text_rec(child_el, &mut buf);
+            }
+        }
+    }
+    clean_text(&buf).to_lowercase()
+}
+
 fn detect_js_shell(doc: &Html, lower_html: &str, img_count: usize, chapter_count: usize) -> bool {
-    if img_count >= 3 || chapter_count >= 2 {
+    if img_count >= 1 || chapter_count >= 2 {
         return false;
     }
     let has_root = doc.select(&ROOT_SHELL_SEL).next().is_some();
@@ -326,16 +439,18 @@ fn detect_js_shell(doc: &Html, lower_html: &str, img_count: usize, chapter_count
     let script_count = doc.select(&SCRIPT_SEL).count();
     let body_text_len: usize = doc
         .select(&TEXT_COUNT_SEL)
+        .filter(|el| !is_hidden_or_chrome_subtree(*el))
         .map(|el| clean_text(&el.text().collect::<String>()).len())
         .sum();
 
-    if (has_root || lower_html.contains("__next_data__") || lower_html.contains("data-reactroot"))
-        && visible_img_tags < 3
-        && script_count >= 1
-    {
+    if has_reader_box && img_count == 0 && script_count >= 1 {
         return true;
     }
-    if has_reader_box && img_count == 0 && script_count >= 1 {
+    if (has_root || lower_html.contains("__next_data__") || lower_html.contains("data-reactroot"))
+        && visible_img_tags < 3
+        && body_text_len < 600
+        && script_count >= 1
+    {
         return true;
     }
     body_text_len < 160 && script_count >= 2 && visible_img_tags == 0
@@ -357,15 +472,22 @@ fn detect_access_gate(
         signals.push("drm_or_imgx_canvas_taint".to_owned());
         return Some(AccessGateKind::DrmProtected);
     }
-    if looks_like_paywall(lower_html, img_count, chapter_count, state_script) {
+    let visible_main_lower = extract_visible_main_text_lower(ctx.doc);
+    if looks_like_paywall(&visible_main_lower, img_count, chapter_count, state_script) {
         signals.push("paywall_or_vip_markers".to_owned());
         return Some(AccessGateKind::Paywall);
     }
-    if looks_like_geo_block(lower_html, img_count, chapter_count) {
+    if looks_like_geo_block(&visible_main_lower, img_count, chapter_count) {
         signals.push("geo_restriction_markers".to_owned());
         return Some(AccessGateKind::GeoRestriction);
     }
-    if looks_like_login_gate(ctx, lower_html, img_count, chapter_count, state_script) {
+    if looks_like_login_gate(
+        ctx,
+        &visible_main_lower,
+        img_count,
+        chapter_count,
+        state_script,
+    ) {
         signals.push("login_redirect_or_password_form".to_owned());
         return Some(if ctx.session == SessionPresence::WithCookies {
             AccessGateKind::SessionExpired
@@ -399,7 +521,7 @@ fn looks_like_drm_imgx(lower_html: &str) -> bool {
 }
 
 fn looks_like_paywall(
-    lower_html: &str,
+    visible_main_lower: &str,
     img_count: usize,
     chapter_count: usize,
     state_script: EmbeddedStatePresence,
@@ -419,10 +541,10 @@ fn looks_like_paywall(
         "vip only chapter",
         "subscribe to read",
     ];
-    markers.iter().any(|m| lower_html.contains(m))
+    markers.iter().any(|m| visible_main_lower.contains(m))
 }
 
-fn looks_like_geo_block(lower_html: &str, img_count: usize, chapter_count: usize) -> bool {
+fn looks_like_geo_block(visible_main_lower: &str, img_count: usize, chapter_count: usize) -> bool {
     if img_count > 0 || chapter_count > 0 {
         return false;
     }
@@ -435,12 +557,12 @@ fn looks_like_geo_block(lower_html: &str, img_count: usize, chapter_count: usize
         "không khả dụng tại khu vực",
     ]
     .iter()
-    .any(|m| lower_html.contains(m))
+    .any(|m| visible_main_lower.contains(m))
 }
 
 fn looks_like_login_gate(
     ctx: PageInspectInput<'_>,
-    lower_html: &str,
+    visible_main_lower: &str,
     img_count: usize,
     chapter_count: usize,
     state_script: EmbeddedStatePresence,
@@ -453,14 +575,17 @@ fn looks_like_login_gate(
     if !is_login_path(&submitted_lower) && is_login_path(&final_lower) {
         return true;
     }
-    let has_pw_input = ctx.doc.select(&PASSWORD_INPUT_SEL).next().is_some();
-    let mentions_login_gate = lower_html.contains("please log in")
-        || lower_html.contains("sign in to continue")
-        || lower_html.contains("login to read")
-        || lower_html.contains("đăng nhập để đọc")
-        || lower_html.contains("vui lòng đăng nhập");
-    (mentions_login_gate || is_login_path(&final_lower)) && has_pw_input
-        || (mentions_login_gate && lower_html.len() < 30_000)
+    let has_visible_pw_input = ctx
+        .doc
+        .select(&PASSWORD_INPUT_SEL)
+        .any(|el| !is_hidden_or_chrome_subtree(el));
+    let mentions_login_gate = visible_main_lower.contains("please log in")
+        || visible_main_lower.contains("sign in to continue")
+        || visible_main_lower.contains("login to read")
+        || visible_main_lower.contains("đăng nhập để đọc")
+        || visible_main_lower.contains("vui lòng đăng nhập");
+    (mentions_login_gate || is_login_path(&final_lower)) && has_visible_pw_input
+        || (mentions_login_gate && visible_main_lower.len() < 4_000)
 }
 
 fn is_login_path(path_lower: &str) -> bool {
@@ -664,4 +789,97 @@ pub fn is_inside_reader_container(el: ElementRef<'_>) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paywall_ignores_header_footer_scripts_and_hidden_modals() {
+        let html = r#"
+            <html><body>
+              <header><nav><a href="/vip">Dành riêng cho thành viên VIP - Subscribe to read</a></nav></header>
+              <div class="vip-modal" style="display: none">Unlock this chapter</div>
+              <script>const msg = "vip only chapter";</script>
+              <main><div class="reading-content"></div></main>
+            </body></html>
+        "#;
+        let doc = Html::parse_document(html);
+        let url = Url::parse("https://example.com/manga/demo/chapter-1").unwrap();
+        let analysis = analyze_html_page(PageInspectInput {
+            submitted_url: &url,
+            final_url: &url,
+            status: 200,
+            content_type: Some("text/html"),
+            html,
+            doc: &doc,
+            session: SessionPresence::NoCookies,
+        });
+        assert_ne!(
+            analysis.access_gate,
+            Some(AccessGateKind::Paywall),
+            "chrome/script/modal VIP text must not trigger paywall"
+        );
+    }
+
+    #[test]
+    fn login_gate_ignores_hidden_modal_password_input() {
+        let html = r#"
+            <html><body>
+              <header>
+                <div class="login-modal" hidden>
+                  <p>Please log in</p>
+                  <input type="password" name="pw" />
+                </div>
+              </header>
+              <main><div id="app"></div><script src="/app.js"></script></main>
+            </body></html>
+        "#;
+        let doc = Html::parse_document(html);
+        let url = Url::parse("https://example.com/manga/demo/chapter-1").unwrap();
+        let analysis = analyze_html_page(PageInspectInput {
+            submitted_url: &url,
+            final_url: &url,
+            status: 200,
+            content_type: Some("text/html"),
+            html,
+            doc: &doc,
+            session: SessionPresence::NoCookies,
+        });
+        assert_ne!(
+            analysis.access_gate,
+            Some(AccessGateKind::LoginRequired),
+            "hidden modal password input must not trigger login gate"
+        );
+    }
+
+    #[test]
+    fn js_shell_does_not_flag_oneshot_with_static_images_or_ssr_prose() {
+        let oneshot_html = r#"
+            <html><body>
+              <div id="app">
+                <div class="reading-content">
+                  <img src="https://cdn.example.com/p1.jpg" />
+                </div>
+              </div>
+              <script src="/app.js"></script>
+            </body></html>
+        "#;
+        let oneshot_doc = Html::parse_document(oneshot_html);
+        assert!(
+            !detect_js_shell(&oneshot_doc, &oneshot_html.to_lowercase(), 1, 0),
+            "oneshot chapter with statically extracted image must not trigger headless fallback"
+        );
+
+        let prose = "a".repeat(700);
+        let ssr_html = format!(
+            r#"<html><body><div id="__next"><main><p>{prose}</p></main></div><script id="__NEXT_DATA__">{{}}</script></body></html>"#
+        );
+        let ssr_doc = Html::parse_document(&ssr_html);
+        assert!(
+            !detect_js_shell(&ssr_doc, &ssr_html.to_lowercase(), 0, 0),
+            "SSR page with substantial visible prose must not be treated as empty JS shell"
+        );
+    }
 }

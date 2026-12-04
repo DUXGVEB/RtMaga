@@ -28,6 +28,10 @@ export interface AiSchedulerOptions {
   maxConcurrent?: number;
   onWriteCache?: (cacheKey: string, result: PageAiResultView) => void;
   onCancelBackendJobs?: () => Promise<unknown> | void;
+  onJobError?: (
+    error: unknown,
+    job: { cacheKey: string; pageToken: string; pageIndex: number; chapterId: string }
+  ) => void;
 }
 
 export function isAbortError(err: unknown): boolean {
@@ -56,6 +60,7 @@ export class AiJobScheduler {
   private readonly maxConcurrent: number;
   private readonly onWriteCache?: (cacheKey: string, result: PageAiResultView) => void;
   private readonly onCancelBackendJobs?: () => Promise<unknown> | void;
+  private readonly onJobError?: AiSchedulerOptions["onJobError"];
 
   private queue: AiScheduledJob[] = [];
   private active = new Map<string, AiScheduledJob>();
@@ -68,6 +73,7 @@ export class AiJobScheduler {
     this.maxConcurrent = Math.max(1, options.maxConcurrent ?? 1);
     this.onWriteCache = options.onWriteCache;
     this.onCancelBackendJobs = options.onCancelBackendJobs;
+    this.onJobError = options.onJobError;
   }
 
   get currentGeneration(): number {
@@ -93,7 +99,8 @@ export class AiJobScheduler {
     this.currentChapterId = chapterId;
     this.currentPageIndex = pageIndex;
 
-    let cancelledAny = false;
+    let cancelledQueued = false;
+    let cancelledActive = false;
 
     // Abort and remove out-of-window queued jobs; re-compute priority for remaining ones.
     const nextQueue: AiScheduledJob[] = [];
@@ -101,7 +108,7 @@ export class AiJobScheduler {
       const priority = this.computePriority(job.chapterId, job.pageIndex);
       if (priority === null) {
         this.abortJob(job);
-        cancelledAny = true;
+        cancelledQueued = true;
       } else {
         job.priority = priority;
         nextQueue.push(job);
@@ -114,15 +121,17 @@ export class AiJobScheduler {
       const priority = this.computePriority(job.chapterId, job.pageIndex);
       if (priority === null) {
         this.abortJob(job);
-        cancelledAny = true;
+        cancelledActive = true;
       } else {
         job.priority = priority;
       }
     }
 
-    if (cancelledAny || chapterChanged || pageJumped) {
+    if (cancelledQueued || cancelledActive || chapterChanged || pageJumped) {
       this.generation += 1;
-      if (cancelledAny && this.onCancelBackendJobs) {
+      // Only cancel global backend jobs when an actual in-flight backend job was evicted;
+      // evicting queued prefetch entries must NOT abort an active in-window P0 job.
+      if (cancelledActive && this.onCancelBackendJobs) {
         Promise.resolve(this.onCancelBackendJobs()).catch(() => {});
       }
     }
@@ -292,7 +301,29 @@ export class AiJobScheduler {
         this.settleJob(job, null);
         return;
       }
-      this.settleJob(job, null);
+      if (this.onJobError) {
+        this.onJobError(err, {
+          cacheKey: job.cacheKey,
+          pageToken: job.pageToken,
+          pageIndex: job.pageIndex,
+          chapterId: job.chapterId,
+        });
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      this.settleJob(job, {
+        pageKey: job.pageToken,
+        tierUsed: "lite",
+        targetLang: "",
+        detectOnly: false,
+        fromCache: false,
+        cancelled: false,
+        aborted: false,
+        elapsedMs: 0,
+        imageWidth: 0,
+        imageHeight: 0,
+        regions: [],
+        error: message || "AI job failed",
+      });
     } finally {
       const current = this.active.get(job.cacheKey);
       if (current === job) {

@@ -77,6 +77,8 @@ pub enum RecognitionStatus {
     InvalidUrl,
     /// General transport or connectivity failure.
     NetworkFailure,
+    /// Request was explicitly cancelled before completion.
+    Cancelled,
     /// DNS resolution failed.
     DnsFailure,
     /// TLS handshake, certificate, or SNI connection failure.
@@ -538,7 +540,7 @@ fn classify_error_fields(
             Some("No readable chapter page images were exposed by this page.".to_owned()),
         ),
         ScrapeError::Cancelled => (
-            RecognitionStatus::NetworkFailure,
+            RecognitionStatus::Cancelled,
             url_kind,
             None,
             Some("Request was cancelled before completion.".to_owned()),
@@ -624,6 +626,7 @@ fn status_for_error_code(code: SourceErrorCode, adapter: Option<&str>) -> Recogn
         SourceErrorCode::VerificationRequired => RecognitionStatus::VerificationRequired,
         SourceErrorCode::DrmProtectedContent => RecognitionStatus::ContentProtected,
         SourceErrorCode::RateLimited => RecognitionStatus::RateLimited,
+        SourceErrorCode::RequestCancelled => RecognitionStatus::Cancelled,
         SourceErrorCode::NetworkTimeout | SourceErrorCode::UnknownSourceError => {
             RecognitionStatus::NetworkFailure
         }

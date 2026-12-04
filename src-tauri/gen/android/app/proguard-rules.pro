@@ -20,6 +20,10 @@
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
 
+# Keep all Tauri plugin classes and @InvokeArg argument models across R8 release minification.
+-keep @app.tauri.annotation.TauriPlugin class * { *; }
+-keep @app.tauri.annotation.InvokeArg class * { *; }
+
 -keep class com.rtmaga.reader.ApkInstallerPlugin { *; }
 -keep class com.rtmaga.reader.InstallApkArgs { *; }
 -keep class com.rtmaga.reader.DeviceEnvPlugin { *; }
@@ -27,9 +31,15 @@
 -keep class com.rtmaga.reader.ImmersiveArgs { *; }
 -keep class com.rtmaga.reader.KeepScreenOnArgs { *; }
 -keep class com.rtmaga.reader.LocalNotificationArgs { *; }
+-keep class com.rtmaga.reader.ExportBackupSafArgs { *; }
+-keep class com.rtmaga.reader.SaveImageToGalleryArgs { *; }
+-keep class com.rtmaga.reader.OpenExternalUrlArgs { *; }
 -keep class com.rtmaga.reader.AiRuntimePlugin { *; }
 -keep class com.rtmaga.reader.RunTier1Args { *; }
 -keep class com.rtmaga.reader.RunTier2Args { *; }
+-keep class com.rtmaga.reader.TranslateChunkArgs { *; }
+-keep class com.rtmaga.reader.DetectGroupsArgs { *; }
+-keep class com.rtmaga.reader.InferTier2TextArgs { *; }
 -keep class com.rtmaga.reader.MlKitModelArgs { *; }
 -keep class com.rtmaga.reader.LlamaMtmdBridge { *; }
 -keep class ai.onnxruntime.** { *; }
@@ -43,6 +53,7 @@
 -keep class com.rtmaga.reader.FlexSharePlugin$* { *; }
 -keep class com.rtmaga.reader.SaveFlexMediaArgs { *; }
 -keep class com.rtmaga.reader.CopyFlexMediaArgs { *; }
+-keep class com.rtmaga.reader.ShareFlexMediaArgs { *; }
 -keep class com.rtmaga.reader.ExtensionRuntimePlugin { *; }
 -keep class com.rtmaga.reader.ExtensionRuntimePlugin$* { *; }
 -keep class com.rtmaga.reader.LoadExtensionArgs { *; }

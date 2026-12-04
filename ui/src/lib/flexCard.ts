@@ -1731,57 +1731,47 @@ function drawPill(
 
 /**
  * Applies a subtle optical RGB chromatic aberration fringe strictly along the outer card edge
- * bands (top/bottom/left/right ~3.2% margins), leaving the center artwork and typography sharp.
+ * bands using GPU-composited strokes (zero synchronous `getImageData`/`putImageData` stalls
+ * even on 4K exports), leaving the center artwork and typography sharp.
  */
 function bakeEdgeChromaticAberration(
   ctx: FlexCanvasContext,
   width: number,
   height: number
 ): void {
-  const shift = Math.max(1, Math.min(4, Math.round(width * 0.0022)));
-  const bandX = Math.max(shift + 2, Math.round(width * 0.032));
-  const bandY = Math.max(shift + 2, Math.round(height * 0.028));
+  const shift = Math.max(1.5, Math.min(6, width * 0.0028));
+  const strokeW = Math.max(2, width * 0.0055);
+  const radius = Math.round(width * 0.068);
 
-  const processStrip = (rx: number, ry: number, rw: number, rh: number) => {
-    if (rw <= shift * 2 || rh <= 0) return;
-    const imgData = ctx.getImageData(rx, ry, rw, rh);
-    const dst = imgData.data;
-    const rowBytes = rw * 4;
-    // Reuse a single-row scratch buffer (~8.6 KB at 4K) instead of cloning the whole strip.
-    const rowSrc = new Uint8ClampedArray(rowBytes);
+  ctx.save();
+  ctx.globalCompositeOperation = "screen";
+  ctx.lineWidth = strokeW;
 
-    for (let y = 0; y < rh; y += 1) {
-      const rowOff = y * rowBytes;
-      rowSrc.set(dst.subarray(rowOff, rowOff + rowBytes));
-      const globalY = ry + y;
-      const distEdgeY = Math.min(globalY, height - 1 - globalY) / bandY;
+  // Red channel shifted right/down along outer bezel
+  traceRoundedRect(
+    ctx,
+    shift * 1.4,
+    shift * 0.7,
+    Math.max(1, width - shift * 2.1),
+    Math.max(1, height - shift * 1.4),
+    Math.max(0, radius - shift)
+  );
+  ctx.strokeStyle = "rgba(255, 64, 96, 0.24)";
+  ctx.stroke();
 
-      for (let x = 0; x < rw; x += 1) {
-        const globalX = rx + x;
-        const distEdgeX = Math.min(globalX, width - 1 - globalX) / bandX;
-        const edgeStrength = 1 - Math.min(1, Math.min(distEdgeX, distEdgeY));
-        if (edgeStrength <= 0.05) continue;
+  // Blue/cyan channel shifted left/up along outer bezel
+  traceRoundedRect(
+    ctx,
+    shift * 0.5,
+    shift * 0.5,
+    Math.max(1, width - shift * 2.1),
+    Math.max(1, height - shift * 1.4),
+    Math.max(0, radius - shift)
+  );
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.24)";
+  ctx.stroke();
 
-        const blend = edgeStrength * edgeStrength * 0.42;
-        const xR = Math.min(rw - 1, x + shift);
-        const xB = Math.max(0, x - shift);
-        const dstIdx = rowOff + x * 4;
-        const srcIdx = x * 4;
-        const rIdx = xR * 4;
-        const bIdx = xB * 4;
-
-        dst[dstIdx] = Math.round(rowSrc[srcIdx] * (1 - blend) + rowSrc[rIdx] * blend);
-        dst[dstIdx + 2] = Math.round(rowSrc[srcIdx + 2] * (1 - blend) + rowSrc[bIdx + 2] * blend);
-      }
-    }
-    ctx.putImageData(imgData, rx, ry);
-  };
-
-  // Top, bottom, left, right edge bands only (fast even at 4K).
-  processStrip(0, 0, width, bandY);
-  processStrip(0, height - bandY, width, bandY);
-  processStrip(0, bandY, bandX, Math.max(0, height - bandY * 2));
-  processStrip(width - bandX, bandY, bandX, Math.max(0, height - bandY * 2));
+  ctx.restore();
 }
 
 /**
@@ -2082,6 +2072,14 @@ export function renderFlexCardToContext(
       });
     }
 
+    // Reserve minimum vertical space for personalNote when present so high textScale (1.25)
+    // with multiple badge + tag rows never overflows or silently drops the user's note.
+    const hasPersonalNote = resolved.personalNoteDisplayed.length > 0;
+    const minReservedNoteH = hasPersonalNote
+      ? Math.max(Math.round(height * 0.105), Math.round(layout.noteFontSize * 2.9))
+      : 0;
+    const maxMetaBottomY = height - layout.padY - minReservedNoteH;
+
     if (badges.length > 0) {
       const pillFont = `600 ${layout.metaFontSize.toFixed(2)}px ${FONT_STACK}`;
       ctx.font = pillFont;
@@ -2107,7 +2105,15 @@ export function renderFlexCardToContext(
         }
       }
 
-      for (const row of rows.slice(0, 2)) {
+      const maxBadgeRows =
+        hasPersonalNote &&
+        resolved.selectedTags.length > 0 &&
+        cursorY + (pillH + pillGapY) * 2 + layout.tagFontSize * 2.1 > maxMetaBottomY
+          ? 1
+          : 2;
+
+      for (const row of rows.slice(0, maxBadgeRows)) {
+        if (cursorY + pillH > maxMetaBottomY && rows.indexOf(row) > 0) break;
         const totalRowW =
           row.reduce((acc, item) => acc + item.w, 0) +
           pillGapX * Math.max(0, row.length - 1);
@@ -2125,7 +2131,7 @@ export function renderFlexCardToContext(
         }
         cursorY += pillH + pillGapY;
       }
-      cursorY += layout.sectionGap * 0.45;
+      cursorY += layout.sectionGap * (hasPersonalNote ? 0.3 : 0.45);
     }
 
     // 6b. Compact selectable tags
@@ -2154,7 +2160,11 @@ export function renderFlexCardToContext(
         }
       }
 
-      for (const row of rows.slice(0, 2)) {
+      const maxTagRows =
+        hasPersonalNote && cursorY + (tagH + tagGapY) * 2 > maxMetaBottomY ? 1 : 2;
+
+      for (const row of rows.slice(0, maxTagRows)) {
+        if (cursorY + tagH > maxMetaBottomY && rows.indexOf(row) > 0) break;
         const totalRowW =
           row.reduce((acc, item) => acc + item.w, 0) +
           tagGapX * Math.max(0, row.length - 1);
@@ -2172,23 +2182,28 @@ export function renderFlexCardToContext(
         }
         cursorY += tagH + tagGapY;
       }
-      cursorY += layout.sectionGap * 0.45;
+      cursorY += layout.sectionGap * (hasPersonalNote ? 0.3 : 0.45);
     }
 
     // 6c. Personal Review / Note block
-    if (resolved.personalNoteDisplayed) {
+    if (hasPersonalNote) {
       const remainingH = height - layout.padY - cursorY;
-      if (remainingH > layout.noteFontSize * 2.6) {
-        const notePadX = Math.round(width * 0.042);
-        const notePadY = Math.round(height * 0.016);
-        const noteLineH = layout.noteFontSize * 1.32;
+      const minNoteFont = width * 0.022;
+      const notePadX = Math.round(width * 0.042);
+      const notePadY = Math.max(6, Math.min(Math.round(height * 0.016), Math.floor(remainingH * 0.14)));
+      const effectiveNoteFontSize = Math.max(
+        minNoteFont,
+        Math.min(layout.noteFontSize, (remainingH - notePadY * 2) / 2.65)
+      );
+      if (remainingH > effectiveNoteFontSize * 1.65) {
+        const noteLineH = effectiveNoteFontSize * 1.28;
         const maxNoteLines = Math.max(
-          2,
+          1,
           Math.min(5, Math.floor((remainingH - notePadY * 2) / noteLineH))
         );
 
         ctx.save();
-        ctx.font = `500 ${layout.noteFontSize.toFixed(2)}px ${FONT_STACK}`;
+        ctx.font = `500 ${effectiveNoteFontSize.toFixed(2)}px ${FONT_STACK}`;
         const noteLines = wrapTextLines(
           ctx,
           resolved.personalNoteDisplayed,

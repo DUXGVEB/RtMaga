@@ -19,9 +19,9 @@ use crate::parse::dom::{abs_url, clean_text};
 use crate::recognize::UrlKind;
 use crate::source::jp::{
     classify_jp_access_state, extract_episode_number_jp, extract_jp_catalog_page,
-    extract_og_description, extract_og_image, extract_og_title, finalize_chapter_order,
-    host_in_domains, jp_image_headers, json_str, normalize_jp_age_rating, path_segments,
-    paywall_error, portal_by_id,
+    extract_og_description, extract_og_image, extract_og_title, extract_prev_next_from_doc,
+    finalize_chapter_order, find_matching_chapter_ref, host_in_domains, jp_image_headers, json_str,
+    normalize_jp_age_rating, path_segments, paywall_error, portal_by_id,
 };
 use crate::source::{AdapterAuthSupport, AdapterMetadata, Source};
 
@@ -226,13 +226,17 @@ pub fn parse_chapter_html(html: &str, chapter_url: &Url) -> Result<Chapter, Scra
         _ => None,
     };
     let name = extract_og_title(&doc).unwrap_or_else(|| "Chapter".to_owned());
+    let (prev, next) = extract_prev_next_from_doc(&doc, chapter_url, |p| {
+        let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+        matches!(parts.as_slice(), ["title", _, ch, ..] if !ch.is_empty())
+    });
 
     Ok(Chapter {
         url: chapter_url.clone(),
         name,
         images,
-        prev: None,
-        next: None,
+        prev,
+        next,
         manga_url,
     })
 }
@@ -274,6 +278,16 @@ impl Source for UraSundaySource {
                     chapter.name.clone(),
                     extract_episode_number_jp(&chapter.name),
                 );
+                if let Some(ref series_url) = chapter.manga_url
+                    && let Ok(series_page) = http.fetch_html(series_url).await
+                    && let Ok(manga) = parse_series_html(&series_page.html, &series_page.final_url)
+                {
+                    let at = find_matching_chapter_ref(&manga.chapters, &page.final_url, ch_ref);
+                    return Ok(Resolved::Chapter {
+                        manga: Box::new(manga),
+                        at: Box::new(at),
+                    });
+                }
                 let mut manga = Manga::minimal(
                     chapter.manga_url.unwrap_or_else(|| page.final_url.clone()),
                     SiteId::known("urasunday"),

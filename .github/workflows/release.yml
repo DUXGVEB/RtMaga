@@ -58,10 +58,15 @@ jobs:
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Release ${RELEASE_TAG} already exists; preserving existing release notes."
           else
+            EXTRA_ARGS=()
+            if [[ "${RELEASE_TAG}" == *-* ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
             gh release create "${RELEASE_TAG}" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "RtMaga ${RELEASE_TAG}" \
-              --generate-notes
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
           fi
 
   build-windows:

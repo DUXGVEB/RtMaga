@@ -449,10 +449,11 @@ async fn apply_settings_side_effects(
             .await;
     }
     if ai_engine_changed {
-        state
-            .ai
-            .set_engine(saved.accessibility.translation_engine)
-            .await;
+        let next_engine = saved.accessibility.translation_engine;
+        state.ai.set_engine(next_engine).await;
+        if !matches!(next_engine, crate::settings::TranslationEngine::AiLocal) {
+            state.ai.unload_tier2(Some(app)).await;
+        }
     }
     if ai_disabled_now {
         let _ = state.ai.hard_unload_and_purge(Some(app)).await;
@@ -1688,7 +1689,7 @@ pub(crate) async fn ai_translate_page(
     page_token: String,
     target_lang: String,
     detect_only: Option<bool>,
-    _generation: Option<u64>,
+    generation: Option<u64>,
     focus_y: Option<u16>,
     series_id: Option<i64>,
     chapter_id: Option<String>,
@@ -1703,10 +1704,32 @@ pub(crate) async fn ai_translate_page(
     } else {
         AiPageMode::Translate
     };
+    let _ = generation;
+    let start_gen = state.ai.current_job_generation();
     let proxy = state.current_settings().await.proxy;
     let page_key = crate::services::ai::engine::derive_page_key_pub(&page_token);
     let (raw_bytes, _mime, _verified) =
         crate::image_proxy::resolve_image_bytes(&state, &page_token).await?;
+    if state.ai.current_job_generation() != start_gen {
+        return Ok(PageAiResultView {
+            page_key,
+            tier_used: state.ai.active_tier().await,
+            target_lang,
+            detect_only: mode.is_detect_only(),
+            from_cache: false,
+            cancelled: true,
+            aborted: true,
+            elapsed_ms: 0,
+            image_width: 0,
+            image_height: 0,
+            regions: Vec::new(),
+            missing_nmt_packs: Vec::new(),
+            error: None,
+            engine_used: engine_override.unwrap_or(state.ai.active_engine().await),
+            fallback_from_ai_local: false,
+            new_characters: Vec::new(),
+        });
+    }
     let mut res = state
         .ai
         .translate_page_with_context(
@@ -1727,8 +1750,10 @@ pub(crate) async fn ai_translate_page(
             Some(&proxy),
         )
         .await?;
-    let _ = on_progress.send(res.clone());
     res.missing_nmt_packs.clear();
+    if !res.cancelled && !res.aborted && res.error.is_none() {
+        let _ = on_progress.send(res.clone());
+    }
     Ok(res)
 }
 
@@ -1760,6 +1785,9 @@ pub(crate) async fn ai_set_engine(
     engine: crate::settings::TranslationEngine,
 ) -> Result<AiStatusView, AppError> {
     state.ai.set_engine(engine).await;
+    if !matches!(engine, crate::settings::TranslationEngine::AiLocal) {
+        state.ai.unload_tier2(Some(&app)).await;
+    }
     let mut current = state.current_settings().await;
     if current.accessibility.translation_engine != engine {
         current.accessibility.translation_engine = engine;
@@ -1814,15 +1842,19 @@ pub(crate) async fn ai_rescan_series_context(
         confidence: f32,
     }
 
-    let desc = match raw_description {
-        Some(d) => Some(d),
-        None => state
-            .db
-            .get_manga_by_id(series_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|m| m.description),
+    let manga_row = state.db.get_manga_by_id(series_id).await.ok().flatten();
+    let desc = raw_description.or_else(|| manga_row.as_ref().and_then(|m| m.description.clone()));
+    let layout_mode = if manga_row.as_ref().is_some_and(|m| {
+        m.detected_webtoon != 0
+            || m.detected_layout.as_deref().is_some_and(|l| {
+                l.eq_ignore_ascii_case("webtoon")
+                    || l.eq_ignore_ascii_case("vertical_strip")
+                    || l.eq_ignore_ascii_case("continuous_strip")
+            })
+    }) {
+        crate::services::ai::ReadingLayoutMode::Webtoon
+    } else {
+        crate::services::ai::ReadingLayoutMode::Manga
     };
 
     let mut chapter_bubbles = Vec::new();
@@ -1839,20 +1871,20 @@ pub(crate) async fn ai_rescan_series_context(
                     .collect();
                 chapter_bubbles.extend(crate::services::ai::clustering::cluster_and_order_bubbles(
                     &raw_boxes,
-                    crate::services::ai::ReadingLayoutMode::Manga,
+                    layout_mode,
                 ));
             }
         }
     }
 
-    let (_tx, rx) = tokio::sync::watch::channel(0_u64);
+    let (rx, expected_gen) = state.ai.subscribe_cancel();
     crate::services::ai::context_pipeline::run_three_stream_context(
         &state.db,
         series_id,
         desc.as_deref(),
         &chapter_bubbles,
         &rx,
-        0,
+        expected_gen,
     )
     .await
 }

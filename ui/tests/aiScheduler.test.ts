@@ -308,3 +308,71 @@ test("Duplicate enqueue coalesces queued and active jobs with identical cacheKey
   assert.equal(rb1?.pageKey, "tok-1");
   assert.equal(rb2?.pageKey, "tok-1");
 });
+
+test("Evicting queued out-of-window prefetch jobs must NOT cancel active in-window P0 backend jobs", async () => {
+  let backendCancels = 0;
+  let releaseP0!: () => void;
+  const p0Gate = new Promise<void>((resolve) => {
+    releaseP0 = resolve;
+  });
+
+  const scheduler = new AiJobScheduler({
+    maxConcurrent: 1,
+    onCancelBackendJobs: () => {
+      backendCancels += 1;
+    },
+  });
+
+  scheduler.updateViewport("ch1", 1);
+  const activeP0 = scheduler.enqueue({
+    cacheKey: "ch1:1",
+    pageToken: "tok-1",
+    pageIndex: 1,
+    chapterId: "ch1",
+    priority: 0,
+    run: async () => {
+      await p0Gate;
+      return makeResult("tok-1");
+    },
+  });
+  const queuedPrefetch = scheduler.enqueue({
+    cacheKey: "ch1:3",
+    pageToken: "tok-3",
+    pageIndex: 3,
+    chapterId: "ch1",
+    priority: 2,
+    run: async () => makeResult("tok-3"),
+  });
+
+  // Move viewport to page 0: page 1 stays in window (P1), queued page 3 is evicted.
+  scheduler.updateViewport("ch1", 0);
+  assert.equal(backendCancels, 0, "evicting queued prefetch must not abort active backend job");
+  assert.equal(await queuedPrefetch, null);
+
+  releaseP0();
+  const res1 = await activeP0;
+  assert.equal(res1?.pageKey, "tok-1");
+});
+
+test("Non-abort job error surfaces error payload and invokes onJobError instead of silent null", async () => {
+  const reported: unknown[] = [];
+  const scheduler = new AiJobScheduler({
+    maxConcurrent: 1,
+    onJobError: (err) => reported.push(err),
+  });
+
+  scheduler.updateViewport("ch1", 0);
+  const res = await scheduler.enqueue({
+    cacheKey: "ch1:err",
+    pageToken: "tok-err",
+    pageIndex: 0,
+    chapterId: "ch1",
+    run: async () => {
+      throw new Error("HTTP 429 rate limited");
+    },
+  });
+
+  assert.equal(reported.length, 1);
+  assert.ok(res);
+  assert.match(res.error ?? "", /429/);
+});

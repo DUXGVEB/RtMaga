@@ -252,13 +252,27 @@ class AiTranslateStore {
     });
   }
 
+  private glossaryFingerprint(): string {
+    if (this.glossaryEntries.length === 0) return "0";
+    let hash = 2166136261;
+    for (const g of this.glossaryEntries) {
+      const part = `${g.charId}|${g.rawName}|${g.translatedName}|${g.pronouns}|${g.approved ? 1 : 0};`;
+      for (let i = 0; i < part.length; i += 1) {
+        hash ^= part.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+    }
+    return (hash >>> 0).toString(16);
+  }
+
   private cacheKey(pageToken: string, detectOnly: boolean, engineOverride?: TranslationEngine | null): string {
     const lang = this.effectiveTargetLang;
     const engine = engineOverride ?? this.activeEngine;
+    const gHash = this.glossaryFingerprint();
     const contextHash =
       engine === "ai_local"
-        ? `${this.seriesContext?.updatedAt ?? 0}:${this.glossaryEntries.length}`
-        : "0";
+        ? `${this.seriesContext?.updatedAt ?? 0}:${gHash}`
+        : gHash;
     return `${pageToken}|${engine}|${contextHash}|${lang}|${detectOnly ? "d" : "t"}`;
   }
 
@@ -684,12 +698,20 @@ class AiTranslateStore {
     this.lastFallbackFromAiLocal = false;
     this.generation += 1;
     this.configVersion += 1;
-    settingsStore.update((draft) => {
-      draft.accessibility.translationEngine = engine;
-    });
     try {
+      // Let backend `ai_set_engine` atomically persist settings, unload Tier 2 when leaving
+      // `ai_local`, and emit `settings://changed` without racing a concurrent `set_settings` IPC.
       const next = await api.aiSetEngine(engine);
       this.status = next;
+      if (settingsStore.value.accessibility.translationEngine !== engine) {
+        settingsStore.value = {
+          ...settingsStore.value,
+          accessibility: {
+            ...settingsStore.value.accessibility,
+            translationEngine: engine,
+          },
+        };
+      }
       return true;
     } catch (err) {
       const f = formatAppError(err, settingsStore.value.language);
@@ -847,7 +869,16 @@ class AiTranslateStore {
     });
   }
 
-  async retryPage(pageToken: string, detectOnly: boolean): Promise<PageAiResultView | null> {
+  async retryPage(
+    pageToken: string,
+    detectOnly: boolean,
+    opts?: {
+      seriesId?: number | null;
+      chapterId?: string | null;
+      pageIndex?: number | null;
+      layout?: ReadingLayoutMode | null;
+    }
+  ): Promise<PageAiResultView | null> {
     if (!pageToken) return null;
     this.translationPaused = false;
     const fullKey = this.cacheKey(pageToken, false);
@@ -863,6 +894,10 @@ class AiTranslateStore {
     this.dismissedNmtPromptSig = "";
     return this.processPage(pageToken, {
       detectOnly,
+      seriesId: opts?.seriesId ?? null,
+      chapterId: opts?.chapterId ?? null,
+      pageIndex: opts?.pageIndex ?? null,
+      layout: opts?.layout ?? null,
       engineOverride: this.activeEngine,
       forceRefresh: true,
     });
@@ -1040,9 +1075,9 @@ class AiTranslateStore {
         }
 
         this.putCache(key, res);
-        if (res.regions.length > 0) {
-          this.completedKeys.add(key);
-        }
+        // Mark clean completions (including silent 0-bubble pages) done so scrolling does not
+        // repeatedly re-run AI detection on art-only pages.
+        this.completedKeys.add(key);
         if (
           targetEngine === "ai_local" &&
           settingsStore.value.accessibility.newCharacterPromptEnabled &&
@@ -1087,6 +1122,10 @@ class AiTranslateStore {
   }
 
   async disableAndPurge() {
+    if (this.purgePromise) {
+      await this.purgePromise;
+      return;
+    }
     this.peekOriginal = false;
     this.missingNmtPrompt = null;
     this.generation += 1;

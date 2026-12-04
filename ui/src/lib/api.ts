@@ -103,6 +103,54 @@ export interface ImgProxyOptions {
 }
 
 /**
+ * Determines whether the current WebView maps Tauri custom schemes (`img://`) to
+ * `http://img.localhost/` (Windows WebView2 and Android WebView), even when the
+ * Android WebView is configured with a spoofed Desktop User-Agent.
+ */
+export function usesHttpLocalhostScheme(env?: {
+  platformDataset?: string | null;
+  locationHostname?: string | null;
+  locationProtocol?: string | null;
+  userAgent?: string | null;
+}): boolean {
+  const platform =
+    env?.platformDataset !== undefined
+      ? env.platformDataset
+      : typeof document !== "undefined"
+        ? document.documentElement?.dataset?.platform ?? null
+        : null;
+  if (platform === "windows" || platform === "android") return true;
+
+  const hostname =
+    env?.locationHostname !== undefined
+      ? env.locationHostname
+      : typeof window !== "undefined"
+        ? window.location?.hostname ?? null
+        : null;
+  const protocol =
+    env?.locationProtocol !== undefined
+      ? env.locationProtocol
+      : typeof window !== "undefined"
+        ? window.location?.protocol ?? null
+        : null;
+  if (
+    hostname &&
+    (hostname === "tauri.localhost" || hostname.endsWith(".localhost")) &&
+    (protocol === "http:" || protocol === "https:")
+  ) {
+    return true;
+  }
+
+  const ua =
+    env?.userAgent !== undefined
+      ? env.userAgent ?? ""
+      : typeof navigator !== "undefined"
+        ? navigator.userAgent ?? ""
+        : "";
+  return /windows|android/i.test(ua);
+}
+
+/**
  * Converts a backend-signed image token into the Tauri custom protocol URL.
  * On Windows WebView2 and Android WebView, custom schemes map to `http://<scheme>.localhost/`.
  */
@@ -111,7 +159,7 @@ export function imgProxyUrl(
   retry = false,
   opts?: ImgProxyOptions
 ): string {
-  const usesHttpLocalhost = /windows|android/i.test(navigator.userAgent);
+  const usesHttpLocalhost = usesHttpLocalhostScheme();
   const base = usesHttpLocalhost ? `http://img.localhost/${token}` : `img://localhost/${token}`;
   const params: string[] = [];
   if (retry) params.push("retry=1");
@@ -129,6 +177,18 @@ export function formatAppError(
   const isVi = lang === "vi";
   if (typeof err === "object" && err !== null && "kind" in err) {
     const e = err as AppError;
+    const normalizedKind = typeof e.kind === "string" ? e.kind.trim().toLowerCase() : "";
+    if (normalizedKind === "cancelled") {
+      return {
+        title: t.cancel,
+        detail: isVi
+          ? "Yêu cầu đã được hủy do chuyển trang."
+          : "Request was cancelled.",
+        code: "REQUEST_CANCELLED",
+        failureGroup: "network",
+        retryable: false,
+      };
+    }
     switch (e.kind) {
       case "source_failure": {
         const rep = e.report;
@@ -627,32 +687,39 @@ export const api = {
   ): Promise<MangaView> => {
     const CHUNK_BYTES = 512 * 1024;
     const uploadIds: string[] = [];
-    for (const file of files) {
-      const uploadName =
-        file.webkitRelativePath && file.webkitRelativePath.trim().length > 0
-          ? file.webkitRelativePath
-          : file.name;
-      const uploadId = await invoke<string>("begin_cbz_upload", { filename: uploadName });
-      uploadIds.push(uploadId);
-      let offset = 0;
-      while (offset < file.size) {
-        const slice = file.slice(offset, offset + CHUNK_BYTES);
-        const buf = new Uint8Array(await slice.arrayBuffer());
-        let binary = "";
-        for (let i = 0; i < buf.length; i += 0x8000) {
-          binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    try {
+      for (const file of files) {
+        const uploadName =
+          file.webkitRelativePath && file.webkitRelativePath.trim().length > 0
+            ? file.webkitRelativePath
+            : file.name;
+        const uploadId = await invoke<string>("begin_cbz_upload", { filename: uploadName });
+        uploadIds.push(uploadId);
+        let offset = 0;
+        while (offset < file.size) {
+          const slice = file.slice(offset, offset + CHUNK_BYTES);
+          const buf = new Uint8Array(await slice.arrayBuffer());
+          let binary = "";
+          for (let i = 0; i < buf.length; i += 0x8000) {
+            binary += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+          }
+          await invoke<void>("append_cbz_chunk", {
+            uploadId,
+            chunkBase64: btoa(binary),
+          });
+          offset += CHUNK_BYTES;
         }
-        await invoke<void>("append_cbz_chunk", {
-          uploadId,
-          chunkBase64: btoa(binary),
-        });
-        offset += CHUNK_BYTES;
       }
+      return await invoke<MangaView>("finish_cbz_upload", {
+        uploadIds,
+        targetMangaId: targetMangaId ?? null,
+      });
+    } catch (err) {
+      for (const uploadId of uploadIds) {
+        void invoke<void>("discard_tachibk_upload", { uploadId }).catch(() => {});
+      }
+      throw err;
     }
-    return invoke<MangaView>("finish_cbz_upload", {
-      uploadIds,
-      targetMangaId: targetMangaId ?? null,
-    });
   },
 
   detectTachibkPaths: (paths: string[]) => invoke<string[]>("detect_tachibk_paths", { paths }),

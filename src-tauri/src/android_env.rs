@@ -744,9 +744,11 @@ pub(crate) fn get_runtime_capabilities(_app: &AppHandle) -> AiRuntimeCapabilitie
 }
 
 #[cfg(not(target_os = "android"))]
+#[expect(dead_code, reason = "called on Android via cfg(target_os = android)")]
 pub(crate) fn cancel_active_ai_jobs(_app: &AppHandle) {}
 
 #[cfg(not(target_os = "android"))]
+#[expect(dead_code, reason = "called on Android via cfg(target_os = android)")]
 pub(crate) fn hard_unload_all_ai(_app: &AppHandle) -> bool {
     true
 }

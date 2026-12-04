@@ -224,10 +224,10 @@ impl ScrapeError {
             Self::InvalidUrl(_) | Self::DisallowedHost(_) => SourceErrorCode::InvalidUrl,
             Self::UnsupportedSource { .. } => SourceErrorCode::UnsupportedWebsite,
             Self::Timeout { .. } => SourceErrorCode::NetworkTimeout,
-            Self::DnsFailure { .. }
-            | Self::TlsFailure { .. }
-            | Self::Network(_)
-            | Self::Cancelled => SourceErrorCode::UnknownSourceError,
+            Self::DnsFailure { .. } | Self::TlsFailure { .. } | Self::Network(_) => {
+                SourceErrorCode::UnknownSourceError
+            }
+            Self::Cancelled => SourceErrorCode::RequestCancelled,
             Self::Proxy(_) => SourceErrorCode::AccessDenied,
             Self::RateLimited { .. } => SourceErrorCode::RateLimited,
             Self::AccessRestricted { status, .. } => match *status {
@@ -284,5 +284,18 @@ impl ScrapeError {
             Self::Classified(boxed) => Some(boxed),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_maps_to_request_cancelled_code() {
+        assert_eq!(
+            ScrapeError::Cancelled.error_code(),
+            SourceErrorCode::RequestCancelled
+        );
     }
 }

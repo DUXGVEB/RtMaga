@@ -644,7 +644,11 @@ Java_com_rtmaga_reader_LlamaMtmdBridge_nativeIsVulkanSupported(
     JNIEnv* /*env*/,
     jobject /*thiz*/
 ) {
+#if defined(RTMAGA_VULKAN_COMPILED) || defined(GGML_USE_VULKAN)
     return probe_vulkan_hardware() ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
 }
 
 JNIEXPORT void JNICALL

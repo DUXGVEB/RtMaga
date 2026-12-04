@@ -25,7 +25,76 @@ pub const JP_PORTAL_MAX_CONCURRENT_PER_HOST: usize = 3;
 /// Maximum burst credit window (200ms) so idle connections start responsively without spikes.
 const MAX_BURST_WINDOW: Duration = Duration::from_millis(200);
 
-/// Bounded per-host concurrency gate backed by `DashMap<String, Arc<Semaphore>>`.
+#[derive(Debug)]
+struct HostSemaphoreSlot {
+    sem: Arc<Semaphore>,
+    capacity: AtomicUsize,
+    pending_shrink: AtomicUsize,
+}
+
+impl HostSemaphoreSlot {
+    fn new(limit: usize) -> Self {
+        Self {
+            sem: Arc::new(Semaphore::new(limit)),
+            capacity: AtomicUsize::new(limit),
+            pending_shrink: AtomicUsize::new(0),
+        }
+    }
+
+    fn resize_to(&self, new_limit: usize) {
+        let target = new_limit.max(1);
+        let prev = self.capacity.swap(target, Ordering::AcqRel);
+        if target > prev {
+            let mut grow = target - prev;
+            loop {
+                let pending = self.pending_shrink.load(Ordering::Acquire);
+                if pending == 0 || grow == 0 {
+                    break;
+                }
+                let cancel = pending.min(grow);
+                if self
+                    .pending_shrink
+                    .compare_exchange(
+                        pending,
+                        pending - cancel,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    grow -= cancel;
+                    break;
+                }
+            }
+            if grow > 0 {
+                self.sem.add_permits(grow);
+            }
+        } else if target < prev {
+            let mut shrink = prev - target;
+            // Reclaim idle permits immediately without clearing the semaphore so in-flight
+            // permits stay accounted for and effective concurrency never doubles.
+            while shrink > 0 {
+                let chunk = u32::try_from(shrink).unwrap_or(u32::MAX);
+                if let Ok(permits) = self.sem.try_acquire_many(chunk) {
+                    permits.forget();
+                    shrink = 0;
+                    break;
+                }
+                if let Ok(one) = self.sem.try_acquire() {
+                    one.forget();
+                    shrink -= 1;
+                } else {
+                    break;
+                }
+            }
+            if shrink > 0 {
+                self.pending_shrink.fetch_add(shrink, Ordering::AcqRel);
+            }
+        }
+    }
+}
+
+/// Bounded per-host concurrency gate backed by `DashMap<String, Arc<HostSemaphoreSlot>>`.
 ///
 /// All `DashMap` shard guards are dropped strictly before awaiting [`Semaphore::acquire_owned`],
 /// preventing lock contention or deadlock across `.await` points. Japanese official portals and
@@ -34,7 +103,7 @@ const MAX_BURST_WINDOW: Duration = Duration::from_millis(200);
 #[derive(Debug, Clone)]
 pub struct HostConcurrencyLimiter {
     default_limit: Arc<AtomicUsize>,
-    semaphores: Arc<DashMap<String, Arc<Semaphore>>>,
+    semaphores: Arc<DashMap<String, Arc<HostSemaphoreSlot>>>,
 }
 
 impl Default for HostConcurrencyLimiter {
@@ -59,13 +128,25 @@ impl HostConcurrencyLimiter {
         self.default_limit.load(Ordering::Acquire)
     }
 
-    /// Updates the default per-host concurrency cap live and resets cached host semaphores
-    /// whenever the ceiling changes.
+    /// Updates the default per-host concurrency cap live by resizing existing semaphores in-place
+    /// without clearing active slots (prevents temporary concurrency doubling and HTTP 429 bursts).
     pub fn set_default_limit(&self, limit: usize) {
         let clamped = limit.max(1);
         let prev = self.default_limit.swap(clamped, Ordering::AcqRel);
         if prev != clamped {
-            self.semaphores.clear();
+            let entries: Vec<(String, Arc<HostSemaphoreSlot>)> = self
+                .semaphores
+                .iter()
+                .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+                .collect();
+            for (host, slot) in entries {
+                let target = if is_jp_portal_or_cdn_host(&host) {
+                    clamped.min(JP_PORTAL_MAX_CONCURRENT_PER_HOST)
+                } else {
+                    clamped
+                };
+                slot.resize_to(target);
+            }
         }
     }
 
@@ -81,25 +162,31 @@ impl HostConcurrencyLimiter {
         }
     }
 
-    /// Returns the shared [`Semaphore`] for `host`, releasing the `DashMap` guard before returning.
-    #[must_use]
-    pub fn semaphore_for_host(&self, host: &str) -> Arc<Semaphore> {
+    fn slot_for_host(&self, host: &str) -> Arc<HostSemaphoreSlot> {
         let key = normalize_host_key(host);
         let limit = self.effective_limit_for_host(&key);
         Arc::clone(
             self.semaphores
                 .entry(key)
-                .or_insert_with(|| Arc::new(Semaphore::new(limit)))
+                .or_insert_with(|| Arc::new(HostSemaphoreSlot::new(limit)))
                 .value(),
         )
+    }
+
+    /// Returns the shared [`Semaphore`] for `host`, releasing the `DashMap` guard before returning.
+    #[must_use]
+    pub fn semaphore_for_host(&self, host: &str) -> Arc<Semaphore> {
+        Arc::clone(&self.slot_for_host(host).sem)
     }
 
     /// Returns currently available permits for `host` (or its effective limit if unseen).
     #[must_use]
     pub fn available_permits(&self, host: &str) -> usize {
         let key = normalize_host_key(host);
-        if let Some(sem) = self.semaphores.get(&key).map(|e| Arc::clone(e.value())) {
-            sem.available_permits()
+        if let Some(slot) = self.semaphores.get(&key).map(|e| Arc::clone(e.value())) {
+            let avail = slot.sem.available_permits();
+            let pending = slot.pending_shrink.load(Ordering::Acquire);
+            avail.saturating_sub(pending)
         } else {
             self.effective_limit_for_host(&key)
         }
@@ -110,10 +197,24 @@ impl HostConcurrencyLimiter {
     ///
     /// Panics if the per-host concurrency semaphore is unexpectedly closed.
     pub async fn acquire(&self, host: &str) -> OwnedSemaphorePermit {
-        let sem = self.semaphore_for_host(host);
-        sem.acquire_owned()
-            .await
-            .expect("per-host concurrency semaphore is never closed")
+        let slot = self.slot_for_host(host);
+        loop {
+            let permit = Arc::clone(&slot.sem)
+                .acquire_owned()
+                .await
+                .expect("per-host concurrency semaphore is never closed");
+            let pending = slot.pending_shrink.load(Ordering::Acquire);
+            if pending > 0
+                && slot
+                    .pending_shrink
+                    .compare_exchange(pending, pending - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                permit.forget();
+                continue;
+            }
+            return permit;
+        }
     }
 }
 
@@ -305,5 +406,33 @@ mod tests {
             4,
             "dropping permits must immediately restore host A capacity"
         );
+    }
+
+    #[tokio::test]
+    async fn set_default_limit_resizes_in_place_without_doubling_concurrency() {
+        let limiter = HostConcurrencyLimiter::new(4);
+        let p1 = limiter.acquire("resize.example.org").await;
+        let p2 = limiter.acquire("resize.example.org").await;
+        assert_eq!(limiter.available_permits("resize.example.org"), 2);
+
+        // Shrink limit from 4 -> 2 while 2 permits are held: 0 permits must remain free!
+        limiter.set_default_limit(2);
+        assert_eq!(limiter.available_permits("resize.example.org"), 0);
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(50),
+            limiter.acquire("resize.example.org"),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "shrinking limit must not allocate a fresh semaphore and double concurrency"
+        );
+
+        drop((p1, p2));
+        assert_eq!(limiter.available_permits("resize.example.org"), 2);
+
+        // Grow limit from 2 -> 5: 5 permits become available immediately.
+        limiter.set_default_limit(5);
+        assert_eq!(limiter.available_permits("resize.example.org"), 5);
     }
 }

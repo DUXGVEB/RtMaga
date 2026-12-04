@@ -2,6 +2,15 @@
 
 All notable changes to **RtMaga** are documented in this file.
 
+## [4.1.2-beta] - 2026-12-04
+
+### Added & Improved
+- **Cold-Boot Splash-to-Header Transition:** implemented a GPU-composited 60/120fps FLIP shared-element logo flight from centered splash into the responsive top-left header/sidebar logo slot, with dynamic safe-area measurement, backdrop dissolve, synced UI/wordmark reveal, first-frame theme/accent hydration, Android native splash backdrop matching, `prefers-reduced-motion: reduce` bypass, missing-target fallback, and bounded 2000ms failsafe.
+- **Source Adapters & Parsing:** improved JP portal and API catalog adapters, URL detection, HTML/DOM chapter extraction, headless fallback handling, and host throttling.
+- **Reader, Image Proxy & AI Pipeline:** hardened `img://` image proxy handling, chapter-load race cancellation, reader/magnifier/flex-card behavior, AI translation scheduler and Tier-2 llama runtime/JNI bridge, and Android lifecycle/notification plugins.
+- **Localization & Tests:** expanded V5–V10 locale dictionaries and added unit tests covering splash transitions, chapter-load race safety, AI scheduling, flex-card rendering, depth carousel math, and i18n purity.
+- **Release CI:** updated `.github/workflows/release.yml` to mark hyphenated prerelease tags (e.g. `v4.1.2-beta`) as GitHub prereleases (`--prerelease`) and configured numeric WiX MSI version mapping for SemVer prerelease compatibility.
+
 ## [4.1.1] - 2026-12-03
 
 ### Added & Improved

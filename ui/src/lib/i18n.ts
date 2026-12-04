@@ -1,4 +1,12 @@
 import { FLEX_CARD_DICTIONARIES, type FlexCardDictionary } from "./flexCard";
+import {
+  V5_EXTRA_LOCALES,
+  V6_EXTRA_LOCALES,
+  V7_EXTRA_LOCALES,
+  V8_EXTRA_LOCALES,
+  V9_EXTRA_LOCALES,
+  V10_EXTRA_LOCALES,
+} from "./i18nV5ToV10Locales";
 import type { Language } from "./types";
 
 export const LANGUAGE_OPTIONS: { code: Language; label: string; locale: string }[] = [
@@ -3582,11 +3590,7 @@ const V5_VI: V5Dictionary = {
 const V5_DICTIONARIES: Record<Language, V5Dictionary> = {
   en: V5_EN,
   vi: V5_VI,
-  zh: V5_EN,
-  ja: V5_EN,
-  ru: V5_EN,
-  ko: V5_EN,
-  th: V5_EN,
+  ...V5_EXTRA_LOCALES,
 };
 
 export interface V6Dictionary {
@@ -3745,11 +3749,7 @@ const V6_VI: V6Dictionary = {
 const V6_DICTIONARIES: Record<Language, V6Dictionary> = {
   en: V6_EN,
   vi: V6_VI,
-  zh: V6_EN,
-  ja: V6_EN,
-  ru: V6_EN,
-  ko: V6_EN,
-  th: V6_EN,
+  ...V6_EXTRA_LOCALES,
 };
 
 export interface V7Dictionary {
@@ -4200,14 +4200,10 @@ const V7_VI: V7Dictionary = {
 const V7_DICTIONARIES: Record<Language, V7Dictionary> = {
   en: V7_EN,
   vi: V7_VI,
-  zh: V7_EN,
-  ja: V7_EN,
-  ru: V7_EN,
-  ko: V7_EN,
-  th: V7_EN,
+  ...V7_EXTRA_LOCALES,
 };
 
-interface V8Dictionary {
+export interface V8Dictionary {
   landscapeAutoSpreadLabel: string;
 }
 
@@ -4222,14 +4218,10 @@ const V8_VI: V8Dictionary = {
 const V8_DICTIONARIES: Record<Language, V8Dictionary> = {
   en: V8_EN,
   vi: V8_VI,
-  zh: V8_EN,
-  ja: V8_EN,
-  ru: V8_EN,
-  ko: V8_EN,
-  th: V8_EN,
+  ...V8_EXTRA_LOCALES,
 };
 
-interface V9Dictionary {
+export interface V9Dictionary {
   // Native .rtmaga Backup (Settings -> Storage)
   rtmagaBackupTitle: string;
   rtmagaBackupDesc: string;
@@ -4397,14 +4389,10 @@ const V9_VI: V9Dictionary = {
 const V9_DICTIONARIES: Record<Language, V9Dictionary> = {
   en: V9_EN,
   vi: V9_VI,
-  zh: V9_EN,
-  ja: V9_EN,
-  ru: V9_EN,
-  ko: V9_EN,
-  th: V9_EN,
+  ...V9_EXTRA_LOCALES,
 };
 
-interface V10Dictionary {
+export interface V10Dictionary {
   randomMangaTrigger: string;
   randomMangaTitle: string;
   randomMangaSubtitle: string;
@@ -4481,11 +4469,7 @@ const V10_VI: V10Dictionary = {
 const V10_DICTIONARIES: Record<Language, V10Dictionary> = {
   en: V10_EN,
   vi: V10_VI,
-  zh: V10_EN,
-  ja: V10_EN,
-  ru: V10_EN,
-  ko: V10_EN,
-  th: V10_EN,
+  ...V10_EXTRA_LOCALES,
 };
 
 interface V11Dictionary {

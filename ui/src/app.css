@@ -261,9 +261,7 @@ input[type="radio"] {
 }
 
 /* GPU Filter Guard: strip all backdrop-filter utilities on Android WebView to keep 60/120fps locked. */
-:root[data-platform="android"] .backdrop-blur-sm,
-:root[data-platform="android"] .backdrop-blur-md,
-:root[data-platform="android"] .backdrop-blur-\[2px\] {
+:root[data-platform="android"] [class*="backdrop-blur"] {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
@@ -604,13 +602,38 @@ input[type="radio"] {
   }
 }
 
+/* Cold-boot splash handoff: keep real header logo & reveal controls mounted with exact layout bounds. */
+.app-canvas[data-splash-phase="holding"] [data-splash-logo-target],
+.app-canvas[data-splash-phase="holding"] [data-splash-reveal] {
+  opacity: 0;
+}
+
 .brand-wordmark-mask {
   overflow: hidden;
   padding-left: 0.625rem;
 }
 
+.brand-wordmark-waiting {
+  opacity: 0;
+  transform: translate3d(calc(-100% - 0.625rem), 0, 0);
+}
+
 .brand-wordmark-launch {
-  animation: rtmaga-brand-emerge 420ms cubic-bezier(0.22, 1, 0.36, 1) 90ms both;
+  animation: rtmaga-brand-emerge 380ms cubic-bezier(0.22, 1, 0.36, 1) 0ms both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-canvas[data-splash-phase="holding"] [data-splash-logo-target],
+  .app-canvas[data-splash-phase="holding"] [data-splash-reveal] {
+    opacity: 1;
+  }
+
+  .brand-wordmark-waiting,
+  .brand-wordmark-launch {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
 }
 
 /* Smooth GPU rotation helpers for expandable chevrons and sort arrows. */
@@ -731,8 +754,10 @@ input[type="radio"] {
     transform var(--dur-base) var(--ease-out);
 }
 
-/* Strict accessibility: eliminate non-essential motion when user prefers reduced motion. */
-@media (prefers-reduced-motion: reduce) {
+/* Strict accessibility: eliminate non-essential motion when the in-app motion setting is off.
+   Gated on an app-set root attribute, not the OS media query, so the platform
+   preference can never silently disable motion without an in-app way back. */
+:root[data-reduce-motion="true"] {
   *,
   *::before,
   *::after {
@@ -742,9 +767,15 @@ input[type="radio"] {
     scroll-behavior: auto !important;
   }
 
+  .app-canvas[data-splash-phase="holding"] [data-splash-logo-target],
+  .app-canvas[data-splash-phase="holding"] [data-splash-reveal] {
+    opacity: 1 !important;
+  }
+
   .stagger-item,
   .hero-emerge,
   .img-reveal,
+  .brand-wordmark-waiting,
   .brand-wordmark-launch,
   .qr-scan-beam {
     animation: none !important;

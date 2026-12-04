@@ -19,8 +19,9 @@ use crate::recognize::UrlKind;
 use crate::source::jp::{
     classify_jp_access_state, extract_episode_number_jp, extract_jp_catalog_page,
     extract_og_description, extract_og_image, extract_og_title, extract_script_json_by_id,
-    finalize_chapter_order, host_in_domains, jp_image_headers, json_bool, json_str, json_u64,
-    normalize_jp_age_rating, path_segments, paywall_error, portal_by_id,
+    finalize_chapter_order, find_matching_chapter_ref, host_in_domains, jp_image_headers,
+    json_bool, json_str, json_u64, normalize_jp_age_rating, path_segments, paywall_error,
+    portal_by_id,
 };
 use crate::source::{AdapterAuthSupport, AdapterMetadata, Source};
 
@@ -265,6 +266,74 @@ pub fn parse_viewer_json(json_text: &str, episode_url: &Url) -> Result<Chapter, 
     })
 }
 
+async fn resolve_chapter_page(
+    http: &HttpClient,
+    html: &str,
+    final_url: &Url,
+) -> Result<Resolved, ScrapeError> {
+    let (title, og_img, series_url) = {
+        let doc = Html::parse_document(html);
+        let next = extract_script_json_by_id(&doc, "__NEXT_DATA__").ok_or_else(|| {
+            ScrapeError::NotRecognized {
+                url: final_url.clone(),
+                reason: "missing_kadocomi_episode_data",
+            }
+        })?;
+        let title = next
+            .pointer("/props/pageProps/episode/title")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| extract_og_title(&doc))
+            .unwrap_or_else(|| "Episode".to_owned());
+        let og_img = extract_og_image(&doc, final_url);
+        let segs = path_segments(final_url);
+        let series_url = next
+            .pointer("/props/pageProps/episode/workUrl")
+            .and_then(Value::as_str)
+            .and_then(|u| abs_url(final_url, u))
+            .or_else(|| {
+                next.pointer("/props/pageProps/work/code")
+                    .or_else(|| next.pointer("/props/pageProps/episode/workCode"))
+                    .and_then(Value::as_str)
+                    .and_then(|c| abs_url(final_url, &format!("/detail/{c}")))
+            })
+            .or_else(|| match segs.as_slice() {
+                ["detail", id, "episodes", ..] if !id.is_empty() => {
+                    abs_url(final_url, &format!("/detail/{id}"))
+                }
+                _ => None,
+            });
+        (title, og_img, series_url)
+    };
+    let ch_ref = ChapterRef::simple(
+        final_url.clone(),
+        title.clone(),
+        extract_episode_number_jp(&title),
+    );
+    if let Some(ref s_url) = series_url
+        && let Ok(series_page) = http.fetch_html(s_url).await
+        && let Ok(manga) = parse_series_html(&series_page.html, &series_page.final_url)
+    {
+        let at = find_matching_chapter_ref(&manga.chapters, final_url, ch_ref);
+        return Ok(Resolved::Chapter {
+            manga: Box::new(manga),
+            at: Box::new(at),
+        });
+    }
+    let mut manga = Manga::minimal(
+        series_url.unwrap_or_else(|| final_url.clone()),
+        SiteId::known("comic_walker"),
+        title,
+        og_img,
+        vec![ch_ref.clone()],
+    );
+    manga.language = Some("ja".to_owned());
+    Ok(Resolved::Chapter {
+        manga: Box::new(manga),
+        at: Box::new(ch_ref),
+    })
+}
+
 #[async_trait]
 impl Source for ComicWalkerSource {
     fn id(&self) -> &'static str {
@@ -298,38 +367,7 @@ impl Source for ComicWalkerSource {
                 let manga = parse_series_html(&page.html, &page.final_url)?;
                 Ok(Resolved::Manga(Box::new(manga)))
             }
-            UrlKind::ChapterPage => {
-                let doc = Html::parse_document(&page.html);
-                let next = extract_script_json_by_id(&doc, "__NEXT_DATA__").ok_or_else(|| {
-                    ScrapeError::NotRecognized {
-                        url: page.final_url.clone(),
-                        reason: "missing_kadocomi_episode_data",
-                    }
-                })?;
-                let title = next
-                    .pointer("/props/pageProps/episode/title")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| extract_og_title(&doc))
-                    .unwrap_or_else(|| "Episode".to_owned());
-                let ch_ref = ChapterRef::simple(
-                    page.final_url.clone(),
-                    title.clone(),
-                    extract_episode_number_jp(&title),
-                );
-                let mut manga = Manga::minimal(
-                    page.final_url.clone(),
-                    SiteId::known("comic_walker"),
-                    title,
-                    extract_og_image(&doc, &page.final_url),
-                    vec![ch_ref.clone()],
-                );
-                manga.language = Some("ja".to_owned());
-                Ok(Resolved::Chapter {
-                    manga: Box::new(manga),
-                    at: Box::new(ch_ref),
-                })
-            }
+            UrlKind::ChapterPage => resolve_chapter_page(http, &page.html, &page.final_url).await,
             _ => {
                 let doc = Html::parse_document(&page.html);
                 let portal = portal_by_id("comic_walker").expect("comic_walker portal registered");

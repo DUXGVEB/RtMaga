@@ -1076,3 +1076,103 @@ fn ganma_catalog_json_parses_and_filters_search_synthetic() {
         "https://ganma.jp/web/magazine/synthetic_alpha"
     );
 }
+
+#[test]
+fn wave2_jp_fixes_niconico_prefix_prev_next_and_magapoke_dynamic_grid() {
+    // [3.1] strip_prefix("mg") strips only one "mg" prefix, never arbitrary leading 'm'/'g' chars.
+    let nico_mg = Url::parse("https://manga.nicovideo.jp/watch/mg900001").unwrap();
+    let nico_double = Url::parse("https://manga.nicovideo.jp/watch/mgmg123").unwrap();
+    let nico_m = Url::parse("https://manga.nicovideo.jp/watch/m777").unwrap();
+    assert_eq!(
+        niconico::extract_watch_id(&nico_mg).as_deref(),
+        Some("900001")
+    );
+    assert_eq!(
+        niconico::extract_watch_id(&nico_double).as_deref(),
+        Some("mg123")
+    );
+    assert_eq!(niconico::extract_watch_id(&nico_m).as_deref(), Some("m777"));
+
+    // [3.2] GANMA parse_story_json derives prev/next and manga_url from items.
+    let story_url = Url::parse("https://ganma.jp/web/viewer/syn_alias/s2").unwrap();
+    let ganma_json = r#"{
+        "root": {
+            "alias": "syn_alias",
+            "items": [
+                {"id": "s1", "title": "第1話", "isFree": true, "page": {"baseUrl": "https://cdn.example.invalid/s1", "files": ["1.jpg"]}},
+                {"id": "s2", "title": "第2話", "isFree": true, "page": {"baseUrl": "https://cdn.example.invalid/s2", "files": ["1.jpg"]}},
+                {"id": "s3", "title": "第3話", "isFree": true, "page": {"baseUrl": "https://cdn.example.invalid/s3", "files": ["1.jpg"]}}
+            ]
+        }
+    }"#;
+    let ch = ganma::parse_story_json(ganma_json, &story_url, "s2").unwrap();
+    assert_eq!(
+        ch.prev.as_ref().map(Url::as_str),
+        Some("https://ganma.jp/web/viewer/syn_alias/s1")
+    );
+    assert_eq!(
+        ch.next.as_ref().map(Url::as_str),
+        Some("https://ganma.jp/web/viewer/syn_alias/s3")
+    );
+    assert_eq!(
+        ch.manga_url.as_ref().map(Url::as_str),
+        Some("https://ganma.jp/web/magazine/syn_alias")
+    );
+
+    // [3.2] AlphaPolis & UraSunday extract prev/next links from HTML.
+    let alpha_url =
+        Url::parse("https://www.alphapolis.co.jp/manga/official/100/200/episode/2").unwrap();
+    let alpha_html = r#"<html><head><title>Ep 2</title></head><body>
+        <a class="prev-btn" href="/manga/official/100/200/episode/1">前の話</a>
+        <a class="next-btn" href="/manga/official/100/200/episode/3">次の話</a>
+        <script>var _pages = ["https://cdn.example.invalid/p1.jpg"];</script>
+    </body></html>"#;
+    let alpha_ch = alphapolis::parse_chapter_html(alpha_html, &alpha_url).unwrap();
+    assert_eq!(
+        alpha_ch.prev.as_ref().map(Url::as_str),
+        Some("https://www.alphapolis.co.jp/manga/official/100/200/episode/1")
+    );
+    assert_eq!(
+        alpha_ch.next.as_ref().map(Url::as_str),
+        Some("https://www.alphapolis.co.jp/manga/official/100/200/episode/3")
+    );
+
+    let ura_url = Url::parse("https://urasunday.com/title/100/2002").unwrap();
+    let ura_html = r#"<html><head><title>Ch 2</title></head><body>
+        <link rel="prev" href="/title/100/2001" />
+        <link rel="next" href="/title/100/2003" />
+        <script>const pages = ["https://cdn.example.invalid/u1.jpg"];</script>
+    </body></html>"#;
+    let ura_ch = urasunday::parse_chapter_html(ura_html, &ura_url).unwrap();
+    assert_eq!(
+        ura_ch.prev.as_ref().map(Url::as_str),
+        Some("https://urasunday.com/title/100/2001")
+    );
+    assert_eq!(
+        ura_ch.next.as_ref().map(Url::as_str),
+        Some("https://urasunday.com/title/100/2003")
+    );
+
+    // [3.4] Magapoke reads dynamic cols/rows when present instead of hardcoding 4x4.
+    let mp_url = Url::parse("https://pocket.shonenmagazine.com/title/100/episode/200").unwrap();
+    let mp_json = r#"{
+        "episode": {
+            "episode_name": "第1話",
+            "cols": 5,
+            "rows": 3,
+            "page_list": [
+                {"url": "https://cdn.example.invalid/mp1.jpg", "seed": 42}
+            ]
+        }
+    }"#;
+    let mp_ch = magapoke::parse_episode_viewer_json(mp_json, &mp_url).unwrap();
+    assert!(matches!(
+        mp_ch.images[0].descramble,
+        Some(DescrambleSpec::TilePermutation {
+            cols: 5,
+            rows: 3,
+            ref order,
+            ..
+        }) if order.len() == 15
+    ));
+}

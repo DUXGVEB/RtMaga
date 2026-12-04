@@ -17,8 +17,9 @@ use crate::recognize::UrlKind;
 use crate::source::jp::{
     classify_jp_access_state, extract_episode_number_jp, extract_jp_catalog_page,
     extract_og_description, extract_og_image, extract_og_title, extract_script_json_by_id,
-    finalize_chapter_order, host_in_domains, jp_image_headers, json_bool, json_str, json_u64,
-    normalize_jp_age_rating, path_segments, paywall_error, portal_by_id,
+    finalize_chapter_order, find_matching_chapter_ref, host_in_domains, jp_image_headers,
+    json_bool, json_str, json_u64, normalize_jp_age_rating, path_segments, paywall_error,
+    portal_by_id,
 };
 use crate::source::{AdapterAuthSupport, AdapterMetadata, Source};
 
@@ -230,14 +231,21 @@ pub fn parse_chapter_html(html: &str, chapter_url: &Url) -> Result<Chapter, Scra
         .or_else(|| extract_og_title(&doc))
         .unwrap_or_else(|| "Chapter".to_owned());
 
+    let segs = path_segments(chapter_url);
+    let manga_url = json_u64(viewer, &["titleId"])
+        .and_then(|tid| abs_url(chapter_url, &format!("/title/{tid}")))
+        .or_else(|| match segs.as_slice() {
+            ["title", id, ..] if !id.is_empty() => abs_url(chapter_url, &format!("/title/{id}")),
+            _ => None,
+        });
+
     Ok(Chapter {
         url: chapter_url.clone(),
         name,
         images,
         prev: json_str(viewer, &["prevChapterUrl"]).and_then(|u| abs_url(chapter_url, u)),
         next: json_str(viewer, &["nextChapterUrl"]).and_then(|u| abs_url(chapter_url, u)),
-        manga_url: json_u64(viewer, &["titleId"])
-            .and_then(|tid| abs_url(chapter_url, &format!("/title/{tid}"))),
+        manga_url,
     })
 }
 
@@ -281,6 +289,16 @@ impl Source for GanganOnlineSource {
                     chapter.name.clone(),
                     extract_episode_number_jp(&chapter.name),
                 );
+                if let Some(ref series_url) = chapter.manga_url
+                    && let Ok(series_page) = http.fetch_html(series_url).await
+                    && let Ok(manga) = parse_series_html(&series_page.html, &series_page.final_url)
+                {
+                    let at = find_matching_chapter_ref(&manga.chapters, &page.final_url, ch_ref);
+                    return Ok(Resolved::Chapter {
+                        manga: Box::new(manga),
+                        at: Box::new(at),
+                    });
+                }
                 let mut manga = Manga::minimal(
                     chapter.manga_url.unwrap_or_else(|| page.final_url.clone()),
                     SiteId::known("gangan_online"),

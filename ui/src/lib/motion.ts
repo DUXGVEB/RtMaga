@@ -22,11 +22,22 @@ export const MOTION_DURATION = {
   flipSkipThreshold: 48,
 } as const;
 
-export function prefersReducedMotion(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return false;
+let reduceMotion = false;
+
+/**
+ * Applies the in-app motion preference. This is the single source of truth for
+ * motion gating: the OS media query is deliberately ignored so a platform
+ * setting can never silently disable animations with no way back in the app.
+ */
+export function setReducedMotion(value: boolean): void {
+  reduceMotion = value;
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.reduceMotion = value ? "true" : "false";
   }
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+export function prefersReducedMotion(): boolean {
+  return reduceMotion;
 }
 
 /**

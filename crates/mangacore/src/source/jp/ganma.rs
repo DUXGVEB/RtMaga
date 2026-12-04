@@ -21,8 +21,9 @@ use crate::parse::filters::SiteFilterSchema;
 use crate::recognize::UrlKind;
 use crate::source::jp::{
     classify_jp_access_state, extract_episode_number_jp, extract_jp_catalog_page,
-    finalize_chapter_order, host_in_domains, jp_image_headers, json_bool, json_str, json_u64,
-    normalize_jp_age_rating, path_segments, paywall_error, portal_by_id,
+    finalize_chapter_order, find_prev_next_in_chapters, host_in_domains, jp_image_headers,
+    json_bool, json_str, json_u64, normalize_jp_age_rating, path_segments, paywall_error,
+    portal_by_id,
 };
 use crate::source::{AdapterAuthSupport, AdapterMetadata, Source};
 
@@ -246,15 +247,34 @@ pub fn parse_story_json(
         });
     }
 
+    let alias_opt = extract_alias_and_story(story_url)
+        .map(|(alias, _)| alias)
+        .or_else(|| json_str(root, &["alias"]).map(str::to_owned));
+    let manga_url = alias_opt
+        .as_deref()
+        .and_then(|alias| abs_url(story_url, &format!("/web/magazine/{alias}")));
+    let (prev, next) = if let Some(alias) = alias_opt.as_deref() {
+        let items = root
+            .get("items")
+            .or_else(|| root.get("storyItems"))
+            .and_then(Value::as_array);
+        let ordered = finalize_chapter_order(parse_ganma_items(items, story_url, alias));
+        let canonical_story_url = abs_url(story_url, &format!("/web/viewer/{alias}/{story_id}"))
+            .unwrap_or_else(|| story_url.clone());
+        find_prev_next_in_chapters(&ordered, &canonical_story_url)
+    } else {
+        (None, None)
+    };
+
     Ok(Chapter {
         url: story_url.clone(),
         name: json_str(target, &["title", "name"])
             .unwrap_or("Story")
             .to_owned(),
         images,
-        prev: None,
-        next: None,
-        manga_url: None,
+        prev,
+        next,
+        manga_url,
     })
 }
 

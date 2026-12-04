@@ -19,8 +19,9 @@ use crate::parse::dom::{abs_url, clean_text};
 use crate::recognize::UrlKind;
 use crate::source::jp::{
     classify_jp_access_state, extract_episode_number_jp, extract_jp_catalog_page,
-    extract_og_description, extract_og_image, extract_og_title, extract_script_json_by_id,
-    finalize_chapter_order, host_in_domains, jp_image_headers, json_bool, json_str, json_u64,
+    extract_og_description, extract_og_image, extract_og_title, extract_prev_next_from_doc,
+    extract_prev_next_from_json, extract_script_json_by_id, finalize_chapter_order,
+    find_matching_chapter_ref, host_in_domains, jp_image_headers, json_bool, json_str, json_u64,
     normalize_jp_age_rating, path_segments, paywall_error, portal_by_id,
 };
 use crate::source::{AdapterAuthSupport, AdapterMetadata, Source};
@@ -178,7 +179,27 @@ pub fn parse_viewer_html(html: &str, viewer_url: &Url) -> Result<Chapter, Scrape
             reason: "missing_mangaz_viewer_doc",
         })?;
 
-    parse_viewer_json(&val, viewer_url, extract_og_title(&doc))
+    let mut chapter = parse_viewer_json(&val, viewer_url, extract_og_title(&doc))?;
+    if chapter.prev.is_none() || chapter.next.is_none() {
+        let (doc_prev, doc_next) =
+            extract_prev_next_from_doc(&doc, viewer_url, |p| p.starts_with("/virgo/view/"));
+        if chapter.prev.is_none() {
+            chapter.prev = doc_prev;
+        }
+        if chapter.next.is_none() {
+            chapter.next = doc_next;
+        }
+    }
+    if chapter.manga_url.is_none() {
+        chapter.manga_url = doc
+            .select(&LINK_SEL)
+            .filter_map(|el| el.value().attr("href"))
+            .filter_map(|href| abs_url(viewer_url, href))
+            .find(|u| {
+                u.path().starts_with("/series/detail/") || u.path().starts_with("/book/detail/")
+            });
+    }
+    Ok(chapter)
 }
 
 /// Parses a `MangaZ` viewer JSON descriptor (`Location` + `Orders` + `Scramble`) into [`Chapter`].
@@ -263,13 +284,16 @@ pub fn parse_viewer_json(
         .or(fallback_title)
         .unwrap_or_else(|| "Volume".to_owned());
 
+    let (prev, next) = extract_prev_next_from_json(val, viewer_url);
+
     Ok(Chapter {
         url: viewer_url.clone(),
         name: title,
         images,
-        prev: None,
-        next: None,
-        manga_url: json_str(val, &["seriesUrl"]).and_then(|u| abs_url(viewer_url, u)),
+        prev,
+        next,
+        manga_url: json_str(val, &["seriesUrl", "series_url", "bookUrl"])
+            .and_then(|u| abs_url(viewer_url, u)),
     })
 }
 
@@ -347,6 +371,16 @@ impl Source for MangaZSource {
                     chapter.name.clone(),
                     extract_episode_number_jp(&chapter.name),
                 );
+                if let Some(ref series_url) = chapter.manga_url
+                    && let Ok(series_page) = http.fetch_html(series_url).await
+                    && let Ok(manga) = parse_series_html(&series_page.html, &series_page.final_url)
+                {
+                    let at = find_matching_chapter_ref(&manga.chapters, &page.final_url, ch_ref);
+                    return Ok(Resolved::Chapter {
+                        manga: Box::new(manga),
+                        at: Box::new(at),
+                    });
+                }
                 let mut manga = Manga::minimal(
                     chapter.manga_url.unwrap_or_else(|| page.final_url.clone()),
                     SiteId::known("mangaz"),

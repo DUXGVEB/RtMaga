@@ -493,25 +493,33 @@ impl Database {
             qb.build().execute(&mut **tx).await?;
         }
 
-        // Prune stale chapter rows if a site renamed or removed old chapter slugs on a full listing.
+        // Prune stale unread chapter rows if a site renamed or removed old chapter slugs on a
+        // full listing. Never prune read chapters (protects user read history), and skip pruning
+        // when the fresh scrape shrinks an established series by more than half (indicates a
+        // partial/paginated/rate-limited fetch rather than genuine deletions).
         if manga.chapters.len() > 1 {
             let valid_norms: HashSet<&str> = manga
                 .chapters
                 .iter()
                 .map(|c| c.url.as_str().trim_end_matches('/'))
                 .collect();
-            let current_urls: Vec<(String,)> =
-                sqlx::query_as("SELECT url FROM chapter WHERE manga_id = ?")
+            let current_rows: Vec<(String, i64)> =
+                sqlx::query_as("SELECT url, read FROM chapter WHERE manga_id = ?")
                     .bind(manga_id)
                     .fetch_all(&mut **tx)
                     .await?;
-            for (stored_url,) in current_urls {
-                if !valid_norms.contains(stored_url.trim_end_matches('/')) {
-                    sqlx::query("DELETE FROM chapter WHERE manga_id = ? AND url = ?")
-                        .bind(manga_id)
-                        .bind(&stored_url)
-                        .execute(&mut **tx)
-                        .await?;
+            let existing_count = current_rows.len();
+            let looks_truncated =
+                existing_count >= 10 && manga.chapters.len().saturating_mul(2) < existing_count;
+            if !looks_truncated {
+                for (stored_url, read_flag) in current_rows {
+                    if read_flag == 0 && !valid_norms.contains(stored_url.trim_end_matches('/')) {
+                        sqlx::query("DELETE FROM chapter WHERE manga_id = ? AND url = ?")
+                            .bind(manga_id)
+                            .bind(&stored_url)
+                            .execute(&mut **tx)
+                            .await?;
+                    }
                 }
             }
         }

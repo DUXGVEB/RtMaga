@@ -33,7 +33,24 @@ const AD_HOST_FRAGMENTS: &[&str] = &[
 /// Checked against the filename or full directory segments so manga title slugs like
 /// `/series/avatar-of-stars/ch-1/01.jpg` or `/manga/iconic-hero/01.jpg` are never falsely rejected.
 const IGNORED_DIR_SEGMENTS: &[&str] = &[
-    "ads", "ad", "banners", "avatars", "icons", "emojis", "stickers",
+    "ads", "advert", "adverts", "adserver", "banners", "avatars", "icons", "emojis", "stickers",
+];
+
+const IGNORED_GIF_FILENAME_FRAGMENTS: &[&str] = &[
+    "spacer",
+    "transparent",
+    "clear.",
+    "dot.",
+    "grey.",
+    "gray.",
+    "preload",
+    "lazy",
+    "loading",
+    "loader",
+    "spinner",
+    "blank",
+    "pixel",
+    "1x1",
 ];
 
 const IGNORED_FILENAME_FRAGMENTS: &[&str] = &[
@@ -152,16 +169,13 @@ pub fn parse_srcset_largest(srcset: &str) -> Option<&str> {
     best.map(|(url, _)| url)
 }
 
-/// Returns `true` if the image URL clearly belongs to ads, icons, SVGs, GIFs, or placeholders.
+/// Returns `true` if the image URL clearly belongs to ads, icons, SVGs, spacer GIFs, or placeholders.
 pub fn is_ignored_image_url(url: &Url) -> bool {
     let ext = std::path::Path::new(url.path())
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("");
-    if ext.eq_ignore_ascii_case("svg")
-        || ext.eq_ignore_ascii_case("gif")
-        || ext.eq_ignore_ascii_case("ico")
-    {
+    if ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("ico") {
         return true;
     }
     if let Some(host) = url.host_str() {
@@ -185,6 +199,14 @@ pub fn is_ignored_image_url(url: &Url) -> bool {
     let Some((filename, dirs)) = segments.split_last() else {
         return false;
     };
+
+    if ext.eq_ignore_ascii_case("gif")
+        && IGNORED_GIF_FILENAME_FRAGMENTS
+            .iter()
+            .any(|frag| filename.contains(frag))
+    {
+        return true;
+    }
 
     if dirs
         .iter()
@@ -249,4 +271,25 @@ pub fn strip_site_suffix(title: &str) -> String {
         }
     }
     cleaned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_gif_manga_pages_and_ad_hash_shard_paths_while_filtering_spacers() {
+        assert!(!is_ignored_image_url(
+            &Url::parse("https://cdn.example.com/ch1/001.gif").unwrap()
+        ));
+        assert!(!is_ignored_image_url(
+            &Url::parse("https://cdn.example.com/images/ad/page01.webp").unwrap()
+        ));
+        assert!(is_ignored_image_url(
+            &Url::parse("https://cdn.example.com/static/spacer.gif").unwrap()
+        ));
+        assert!(is_ignored_image_url(
+            &Url::parse("https://cdn.example.com/ads/banner.jpg").unwrap()
+        ));
+    }
 }

@@ -264,13 +264,27 @@ impl Database {
         let row: Option<(i64, i64, String)> = sqlx::query_as(
             "SELECT image_width, image_height, bubbles_json
              FROM ai_ocr_cache
-             WHERE chapter_id = ?1 AND page_index = ?2 AND image_hash = ?3",
+             WHERE RTRIM(chapter_id, '/') = RTRIM(?1, '/') AND page_index = ?2 AND image_hash = ?3",
         )
         .bind(chapter_id)
         .bind(page_index)
         .bind(image_hash)
         .fetch_optional(&self.pool)
         .await?;
+
+        if row.is_some() {
+            let _ = sqlx::query(
+                "UPDATE ai_ocr_cache
+                 SET updated_at = ?1
+                 WHERE RTRIM(chapter_id, '/') = RTRIM(?2, '/') AND page_index = ?3 AND image_hash = ?4",
+            )
+            .bind(now_unix_secs())
+            .bind(chapter_id)
+            .bind(page_index)
+            .bind(image_hash)
+            .execute(&self.pool)
+            .await;
+        }
 
         Ok(row.map(|(w, h, json)| {
             (
@@ -342,7 +356,7 @@ impl Database {
         let rows: Vec<(String,)> = sqlx::query_as(
             "SELECT o.bubbles_json
              FROM ai_ocr_cache o
-             INNER JOIN chapter c ON c.url = o.chapter_id
+             INNER JOIN chapter c ON RTRIM(c.url, '/') = RTRIM(o.chapter_id, '/')
              WHERE c.manga_id = ?1
              ORDER BY c.idx ASC, o.page_index ASC
              LIMIT ?2",
@@ -377,6 +391,21 @@ impl Database {
         .bind(target_lang)
         .fetch_optional(&self.pool)
         .await?;
+
+        if row.is_some() {
+            let _ = sqlx::query(
+                "UPDATE ai_translation_cache
+                 SET updated_at = ?1
+                 WHERE page_hash = ?2 AND engine_id = ?3 AND context_hash = ?4 AND target_lang = ?5",
+            )
+            .bind(now_unix_secs())
+            .bind(page_hash)
+            .bind(engine_id)
+            .bind(context_hash)
+            .bind(target_lang)
+            .execute(&self.pool)
+            .await;
+        }
 
         Ok(row.map(|(json,)| json))
     }

@@ -1,5 +1,7 @@
 import { api } from "../api";
+import { saveBootAppearance } from "../bootAppearance";
 import { getDict, getLocale } from "../i18n";
+import { setReducedMotion } from "../motion";
 import {
   computeAccentTokens,
   DEFAULT_DARK_ACCENT,
@@ -105,6 +107,7 @@ export const DEFAULT_SETTINGS: Settings = {
     translationModelTier: "lite",
     translationTargetLang: null,
     firstAiPromptSeen: false,
+    reduceMotion: false,
   },
   readingNotification: {
     enabled: true,
@@ -253,6 +256,7 @@ class SettingsStore {
   private saveTimer: number | null = null;
   private saveVersion = 0;
   private inFlightSaves = 0;
+  private pendingExternalSettings: Settings | null = null;
   private lastAppearanceKey = "";
 
   private applyAppearance(settings: Settings) {
@@ -261,7 +265,10 @@ class SettingsStore {
       resolved === "dark" ? settings.ui.darkAccent : settings.ui.lightAccent;
     const tokens = computeAccentTokens(activeAccentHex, resolved);
     const oneHanded = settings.accessibility?.oneHandedMode ?? "default";
-    const key = `${resolved}|${settings.language}|${tokens.accent}|${oneHanded}`;
+    const reduceMotion = settings.accessibility?.reduceMotion ?? false;
+    setReducedMotion(reduceMotion);
+    saveBootAppearance(settings);
+    const key = `${resolved}|${settings.language}|${tokens.accent}|${oneHanded}|${reduceMotion ? 1 : 0}`;
     this.resolvedTheme = resolved;
     if (key === this.lastAppearanceKey) return;
     this.lastAppearanceKey = key;
@@ -300,7 +307,10 @@ class SettingsStore {
 
     try {
       await api.onSettingsChanged((s) => {
-        if (this.saveTimer !== null || this.inFlightSaves > 0) return;
+        if (this.saveTimer !== null || this.inFlightSaves > 0) {
+          this.pendingExternalSettings = s;
+          return;
+        }
         this.value = mergeSettings(s);
         this.applyAppearance(this.value);
       });
@@ -385,6 +395,14 @@ class SettingsStore {
         }
       } finally {
         this.inFlightSaves = Math.max(0, this.inFlightSaves - 1);
+        if (this.inFlightSaves === 0 && this.saveTimer === null && this.pendingExternalSettings) {
+          const ext = this.pendingExternalSettings;
+          this.pendingExternalSettings = null;
+          if (version === this.saveVersion) {
+            this.value = mergeSettings(ext);
+            this.applyAppearance(this.value);
+          }
+        }
       }
     };
 

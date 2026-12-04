@@ -115,6 +115,7 @@ pub fn extract_chapter_html_adaptive(
 ) -> HtmlExtractionOutput {
     let mut containers: BTreeMap<_, Vec<ScoredDomNode>> = BTreeMap::new();
     let mut container_bonus: BTreeMap<_, i64> = BTreeMap::new();
+    let mut container_depth: BTreeMap<_, usize> = BTreeMap::new();
     let mut all_raw_candidates = 0_usize;
     let mut blob_seen = 0_usize;
 
@@ -130,7 +131,12 @@ pub fn extract_chapter_html_adaptive(
         all_raw_candidates += 1;
         let pattern = url_pattern_key(&resolved_primary);
 
-        for ancestor in el.ancestors().filter_map(ElementRef::wrap).take(3) {
+        for (depth, ancestor) in el
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .take(3)
+            .enumerate()
+        {
             if matches!(ancestor.value().name(), "body" | "html") {
                 continue;
             }
@@ -138,6 +144,10 @@ pub fn extract_chapter_html_adaptive(
             container_bonus
                 .entry(id)
                 .or_insert_with(|| element_semantic_bonus(ancestor));
+            container_depth
+                .entry(id)
+                .and_modify(|d| *d = (*d).min(depth))
+                .or_insert(depth);
             containers.entry(id).or_default().push(ScoredDomNode {
                 candidate: cand.clone(),
                 primary_url: resolved_primary.clone(),
@@ -147,7 +157,7 @@ pub fn extract_chapter_html_adaptive(
         }
     }
 
-    let best_candidates = select_winning_container(containers, &container_bonus);
+    let best_candidates = select_winning_container(containers, &container_bonus, &container_depth);
     let resolved = resolve_page_images(best_candidates, base);
     let blob_total = blob_seen + resolved.blob_urls_seen;
     let raw_total = all_raw_candidates.max(resolved.raw_candidates);
@@ -192,24 +202,9 @@ fn extract_element_candidate(
     let mut origin = CandidateOrigin::HtmlImg;
 
     if tag == "img" || tag == "amp-img" {
-        if let Some(parent) = el.parent().and_then(ElementRef::wrap)
-            && parent.value().name() == "picture"
-        {
-            for src_el in parent.select(&SOURCE_SEL) {
-                if let Some(srcset) = src_el
-                    .value()
-                    .attr("srcset")
-                    .or_else(|| src_el.value().attr("data-srcset"))
-                {
-                    for u in parse_srcset_ranked(srcset, base) {
-                        origin = CandidateOrigin::HtmlPictureSource;
-                        push_unique(&mut urls, (u, None));
-                    }
-                }
-            }
-        }
-
-        for attr in ADAPTIVE_IMAGE_ATTRS {
+        // Check explicit lazy-loading attributes FIRST so high-res `data-original`/`data-src`
+        // beats placeholder/low-res `<picture><source>` entries.
+        for attr in ADAPTIVE_IMAGE_ATTRS.iter().copied().filter(|a| *a != "src") {
             if let Some(raw_val) = el.value().attr(attr) {
                 if raw_val.trim().starts_with("blob:") {
                     *blob_seen += 1;
@@ -221,10 +216,37 @@ fn extract_element_candidate(
             }
         }
 
+        if let Some(parent) = el.parent().and_then(ElementRef::wrap)
+            && parent.value().name() == "picture"
+        {
+            for src_el in parent.select(&SOURCE_SEL) {
+                if let Some(srcset) = src_el
+                    .value()
+                    .attr("data-srcset")
+                    .or_else(|| src_el.value().attr("srcset"))
+                {
+                    for u in parse_srcset_ranked(srcset, base) {
+                        if urls.is_empty() {
+                            origin = CandidateOrigin::HtmlPictureSource;
+                        }
+                        push_unique(&mut urls, (u, None));
+                    }
+                }
+            }
+        }
+
+        if let Some(raw_val) = el.value().attr("src") {
+            if raw_val.trim().starts_with("blob:") {
+                *blob_seen += 1;
+            } else if let Some(pair) = resolve_image_url(base, raw_val) {
+                push_unique(&mut urls, pair);
+            }
+        }
+
         if let Some(srcset) = el
             .value()
-            .attr("srcset")
-            .or_else(|| el.value().attr("data-srcset"))
+            .attr("data-srcset")
+            .or_else(|| el.value().attr("srcset"))
         {
             for u in parse_srcset_ranked(srcset, base) {
                 push_unique(&mut urls, (u, None));
@@ -279,13 +301,15 @@ fn push_unique(list: &mut Vec<(Url, Option<Url>)>, item: (Url, Option<Url>)) {
 fn select_winning_container<K: Ord>(
     containers: BTreeMap<K, Vec<ScoredDomNode>>,
     container_bonus: &BTreeMap<K, i64>,
+    container_depth: &BTreeMap<K, usize>,
 ) -> Vec<RawImageCandidate> {
     let mut best_score = i64::MIN;
     let mut best_nodes: Vec<ScoredDomNode> = Vec::new();
 
     for (node_id, mut nodes) in containers {
         let bonus = container_bonus.get(&node_id).copied().unwrap_or(0);
-        let score = score_container(&nodes, bonus);
+        let depth = container_depth.get(&node_id).copied().unwrap_or(0);
+        let score = score_container(&nodes, bonus, depth);
         if score > best_score {
             best_score = score;
             nodes.sort_by_key(|n| n.dom_order);
@@ -296,7 +320,7 @@ fn select_winning_container<K: Ord>(
     best_nodes.into_iter().map(|n| n.candidate).collect()
 }
 
-fn score_container(nodes: &[ScoredDomNode], semantic_bonus: i64) -> i64 {
+fn score_container(nodes: &[ScoredDomNode], semantic_bonus: i64, ancestor_depth: usize) -> i64 {
     let mut seen = HashSet::new();
     let unique: Vec<&ScoredDomNode> = nodes
         .iter()
@@ -304,10 +328,12 @@ fn score_container(nodes: &[ScoredDomNode], semantic_bonus: i64) -> i64 {
         .collect();
 
     let count = i64::try_from(unique.len()).unwrap_or(i64::MAX);
+    let mut pattern_counts: BTreeMap<&str, i64> = BTreeMap::new();
     let mut max_run = 0_i64;
     let mut current_run = 0_i64;
     let mut prev: Option<&str> = None;
     for node in &unique {
+        *pattern_counts.entry(node.pattern.as_str()).or_insert(0) += 1;
         if prev == Some(node.pattern.as_str()) {
             current_run += 1;
         } else {
@@ -316,7 +342,13 @@ fn score_container(nodes: &[ScoredDomNode], semantic_bonus: i64) -> i64 {
         }
         max_run = max_run.max(current_run);
     }
-    count + (2 * max_run) + semantic_bonus
+
+    // Penalize outlier non-dominant URL patterns (typical of ad banners wrapping a clean reader)
+    // and slightly prefer tighter inner ancestors when page runs tie.
+    let dominant_count = pattern_counts.values().copied().max().unwrap_or(0);
+    let outlier_count = count.saturating_sub(dominant_count);
+    let depth_penalty = i64::try_from(ancestor_depth).unwrap_or(0);
+    dominant_count + (2 * max_run) + semantic_bonus - (3 * outlier_count) - depth_penalty
 }
 
 fn element_semantic_bonus(el: ElementRef<'_>) -> i64 {

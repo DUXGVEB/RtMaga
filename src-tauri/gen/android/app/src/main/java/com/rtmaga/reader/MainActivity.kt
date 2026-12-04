@@ -26,6 +26,10 @@ class MainActivity : TauriActivity() {
   override val handleBackNavigation: Boolean = false
 
   private val mainHandler = Handler(Looper.getMainLooper())
+  private val aiBackgroundUnloadRunnable = Runnable {
+    AiRuntimePlugin.hardUnloadActiveInstance()
+  }
+  private var pendingLayoutReassert: Runnable? = null
   private var webViewRef: WebView? = null
   private var immersiveEnabled: Boolean = true
   private var imeVisible: Boolean = false
@@ -58,11 +62,27 @@ class MainActivity : TauriActivity() {
     attachInsetsListener()
     registerBackHandler()
     applyImmersiveMode()
-    try {
-      startService(Intent(this, TaskRemovedCleanupService::class.java))
-    } catch (_: Exception) {
-      // Safe fallback if OS restricts background service startup; startup & onDestroy sweeps still run.
+  }
+
+  private fun scheduleLayoutReassert(
+    delayMs: Long,
+    orientationChanged: Boolean = false,
+    relayout: Boolean = false,
+  ) {
+    pendingLayoutReassert?.let { mainHandler.removeCallbacks(it) }
+    val task = Runnable {
+      pendingLayoutReassert = null
+      if (!imeVisible) {
+        applyImmersiveMode()
+      }
+      if (relayout) {
+        webViewRef?.requestLayout()
+        window.decorView.requestApplyInsets()
+      }
+      pushEnvToWebView(orientationChanged = orientationChanged)
     }
+    pendingLayoutReassert = task
+    mainHandler.postDelayed(task, delayMs)
   }
 
   override fun onWebViewCreate(webView: WebView) {
@@ -74,10 +94,7 @@ class MainActivity : TauriActivity() {
     // Preserve WebView HTTP disk cache across launches: chapter pages already send
     // `Cache-Control: no-store`, so only small persistent covers reside in WebView cache
     // and render instantly (<16ms) instead of round-tripping through img:// on every launch.
-    mainHandler.postDelayed({
-      applyImmersiveMode()
-      pushEnvToWebView(orientationChanged = false)
-    }, 150)
+    scheduleLayoutReassert(delayMs = 140L, orientationChanged = false, relayout = false)
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -86,24 +103,31 @@ class MainActivity : TauriActivity() {
     ReadingProgressPlugin.handleIncomingIntent(this, intent, webViewRef)
   }
 
+  override fun onStart() {
+    super.onStart()
+    // Cancel deferred background AI unload if the user returns within the grace window.
+    mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
+  }
+
   override fun onStop() {
     super.onStop()
     AiRuntimePlugin.cancelActiveInstanceJobs()
-    if (!isChangingConfigurations) {
-      AiRuntimePlugin.hardUnloadActiveInstance()
-    }
     if (isFinishing) {
+      mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
+      AiRuntimePlugin.hardUnloadActiveInstance()
       StorageCleaner.purgeTransientPageCache(applicationContext)
+    } else if (!isChangingConfigurations) {
+      // Keep model weights warm across brief app switches; unload after grace window if still hidden.
+      mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
+      mainHandler.postDelayed(aiBackgroundUnloadRunnable, AI_BACKGROUND_UNLOAD_DELAY_MS)
     }
   }
 
   override fun onResume() {
     super.onResume()
+    mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
     applyImmersiveMode()
-    mainHandler.postDelayed({
-      applyImmersiveMode()
-      pushEnvToWebView(orientationChanged = false)
-    }, 120)
+    scheduleLayoutReassert(delayMs = 120L, orientationChanged = false, relayout = false)
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -119,26 +143,13 @@ class MainActivity : TauriActivity() {
     // fixed layer or re-show system bars briefly after Landscape <-> Portrait rotation.
     configureCutoutAndWindow()
     applyImmersiveMode()
-    val wv = webViewRef
-    wv?.requestLayout()
+    webViewRef?.requestLayout()
     window.decorView.requestApplyInsets()
-
-    mainHandler.postDelayed({
-      applyImmersiveMode()
-      wv?.requestLayout()
-      window.decorView.requestApplyInsets()
-      pushEnvToWebView(orientationChanged = true)
-    }, 120)
-
-    mainHandler.postDelayed({
-      if (!imeVisible) {
-        applyImmersiveMode()
-      }
-      pushEnvToWebView(orientationChanged = true)
-    }, 340)
+    scheduleLayoutReassert(delayMs = 180L, orientationChanged = true, relayout = true)
   }
 
   override fun onDestroy() {
+    pendingLayoutReassert = null
     mainHandler.removeCallbacksAndMessages(null)
     AiRuntimePlugin.hardUnloadActiveInstance()
     StorageCleaner.purgeTransientPageCache(applicationContext)
@@ -149,9 +160,15 @@ class MainActivity : TauriActivity() {
   override fun onTrimMemory(level: Int) {
     super.onTrimMemory(level)
     @Suppress("DEPRECATION")
-    if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+    val severeMemoryPressure =
+      level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+        level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+    if (severeMemoryPressure) {
+      mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
       AiRuntimePlugin.hardUnloadActiveInstance()
-      webViewRef?.clearCache(false)
+      if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+        webViewRef?.clearCache(false)
+      }
     }
   }
 
@@ -212,12 +229,7 @@ class MainActivity : TauriActivity() {
     return try {
       runOnUiThread {
         requestedOrientation = target
-        mainHandler.postDelayed({
-          applyImmersiveMode()
-          webViewRef?.requestLayout()
-          window.decorView.requestApplyInsets()
-          pushEnvToWebView(orientationChanged = true)
-        }, 160)
+        scheduleLayoutReassert(delayMs = 160L, orientationChanged = true, relayout = true)
       }
       true
     } catch (_: Exception) {
@@ -253,7 +265,7 @@ class MainActivity : TauriActivity() {
       lastImeBottomDp = (ime.bottom / density).roundToInt()
 
       if (wasImeVisible && !imeVisible && immersiveEnabled) {
-        mainHandler.postDelayed({ applyImmersiveMode() }, 100)
+        scheduleLayoutReassert(delayMs = 100L, orientationChanged = false, relayout = false)
       }
       if (wasImeVisible != imeVisible) {
         webViewRef?.requestLayout()
@@ -416,5 +428,9 @@ class MainActivity : TauriActivity() {
     runOnUiThread {
       wv.evaluateJavascript(js, null)
     }
+  }
+
+  companion object {
+    private const val AI_BACKGROUND_UNLOAD_DELAY_MS = 50_000L
   }
 }

@@ -84,9 +84,10 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
     const val MIN_BACKUP_HEADER_BYTES = 24
     const val MAX_BACKUP_BYTES = 32L * 1024L * 1024L + MIN_BACKUP_HEADER_BYTES.toLong()
     val RTMAGA_MAGIC = byteArrayOf(0x52, 0x54, 0x4D, 0x47)
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+      Thread(runnable, "rtmaga-device-env-io").apply { isDaemon = true }
+    }
   }
-
-  private val ioExecutor = Executors.newSingleThreadExecutor()
 
   @Volatile
   private var pendingExportTempPath: String? = null
@@ -619,11 +620,21 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
             res.put("uri", itemUri.toString())
             invoke.resolve(res)
           } else {
+            val hasWritePerm = ContextCompat.checkSelfPermission(
+              activity,
+              Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
             @Suppress("DEPRECATION")
-            val picsDir = File(
-              Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-              "RtMaga"
-            )
+            val picsDir = if (hasWritePerm) {
+              File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                "RtMaga"
+              )
+            } else {
+              val appExternal = activity.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+                ?: File(activity.filesDir, "Pictures")
+              File(appExternal, "RtMaga")
+            }
             if (!picsDir.exists()) {
               picsDir.mkdirs()
             }
@@ -634,7 +645,9 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
                 out.flush()
               }
             }
-            MediaScannerConnection.scanFile(activity, arrayOf(dest.absolutePath), arrayOf(mime), null)
+            if (hasWritePerm) {
+              MediaScannerConnection.scanFile(activity, arrayOf(dest.absolutePath), arrayOf(mime), null)
+            }
             val res = JSObject()
             res.put("savedPath", dest.absolutePath)
             res.put("uri", Uri.fromFile(dest).toString())

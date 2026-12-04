@@ -117,6 +117,10 @@ pub(crate) enum AppError {
         report: Box<SourceDiagnosticReport>,
     },
 
+    /// In-flight chapter load was superseded by a newer chapter selection.
+    #[error("chapter load cancelled")]
+    Cancelled { code: &'static str },
+
     /// Unexpected internal error.
     #[error("internal error: {message}")]
     Internal { message: String },
@@ -128,6 +132,10 @@ impl AppError {
         err: &ScrapeError,
         report: SourceDiagnosticReport,
     ) -> Self {
+        // A superseded load is not a source failure and must never surface as an app error.
+        if matches!(err, ScrapeError::Cancelled) {
+            return Self::Cancelled { code: "cancelled" };
+        }
         let code = report.error_code.unwrap_or_else(|| err.error_code());
         let message = err.to_string();
         Self::SourceFailure {
@@ -162,6 +170,7 @@ impl AppError {
             Self::NotFound { .. } => "not_found",
             Self::Db { .. } => "database",
             Self::SourceFailure { .. } => "source_failure",
+            Self::Cancelled { .. } => "cancelled",
             Self::Internal { .. } => "internal",
         }
     }
@@ -258,6 +267,7 @@ impl From<ScrapeError> for AppError {
                 message: format!("HTTP {status} from {url}"),
             },
             ScrapeError::Headless(message) => Self::NotRecognized { message },
+            ScrapeError::Cancelled => Self::Cancelled { code: "cancelled" },
             other => Self::Internal {
                 message: other.to_string(),
             },
@@ -276,6 +286,18 @@ impl From<sqlx::Error> for AppError {
 #[cfg(test)]
 mod tests {
     use super::AppError;
+
+    #[test]
+    fn cancellation_serializes_as_a_structured_benign_kind() {
+        use mangacore::ScrapeError;
+
+        let err: AppError = ScrapeError::Cancelled.into();
+        let json = serde_json::to_value(&err).expect("AppError serializes to JSON");
+        assert_eq!(json["kind"], "cancelled");
+        assert_eq!(json["code"], "cancelled");
+        assert_ne!(json["kind"], "internal");
+        assert_eq!(err.category(), "cancelled");
+    }
 
     #[test]
     fn app_error_size_is_within_clippy_limit() {

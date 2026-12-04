@@ -84,7 +84,9 @@
         title="RtMaga"
         aria-label="RtMaga"
       >
-        <RtMagaLogo size={32} class="relative z-10 shrink-0" />
+        <span data-splash-logo-target="sidebar" class="relative z-10 inline-flex shrink-0">
+          <RtMagaLogo size={32} class="shrink-0" />
+        </span>
         {#if !isRailMode}
           <div in:viewReveal|local={{ duration: 140, y: 0 }} class="min-w-0 leading-tight">
             <RtMagaWordmark />
@@ -92,7 +94,7 @@
         {/if}
       </button>
 
-      <div class="flex items-center gap-1" class:flex-col={isRailMode}>
+      <div data-splash-reveal class="flex items-center gap-1" class:flex-col={isRailMode}>
         <button
           type="button"
           onclick={() => notificationsStore.toggleDrawer()}
@@ -141,7 +143,7 @@
     </div>
 
     <!-- Navigation: user-ordered destinations -->
-    <nav class="flex flex-col gap-1.5" aria-label={t.navOrderSection}>
+    <nav data-splash-reveal class="flex flex-col gap-1.5" aria-label={t.navOrderSection}>
       {#each navOrder as dest (dest)}
         {#if dest === "home"}
           {@const active = router.current.name === "home" || router.current.name === "manga"}
@@ -280,7 +282,7 @@
   </div>
 
   <!-- Footer controls -->
-  <div class="flex flex-col gap-1 border-t pt-3" style="border-color: var(--border);">
+  <div data-splash-reveal class="flex flex-col gap-1 border-t pt-3" style="border-color: var(--border);">
     <button
       type="button"
       onclick={() => updatesStore.toggleCheck()}

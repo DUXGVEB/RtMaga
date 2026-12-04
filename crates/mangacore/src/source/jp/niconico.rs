@@ -21,8 +21,8 @@ use crate::recognize::UrlKind;
 use crate::source::jp::{
     classify_jp_access_state, extract_episode_number_jp, extract_jp_catalog_page,
     extract_og_description, extract_og_image, extract_og_title, finalize_chapter_order,
-    jp_image_headers, json_bool, json_str, json_u64, normalize_jp_age_rating, path_segments,
-    paywall_error, portal_by_id,
+    find_matching_chapter_ref, jp_image_headers, json_bool, json_str, json_u64,
+    normalize_jp_age_rating, path_segments, paywall_error, portal_by_id,
 };
 use crate::source::{AdapterAuthSupport, AdapterMetadata, Source};
 
@@ -77,7 +77,7 @@ pub fn classify_url(url: &Url) -> UrlKind {
 pub fn extract_watch_id(url: &Url) -> Option<String> {
     let segs = path_segments(url);
     match segs.as_slice() {
-        ["watch", id, ..] if !id.is_empty() => Some((*id).trim_start_matches("mg").to_owned()),
+        ["watch", id, ..] if !id.is_empty() => Some(id.strip_prefix("mg").unwrap_or(id).to_owned()),
         _ => None,
     }
 }
@@ -299,18 +299,39 @@ impl Source for NiconicoMangaSource {
                 Ok(Resolved::Manga(Box::new(manga)))
             }
             UrlKind::ChapterPage => {
-                let doc = Html::parse_document(&page.html);
-                let title = extract_og_title(&doc).unwrap_or_else(|| "Episode".to_owned());
+                let (title, og_img, parent_url) = {
+                    let doc = Html::parse_document(&page.html);
+                    let title = extract_og_title(&doc).unwrap_or_else(|| "Episode".to_owned());
+                    let og_img = extract_og_image(&doc, &page.final_url);
+                    let parent_url = doc
+                        .select(&LINK_SEL)
+                        .filter_map(|el| el.value().attr("href"))
+                        .filter_map(|href| abs_url(&page.final_url, href))
+                        .find(|u| {
+                            matches_niconico_url(u) && classify_url(u) == UrlKind::MangaDetail
+                        });
+                    (title, og_img, parent_url)
+                };
                 let ch_ref = ChapterRef::simple(
                     page.final_url.clone(),
                     title.clone(),
                     extract_episode_number_jp(&title),
                 );
+                if let Some(series_url) = parent_url
+                    && let Ok(series_page) = http.fetch_html(&series_url).await
+                    && let Ok(manga) = parse_series_html(&series_page.html, &series_page.final_url)
+                {
+                    let at = find_matching_chapter_ref(&manga.chapters, &page.final_url, ch_ref);
+                    return Ok(Resolved::Chapter {
+                        manga: Box::new(manga),
+                        at: Box::new(at),
+                    });
+                }
                 let mut manga = Manga::minimal(
                     page.final_url.clone(),
                     SiteId::known("niconico_manga"),
                     title,
-                    extract_og_image(&doc, &page.final_url),
+                    og_img,
                     vec![ch_ref.clone()],
                 );
                 manga.language = Some("ja".to_owned());

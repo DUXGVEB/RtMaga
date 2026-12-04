@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 #[cfg(not(target_os = "android"))]
 use base64::Engine as _;
 use tauri::AppHandle;
+#[cfg(not(target_os = "android"))]
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::{Mutex, watch};
 
 use crate::error::AppError;
@@ -454,10 +456,16 @@ impl Tier2LlamaBackend {
                             ),
                         });
                     }
-                    let val: serde_json::Value =
-                        r.json().await.map_err(|e| AppError::Internal {
-                            message: format!("invalid JSON from local llama-server: {e}"),
-                        })?;
+                    let json_res = tokio::select! {
+                        res = r.json::<serde_json::Value>() => Some(res),
+                        () = wait_for_cancel(&mut rx, expected_gen) => None,
+                    };
+                    let Some(json_res) = json_res else {
+                        return Ok(None);
+                    };
+                    let val: serde_json::Value = json_res.map_err(|e| AppError::Internal {
+                        message: format!("invalid JSON from local llama-server: {e}"),
+                    })?;
                     if let Some(content) = val
                         .pointer("/choices/0/message/content")
                         .and_then(serde_json::Value::as_str)
@@ -471,7 +479,8 @@ impl Tier2LlamaBackend {
                 return Ok(None);
             }
 
-            // Fallback: invoke llama-cli without image if server wasn't warm.
+            // Fallback: invoke llama-cli without image if server wasn't warm, honoring all RAM,
+            // cancellation, PID-tracking, and Windows no-console invariants.
             let combined_prompt = format!("{system_prompt}\n\n{user_prompt}");
             let cli_name = if cfg!(target_os = "windows") {
                 "llama-cli.exe"
@@ -484,36 +493,109 @@ impl Tier2LlamaBackend {
                     message: "llama-cli binary not found for Tier 2 text inference".to_owned(),
                 });
             }
-            let out = tokio::process::Command::new(cli_path)
-                .args([
-                    "-m",
-                    model_path.to_string_lossy().as_ref(),
-                    "-p",
-                    &combined_prompt,
-                    "-n",
-                    "1024",
-                    "--temp",
-                    &format!("{temperature:.2}"),
-                    "--no-display-prompt",
-                ])
-                .output()
-                .await
-                .map_err(|e| AppError::Internal {
-                    message: format!("llama-cli text inference failed: {e}"),
-                })?;
+            let ngl = if app
+                .is_some_and(|h| crate::android_env::get_runtime_capabilities(h).vulkan_supported)
+            {
+                "99"
+            } else {
+                "0"
+            };
+            let mut cmd = tokio::process::Command::new(&cli_path);
+            cmd.args([
+                "-m",
+                model_path.to_string_lossy().as_ref(),
+                "-p",
+                &combined_prompt,
+                "-n",
+                "1024",
+                "-c",
+                "2048",
+                "-fa",
+                "on",
+                "-ctk",
+                "q8_0",
+                "-ctv",
+                "q8_0",
+                "-ngl",
+                ngl,
+                "--temp",
+                &format!("{temperature:.2}"),
+                "--no-display-prompt",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+            if let Some(bin_dir) = cli_path.parent() {
+                cmd.current_dir(bin_dir);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut child = cmd.spawn().map_err(|e| AppError::Internal {
+                message: format!("llama-cli text inference spawn failed: {e}"),
+            })?;
+            self.loaded.store(true, Ordering::Relaxed);
+            *self.active_cli_pid.lock().await = child.id();
+
+            let mut stdout_handle = child.stdout.take();
+            let mut stderr_handle = child.stderr.take();
+            let stdout_task = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(ref mut out) = stdout_handle {
+                    let _ = out.read_to_end(&mut buf).await;
+                }
+                buf
+            });
+            let stderr_task = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(ref mut err) = stderr_handle {
+                    let _ = err.read_to_end(&mut buf).await;
+                }
+                buf
+            });
+
+            let mut rx = cancel_rx.clone();
+            let status_res = tokio::select! {
+                res = child.wait() => Some(res),
+                () = wait_for_cancel(&mut rx, expected_gen) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    None
+                }
+            };
+            *self.active_cli_pid.lock().await = None;
+            self.loaded.store(false, Ordering::Relaxed);
+
+            let Some(wait_res) = status_res else {
+                stdout_task.abort();
+                stderr_task.abort();
+                return Ok(None);
+            };
+            let status = wait_res.map_err(|e| AppError::Internal {
+                message: format!("llama-cli text inference wait failed: {e}"),
+            })?;
+            let stdout_bytes = stdout_task.await.unwrap_or_default();
+            let stderr_bytes = stderr_task.await.unwrap_or_default();
             if *cancel_rx.borrow() != expected_gen {
                 return Ok(None);
             }
-            if !out.status.success() {
+            if !status.success() {
                 return Err(AppError::Internal {
                     message: format!(
                         "llama-cli exited with {}: {}",
-                        out.status,
-                        String::from_utf8_lossy(&out.stderr)
+                        status,
+                        String::from_utf8_lossy(&stderr_bytes)
+                            .trim()
+                            .chars()
+                            .take(240)
+                            .collect::<String>()
                     ),
                 });
             }
-            Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+            Ok(Some(String::from_utf8_lossy(&stdout_bytes).into_owned()))
         }
     }
 

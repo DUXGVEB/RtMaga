@@ -2146,6 +2146,50 @@ fn origin_referer_for_url(url: &Url) -> Option<String> {
     origin_only_for_url(url).map(|origin| format!("{origin}/"))
 }
 
+const MANGADEX_CDN_HOST: &str = "uploads.mangadex.org";
+const MANGADEX_CDN_MAX_IN_FLIGHT: usize = 3;
+const DEFAULT_PROXY_IMAGE_MAX_IN_FLIGHT: usize = 16;
+
+fn is_mangadex_cdn_host(host: &str) -> bool {
+    host == MANGADEX_CDN_HOST
+        || (host.len() > "mangadex.network".len()
+            && host.ends_with("mangadex.network")
+            && host.as_bytes()[host.len() - "mangadex.network".len() - 1] == b'.')
+}
+
+/// Returns the maximum number of concurrent upstream image fetches the local image proxy
+/// should permit for `url`'s host.
+#[must_use]
+pub fn proxy_image_max_in_flight(url: &Url) -> usize {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host == MANGADEX_CDN_HOST {
+        MANGADEX_CDN_MAX_IN_FLIGHT
+    } else {
+        DEFAULT_PROXY_IMAGE_MAX_IN_FLIGHT
+    }
+}
+
+/// Resolves canonical `Referer` and outbound request headers for image proxy fetches
+/// against upstream hosts that enforce strict referer and explicit `User-Agent` checks.
+#[must_use]
+pub fn resolve_proxy_image_headers(
+    url: &Url,
+    referer: Option<&Url>,
+    headers: &BTreeMap<String, String>,
+) -> (Option<Url>, BTreeMap<String, String>) {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let mut effective_headers = headers.clone();
+    if !is_mangadex_cdn_host(&host) {
+        return (referer.cloned(), effective_headers);
+    }
+    effective_headers.retain(|key, _| !key.eq_ignore_ascii_case("referer"));
+    effective_headers.insert(
+        "User-Agent".to_owned(),
+        format!("RtMaga/{}", env!("CARGO_PKG_VERSION")),
+    );
+    (Url::parse("https://mangadex.org/").ok(), effective_headers)
+}
+
 fn platform_default_referer(url: &Url) -> Option<String> {
     let host = url.host_str()?.to_ascii_lowercase();
     if let Some(base) = jp_portal_default_referer(&host) {
@@ -2155,11 +2199,7 @@ fn platform_default_referer(url: &Url) -> Option<String> {
             Some(format!("{base}/"))
         };
     }
-    if host == "uploads.mangadex.org"
-        || (host.len() > "mangadex.network".len()
-            && host.ends_with("mangadex.network")
-            && host.as_bytes()[host.len() - "mangadex.network".len() - 1] == b'.')
-    {
+    if is_mangadex_cdn_host(&host) {
         return Some("https://mangadex.org/".to_owned());
     }
     None
@@ -4886,6 +4926,60 @@ mod tests {
                 .effective_limit_for_host(ext_url.host_str().unwrap()),
             DEFAULT_MAX_CONCURRENT_PER_HOST,
             "external image fetches must clamp at 4 concurrent requests and never double to 8-12"
+        );
+    }
+
+    #[test]
+    fn mangadex_cdn_proxy_requests_use_canonical_referer_ua_and_concurrency_cap() {
+        let url = Url::parse("https://uploads.mangadex.org/data/abc/page-01.jpg")
+            .expect("valid synthetic CDN url");
+        let mismatched =
+            Url::parse("https://reader.example.invalid/chapter/1").expect("valid synthetic url");
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Referer".to_owned(),
+            "https://reader.example.invalid/chapter/1".to_owned(),
+        );
+        headers.insert("Origin".to_owned(), "https://mangadex.org".to_owned());
+
+        assert_eq!(
+            proxy_image_max_in_flight(&url),
+            MANGADEX_CDN_MAX_IN_FLIGHT,
+            "MangaDex CDN host must cap concurrent proxy fetches at 3"
+        );
+        let (referer, resolved_headers) =
+            resolve_proxy_image_headers(&url, Some(&mismatched), &headers);
+        assert_eq!(
+            referer.as_ref().map(Url::as_str),
+            Some("https://mangadex.org/"),
+            "MangaDex CDN host must use canonical site referer"
+        );
+        assert!(
+            !resolved_headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("referer")),
+            "stale explicit Referer header must be stripped for MangaDex CDN"
+        );
+        let expected_ua = format!("RtMaga/{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            resolved_headers.get("User-Agent").map(String::as_str),
+            Some(expected_ua.as_str()),
+            "MangaDex CDN host must receive explicit RtMaga User-Agent"
+        );
+
+        let other =
+            Url::parse("https://cdn.example.invalid/page.jpg").expect("valid synthetic url");
+        assert_eq!(
+            proxy_image_max_in_flight(&other),
+            DEFAULT_PROXY_IMAGE_MAX_IN_FLIGHT,
+            "generic image hosts keep default proxy concurrency cap"
+        );
+        let (other_referer, _) =
+            resolve_proxy_image_headers(&other, Some(&mismatched), &resolved_headers);
+        assert_eq!(
+            other_referer.as_ref().map(Url::as_str),
+            Some("https://reader.example.invalid/chapter/1"),
+            "non-MangaDex hosts must keep their signed referer"
         );
     }
 }

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chromiumoxide::browser::{Browser, BrowserConfig};
@@ -18,7 +18,16 @@ use crate::http::{DEFAULT_USER_AGENT, FetchedPage, HttpClient, validate_public_h
 const MAX_CONCURRENT_TABS: usize = 2;
 
 /// Wait time after page load and scrolling for lazy-loaded DOM nodes to settle.
-const RENDER_SETTLE_DELAY: Duration = Duration::from_millis(350);
+const RENDER_SETTLE_DELAY: Duration = Duration::from_millis(700);
+
+/// Monotonic counter for isolated temporary browser profile directories.
+static PROFILE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_profile_dir(prefix: &str) -> PathBuf {
+    let pid = std::process::id();
+    let nonce = PROFILE_NONCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}-{pid}-{nonce}"))
+}
 
 /// Maximum wait time for a user to finish manual site verification in a visible window.
 const MANUAL_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -47,8 +56,25 @@ pub struct HeadlessBrowser {
 
 struct BrowserSlot {
     browser: Option<Browser>,
+    handler_task: Option<tokio::task::JoinHandle<()>>,
+    profile_dir: Option<PathBuf>,
     active_proxy_arg: Option<String>,
     last_used: tokio::time::Instant,
+}
+
+impl BrowserSlot {
+    async fn close_and_cleanup(&mut self) {
+        if let Some(mut browser) = self.browser.take() {
+            let _ = browser.close().await;
+        }
+        if let Some(handle) = self.handler_task.take() {
+            handle.abort();
+        }
+        if let Some(dir) = self.profile_dir.take() {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+        self.active_proxy_arg = None;
+    }
 }
 
 struct HeadlessInner {
@@ -77,6 +103,8 @@ impl HeadlessBrowser {
             inner: Arc::new(HeadlessInner {
                 slot: Mutex::new(BrowserSlot {
                     browser: None,
+                    handler_task: None,
+                    profile_dir: None,
                     active_proxy_arg: None,
                     last_used: tokio::time::Instant::now(),
                 }),
@@ -153,10 +181,8 @@ impl HeadlessBrowser {
             .chrome_executable(exe)
             .with_head()
             .arg(format!("--user-agent={DEFAULT_USER_AGENT}"));
-        if mode == InteractiveSessionMode::UserAuthentication {
-            let profile_dir = std::env::temp_dir().join("rtmaga-browser-auth");
-            builder = builder.user_data_dir(profile_dir);
-        }
+        let session_profile_dir = unique_temp_profile_dir("rtmaga-browser-session");
+        builder = builder.user_data_dir(&session_profile_dir);
         if let Some((proxy_arg, resolver_arg)) = proxy_args {
             builder = builder.arg(proxy_arg);
             if let Some(res_arg) = resolver_arg {
@@ -167,9 +193,10 @@ impl HeadlessBrowser {
             .build()
             .map_err(|e| ScrapeError::Headless(format!("browser config error: {e}")))?;
 
-        let (mut browser, mut handler) = Browser::launch(config)
-            .await
-            .map_err(|e| ScrapeError::Headless(format!("failed to launch visible browser: {e}")))?;
+        let (mut browser, mut handler) = Browser::launch(config).await.map_err(|e| {
+            let _ = std::fs::remove_dir_all(&session_profile_dir);
+            ScrapeError::Headless(format!("failed to launch visible browser: {e}"))
+        })?;
 
         let handler_task = tokio::spawn(async move {
             while let Some(event) = handler.next().await {
@@ -179,14 +206,22 @@ impl HeadlessBrowser {
             }
         });
 
-        let page = browser
+        let page_res = browser
             .new_page(url.as_str())
             .await
-            .map_err(|e| ScrapeError::Headless(format!("failed to open interactive tab: {e}")))?;
-
-        let completed = poll_interactive_session(&page, url, mode, http).await;
+            .map_err(|e| ScrapeError::Headless(format!("failed to open interactive tab: {e}")));
+        let completed = match page_res {
+            Ok(page) => poll_interactive_session(&page, url, mode, http).await,
+            Err(err) => {
+                let _ = browser.close().await;
+                handler_task.abort();
+                let _ = tokio::fs::remove_dir_all(&session_profile_dir).await;
+                return Err(err);
+            }
+        };
         let _ = browser.close().await;
         handler_task.abort();
+        let _ = tokio::fs::remove_dir_all(&session_profile_dir).await;
 
         if completed {
             info!(%url, ?mode, "interactive browser session completed and cookies synced");
@@ -212,12 +247,9 @@ impl HeadlessBrowser {
         guard.last_used = tokio::time::Instant::now();
         let desired_proxy = proxy_args.as_ref().map(|(p, _)| p.clone());
 
-        if guard.active_proxy_arg != desired_proxy
-            && let Some(mut stale) = guard.browser.take()
-        {
+        if guard.active_proxy_arg != desired_proxy && guard.browser.is_some() {
             debug!("proxy configuration changed; relaunching headless browser");
-            let _ = stale.close().await;
-            guard.active_proxy_arg = None;
+            guard.close_and_cleanup().await;
         }
 
         if let Some(browser) = guard.browser.as_ref() {
@@ -225,20 +257,24 @@ impl HeadlessBrowser {
                 Ok(page) => return Ok(page),
                 Err(err) => {
                     warn!(%err, "existing headless browser failed to open tab; relaunching");
-                    if let Some(mut stale) = guard.browser.take() {
-                        let _ = stale.close().await;
-                    }
-                    guard.active_proxy_arg = None;
+                    guard.close_and_cleanup().await;
                 }
             }
         }
 
-        let browser = Self::launch_headless_browser(proxy_args.as_ref()).await?;
-        let page = browser
-            .new_page(url.as_str())
-            .await
-            .map_err(|e| ScrapeError::Headless(format!("failed to open tab: {e}")))?;
+        let (browser, handler_task, profile_dir) =
+            Self::launch_headless_browser(proxy_args.as_ref()).await?;
+        let page = match browser.new_page(url.as_str()).await {
+            Ok(p) => p,
+            Err(e) => {
+                handler_task.abort();
+                let _ = tokio::fs::remove_dir_all(&profile_dir).await;
+                return Err(ScrapeError::Headless(format!("failed to open tab: {e}")));
+            }
+        };
         guard.browser = Some(browser);
+        guard.handler_task = Some(handler_task);
+        guard.profile_dir = Some(profile_dir);
         guard.active_proxy_arg = desired_proxy;
         guard.last_used = tokio::time::Instant::now();
         drop(guard);
@@ -249,7 +285,7 @@ impl HeadlessBrowser {
 
     async fn launch_headless_browser(
         proxy_args: Option<&(String, Option<String>)>,
-    ) -> Result<Browser, ScrapeError> {
+    ) -> Result<(Browser, tokio::task::JoinHandle<()>, PathBuf), ScrapeError> {
         let exe = find_browser_executable().ok_or_else(|| {
             ScrapeError::Headless("no compatible local browser executable found".to_owned())
         })?;
@@ -259,8 +295,10 @@ impl HeadlessBrowser {
             "launching headless browser"
         );
 
+        let profile_dir = unique_temp_profile_dir("rtmaga-headless");
         let mut builder = BrowserConfig::builder()
             .chrome_executable(exe)
+            .user_data_dir(&profile_dir)
             .arg(format!("--user-agent={DEFAULT_USER_AGENT}"))
             .arg("--disable-gpu")
             .arg("--no-first-run");
@@ -274,11 +312,12 @@ impl HeadlessBrowser {
             .build()
             .map_err(|e| ScrapeError::Headless(format!("browser config error: {e}")))?;
 
-        let (browser, mut handler) = Browser::launch(config)
-            .await
-            .map_err(|e| ScrapeError::Headless(format!("failed to launch browser: {e}")))?;
+        let (browser, mut handler) = Browser::launch(config).await.map_err(|e| {
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            ScrapeError::Headless(format!("failed to launch browser: {e}"))
+        })?;
 
-        tokio::spawn(async move {
+        let handler_task = tokio::spawn(async move {
             while let Some(event) = handler.next().await {
                 if let Err(err) = event {
                     warn!(%err, "headless browser event loop ended");
@@ -287,7 +326,7 @@ impl HeadlessBrowser {
             }
         });
 
-        Ok(browser)
+        Ok((browser, handler_task, profile_dir))
     }
 
     fn spawn_idle_reaper(&self) {
@@ -310,11 +349,8 @@ impl HeadlessBrowser {
                 let idle = guard.last_used.elapsed() >= IDLE_SHUTDOWN_AFTER;
                 let no_active_tabs = inner.tab_permits.available_permits() == MAX_CONCURRENT_TABS;
                 if idle && no_active_tabs {
-                    if let Some(mut browser) = guard.browser.take() {
-                        debug!("shutting down idle headless browser");
-                        let _ = browser.close().await;
-                    }
-                    guard.active_proxy_arg = None;
+                    debug!("shutting down idle headless browser");
+                    guard.close_and_cleanup().await;
                     break;
                 }
             }
@@ -441,15 +477,35 @@ async fn render_and_extract(
     let _ = page.wait_for_navigation().await;
     wait_for_dynamic_dom(page).await;
 
-    // Incrementally scroll down to trigger IntersectionObserver / lazy-loaded / infinite-scroll images.
+    // Incrementally scroll down while re-evaluating dynamic `scrollHeight` so long or
+    // lazy-expanding webtoons (> 50,000px) load completely without truncating bottom panels.
     let scroll_script = r"
         (async () => {
             const step = Math.max(window.innerHeight || 800, 600);
-            const limit = Math.min(document.body ? document.body.scrollHeight : 0, 50000);
-            for (let y = 0; y <= limit; y += step) {
+            const maxScroll = 240000;
+            const maxSteps = 260;
+            const readHeight = () => Math.max(
+                document.body ? document.body.scrollHeight : 0,
+                document.documentElement ? document.documentElement.scrollHeight : 0
+            );
+            let y = 0;
+            let steps = 0;
+            let stableAtBottom = 0;
+            while (steps < maxSteps) {
+                const limit = Math.min(readHeight(), maxScroll);
                 window.scrollTo(0, y);
                 window.dispatchEvent(new Event('scroll'));
-                await new Promise(r => setTimeout(r, 50));
+                await new Promise(r => setTimeout(r, 65));
+                steps += 1;
+                const afterLimit = Math.min(readHeight(), maxScroll);
+                if (y >= afterLimit) {
+                    stableAtBottom += 1;
+                    if (stableAtBottom >= 2) break;
+                    await new Promise(r => setTimeout(r, 140));
+                } else {
+                    stableAtBottom = 0;
+                    y = Math.min(y + step, afterLimit);
+                }
             }
             window.scrollTo(0, 0);
         })()

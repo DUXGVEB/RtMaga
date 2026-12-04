@@ -299,6 +299,12 @@ impl AiEngine {
         resolve_storage_root(&self.data_dir, app)
     }
 
+    /// Subscribes to the engine's live job-cancellation channel and returns `(rx, expected_gen)`.
+    pub(crate) fn subscribe_cancel(&self) -> (watch::Receiver<u64>, u64) {
+        let current_gen = self.job_generation.load(Ordering::Acquire);
+        (self.job_cancel_tx.subscribe(), current_gen)
+    }
+
     /// Builds a live [`AiStatusView`] snapshot for Settings -> Accessibility and the Reader AI pill.
     pub(crate) async fn status(&self, app: Option<&AppHandle>) -> AiStatusView {
         let storage_root = self.storage_root(app);
@@ -798,6 +804,28 @@ impl AiEngine {
         Ok(self.status(app).await)
     }
 
+    /// Returns the current monotonic AI job generation counter.
+    #[must_use]
+    pub(crate) fn current_job_generation(&self) -> u64 {
+        self.job_generation.load(Ordering::Acquire)
+    }
+
+    /// Returns the currently configured translation model tier.
+    pub(crate) async fn active_tier(&self) -> TranslationModelTier {
+        *self.active_tier.read().await
+    }
+
+    /// Returns the currently active translation engine.
+    pub(crate) async fn active_engine(&self) -> crate::settings::TranslationEngine {
+        *self.active_engine.read().await
+    }
+
+    /// Unloads only Tier 2 (local LLM sidecar / JNI context) without touching Tier 1 OCR or
+    /// cached translations — called when switching engine away from `ai_local` to reclaim RAM.
+    pub(crate) async fn unload_tier2(&self, app: Option<&AppHandle>) {
+        self.tier2.hard_unload(app).await;
+    }
+
     /// Increments the monotonic generation counter and cancels all queued / in-flight inference
     /// jobs immediately (used on fast page swipe or user cancellation).
     pub(crate) async fn cancel_jobs(&self, app: Option<&AppHandle>) -> u64 {
@@ -806,10 +834,20 @@ impl AiEngine {
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
         let _ = self.job_cancel_tx.send_replace(next);
-        self.tier1.cancel_active(app);
-        self.tier2.cancel_active(app).await;
-        if let Some(handle) = app {
-            crate::android_env::cancel_active_ai_jobs(handle);
+        // On Android, `android_env::cancel_active_ai_jobs` cancels both Tier 1 and Tier 2 inside
+        // the single `AiRuntimePlugin`, so pass `None` to sub-backends to avoid 3x JNI calls.
+        #[cfg(target_os = "android")]
+        {
+            self.tier1.cancel_active(None);
+            self.tier2.cancel_active(None).await;
+            if let Some(handle) = app {
+                crate::android_env::cancel_active_ai_jobs(handle);
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.tier1.cancel_active(app);
+            self.tier2.cancel_active(app).await;
         }
         next
     }
@@ -828,10 +866,18 @@ impl AiEngine {
         app: Option<&AppHandle>,
     ) -> Result<AiStatusView, AppError> {
         let _ = self.cancel_jobs(app).await;
-        self.tier1.hard_unload(app).await;
-        self.tier2.hard_unload(app).await;
-        if let Some(handle) = app {
-            let _ = crate::android_env::hard_unload_all_ai(handle);
+        #[cfg(target_os = "android")]
+        {
+            self.tier1.hard_unload(None).await;
+            self.tier2.hard_unload(None).await;
+            if let Some(handle) = app {
+                let _ = crate::android_env::hard_unload_all_ai(handle);
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.tier1.hard_unload(app).await;
+            self.tier2.hard_unload(app).await;
         }
         let _stats = self.cache.purge_all().await?;
         Ok(self.status(app).await)
@@ -973,7 +1019,14 @@ impl AiEngine {
             }
         }
 
-        let context_hash = AiResultCache::compute_context_hash(&main_context, &glossary_terms);
+        let context_hash = if matches!(
+            effective_engine,
+            crate::settings::TranslationEngine::GgTranslate
+        ) {
+            AiResultCache::compute_context_hash("", &glossary_terms)
+        } else {
+            AiResultCache::compute_context_hash(&main_context, &glossary_terms)
+        };
         let tier3_key = AiResultCache::tier3_cache_key(
             &page_hash,
             effective_engine,
@@ -1162,6 +1215,7 @@ impl AiEngine {
         let mut new_characters = Vec::new();
         let final_engine = effective_engine;
         let mut translation_error: Option<String> = None;
+        let mut has_partial_ocr_fallback = false;
         let translated_texts: Vec<String> = if bubbles.is_empty() {
             Vec::new()
         } else {
@@ -1215,6 +1269,15 @@ impl AiEngine {
                         let parsed = crate::services::ai::protocol::parse_xml_translation_output(
                             &raw, &bubbles,
                         );
+                        // Reject outputs where the model failed to produce XML tags for the page
+                        // (0 translated bubbles or majority raw-OCR backfill) so we retry at low
+                        // temperature instead of treating raw OCR as a valid translation.
+                        let has_sufficient_coverage = bubbles.is_empty()
+                            || (parsed.translated_count > 0
+                                && parsed.translated_count.saturating_mul(2) >= bubbles.len());
+                        if !has_sufficient_coverage {
+                            continue;
+                        }
                         let src_all: String = bubbles
                             .iter()
                             .map(|b| b.source_text.as_str())
@@ -1240,6 +1303,7 @@ impl AiEngine {
                     }
 
                     if let Some(parsed) = parsed_ok {
+                        has_partial_ocr_fallback = parsed.fallback_count > 0;
                         new_characters = parsed.new_characters;
                         bubbles
                             .iter()
@@ -1317,11 +1381,13 @@ impl AiEngine {
             new_characters,
         };
 
-        // Cache Integrity Guard: NEVER write cancelled, errored, or empty translation results.
+        // Cache Integrity Guard: NEVER persist cancelled, errored, empty, or partially
+        // untranslated (raw-OCR fallback) results into durable caches.
         if !result.cancelled
             && !result.aborted
             && result.error.is_none()
             && !result.regions.is_empty()
+            && !has_partial_ocr_fallback
             && *cancel_rx.borrow() == expected_gen
         {
             let final_context_hash = if matches!(
