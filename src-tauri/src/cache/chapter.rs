@@ -43,6 +43,11 @@ impl ChapterCache {
         self.inner.insert(url, chapter).await;
     }
 
+    /// Invalidates a single cached chapter by URL.
+    pub(crate) async fn invalidate(&self, url: &Url) {
+        self.inner.invalidate(url).await;
+    }
+
     /// Invalidates all cached chapters.
     pub(crate) fn invalidate_all(&self) {
         self.inner.invalidate_all();

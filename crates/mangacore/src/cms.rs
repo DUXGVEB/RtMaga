@@ -1,9 +1,12 @@
-//! Structure-first website CMS classification, catalog/filter execution, and mirror fallback.
+//! Domain-agnostic structural CMS classification, minimal generic catalog/search execution,
+//! and learned JSON catalog API fallback.
 //!
-//! Classifies websites primarily from DOM structure and API shapes rather than hardcoding
-//! third-party domain lists, and preserves genuine upstream errors instead of masking them.
+//! Zero domain names or site-specific API endpoints are hardcoded in this module. Legacy
+//! `source_kind` strings persisted in SQLite (`"builtin_adapter"`, `"mangadex_api"`,
+//! `"comick_api"`) deserialize cleanly into [`CmsKind::UniversalHeuristic`] for backward
+//! compatibility.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -29,12 +32,9 @@ use crate::parse::meta::{
     detect_adult_signals, extract_favicon_candidates, extract_tags_and_genres, extract_title,
 };
 use crate::parse::pagination::extract_universal_pagination;
+use crate::profile::{CatalogApiTemplate, SiteProfile, normalize_host_key};
 use crate::recognize::UrlKind;
 use crate::source::generic::{GenericSource, discover_search_template};
-use crate::source::mangadex::{is_mangadex_host, mangadex_filter_schema};
-use crate::source::moetruyen::is_moetruyen_host;
-use crate::source::truyenqq::is_truyenqq_host;
-use crate::source::truyenqq::truyenqq_filter_schema;
 
 static MADARA_ITEM_SEL: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse(".page-item-detail, .c-tabs-item__content, .manga-item")
@@ -68,34 +68,26 @@ static TIME_HINT_SEL: LazyLock<Selector> = LazyLock::new(|| {
 });
 static WP_ID_ATTR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"data-id=["'](\d+)["']"#).expect("static regex is valid"));
-static MANGADEX_CANONICAL_BASE: LazyLock<Url> =
-    LazyLock::new(|| Url::parse("https://mangadex.org").expect("valid static url"));
 
-/// Recognized website architecture / CMS family.
+/// Recognized website structural layout / generic CMS family (zero domain hardcoding).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum CmsKind {
-    /// Matched one of the compiled built-in dedicated adapters.
-    BuiltInAdapter,
-    /// `WordPress` Madara (`wp-manga`) theme structure.
+    /// Generic `WordPress` Madara (`wp-manga`) theme DOM structure.
     Madara,
-    /// `WordPress` `MangaThemesia` / `MangaStream` / `MangaReader` theme structure.
+    /// Generic `WordPress` `MangaThemesia` / `MangaStream` / `MangaReader` theme DOM structure.
     MangaThemesia,
-    /// `WPComics`-style item grid structure.
+    /// Generic `WPComics`-style item grid DOM structure.
     WpComics,
-    /// Single-work gallery / doujinshi card grid structure.
+    /// Single-work gallery / doujinshi card grid DOM structure.
     FlatGallery,
-    /// `MangaDex` REST API v5 JSON format.
-    MangaDexApi,
-    /// Comick-compatible REST API JSON format.
-    ComickApi,
-    /// `FoolSlide2` / Guya-compatible JSON endpoint structure.
+    /// Generic `FoolSlide`-style JSON endpoint structure.
     FoolSlide,
-    /// Generic HTML catalog & heuristic extraction engine.
+    /// Domain-agnostic adaptive HTML/API extraction engine.
     #[default]
     UniversalHeuristic,
-    /// Site requires interactive browser verification or JS rendering.
+    /// Site requires browser rendering or interactive verification.
     BrowserOnly,
 }
 
@@ -104,13 +96,10 @@ impl CmsKind {
     #[must_use]
     pub const fn as_storage_str(self) -> &'static str {
         match self {
-            Self::BuiltInAdapter => "builtin_adapter",
             Self::Madara => "madara",
             Self::MangaThemesia => "manga_themesia",
             Self::WpComics => "wp_comics",
             Self::FlatGallery => "flat_gallery",
-            Self::MangaDexApi => "mangadex_api",
-            Self::ComickApi => "comick_api",
             Self::FoolSlide => "fool_slide",
             Self::UniversalHeuristic => "universal_heuristic",
             Self::BrowserOnly => "browser_only",
@@ -118,16 +107,16 @@ impl CmsKind {
     }
 
     /// Parses a stored database identifier string back into [`CmsKind`].
+    ///
+    /// Legacy domain-pinned storage values (`"builtin_adapter"`, `"mangadex_api"`, `"comick_api"`)
+    /// gracefully map to [`Self::UniversalHeuristic`] so existing SQLite rows keep working.
     #[must_use]
     pub fn from_storage_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "builtin_adapter" => Self::BuiltInAdapter,
             "madara" => Self::Madara,
             "manga_themesia" => Self::MangaThemesia,
             "wp_comics" => Self::WpComics,
             "flat_gallery" => Self::FlatGallery,
-            "mangadex_api" => Self::MangaDexApi,
-            "comick_api" => Self::ComickApi,
             "fool_slide" => Self::FoolSlide,
             "browser_only" => Self::BrowserOnly,
             _ => Self::UniversalHeuristic,
@@ -154,20 +143,20 @@ pub enum SiteReachability {
     Unreachable,
 }
 
-/// Complete result of onboarding and classifying a manga website URL.
+/// Complete result of onboarding and inspecting a manga website URL via a single HTTP GET.
 #[derive(Debug, Clone)]
 pub struct SiteDetectionOutcome {
-    /// Normalized root URL (preserving subpath if any).
+    /// Normalized root URL (`https://host`).
     pub base_url: Url,
     /// Suggested display name (site title or bare domain).
     pub display_name: String,
-    /// Classified CMS or engine kind.
+    /// Classified structural CMS or adaptive engine kind.
     pub kind: CmsKind,
-    /// Built-in adapter ID when applicable.
+    /// Deprecated legacy column kept `None` by the domain-agnostic engine.
     pub parser_ref: Option<String>,
-    /// Discovered `{query}` search URL template if available.
+    /// Discovered `{query}` search URL template if exposed by `<form>` or structure.
     pub search_template: Option<String>,
-    /// Ordered local/HTML favicon URL candidates (no external third-party favicon APIs).
+    /// Ordered local/HTML favicon URL candidates.
     pub icon_candidates: Vec<Url>,
     /// `true` when adult / 18+ signals were detected from metadata, tags, or structure.
     pub adult_detected: bool,
@@ -192,24 +181,8 @@ pub fn normalize_source_root(raw: &str) -> Result<Url, ScrapeError> {
     Url::parse(&root_str).map_err(|e| ScrapeError::InvalidUrl(e.to_string()))
 }
 
-/// Matches a built-in compiled adapter ID from a normalized hostname at zero network cost.
-#[must_use]
-pub fn match_builtin_adapter_id(host_lower: &str) -> Option<&'static str> {
-    if is_mangadex_host(host_lower) {
-        Some("mangadex")
-    } else if is_truyenqq_host(host_lower) {
-        Some("truyenqq")
-    } else if is_moetruyen_host(host_lower) {
-        Some("moetruyen")
-    } else {
-        crate::source::jp::match_jp_adapter_id(host_lower, None)
-    }
-}
-
-/// Executes the structure-first onboarding pipeline on `raw_url`:
-/// 1) Built-in adapters (`0` requests, instant filter schema)
-/// 2) Single homepage HTML fetch -> structure-first CMS signature inspection, favicon & filter harvest
-/// 3) Known API probes -> Universal Heuristic -> Browser fallback
+/// Executes domain-agnostic onboarding via a single homepage HTTP fetch: inspects DOM
+/// structure, `<form>` search templates, favicons, and filter controls without domain hardcoding.
 ///
 /// # Errors
 ///
@@ -223,20 +196,11 @@ pub async fn detect_site_structure(
         .host_str()
         .unwrap_or("unknown")
         .to_ascii_lowercase();
-    let bare_host = host_lower.trim_start_matches("www.").to_owned();
+    let bare_host = normalize_host_key(&host_lower);
     let default_icons = default_origin_favicons(&base_url);
 
-    if let Some(adapter_id) = match_builtin_adapter_id(&host_lower) {
-        return Ok(build_builtin_outcome(
-            base_url,
-            adapter_id,
-            &bare_host,
-            default_icons,
-        ));
-    }
-
     match http.fetch_html(&base_url).await {
-        Ok(page) => Ok(classify_fetched_site_html(http, &base_url, &bare_host, &page).await),
+        Ok(page) => Ok(classify_fetched_site_html(&base_url, &bare_host, &page)),
         Err(ScrapeError::Blocked { .. }) => Ok(SiteDetectionOutcome {
             base_url,
             display_name: bare_host,
@@ -248,102 +212,25 @@ pub async fn detect_site_structure(
             reachability: SiteReachability::ChallengeProtected,
             filter_schema: SiteFilterSchema::default(),
         }),
-        Err(_) => Ok(probe_unreachable_html_site(http, base_url, bare_host, default_icons).await),
-    }
-}
-
-fn build_builtin_outcome(
-    base_url: Url,
-    adapter_id: &str,
-    bare_host: &str,
-    icon_candidates: Vec<Url>,
-) -> SiteDetectionOutcome {
-    let origin = base_url.as_str().trim_end_matches('/');
-    let search_template = match adapter_id {
-        "mangadex" => Some("https://mangadex.org/search?q={query}".to_owned()),
-        "truyenqq" => Some(format!("{origin}/tim-kiem.html?q={{query}}")),
-        "moetruyen" => Some(format!("{origin}/manga?q={{query}}")),
-        other => crate::source::jp::portal_by_id(other)
-            .and_then(|p| p.search_template)
-            .map(str::to_owned),
-    };
-    let display_name = match adapter_id {
-        "mangadex" => "MangaDex".to_owned(),
-        "truyenqq" => "TruyenQQ".to_owned(),
-        "moetruyen" => "MoeTruyen".to_owned(),
-        other => crate::source::jp::portal_by_id(other)
-            .map_or_else(|| bare_host.to_owned(), |p| p.name.to_owned()),
-    };
-    let filter_schema = match adapter_id {
-        "mangadex" => mangadex_filter_schema(),
-        "truyenqq" => truyenqq_filter_schema(origin, None, None),
-        _ => SiteFilterSchema::default(),
-    };
-    SiteDetectionOutcome {
-        base_url,
-        display_name,
-        kind: CmsKind::BuiltInAdapter,
-        parser_ref: Some(adapter_id.to_owned()),
-        search_template,
-        icon_candidates,
-        adult_detected: false,
-        reachability: SiteReachability::Reachable,
-        filter_schema,
-    }
-}
-
-async fn probe_unreachable_html_site(
-    http: &HttpClient,
-    base_url: Url,
-    bare_host: String,
-    icon_candidates: Vec<Url>,
-) -> SiteDetectionOutcome {
-    if let Some((api_kind, tmpl)) = probe_known_api_endpoints(http, &base_url).await {
-        let filter_schema = if api_kind == CmsKind::MangaDexApi {
-            mangadex_filter_schema()
-        } else {
-            SiteFilterSchema::default()
-        };
-        return SiteDetectionOutcome {
+        Err(_) => Ok(SiteDetectionOutcome {
             base_url,
             display_name: bare_host,
-            kind: api_kind,
+            kind: CmsKind::UniversalHeuristic,
             parser_ref: None,
-            search_template: tmpl,
-            icon_candidates,
+            search_template: None,
+            icon_candidates: default_icons,
             adult_detected: false,
-            reachability: SiteReachability::Reachable,
-            filter_schema,
-        };
-    }
-    SiteDetectionOutcome {
-        base_url,
-        display_name: bare_host,
-        kind: CmsKind::BrowserOnly,
-        parser_ref: None,
-        search_template: None,
-        icon_candidates,
-        adult_detected: false,
-        reachability: SiteReachability::Unreachable,
-        filter_schema: SiteFilterSchema::default(),
+            reachability: SiteReachability::Unreachable,
+            filter_schema: SiteFilterSchema::default(),
+        }),
     }
 }
 
-struct SiteHtmlSummary {
-    root_final: Url,
-    icon_candidates: Vec<Url>,
-    adult_detected: bool,
-    display_name: String,
-    discovered_search: Option<String>,
-    detected_cms: Option<CmsKind>,
-    filter_schema: SiteFilterSchema,
-}
-
-fn summarize_fetched_site_html(
+fn classify_fetched_site_html(
     base_url: &Url,
     bare_host: &str,
     fetched: &crate::http::FetchedPage,
-) -> SiteHtmlSummary {
+) -> SiteDetectionOutcome {
     let doc = Html::parse_document(&fetched.html);
     let base = effective_base_url(&doc, &fetched.final_url);
     let root_final =
@@ -356,71 +243,15 @@ fn summarize_fetched_site_html(
         .unwrap_or_else(|| {
             root_final
                 .host_str()
-                .unwrap_or(bare_host)
-                .trim_start_matches("www.")
-                .to_owned()
+                .map_or_else(|| bare_host.to_owned(), normalize_host_key)
         });
     let discovered_search = discover_search_template(&doc, &root_final);
     let detected_cms = detect_cms_from_html(&doc, &fetched.html);
     let filter_schema = extract_generic_filter_schema(&doc, &base, detected_cms);
-    SiteHtmlSummary {
-        root_final,
-        icon_candidates,
-        adult_detected,
-        display_name,
-        discovered_search,
-        detected_cms,
-        filter_schema,
-    }
-}
 
-async fn classify_fetched_site_html(
-    http: &HttpClient,
-    base_url: &Url,
-    bare_host: &str,
-    fetched: &crate::http::FetchedPage,
-) -> SiteDetectionOutcome {
-    let SiteHtmlSummary {
-        root_final,
-        icon_candidates,
-        adult_detected,
-        display_name,
-        discovered_search,
-        detected_cms,
-        filter_schema,
-    } = summarize_fetched_site_html(base_url, bare_host, fetched);
-
-    if let Some(cms_kind) = detected_cms {
-        let search_template =
-            discovered_search.or_else(|| default_cms_search_template(&root_final, cms_kind));
-        return SiteDetectionOutcome {
-            base_url: root_final,
-            display_name,
-            kind: cms_kind,
-            parser_ref: None,
-            search_template,
-            icon_candidates,
-            adult_detected,
-            reachability: SiteReachability::Reachable,
-            filter_schema,
-        };
-    }
-
-    if let Some((api_kind, tmpl)) = probe_known_api_endpoints(http, &root_final).await {
-        return SiteDetectionOutcome {
-            base_url: root_final,
-            display_name,
-            kind: api_kind,
-            parser_ref: None,
-            search_template: tmpl,
-            icon_candidates,
-            adult_detected,
-            reachability: SiteReachability::Reachable,
-            filter_schema,
-        };
-    }
-
-    let kind = if GenericSource::parse_catalog_html(
+    let kind = if let Some(cms_kind) = detected_cms {
+        cms_kind
+    } else if GenericSource::parse_catalog_html(
         &fetched.html,
         &fetched.final_url,
         UrlKind::WebsiteHome,
@@ -432,13 +263,15 @@ async fn classify_fetched_site_html(
         CmsKind::BrowserOnly
     };
 
+    let search_template =
+        discovered_search.or_else(|| default_cms_search_template(&root_final, kind));
+
     SiteDetectionOutcome {
-        base_url: root_final.clone(),
+        base_url: root_final,
         display_name,
         kind,
         parser_ref: None,
-        search_template: discovered_search
-            .or_else(|| default_cms_search_template(&root_final, kind)),
+        search_template,
         icon_candidates,
         adult_detected,
         reachability: SiteReachability::Reachable,
@@ -486,6 +319,55 @@ pub fn detect_cms_from_html(doc: &Html, html: &str) -> Option<CmsKind> {
     None
 }
 
+/// Browses or searches a source using its learned [`SiteProfile`] (`catalog_api_template` or
+/// `search_url_template`) or generic HTML `<form>` discovery, degrading gracefully if unsupported.
+///
+/// # Errors
+///
+/// Returns [`ScrapeError`] when upstream transport fails or no catalog/search output exists.
+pub async fn browse_or_search_with_profile(
+    http: &HttpClient,
+    profile: Option<&SiteProfile>,
+    kind: CmsKind,
+    base_url: &Url,
+    search_template: Option<&str>,
+    query: Option<&str>,
+    page: u32,
+) -> Result<CatalogPage, ScrapeError> {
+    let page_num = page.max(1);
+    let clean_query = query.map(str::trim).filter(|q| !q.is_empty());
+
+    if let Some(p) = profile
+        && let Some(cat_api) = p.catalog_api_template.as_ref()
+        && let Ok(cat) =
+            execute_catalog_api_template(http, base_url, cat_api, &p.headers, clean_query, page_num)
+                .await
+    {
+        return Ok(cat);
+    }
+
+    let effective_search = profile
+        .and_then(|p| p.search_url_template.as_deref())
+        .or(search_template);
+
+    let filters = CatalogFilterQuery {
+        query: clean_query.map(str::to_owned),
+        ..CatalogFilterQuery::default()
+    };
+    browse_or_filter_cms(
+        http,
+        kind,
+        base_url,
+        None,
+        None,
+        effective_search,
+        None,
+        &filters,
+        page_num,
+    )
+    .await
+}
+
 /// Browses or searches a saved/detected source using keyword + page number.
 ///
 /// # Errors
@@ -518,22 +400,22 @@ pub async fn browse_or_search_cms(
     .await
 }
 
-/// Browses, searches, or filters a source using its [`CmsKind`], [`SiteFilterSchema`], and
-/// [`CatalogFilterQuery`] (applying server pushdown first and client-side fallback second).
+/// Browses, searches, or filters a source using generic structural extraction and dynamic filter
+/// discovery (server pushdown first, bounded client-side fallback second).
 ///
 /// # Errors
 ///
 /// Returns [`ScrapeError`] when upstream requests fail or parsing cannot interpret the page.
 #[expect(
     clippy::too_many_arguments,
-    reason = "orchestrates saved source CMS dispatch, dynamic filter schema, and pagination"
+    reason = "orchestrates generic catalog dispatch, dynamic filter schema, and pagination"
 )]
 pub async fn browse_or_filter_cms(
     http: &HttpClient,
     kind: CmsKind,
     base_url: &Url,
     current_url: Option<&Url>,
-    parser_ref: Option<&str>,
+    _parser_ref: Option<&str>,
     search_template: Option<&str>,
     cached_schema: Option<&SiteFilterSchema>,
     filters: &CatalogFilterQuery,
@@ -552,7 +434,7 @@ pub async fn browse_or_filter_cms(
         base_url,
         current_url,
         kind,
-        parser_ref,
+        None,
         search_template,
         active_schema,
         filters,
@@ -560,15 +442,6 @@ pub async fn browse_or_filter_cms(
     )?;
 
     let mut cat = match kind {
-        CmsKind::BuiltInAdapter => {
-            browse_builtin_adapter_url(http, base_url, &target_url, parser_ref, clean_query).await?
-        }
-        CmsKind::MangaDexApi => {
-            browse_mangadex_compatible_api(http, base_url, clean_query, page_num).await?
-        }
-        CmsKind::ComickApi => {
-            browse_comick_compatible_api(http, base_url, clean_query, page_num).await?
-        }
         CmsKind::Madara
         | CmsKind::MangaThemesia
         | CmsKind::WpComics
@@ -605,6 +478,178 @@ pub async fn browse_or_filter_cms(
     Ok(cat)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "executes learned catalog JSON API template and maps entries + pagination"
+)]
+async fn execute_catalog_api_template(
+    http: &HttpClient,
+    base_url: &Url,
+    tmpl: &CatalogApiTemplate,
+    headers: &BTreeMap<String, String>,
+    clean_query: Option<&str>,
+    page_num: u32,
+) -> Result<CatalogPage, ScrapeError> {
+    let host = base_url.host_str().unwrap_or("unknown");
+    let encoded_q = clean_query.map(percent_encode_query).unwrap_or_default();
+    let rendered = tmpl
+        .url_template
+        .replace("{host}", host)
+        .replace("{query}", &encoded_q)
+        .replace("{page}", &page_num.to_string());
+    let target = Url::parse(&rendered).map_err(|e| ScrapeError::InvalidUrl(e.to_string()))?;
+
+    let page = http
+        .fetch_text_with_profile_headers(&target, Some(base_url), headers)
+        .await?;
+    let val: Value = serde_json::from_str(&page.html).map_err(|_| ScrapeError::NotRecognized {
+        url: page.final_url.clone(),
+        reason: "catalog api template returned non-JSON payload",
+    })?;
+
+    let arr = tmpl
+        .items_pointer
+        .as_deref()
+        .and_then(|ptr| val.pointer(ptr))
+        .and_then(Value::as_array)
+        .or_else(|| val.as_array())
+        .or_else(|| val.get("data").and_then(Value::as_array))
+        .or_else(|| val.get("items").and_then(Value::as_array))
+        .or_else(|| val.get("results").and_then(Value::as_array))
+        .ok_or_else(|| ScrapeError::NotRecognized {
+            url: page.final_url.clone(),
+            reason: "catalog api JSON lacked items array",
+        })?;
+
+    let mut entries = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_url = tmpl
+            .url_field
+            .as_deref()
+            .and_then(|k| obj.get(k).and_then(Value::as_str))
+            .or_else(|| obj.get("url").and_then(Value::as_str))
+            .or_else(|| obj.get("href").and_then(Value::as_str));
+        let item_url = if let Some(u) = raw_url {
+            abs_url(base_url, u)
+        } else if let Some(item_tmpl) = tmpl.item_url_template.as_deref() {
+            let id_or_slug = obj.get("slug").or_else(|| obj.get("id")).and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| Some(v.to_string()))
+            });
+            id_or_slug.and_then(|tok| {
+                let s = item_tmpl
+                    .replace("{host}", host)
+                    .replace("{id}", &tok)
+                    .replace("{slug}", &tok);
+                abs_url(base_url, &s)
+            })
+        } else {
+            None
+        };
+        let Some(entry_url) = item_url else {
+            continue;
+        };
+        if !seen.insert(entry_url.as_str().trim_end_matches('/').to_owned()) {
+            continue;
+        }
+        let title = tmpl
+            .title_field
+            .as_deref()
+            .and_then(|k| obj.get(k).and_then(Value::as_str))
+            .or_else(|| obj.get("title").and_then(Value::as_str))
+            .or_else(|| obj.get("name").and_then(Value::as_str))
+            .map(clean_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| entry_url.path().to_owned());
+        let cover = tmpl
+            .cover_field
+            .as_deref()
+            .and_then(|k| obj.get(k).and_then(Value::as_str))
+            .or_else(|| obj.get("cover").and_then(Value::as_str))
+            .or_else(|| obj.get("thumbnail").and_then(Value::as_str))
+            .and_then(|c| abs_url(base_url, c));
+
+        entries.push(CatalogEntry {
+            url: entry_url,
+            title,
+            alt_titles: Vec::new(),
+            cover,
+            latest_chapter: None,
+            status: None,
+            genres: Vec::new(),
+            source_id: None,
+            chapter_count: None,
+            updated_at: None,
+        });
+    }
+
+    let has_page_placeholder = tmpl.url_template.contains("{page}");
+    let page_url_template = has_page_placeholder.then(|| {
+        tmpl.url_template
+            .replace("{host}", host)
+            .replace("{query}", &encoded_q)
+    });
+    let next_url = if !entries.is_empty()
+        && let Some(ref pt) = page_url_template
+    {
+        Url::parse(&pt.replace("{page}", &page_num.saturating_add(1).to_string())).ok()
+    } else {
+        None
+    };
+    let prev_url = if page_num > 1
+        && let Some(ref pt) = page_url_template
+    {
+        Url::parse(&pt.replace("{page}", &page_num.saturating_sub(1).to_string())).ok()
+    } else {
+        None
+    };
+
+    let bare = normalize_host_key(host);
+    Ok(CatalogPage {
+        url: page.final_url,
+        site: SiteId::generic(bare.clone()),
+        site_name: bare.clone(),
+        title: clean_query.map_or(bare, |q| format!("Search: {q}")),
+        url_kind: if clean_query.is_some() {
+            UrlKind::SearchPage
+        } else {
+            UrlKind::CatalogPage
+        },
+        query: clean_query.map(str::to_owned),
+        search_url_template: None,
+        entries,
+        categories: Vec::new(),
+        pagination: PaginationInfo {
+            current_page: page_num,
+            total_pages: None,
+            prev_url,
+            next_url,
+            page_url_template,
+        },
+        filter_schema: SiteFilterSchema::default(),
+    })
+}
+
+fn percent_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 async fn apply_client_filters_with_bounded_scan(
     http: &HttpClient,
     kind: CmsKind,
@@ -619,8 +664,6 @@ async fn apply_client_filters_with_bounded_scan(
 
     filter_entries_client_side(&mut cat.entries, &cat.filter_schema, filters, unhandled);
 
-    // If client-side filtering pruned the first page below 6 results and more pages exist,
-    // scan up to 2 bounded follow-up pages so the user sees a healthy set of matching titles.
     let mut next_cursor = cat.pagination.next_url.clone();
     let mut extra_scans = 0_u8;
     while cat.entries.len() < 6 && extra_scans < 2 {
@@ -671,46 +714,6 @@ async fn apply_client_filters_with_bounded_scan(
     }
 }
 
-async fn browse_builtin_adapter_url(
-    http: &HttpClient,
-    base_url: &Url,
-    target_url: &Url,
-    parser_ref: Option<&str>,
-    clean_query: Option<&str>,
-) -> Result<CatalogPage, ScrapeError> {
-    let adapters = crate::source::default_adapters();
-    let matched = parser_ref
-        .and_then(|id| adapters.iter().find(|a| a.id() == id))
-        .or_else(|| adapters.iter().find(|a| a.matches(target_url)));
-    if let Some(adapter) = matched {
-        let adapter_id = adapter.id();
-        let effective_target =
-            if adapter_id == "mangadex" && !is_mangadex_host(target_url.host_str().unwrap_or("")) {
-                crate::link_matcher::rewrite_domain_override(target_url, &MANGADEX_CANONICAL_BASE)
-            } else {
-                target_url.clone()
-            };
-        match adapter.resolve(http, &effective_target).await {
-            Ok(crate::model::Resolved::Catalog(cat)) => {
-                if !cat.entries.is_empty() || clean_query.is_some() {
-                    return Ok(*cat);
-                }
-            }
-            Err(err)
-                if is_gate_or_transport_err(&err)
-                    || matches!(
-                        adapter_id,
-                        "mangadex" | "pixiv_comic" | "mangaplus" | "ganma"
-                    ) =>
-            {
-                return Err(err);
-            }
-            Ok(_) | Err(_) => {}
-        }
-    }
-    fetch_and_parse_generic_url(http, target_url, base_url, None, clean_query, 1).await
-}
-
 async fn fetch_and_parse_cms_url(
     http: &HttpClient,
     kind: CmsKind,
@@ -729,6 +732,20 @@ async fn fetch_and_parse_cms_url(
         clean_query,
         page_num,
     ) {
+        return Ok(cat);
+    }
+    let doc = Html::parse_document(&fetched.html);
+    if let Some(detected) = detect_cms_from_html(&doc, &fetched.html)
+        && detected != kind
+        && let Some(cat) = parse_cms_catalog_html(
+            detected,
+            &fetched.html,
+            &fetched.final_url,
+            base_url,
+            clean_query,
+            page_num,
+        )
+    {
         return Ok(cat);
     }
     GenericSource::parse_catalog_html(
@@ -754,8 +771,8 @@ async fn fetch_and_parse_cms_url(
     })
 }
 
-/// Attempts Madara `WordPress` POST AJAX chapter listing (`/ajax/chapters/` or `/wp-admin/admin-ajax.php`)
-/// when static HTML contains an empty chapter placeholder.
+/// Attempts generic `WordPress` Madara POST AJAX chapter listing (`/ajax/chapters/` or
+/// `/wp-admin/admin-ajax.php`) when static HTML contains an empty chapter placeholder.
 pub async fn fetch_madara_chapters_ajax(
     http: &HttpClient,
     manga_url: &Url,
@@ -857,7 +874,7 @@ fn parse_cms_catalog_html(
         .host_str()
         .unwrap_or("unknown")
         .to_ascii_lowercase();
-    let site_name = host.trim_start_matches("www.").to_owned();
+    let site_name = normalize_host_key(&host);
     let title = extract_title(&doc).unwrap_or_else(|| site_name.clone());
     let mut pagination = extract_universal_pagination(&doc, &base, page_url, !entries.is_empty());
     if pagination.current_page <= 1 && page_num > 1 {
@@ -867,7 +884,7 @@ fn parse_cms_catalog_html(
 
     Some(CatalogPage {
         url: page_url.clone(),
-        site: SiteId::Known(format!("cms:{kind}")),
+        site: SiteId::generic(site_name.clone()),
         site_name,
         title: if let Some(q) = clean_query {
             format!("{title} — {q}")
@@ -989,205 +1006,6 @@ fn extract_cms_cards(kind: CmsKind, doc: &Html, base: &Url) -> Option<Vec<Catalo
     Some(entries)
 }
 
-async fn probe_known_api_endpoints(
-    http: &HttpClient,
-    base_url: &Url,
-) -> Option<(CmsKind, Option<String>)> {
-    if let Ok(md_url) = base_url.join("/manga?limit=1")
-        && let Ok(page) = http.fetch_json(&md_url, "cms_probe", None).await
-        && let Ok(val) = serde_json::from_str::<Value>(&page.html)
-        && val.get("result").and_then(Value::as_str) == Some("ok")
-        && val.get("data").and_then(Value::as_array).is_some()
-    {
-        return Some((
-            CmsKind::MangaDexApi,
-            Some(format!("{base_url}/manga?title={{query}}")),
-        ));
-    }
-
-    if let Ok(ck_url) = base_url.join("/comic?page=1&limit=1")
-        && let Ok(page) = http.fetch_json(&ck_url, "cms_probe", None).await
-        && let Ok(val) = serde_json::from_str::<Value>(&page.html)
-        && val.get("hid").is_some()
-        && val.get("slug").is_some()
-    {
-        return Some((
-            CmsKind::ComickApi,
-            Some(format!("{base_url}/v1.0/search?q={{query}}")),
-        ));
-    }
-
-    if let Ok(fs_url) = base_url.join("/api/reader/chapter_groups")
-        && let Ok(page) = http.fetch_json(&fs_url, "cms_probe", None).await
-        && let Ok(val) = serde_json::from_str::<Value>(&page.html)
-        && val.get("chapter_groups").is_some()
-    {
-        return Some((CmsKind::FoolSlide, None));
-    }
-
-    None
-}
-
-async fn browse_mangadex_compatible_api(
-    http: &HttpClient,
-    base_url: &Url,
-    query: Option<&str>,
-    page_num: u32,
-) -> Result<CatalogPage, ScrapeError> {
-    let offset = page_num.saturating_sub(1).saturating_mul(24);
-    let mut url = base_url
-        .join("/manga")
-        .map_err(|e| ScrapeError::InvalidUrl(e.to_string()))?;
-    {
-        let mut qp = url.query_pairs_mut();
-        qp.append_pair("limit", "24");
-        qp.append_pair("offset", &offset.to_string());
-        if let Some(q) = query {
-            qp.append_pair("title", q);
-        }
-    }
-    let page = http.fetch_json(&url, "mangadex_compat", None).await?;
-    let val: Value = serde_json::from_str(&page.html).map_err(|_| ScrapeError::NotRecognized {
-        url: page.final_url.clone(),
-        reason: "invalid json from api",
-    })?;
-    let mut entries = Vec::new();
-    if let Some(arr) = val.get("data").and_then(Value::as_array) {
-        for item in arr {
-            let Some(id) = item.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let title = item
-                .pointer("/attributes/title/en")
-                .or_else(|| item.pointer("/attributes/title/vi"))
-                .or_else(|| {
-                    item.pointer("/attributes/title")
-                        .and_then(Value::as_object)
-                        .and_then(|m| m.values().next())
-                })
-                .and_then(Value::as_str)
-                .unwrap_or(id)
-                .to_owned();
-            if let Ok(manga_url) = base_url.join(&format!("/title/{id}")) {
-                entries.push(CatalogEntry {
-                    url: manga_url,
-                    title,
-                    alt_titles: Vec::new(),
-                    cover: None,
-                    latest_chapter: None,
-                    status: item
-                        .pointer("/attributes/status")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    genres: Vec::new(),
-                    source_id: Some(id.to_owned()),
-                    chapter_count: None,
-                    updated_at: None,
-                });
-            }
-        }
-    }
-    let host = base_url.host_str().unwrap_or("api").to_owned();
-    Ok(CatalogPage {
-        url: page.final_url,
-        site: SiteId::Known("cms:mangadex_api".to_owned()),
-        site_name: host.clone(),
-        title: query.map_or(host, |q| format!("Search: {q}")),
-        url_kind: if query.is_some() {
-            UrlKind::SearchPage
-        } else {
-            UrlKind::CatalogPage
-        },
-        query: query.map(str::to_owned),
-        search_url_template: Some(format!("{base_url}/manga?title={{query}}")),
-        entries,
-        categories: Vec::new(),
-        pagination: PaginationInfo {
-            current_page: page_num,
-            total_pages: None,
-            prev_url: None,
-            next_url: None,
-            page_url_template: None,
-        },
-        filter_schema: mangadex_filter_schema(),
-    })
-}
-
-async fn browse_comick_compatible_api(
-    http: &HttpClient,
-    base_url: &Url,
-    query: Option<&str>,
-    page_num: u32,
-) -> Result<CatalogPage, ScrapeError> {
-    let mut url = base_url
-        .join("/v1.0/search")
-        .map_err(|e| ScrapeError::InvalidUrl(e.to_string()))?;
-    {
-        let mut qp = url.query_pairs_mut();
-        qp.append_pair("limit", "24");
-        qp.append_pair("page", &page_num.to_string());
-        if let Some(q) = query {
-            qp.append_pair("q", q);
-        }
-    }
-    let page = http.fetch_json(&url, "comick_compat", None).await?;
-    let val: Value = serde_json::from_str(&page.html).map_err(|_| ScrapeError::NotRecognized {
-        url: page.final_url.clone(),
-        reason: "invalid json from comick-style api",
-    })?;
-    let mut entries = Vec::new();
-    if let Some(arr) = val.as_array() {
-        for item in arr {
-            let Some(slug) = item.get("slug").and_then(Value::as_str) else {
-                continue;
-            };
-            let title = item
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(slug)
-                .to_owned();
-            if let Ok(manga_url) = base_url.join(&format!("/comic/{slug}")) {
-                entries.push(CatalogEntry {
-                    url: manga_url,
-                    title,
-                    alt_titles: Vec::new(),
-                    cover: None,
-                    latest_chapter: None,
-                    status: None,
-                    genres: Vec::new(),
-                    source_id: item.get("hid").and_then(Value::as_str).map(str::to_owned),
-                    chapter_count: None,
-                    updated_at: None,
-                });
-            }
-        }
-    }
-    let host = base_url.host_str().unwrap_or("api").to_owned();
-    Ok(CatalogPage {
-        url: page.final_url,
-        site: SiteId::Known("cms:comick_api".to_owned()),
-        site_name: host.clone(),
-        title: query.map_or(host, |q| format!("Search: {q}")),
-        url_kind: if query.is_some() {
-            UrlKind::SearchPage
-        } else {
-            UrlKind::CatalogPage
-        },
-        query: query.map(str::to_owned),
-        search_url_template: Some(format!("{base_url}/v1.0/search?q={{query}}")),
-        entries,
-        categories: Vec::new(),
-        pagination: PaginationInfo {
-            current_page: page_num,
-            total_pages: None,
-            prev_url: None,
-            next_url: None,
-            page_url_template: None,
-        },
-        filter_schema: SiteFilterSchema::default(),
-    })
-}
-
 fn default_origin_favicons(base: &Url) -> Vec<Url> {
     let mut out = Vec::new();
     for suffix in [
@@ -1212,18 +1030,4 @@ fn default_cms_search_template(base_url: &Url, kind: CmsKind) -> Option<String> 
         CmsKind::FlatGallery => Some(format!("{base_url}/search/?q={{query}}")),
         _ => None,
     }
-}
-
-fn is_gate_or_transport_err(err: &ScrapeError) -> bool {
-    matches!(
-        err,
-        ScrapeError::Blocked { .. }
-            | ScrapeError::AccessRestricted { .. }
-            | ScrapeError::RateLimited { .. }
-            | ScrapeError::Timeout { .. }
-            | ScrapeError::DnsFailure { .. }
-            | ScrapeError::TlsFailure { .. }
-            | ScrapeError::Proxy(_)
-            | ScrapeError::DisallowedHost(_)
-    )
 }

@@ -2,6 +2,12 @@
 
 All notable changes to **RtMaga** are documented in this file.
 
+## [4.1.2-beta.2] - 2026-12-05
+
+### Added & Changed
+- **Unified Flex Share Card System:** replaced the legacy share card with a single unified `FlexCard` component and Canvas2D PNG export engine across 4 aspect-ratio groups (`4:3`/`3:4`, `1:1`, `16:9`/`9:16`, `2:3`/`3:2`), pinned top-right `RtMaga` badge, Vietnamese diacritic-safe 2-line title clamping, reading progress bar row, deterministic single-row tag cap with `+{N}` overflow pill, bottom-anchored review block with optional circular avatar, and unclipped Shadow `ON`/`OFF` export toggle; removed background color picker and animated Radiant GIF encoding paths across frontend, Rust backend, and Android plugin.
+- **Adaptive Source Engine:** consolidated site resolution and chapter loading onto a unified learned `SiteProfile` pipeline (`0013_adaptive_site_profiles.sql`) with Android offscreen WebView extraction support and generic catalog/filter handling.
+
 ## [4.1.2-beta.1] - 2026-12-04
 
 ### Fixed

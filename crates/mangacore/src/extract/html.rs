@@ -83,7 +83,7 @@ impl HtmlMinimumPolicy {
     }
 }
 
-/// Extracted HTML chapter payload plus diagnostic candidate metrics.
+/// Extracted HTML chapter payload plus diagnostic candidate metrics and learned profile hints.
 #[derive(Debug, Clone)]
 pub struct HtmlExtractionOutput {
     /// Extracted [`Chapter`] if minimum page policy passed.
@@ -94,6 +94,10 @@ pub struct HtmlExtractionOutput {
     pub raw_candidates: usize,
     /// Number of `blob:` URLs detected during scan.
     pub blob_urls_seen: usize,
+    /// Derived replayable CSS selector for the winning chapter image container, if any.
+    pub derived_container_selector: Option<String>,
+    /// Ordered image attributes that actually produced valid URLs in the winning container.
+    pub winning_lazy_attrs: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -102,6 +106,7 @@ struct ScoredDomNode {
     primary_url: Url,
     pattern: String,
     dom_order: usize,
+    matched_attr: Option<&'static str>,
 }
 
 /// Collects image candidates from `<img>`, `<picture><source>`, `<amp-img>`, lazy attributes,
@@ -116,6 +121,7 @@ pub fn extract_chapter_html_adaptive(
     let mut containers: BTreeMap<_, Vec<ScoredDomNode>> = BTreeMap::new();
     let mut container_bonus: BTreeMap<_, i64> = BTreeMap::new();
     let mut container_depth: BTreeMap<_, usize> = BTreeMap::new();
+    let mut container_selector: BTreeMap<_, String> = BTreeMap::new();
     let mut all_raw_candidates = 0_usize;
     let mut blob_seen = 0_usize;
 
@@ -123,7 +129,7 @@ pub fn extract_chapter_html_adaptive(
         if is_inside_chrome(el) || is_declared_too_small(el, MIN_PAGE_DIMENSION_PX) {
             continue;
         }
-        let Some((cand, resolved_primary)) =
+        let Some((cand, resolved_primary, matched_attr)) =
             extract_element_candidate(el, page_url, base, &mut blob_seen)
         else {
             continue;
@@ -148,16 +154,26 @@ pub fn extract_chapter_html_adaptive(
                 .entry(id)
                 .and_modify(|d| *d = (*d).min(depth))
                 .or_insert(depth);
+            container_selector
+                .entry(id)
+                .or_insert_with(|| derive_replayable_selector(ancestor));
             containers.entry(id).or_default().push(ScoredDomNode {
                 candidate: cand.clone(),
                 primary_url: resolved_primary.clone(),
                 pattern: pattern.clone(),
                 dom_order,
+                matched_attr,
             });
         }
     }
 
-    let best_candidates = select_winning_container(containers, &container_bonus, &container_depth);
+    let (best_candidates, derived_container_selector, winning_lazy_attrs) =
+        select_winning_container(
+            containers,
+            &container_bonus,
+            &container_depth,
+            &container_selector,
+        );
     let resolved = resolve_page_images(best_candidates, base);
     let blob_total = blob_seen + resolved.blob_urls_seen;
     let raw_total = all_raw_candidates.max(resolved.raw_candidates);
@@ -188,7 +204,81 @@ pub fn extract_chapter_html_adaptive(
         pages: resolved.pages,
         raw_candidates: raw_total,
         blob_urls_seen: blob_total,
+        derived_container_selector,
+        winning_lazy_attrs,
     }
+}
+
+/// Extracts chapter pages directly using a cached CSS selector and ordered lazy-load attribute
+/// list from a learned [`crate::profile::SiteProfile`] (Tier 0 fast path).
+#[must_use]
+pub fn extract_chapter_with_cached_selector(
+    doc: &Html,
+    page_url: &Url,
+    base: &Url,
+    selector_str: &str,
+    lazy_attrs: &[String],
+) -> Option<Chapter> {
+    let sel = Selector::parse(selector_str).ok()?;
+    let mut candidates = Vec::new();
+    let mut blob_seen = 0_usize;
+
+    for el in doc.select(&sel) {
+        if is_inside_chrome(el) || is_declared_too_small(el, MIN_PAGE_DIMENSION_PX) {
+            continue;
+        }
+        let mut urls: Vec<Url> = Vec::new();
+        for attr in lazy_attrs {
+            if let Some(raw_val) = el.value().attr(attr.as_str())
+                && let Some((primary, fb)) = resolve_image_url(base, raw_val)
+            {
+                if !is_ignored_image_url(&primary) && !urls.contains(&primary) {
+                    urls.push(primary);
+                }
+                if let Some(alt) = fb
+                    && !is_ignored_image_url(&alt)
+                    && !urls.contains(&alt)
+                {
+                    urls.push(alt);
+                }
+            }
+        }
+        if urls.is_empty()
+            && let Some((cand, _, _)) =
+                extract_element_candidate(el, page_url, base, &mut blob_seen)
+        {
+            candidates.push(cand);
+        } else if let Some((primary, rest)) = urls.split_first() {
+            candidates.push(RawImageCandidate {
+                raw_url: primary.as_str().to_owned(),
+                fallbacks: rest.iter().map(|u| u.as_str().to_owned()).collect(),
+                referer: page_url.clone(),
+                origin: CandidateOrigin::HtmlImg,
+            });
+        }
+    }
+
+    let resolved = resolve_page_images(candidates, base);
+    if resolved.pages.is_empty() {
+        return None;
+    }
+
+    let nav = extract_prev_next(doc, page_url, base);
+    let manga_url = extract_manga_url_from_chapter(doc, page_url, base);
+    let name = extract_title(doc).unwrap_or_else(|| {
+        extract_chapter_number(page_url.path()).map_or_else(
+            || "Chapter".to_owned(),
+            |n| format!("Chapter {}", format_chapter_num(n)),
+        )
+    });
+    Some(Chapter {
+        url: page_url.clone(),
+        name,
+        images: resolved.pages,
+        prev: nav.prev,
+        next: nav.next,
+        manga_url,
+    })
 }
 
 fn extract_element_candidate(
@@ -196,10 +286,11 @@ fn extract_element_candidate(
     page_url: &Url,
     base: &Url,
     blob_seen: &mut usize,
-) -> Option<(RawImageCandidate, Url)> {
+) -> Option<(RawImageCandidate, Url, Option<&'static str>)> {
     let tag = el.value().name();
     let mut urls: Vec<(Url, Option<Url>)> = Vec::new();
     let mut origin = CandidateOrigin::HtmlImg;
+    let mut first_attr: Option<&'static str> = None;
 
     if tag == "img" || tag == "amp-img" {
         // Check explicit lazy-loading attributes FIRST so high-res `data-original`/`data-src`
@@ -211,6 +302,9 @@ fn extract_element_candidate(
                     continue;
                 }
                 if let Some(pair) = resolve_image_url(base, raw_val) {
+                    if first_attr.is_none() && !is_ignored_image_url(&pair.0) {
+                        first_attr = Some(attr);
+                    }
                     push_unique(&mut urls, pair);
                 }
             }
@@ -239,6 +333,9 @@ fn extract_element_candidate(
             if raw_val.trim().starts_with("blob:") {
                 *blob_seen += 1;
             } else if let Some(pair) = resolve_image_url(base, raw_val) {
+                if first_attr.is_none() && !is_ignored_image_url(&pair.0) {
+                    first_attr = Some("src");
+                }
                 push_unique(&mut urls, pair);
             }
         }
@@ -257,6 +354,7 @@ fn extract_element_candidate(
         if let Some(bg) = el.value().attr("data-bg")
             && let Some(pair) = resolve_image_url(base, bg)
         {
+            first_attr = Some("data-bg");
             push_unique(&mut urls, pair);
         }
         if let Some(style) = el.value().attr("style") {
@@ -289,6 +387,7 @@ fn extract_element_candidate(
             origin,
         },
         primary.clone(),
+        first_attr,
     ))
 }
 
@@ -302,9 +401,11 @@ fn select_winning_container<K: Ord>(
     containers: BTreeMap<K, Vec<ScoredDomNode>>,
     container_bonus: &BTreeMap<K, i64>,
     container_depth: &BTreeMap<K, usize>,
-) -> Vec<RawImageCandidate> {
+    container_selector: &BTreeMap<K, String>,
+) -> (Vec<RawImageCandidate>, Option<String>, Vec<String>) {
     let mut best_score = i64::MIN;
     let mut best_nodes: Vec<ScoredDomNode> = Vec::new();
+    let mut best_selector: Option<String> = None;
 
     for (node_id, mut nodes) in containers {
         let bonus = container_bonus.get(&node_id).copied().unwrap_or(0);
@@ -313,11 +414,59 @@ fn select_winning_container<K: Ord>(
         if score > best_score {
             best_score = score;
             nodes.sort_by_key(|n| n.dom_order);
+            best_selector = container_selector
+                .get(&node_id)
+                .filter(|s| !s.is_empty())
+                .cloned();
             best_nodes = nodes;
         }
     }
 
-    best_nodes.into_iter().map(|n| n.candidate).collect()
+    let mut attr_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for node in &best_nodes {
+        if let Some(attr) = node.matched_attr {
+            *attr_counts.entry(attr).or_insert(0) += 1;
+        }
+    }
+    let mut ranked_attrs: Vec<(&'static str, usize)> = attr_counts.into_iter().collect();
+    ranked_attrs.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let winning_lazy_attrs: Vec<String> = ranked_attrs
+        .into_iter()
+        .map(|(a, _)| a.to_owned())
+        .collect();
+
+    let candidates = best_nodes.into_iter().map(|n| n.candidate).collect();
+    (candidates, best_selector, winning_lazy_attrs)
+}
+
+fn derive_replayable_selector(el: ElementRef<'_>) -> String {
+    let val = el.value();
+    if let Some(id) = val.attr("id").map(str::trim)
+        && is_safe_css_ident(id)
+        && !id.chars().any(|c| c.is_ascii_digit())
+    {
+        return format!("#{id}");
+    }
+    if let Some(cls) = val.attr("class") {
+        let good: Vec<&str> = cls
+            .split_whitespace()
+            .filter(|c| {
+                is_safe_css_ident(c) && c.len() <= 36 && !c.chars().any(|ch| ch.is_ascii_digit())
+            })
+            .take(2)
+            .collect();
+        if !good.is_empty() {
+            return format!("{}.{}", val.name(), good.join("."));
+        }
+    }
+    String::new()
+}
+
+fn is_safe_css_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !s.as_bytes()[0].is_ascii_digit()
 }
 
 fn score_container(nodes: &[ScoredDomNode], semantic_bonus: i64, ancestor_depth: usize) -> i64 {

@@ -6,11 +6,11 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use mangacore::{
-    CancellationToken, CatalogFilterQuery, CatalogPage, CmsKind, HttpClient, JpPortalEngine, Manga,
-    RequestPriority, Resolved, SiteFilterSchema, browse_or_filter_cms, browse_or_search_cms,
-    default_filter_schema_for_adapter, detect_site_structure, jp_portal_catalog,
-    match_builtin_adapter_id, merge_filter_schemas, normalize_source_root, normalize_url,
-    parse::filters::extract_filter_schema_from_html, parse::meta::detect_adult_signals,
+    CancellationToken, CatalogFilterQuery, CatalogPage, CmsKind, HttpClient, Manga,
+    RequestPriority, Resolved, SiteFilterSchema, UpdatedWithinFilter, browse_or_filter_cms,
+    browse_or_search_with_profile, detect_site_structure, merge_filter_schemas,
+    normalize_source_root, normalize_url, parse::filters::extract_filter_schema_from_html,
+    parse::meta::detect_adult_signals,
 };
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -139,25 +139,6 @@ pub(crate) struct AutoRecordDeps {
     pub max_mb: u32,
 }
 
-/// Returns built-in baseline [`SiteFilterSchema`] for known first-party adapters.
-pub(crate) fn default_schema_for_host_or_parser(
-    host: Option<&str>,
-    parser_ref: Option<&str>,
-) -> SiteFilterSchema {
-    let base = default_filter_schema_for_adapter(parser_ref, host);
-    if base.tags.is_empty()
-        && base.filter_endpoint.is_none()
-        && (parser_ref == Some("moetruyen")
-            || host.is_some_and(|h| {
-                mangacore::source::moetruyen::is_moetruyen_host(&h.to_ascii_lowercase())
-            }))
-        && let Ok(url) = Url::parse(&format!("https://{}", host.unwrap_or("moetruyen.net")))
-    {
-        return mangacore::source::moetruyen::moetruyen_filter_schema(&url, None);
-    }
-    base
-}
-
 /// Lists saved sources filtered by visibility bucket (`main_only`, `supplemental_only`, `all`).
 ///
 /// # Errors
@@ -283,14 +264,7 @@ async fn probe_html_filter_schema(
     base_url: &Url,
     kind: Option<CmsKind>,
 ) -> Option<SiteFilterSchema> {
-    let mut candidates = vec![base_url.clone()];
-    if base_url
-        .host_str()
-        .is_some_and(|h| mangacore::source::moetruyen::is_moetruyen_host(&h.to_ascii_lowercase()))
-        && let Ok(manga_url) = base_url.join("/manga")
-    {
-        candidates.insert(0, manga_url);
-    }
+    let candidates = vec![base_url.clone()];
     let mut combined = SiteFilterSchema::default();
     for target in candidates {
         let Ok(Ok(page)) =
@@ -366,7 +340,7 @@ pub(crate) async fn get_web_filter_schema(
     };
     let parsed = normalize_url(url_str).map_err(AppError::from)?;
     let host = parsed.host_str().unwrap_or("");
-    let mut schema = default_schema_for_host_or_parser(Some(host), None);
+    let mut schema = SiteFilterSchema::default();
 
     if let Ok(Some(saved)) = state.db.find_matching_saved_source(None, Some(host)).await
         && let Some(ref json) = saved.filter_schema_json
@@ -441,19 +415,54 @@ pub(crate) async fn browse_saved_source(
     }
 
     let known_schema = build_saved_source_schema(&row);
-    let mut cat = browse_or_filter_cms(
-        state.registry.http(),
-        kind,
-        &base_url,
-        None,
-        row.parser_ref.as_deref(),
-        row.search_template.as_deref(),
-        Some(&known_schema),
-        &effective_filters,
-        target_page,
-    )
-    .await
-    .map_err(AppError::from)?;
+    let learned_profile = match base_url.host_str() {
+        Some(h) => mangacore::ProfileStore::get_by_host(&state.profiles, h)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    let has_extra_filters = !effective_filters.include_tags.is_empty()
+        || !effective_filters.exclude_tags.is_empty()
+        || effective_filters.min_chapters.is_some()
+        || effective_filters.updated_within != UpdatedWithinFilter::Any
+        || !effective_filters.extra.is_empty();
+    let effective_search_tmpl = learned_profile
+        .as_ref()
+        .and_then(|p| p.search_url_template.as_deref())
+        .or(row.search_template.as_deref());
+
+    let mut cat = if !has_extra_filters
+        && learned_profile
+            .as_ref()
+            .is_some_and(|p| p.catalog_api_template.is_some())
+    {
+        browse_or_search_with_profile(
+            state.registry.http(),
+            learned_profile.as_ref(),
+            kind,
+            &base_url,
+            effective_search_tmpl,
+            effective_filters.query.as_deref(),
+            target_page,
+        )
+        .await
+        .map_err(AppError::from)?
+    } else {
+        browse_or_filter_cms(
+            state.registry.http(),
+            kind,
+            &base_url,
+            None,
+            row.parser_ref.as_deref(),
+            effective_search_tmpl,
+            Some(&known_schema),
+            &effective_filters,
+            target_page,
+        )
+        .await
+        .map_err(AppError::from)?
+    };
 
     if cat.site_name.trim().is_empty() || cat.site_name == cat.site.as_storage_key() {
         cat.site_name.clone_from(&row.display_name);
@@ -556,9 +565,6 @@ pub(crate) fn spawn_next_catalog_page_prefetch(
                 }
                 let host = cat.url.host_str().unwrap_or("").to_owned();
                 let mut merged_cat = *cat;
-                let base_schema = default_schema_for_host_or_parser(Some(&host), None);
-                merged_cat.filter_schema =
-                    merge_filter_schemas(Some(&base_schema), merged_cat.filter_schema);
                 if let Ok(Some(cached_host)) = state.db.get_host_filter_schema(&host).await {
                     merged_cat.filter_schema =
                         merge_filter_schemas(Some(&cached_host), merged_cat.filter_schema);
@@ -772,12 +778,19 @@ async fn search_single_source(
         };
     };
     let kind = CmsKind::from_storage_str(&row.source_kind);
+    let learned_profile = match base_url.host_str() {
+        Some(h) => mangacore::ProfileStore::get_by_host(&state.profiles, h)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
     let http = state.registry.http().with_cancellation(cancel);
-    let fut = browse_or_search_cms(
+    let fut = browse_or_search_with_profile(
         &http,
+        learned_profile.as_ref(),
         kind,
         &base_url,
-        row.parser_ref.as_deref(),
         row.search_template.as_deref(),
         Some(query),
         1,
@@ -1003,18 +1016,10 @@ async fn resolve_and_cache_icon(
 }
 
 fn build_saved_source_schema(row: &SavedSourceRow) -> SiteFilterSchema {
-    let host = Url::parse(&row.base_url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned));
-    let builtin = default_schema_for_host_or_parser(host.as_deref(), row.parser_ref.as_deref());
-    match row
-        .filter_schema_json
+    row.filter_schema_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<SiteFilterSchema>(raw).ok())
-    {
-        Some(stored) => merge_filter_schemas(Some(&builtin), stored),
-        None => builtin,
-    }
+        .unwrap_or_default()
 }
 
 fn map_saved_source_view(row: SavedSourceRow, proxy_key: &[u8; 32]) -> SavedSourceView {
@@ -1046,12 +1051,7 @@ fn map_saved_source_view(row: SavedSourceRow, proxy_key: &[u8; 32]) -> SavedSour
     }
 }
 
-fn build_source_key(kind: CmsKind, parser_ref: Option<&str>, base_url: &Url) -> String {
-    if kind == CmsKind::BuiltInAdapter
-        && let Some(id) = parser_ref
-    {
-        return format!("builtin:{id}");
-    }
+fn build_source_key(_kind: CmsKind, _parser_ref: Option<&str>, base_url: &Url) -> String {
     let bare = base_url
         .host_str()
         .unwrap_or("unknown")
@@ -1067,91 +1067,13 @@ fn infer_site_label(url: &Url, hint: &str) -> String {
     hint.to_owned()
 }
 
-/// Read-only descriptor for a built-in official Japanese free manga portal (generic root URL only).
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read-only catalog helper exposed for built-in JP portal introspection and unit tests"
-    )
-)]
-pub(crate) struct BuiltinJpPortalView {
-    pub id: String,
-    pub name: String,
-    pub native_name: String,
-    pub base_url: String,
-    pub engine_group: String,
-    pub language: String,
-    pub search_template: Option<String>,
-}
-
-/// Returns the read-only catalog of all 26 built-in official Japanese free manga portals using
-/// generic root domain URLs only (zero hardcoded works or series IDs).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read-only catalog helper exposed for built-in JP portal introspection and unit tests"
-    )
-)]
-pub(crate) fn list_builtin_jp_portals() -> Vec<BuiltinJpPortalView> {
-    jp_portal_catalog()
-        .iter()
-        .map(|portal| BuiltinJpPortalView {
-            id: portal.id.to_owned(),
-            name: portal.name.to_owned(),
-            native_name: portal.native_name.to_owned(),
-            base_url: portal.base_url.to_owned(),
-            engine_group: match portal.engine {
-                JpPortalEngine::GigaViewer => "web_magazine".to_owned(),
-                JpPortalEngine::Comici => "comic_portal".to_owned(),
-                _ => "official_portal".to_owned(),
-            },
-            language: portal.language.to_owned(),
-            search_template: portal.search_template.map(str::to_owned),
-        })
-        .collect()
-}
-
-fn default_kind_from_hint(_hint: &str, url: &Url) -> CmsKind {
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-    if match_builtin_adapter_id(&host).is_some() {
-        return CmsKind::BuiltInAdapter;
-    }
+fn default_kind_from_hint(_hint: &str, _url: &Url) -> CmsKind {
     CmsKind::UniversalHeuristic
 }
 
 #[cfg(test)]
 mod tests {
     use url::Url;
-
-    use super::list_builtin_jp_portals;
-
-    #[test]
-    fn builtin_jp_portals_catalog_exposes_26_generic_root_domains() {
-        let portals = list_builtin_jp_portals();
-        assert_eq!(
-            portals.len(),
-            26,
-            "must expose all 26 official Japanese portals"
-        );
-        for portal in portals {
-            let parsed = Url::parse(&portal.base_url).expect("valid generic portal URL");
-            assert!(
-                parsed.path() == "/" || parsed.path() == "/manga/official",
-                "portal {} must expose only a generic root domain URL (got {})",
-                portal.id,
-                portal.base_url
-            );
-            assert_eq!(
-                portal.language, "ja",
-                "portal {} language must be 'ja'",
-                portal.id
-            );
-        }
-    }
 
     #[tokio::test]
     async fn catalog_prefetch_generation_signals_cancellation_when_bumped() {
@@ -1176,12 +1098,12 @@ mod tests {
 
     #[test]
     fn unfiltered_catalog_url_guard_blocks_filtered_prefetch_poisoning() {
-        use super::{default_schema_for_host_or_parser, is_unfiltered_catalog_url};
+        use super::is_unfiltered_catalog_url;
 
         for ok_url in [
-            "https://truyenqq.com.vn/truyen-moi-cap-nhat/trang-2.html",
-            "https://mangadex.org/titles?page=2",
-            "https://moetruyen.net/manga?page=3",
+            "https://alpha.example.invalid/latest/page-2.html",
+            "https://beta.example.invalid/titles?page=2",
+            "https://gamma.example.invalid/manga?page=3",
         ] {
             let parsed = Url::parse(ok_url).expect("valid url");
             assert!(
@@ -1191,11 +1113,11 @@ mod tests {
         }
 
         for filtered_url in [
-            "https://truyenqq.com.vn/tim-kiem-nang-cao/trang-2.html?category=26&status=-1",
-            "https://truyenqq.com.vn/the-loai/action-26/trang-2.html",
-            "https://mangadex.org/titles?includedTags[]=391b0423-d847-456f-aff0-8b0cfc03066b&page=2",
-            "https://moetruyen.net/genres/action?page=2",
-            "https://example.com/?s=hero&page=2",
+            "https://alpha.example.invalid/search/page-2.html?category=26&status=-1",
+            "https://alpha.example.invalid/genre/action/page-2.html",
+            "https://beta.example.invalid/titles?includedTags[]=action&page=2",
+            "https://gamma.example.invalid/genres/action?page=2",
+            "https://example.invalid/?s=hero&page=2",
         ] {
             let parsed = Url::parse(filtered_url).expect("valid url");
             assert!(
@@ -1203,15 +1125,5 @@ mod tests {
                 "filtered/tag/search URL must never overwrite unfiltered source cache: {filtered_url}"
             );
         }
-
-        let moe = default_schema_for_host_or_parser(Some("moetruyen.net"), Some("moetruyen"));
-        assert_eq!(
-            moe.filter_endpoint.as_deref(),
-            Some("https://moetruyen.net/manga")
-        );
-        let md = default_schema_for_host_or_parser(Some("mangadex.org"), Some("mangadex"));
-        assert_ne!(md.tags.len(), 0);
-        let tqq = default_schema_for_host_or_parser(Some("truyenqq.com.vn"), Some("truyenqq"));
-        assert_ne!(tqq.tags.len(), 0);
     }
 }

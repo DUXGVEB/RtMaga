@@ -39,7 +39,6 @@
   import LatticeLoader from "../lib/components/LatticeLoader.svelte";
   import SourceDiagnosticCard from "../lib/components/SourceDiagnosticCard.svelte";
   import {
-    inferScanlationGroup,
     resolveFlexCardStrings,
     type FlexCardDictionary,
   } from "../lib/flexCard";
@@ -455,9 +454,6 @@
   );
   const chaptersReadCount = $derived(
     manga ? manga.chapters.filter((c) => c.read).length : 0
-  );
-  const resolvedScanlationGroup = $derived(
-    manga ? inferScanlationGroup(manga.scanlationGroup, manga.chapters) : null
   );
 
   const combinedTags = $derived(() => {
@@ -2059,9 +2055,6 @@
     tags={combinedTags().map((item) => item.label)}
     totalChapters={manga.chapters.length}
     chaptersRead={chaptersReadCount}
-    scanlationGroup={resolvedScanlationGroup}
-    status={manga.status}
-    ageRating={manga.ageRating}
     anchorRect={flexShareAnchorRect}
     anchorRadius={flexShareAnchorRadius}
     onMorphProgress={handleFlexMorphProgress}

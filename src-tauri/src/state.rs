@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 
 use crate::cache::{CatalogCache, ChapterCache, ImageCache};
 use crate::repo::Database;
+use crate::repo::site_profiles::SqliteProfileStore;
 use crate::services::ai::AiEngine;
 use crate::services::app_release::AppReleaseInfo;
 use crate::services::extension_runtime::ExtensionRuntimePool;
@@ -23,7 +24,9 @@ pub(crate) struct AppState {
     pub data_dir: PathBuf,
     /// Local SQLite database handle.
     pub db: Database,
-    /// Multi-tier manga URL resolver and shared HTTP client.
+    /// Self-learning, self-healing per-host extraction profile store backed by SQLite `site_profiles`.
+    pub profiles: SqliteProfileStore,
+    /// Domain-agnostic Adaptive Source Engine facade and shared HTTP client.
     pub registry: Registry,
     /// Disk-backed LRU image cache.
     pub images: ImageCache,
@@ -66,6 +69,7 @@ impl AppState {
     pub(crate) fn new(
         data_dir: PathBuf,
         db: Database,
+        profiles: SqliteProfileStore,
         registry: Registry,
         images: ImageCache,
         settings: Settings,
@@ -85,6 +89,7 @@ impl AppState {
         Arc::new(Self {
             data_dir,
             db,
+            profiles,
             registry,
             images,
             chapters: ChapterCache::new(),

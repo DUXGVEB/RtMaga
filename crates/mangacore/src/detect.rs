@@ -38,6 +38,8 @@ static BODY_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("body").expect("valid body selector"));
 static ROOT_SHELL_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("#__next, #__nuxt, #app, #root").expect("valid shell sel"));
+static CANVAS_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("canvas").expect("valid canvas selector"));
 
 static IMG_ATTR_HINTS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:chapterImages|pageList|chapter_preloaded_images|ts_reader\.run|__NEXT_DATA__|__NUXT__)")
@@ -133,6 +135,8 @@ pub struct PageAnalysis {
     pub signals: Vec<String>,
     /// `true` when page requires JS execution/hydration to render comic content.
     pub js_shell_detected: bool,
+    /// `true` when page renders pages onto `<canvas>`, `blob:` URIs, or tile-scrambled viewers.
+    pub canvas_or_scramble_detected: bool,
     /// Detected authentication, verification, paywall, geo, or DRM gate, if any.
     pub access_gate: Option<AccessGateKind>,
     /// `true` when the payload appears to be binary/protobuf or non-JSON API data.
@@ -144,6 +148,10 @@ pub struct PageAnalysis {
 /// Analyzes URL patterns, redirects, metadata, DOM structure, scripts, and access gates to
 /// classify any fetched page and attach confidence + diagnostic signals.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "combines access-gate, canvas/scramble, JS-shell, and comic-structure classifiers"
+)]
 pub fn analyze_html_page(ctx: PageInspectInput<'_>) -> PageAnalysis {
     let mut signals = Vec::new();
     let lower_html = ctx.html.to_ascii_lowercase();
@@ -172,6 +180,7 @@ pub fn analyze_html_page(ctx: PageInspectInput<'_>) -> PageAnalysis {
             confidence: 0.75,
             signals,
             js_shell_detected: false,
+            canvas_or_scramble_detected: false,
             access_gate: None,
             non_json_api_payload: true,
             metadata: PageMetadataHints::default(),
@@ -192,6 +201,7 @@ pub fn analyze_html_page(ctx: PageInspectInput<'_>) -> PageAnalysis {
         EmbeddedStatePresence::Absent
     };
     let js_shell = detect_js_shell(ctx.doc, &lower_html, imgs.len(), chapters.len());
+    let canvas_or_scramble = detect_canvas_or_scramble(ctx.doc, &lower_html, imgs.len());
     let catalog_cards = ctx.doc.select(&CARD_LINK_SEL).count();
 
     let access_gate = detect_access_gate(
@@ -215,6 +225,7 @@ pub fn analyze_html_page(ctx: PageInspectInput<'_>) -> PageAnalysis {
             confidence: 0.9,
             signals,
             js_shell_detected: js_shell,
+            canvas_or_scramble_detected: canvas_or_scramble,
             access_gate: Some(gate),
             non_json_api_payload: false,
             metadata: extract_metadata_hints(ctx.doc, &base, &lower_html, 0),
@@ -239,6 +250,9 @@ pub fn analyze_html_page(ctx: PageInspectInput<'_>) -> PageAnalysis {
     if js_shell {
         signals.push("js_spa_shell_detected".to_owned());
     }
+    if canvas_or_scramble {
+        signals.push("canvas_or_scramble_viewer_detected".to_owned());
+    }
 
     let chapter_img_count = if page_kind == UrlKind::ChapterPage {
         imgs.len()
@@ -251,6 +265,7 @@ pub fn analyze_html_page(ctx: PageInspectInput<'_>) -> PageAnalysis {
         confidence,
         signals,
         js_shell_detected: js_shell,
+        canvas_or_scramble_detected: canvas_or_scramble,
         access_gate: None,
         non_json_api_payload: false,
         metadata: extract_metadata_hints(ctx.doc, &base, &lower_html, chapter_img_count),
@@ -468,8 +483,8 @@ fn detect_access_gate(
         signals.push("verification_challenge_markers".to_owned());
         return Some(AccessGateKind::Verification);
     }
-    if looks_like_drm_imgx(lower_html) && img_count == 0 {
-        signals.push("drm_or_imgx_canvas_taint".to_owned());
+    if looks_like_drm(lower_html) && img_count == 0 {
+        signals.push("eme_widevine_drm_markers".to_owned());
         return Some(AccessGateKind::DrmProtected);
     }
     let visible_main_lower = extract_visible_main_text_lower(ctx.doc);
@@ -511,13 +526,40 @@ fn looks_like_verification_gate(lower_html: &str, img_count: usize, chapter_coun
         || (lower_html.contains("g-recaptcha") && lower_html.contains("challenge"))
 }
 
-fn looks_like_drm_imgx(lower_html: &str) -> bool {
-    let has_imgx = (lower_html.contains("t.truyen.moe/taint.png") || lower_html.contains("imgx"))
-        && (lower_html.contains("taint") || lower_html.contains("storagekey"));
-    let has_drm = lower_html.contains("widevine")
+fn detect_canvas_or_scramble(doc: &Html, lower_html: &str, img_count: usize) -> bool {
+    if img_count >= 3 {
+        return false;
+    }
+    let has_reader_canvas = doc.select(&CANVAS_SEL).any(|el| {
+        if is_hidden_or_chrome_subtree(el) {
+            return false;
+        }
+        let declared_w = el.value().attr("width").and_then(|v| v.parse::<u32>().ok());
+        let declared_h = el
+            .value()
+            .attr("height")
+            .and_then(|v| v.parse::<u32>().ok());
+        if declared_w.is_some_and(|w| w < 200) || declared_h.is_some_and(|h| h < 200) {
+            return false;
+        }
+        true
+    });
+    if has_reader_canvas {
+        return true;
+    }
+    let has_blob_img = lower_html.contains("src=\"blob:") || lower_html.contains("src='blob:");
+    let has_canvas_draw_script = (lower_html.contains("getcontext('2d')")
+        || lower_html.contains("getcontext(\"2d\")")
+        || lower_html.contains("createimagebitmap"))
+        && lower_html.contains("drawimage");
+    has_blob_img || has_canvas_draw_script
+}
+
+fn looks_like_drm(lower_html: &str) -> bool {
+    lower_html.contains("widevine")
         || lower_html.contains("encrypted media extensions")
-        || lower_html.contains("drm protected");
-    has_imgx || has_drm
+        || lower_html.contains("requestmediakeysystemaccess")
+        || lower_html.contains("drm protected")
 }
 
 fn looks_like_paywall(
@@ -880,6 +922,23 @@ mod tests {
         assert!(
             !detect_js_shell(&ssr_doc, &ssr_html.to_lowercase(), 0, 0),
             "SSR page with substantial visible prose must not be treated as empty JS shell"
+        );
+    }
+
+    #[test]
+    fn canvas_detector_ignores_tiny_or_chrome_canvases_while_catching_reader_canvas() {
+        let chrome_html = r#"<html><body><header><canvas width="800" height="400"></canvas></header><main><canvas width="48" height="48"></canvas></main></body></html>"#;
+        let chrome_doc = Html::parse_document(chrome_html);
+        assert!(
+            !detect_canvas_or_scramble(&chrome_doc, &chrome_html.to_lowercase(), 0),
+            "header/chrome or tiny icon canvases must not misroute page into CanvasStream"
+        );
+
+        let reader_html = r#"<html><body><main><canvas class="page" width="800" height="1200"></canvas></main></body></html>"#;
+        let reader_doc = Html::parse_document(reader_html);
+        assert!(
+            detect_canvas_or_scramble(&reader_doc, &reader_html.to_lowercase(), 0),
+            "large visible reader canvas must trigger canvas_or_scramble_detected"
         );
     }
 }

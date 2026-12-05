@@ -704,8 +704,6 @@
 
   function friendlyKind(kind: string): string {
     switch (kind) {
-      case "builtin_adapter":
-        return "Built-in";
       case "madara":
         return "Madara";
       case "manga_themesia":
@@ -714,16 +712,12 @@
         return "WPComics";
       case "flat_gallery":
         return "Gallery";
-      case "mangadex_api":
-        return "API v5";
-      case "comick_api":
-        return "Comick API";
       case "fool_slide":
         return "FoolSlide";
       case "browser_only":
         return "Browser";
       default:
-        return "Auto";
+        return "Adaptive";
     }
   }
 

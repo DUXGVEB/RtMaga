@@ -10,9 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use reqwest::cookie::Jar;
+use reqwest::cookie::{CookieStore as _, Jar};
 use reqwest::header::{
-    ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, ORIGIN, REFERER,
+    ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, REFERER,
     RETRY_AFTER, USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
@@ -26,9 +26,6 @@ use crate::diagnostics::SourceErrorCode;
 use crate::doh::{DohConfig, DohResolver};
 use crate::error::{ClassifiedFailureDetail, ScrapeError};
 use crate::resolver::{ImageValidationError, inspect_image_bytes};
-use crate::source::jp::{
-    is_jp_portal_or_cdn_host, jp_portal_default_referer, jp_portal_required_headers,
-};
 use crate::throttle::{BandwidthLimiter, DEFAULT_MAX_CONCURRENT_PER_HOST, HostConcurrencyLimiter};
 
 /// Realistic desktop browser User-Agent used for page and image requests.
@@ -1195,6 +1192,17 @@ impl HttpClient {
         }
     }
 
+    /// Returns the active `Cookie` header string stored for `url`, if any (used to seed Tier 3
+    /// offscreen `WebView` sessions without logging raw cookie values).
+    #[must_use]
+    pub fn cookie_header_for(&self, url: &Url) -> Option<String> {
+        self.inner
+            .jar
+            .cookies(url)
+            .and_then(|val| val.to_str().ok().map(str::to_owned))
+            .filter(|s| !s.trim().is_empty())
+    }
+
     /// Returns `true` when session cookies have been recorded for `url`'s host or parent domain.
     #[must_use]
     pub fn has_session_cookies_for(&self, url: &Url) -> bool {
@@ -1535,6 +1543,50 @@ impl HttpClient {
     /// `Origin`, or `X-Requested-With`) while enforcing SSRF checks, proxy/DoH routing,
     /// concurrency limits, and bandwidth caps.
     ///
+    /// Fetches a text/JSON endpoint applying optional `Referer` and learned profile headers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError`] on disallowed host, proxy error, rate limit, HTTP status, or transport error.
+    pub async fn fetch_text_with_profile_headers(
+        &self,
+        url: &Url,
+        referer: Option<&Url>,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<FetchedPage, ScrapeError> {
+        let mut owned_pairs: Vec<(String, String)> = Vec::with_capacity(headers.len() + 2);
+        let mut has_referer = false;
+        let mut has_accept = false;
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("referer") {
+                has_referer = true;
+            } else if k.eq_ignore_ascii_case("accept") {
+                has_accept = true;
+            }
+            owned_pairs.push((k.clone(), v.clone()));
+        }
+        if !has_referer && let Some(ref_url) = referer {
+            owned_pairs.push(("Referer".to_owned(), ref_url.as_str().to_owned()));
+        }
+        if !has_accept {
+            owned_pairs.push((
+                "Accept".to_owned(),
+                "application/json, text/html;q=0.9, */*;q=0.8".to_owned(),
+            ));
+        }
+        let borrowed: Vec<(&str, &str)> = owned_pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        self.fetch_text_with_headers(url, &borrowed, "adaptive_profile")
+            .await
+    }
+
+    /// Applies an adaptive per-host concurrency limit (e.g. learned from `SiteProfile` or HTTP 429).
+    pub fn set_host_concurrency_cap(&self, host: &str, max_in_flight: usize) {
+        self.inner.img_limiter.set_host_limit(host, max_in_flight);
+    }
+
     /// # Errors
     ///
     /// Returns [`ScrapeError`] on disallowed host, proxy error, rate limit, HTTP status, or transport error.
@@ -2146,74 +2198,33 @@ fn origin_referer_for_url(url: &Url) -> Option<String> {
     origin_only_for_url(url).map(|origin| format!("{origin}/"))
 }
 
-const MANGADEX_CDN_HOST: &str = "uploads.mangadex.org";
-const MANGADEX_CDN_MAX_IN_FLIGHT: usize = 3;
-const DEFAULT_PROXY_IMAGE_MAX_IN_FLIGHT: usize = 16;
-
-fn is_mangadex_cdn_host(host: &str) -> bool {
-    host == MANGADEX_CDN_HOST
-        || (host.len() > "mangadex.network".len()
-            && host.ends_with("mangadex.network")
-            && host.as_bytes()[host.len() - "mangadex.network".len() - 1] == b'.')
-}
+const DEFAULT_PROXY_IMAGE_MAX_IN_FLIGHT: usize = 8;
 
 /// Returns the maximum number of concurrent upstream image fetches the local image proxy
-/// should permit for `url`'s host.
+/// should permit for `url`'s host (generic default; adaptive per-host caps come from `SiteProfile`).
 #[must_use]
-pub fn proxy_image_max_in_flight(url: &Url) -> usize {
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    if host == MANGADEX_CDN_HOST {
-        MANGADEX_CDN_MAX_IN_FLIGHT
-    } else {
-        DEFAULT_PROXY_IMAGE_MAX_IN_FLIGHT
-    }
+pub fn proxy_image_max_in_flight(_url: &Url) -> usize {
+    DEFAULT_PROXY_IMAGE_MAX_IN_FLIGHT
 }
 
-/// Resolves canonical `Referer` and outbound request headers for image proxy fetches
-/// against upstream hosts that enforce strict referer and explicit `User-Agent` checks.
+/// Resolves outbound `Referer` and headers for image proxy fetches strictly from signed/learned
+/// request metadata without domain-hardcoded overrides.
 #[must_use]
 pub fn resolve_proxy_image_headers(
-    url: &Url,
+    _url: &Url,
     referer: Option<&Url>,
     headers: &BTreeMap<String, String>,
 ) -> (Option<Url>, BTreeMap<String, String>) {
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    let mut effective_headers = headers.clone();
-    if !is_mangadex_cdn_host(&host) {
-        return (referer.cloned(), effective_headers);
-    }
-    effective_headers.retain(|key, _| !key.eq_ignore_ascii_case("referer"));
-    effective_headers.insert(
-        "User-Agent".to_owned(),
-        format!("RtMaga/{}", env!("CARGO_PKG_VERSION")),
-    );
-    (Url::parse("https://mangadex.org/").ok(), effective_headers)
+    (referer.cloned(), headers.clone())
 }
 
-fn platform_default_referer(url: &Url) -> Option<String> {
-    let host = url.host_str()?.to_ascii_lowercase();
-    if let Some(base) = jp_portal_default_referer(&host) {
-        return if base.ends_with('/') || base.matches('/').count() >= 3 {
-            Some(base.to_owned())
-        } else {
-            Some(format!("{base}/"))
-        };
-    }
-    if is_mangadex_cdn_host(&host) {
-        return Some("https://mangadex.org/".to_owned());
-    }
-    None
-}
-
-/// Resolves platform-required `Referer`, `User-Agent`, `Origin`, and portal-specific headers for
-/// an outbound request without ever overwriting explicit adapter-supplied headers.
+/// Resolves safe `Referer`, `User-Agent`, and explicit headers for an outbound request without
+/// any hardcoded website rules.
 ///
 /// Precedence:
-/// 1. Explicit adapter headers in `explicit_headers` (case-insensitive, safe headers only).
+/// 1. Explicit headers in `explicit_headers` (case-insensitive, safe headers only).
 /// 2. Explicit `referer` argument when no `Referer` header was supplied.
-/// 3. Canonical platform default referer (covering all 26 official JP portals, JP image CDNs,
-///    and known external CDNs) and `default_user_agent` / [`DEFAULT_USER_AGENT`].
-/// 4. Clean URL origin referer (`scheme://host[:port]/`).
+/// 3. Clean URL origin referer (`scheme://host[:port]/`) and `default_user_agent` / [`DEFAULT_USER_AGENT`].
 #[must_use]
 pub fn resolve_request_headers(
     url: &Url,
@@ -2252,51 +2263,10 @@ pub fn resolve_request_headers(
             if let Ok(val) = HeaderValue::from_str(ref_url.as_str()) {
                 out.insert(REFERER, val);
             }
-        } else if let Some(default_ref) = platform_default_referer(url) {
-            if let Ok(val) = HeaderValue::from_str(&default_ref) {
-                out.insert(REFERER, val);
-            }
         } else if let Some(origin_ref) = origin_referer_for_url(url)
             && let Ok(val) = HeaderValue::from_str(&origin_ref)
         {
             out.insert(REFERER, val);
-        }
-    }
-
-    let url_host = url.host_str().map(str::to_ascii_lowercase);
-    let ref_host = out
-        .get(REFERER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| Url::parse(s).ok())
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-
-    for host in [url_host.as_deref(), ref_host.as_deref()]
-        .into_iter()
-        .flatten()
-    {
-        for &(k, v) in jp_portal_required_headers(host) {
-            if let (Ok(name), Ok(val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(v),
-            ) && !out.contains_key(&name)
-            {
-                out.insert(name, val);
-            }
-        }
-    }
-
-    let is_jp = url_host.as_deref().is_some_and(is_jp_portal_or_cdn_host)
-        || ref_host.as_deref().is_some_and(is_jp_portal_or_cdn_host);
-    if is_jp && !out.contains_key(ORIGIN) {
-        let origin_source = out
-            .get(REFERER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| Url::parse(s).ok())
-            .unwrap_or_else(|| url.clone());
-        if let Some(origin) = origin_only_for_url(&origin_source)
-            && let Ok(val) = HeaderValue::from_str(&origin)
-        {
-            out.insert(ORIGIN, val);
         }
     }
 
@@ -4812,80 +4782,38 @@ mod tests {
     }
 
     #[test]
-    fn resolve_request_headers_injects_platform_defaults_without_overwriting_explicit_adapter_headers()
-     {
-        // 1. All 26 built-in JP portals receive realistic UA, Referer, and Origin defaults.
-        for portal in crate::source::jp::jp_portal_catalog() {
-            let url = Url::parse(portal.base_url).expect("valid JP portal base_url");
-            let headers = resolve_request_headers(&url, None, &BTreeMap::new(), DEFAULT_USER_AGENT);
-            assert_eq!(
-                headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
-                Some(DEFAULT_USER_AGENT),
-                "portal {} must receive DEFAULT_USER_AGENT when omitted",
-                portal.id
-            );
-            assert!(
-                headers.contains_key(REFERER),
-                "portal {} must receive default Referer",
-                portal.id
-            );
-            assert!(
-                headers.contains_key(ORIGIN),
-                "portal {} must receive default Origin",
-                portal.id
-            );
-        }
-
-        // 2. Platform-required extra headers are injected for pixiv Comic and GANMA! CDNs.
-        let pixiv_cdn = Url::parse("https://i.pximg.net/c/page01.jpg").unwrap();
-        let pixiv_headers =
-            resolve_request_headers(&pixiv_cdn, None, &BTreeMap::new(), DEFAULT_USER_AGENT);
-        assert_eq!(
-            pixiv_headers.get(REFERER).and_then(|v| v.to_str().ok()),
-            Some("https://comic.pixiv.net/"),
-            "pximg CDN must inherit comic.pixiv.net Referer"
-        );
-        assert_eq!(
-            pixiv_headers
-                .get("x-requested-with")
-                .and_then(|v| v.to_str().ok()),
-            Some("pixivcomic"),
-            "pximg CDN must receive X-Requested-With: pixivcomic"
-        );
-
-        let ganma_img = Url::parse("https://cdn.ganma.jp/pages/1.jpg").unwrap();
-        let ganma_headers =
-            resolve_request_headers(&ganma_img, None, &BTreeMap::new(), DEFAULT_USER_AGENT);
-        assert_eq!(
-            ganma_headers.get("x-from").and_then(|v| v.to_str().ok()),
-            Some("https://ganma.jp/web"),
-            "GANMA! CDN must receive X-From header"
-        );
-
-        // 3. Explicit adapter Referer and User-Agent must NEVER be overwritten.
+    fn resolve_request_headers_preserves_explicit_profile_headers_and_falls_back_to_origin() {
         let mut explicit = BTreeMap::new();
         explicit.insert(
             "Referer".to_owned(),
-            "https://custom-adapter.example/episode/42".to_owned(),
+            "https://custom-source.example/episode/42".to_owned(),
         );
-        explicit.insert("User-Agent".to_owned(), "RtMaga-MangaDex/4.0".to_owned());
-        let api_url = Url::parse("https://api.mangadex.org/manga").unwrap();
-        let explicit_ref = Url::parse("https://ignored-fallback.example/").unwrap();
+        explicit.insert("User-Agent".to_owned(), "RtMaga-Adaptive/4.0".to_owned());
+        explicit.insert("X-Requested-With".to_owned(), "XMLHttpRequest".to_owned());
+        let api_url = Url::parse("https://api.example.invalid/manga").expect("valid synthetic url");
+        let fallback_ref = Url::parse("https://ignored-fallback.example/").expect("valid url");
         let resolved =
-            resolve_request_headers(&api_url, Some(&explicit_ref), &explicit, DEFAULT_USER_AGENT);
+            resolve_request_headers(&api_url, Some(&fallback_ref), &explicit, DEFAULT_USER_AGENT);
         assert_eq!(
             resolved.get(REFERER).and_then(|v| v.to_str().ok()),
-            Some("https://custom-adapter.example/episode/42"),
-            "explicit adapter Referer must never be overwritten"
+            Some("https://custom-source.example/episode/42"),
+            "explicit Referer must never be overwritten"
         );
         assert_eq!(
             resolved.get(USER_AGENT).and_then(|v| v.to_str().ok()),
-            Some("RtMaga-MangaDex/4.0"),
-            "explicit adapter User-Agent must never be overwritten"
+            Some("RtMaga-Adaptive/4.0"),
+            "explicit User-Agent must never be overwritten"
+        );
+        assert_eq!(
+            resolved
+                .get("x-requested-with")
+                .and_then(|v| v.to_str().ok()),
+            Some("XMLHttpRequest"),
+            "safe custom profile headers must be forwarded"
         );
 
-        // 4. Generic external host falls back cleanly to origin Referer + DEFAULT_USER_AGENT.
-        let generic_url = Url::parse("https://cdn.generic-manga.org/ch1/01.webp").unwrap();
+        let generic_url =
+            Url::parse("https://cdn.generic-manga.org/ch1/01.webp").expect("valid url");
         let generic_headers = resolve_request_headers(&generic_url, None, &BTreeMap::new(), "");
         assert_eq!(
             generic_headers.get(REFERER).and_then(|v| v.to_str().ok()),
@@ -4902,84 +4830,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_client_enforces_conservative_per_host_image_concurrency_cap() {
+    async fn http_client_enforces_domain_agnostic_per_host_image_concurrency_cap() {
         let client = HttpClient::with_policy(HttpPolicy {
             max_conn_per_host: 8,
             ..HttpPolicy::default()
         })
         .expect("valid policy");
-        let jp_url = Url::parse("https://cdn-ak-img.shonenjumpplus.com/p1.jpg").unwrap();
-        let ext_url = Url::parse("https://images.example-manga.org/p1.jpg").unwrap();
-
+        let ext_url = Url::parse("https://images.example-manga.org/p1.jpg").expect("valid url");
         assert_eq!(
             client
                 .inner
                 .img_limiter
-                .effective_limit_for_host(jp_url.host_str().unwrap()),
-            crate::throttle::JP_PORTAL_MAX_CONCURRENT_PER_HOST,
-            "JP portal image fetches must clamp at 3 concurrent requests even when policy is higher"
-        );
-        assert_eq!(
-            client
-                .inner
-                .img_limiter
-                .effective_limit_for_host(ext_url.host_str().unwrap()),
+                .effective_limit_for_host(ext_url.host_str().expect("host")),
             DEFAULT_MAX_CONCURRENT_PER_HOST,
-            "external image fetches must clamp at 4 concurrent requests and never double to 8-12"
+            "external image fetches must clamp at default 4 concurrent requests"
         );
-    }
 
-    #[test]
-    fn mangadex_cdn_proxy_requests_use_canonical_referer_ua_and_concurrency_cap() {
-        let url = Url::parse("https://uploads.mangadex.org/data/abc/page-01.jpg")
-            .expect("valid synthetic CDN url");
-        let mismatched =
-            Url::parse("https://reader.example.invalid/chapter/1").expect("valid synthetic url");
+        let url = Url::parse("https://cdn.example.invalid/page-01.jpg").expect("valid url");
+        let page_ref = Url::parse("https://reader.example.invalid/chapter/1").expect("valid url");
         let mut headers = BTreeMap::new();
         headers.insert(
-            "Referer".to_owned(),
-            "https://reader.example.invalid/chapter/1".to_owned(),
+            "Origin".to_owned(),
+            "https://reader.example.invalid".to_owned(),
         );
-        headers.insert("Origin".to_owned(), "https://mangadex.org".to_owned());
-
         assert_eq!(
             proxy_image_max_in_flight(&url),
-            MANGADEX_CDN_MAX_IN_FLIGHT,
-            "MangaDex CDN host must cap concurrent proxy fetches at 3"
-        );
-        let (referer, resolved_headers) =
-            resolve_proxy_image_headers(&url, Some(&mismatched), &headers);
-        assert_eq!(
-            referer.as_ref().map(Url::as_str),
-            Some("https://mangadex.org/"),
-            "MangaDex CDN host must use canonical site referer"
-        );
-        assert!(
-            !resolved_headers
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case("referer")),
-            "stale explicit Referer header must be stripped for MangaDex CDN"
-        );
-        let expected_ua = format!("RtMaga/{}", env!("CARGO_PKG_VERSION"));
-        assert_eq!(
-            resolved_headers.get("User-Agent").map(String::as_str),
-            Some(expected_ua.as_str()),
-            "MangaDex CDN host must receive explicit RtMaga User-Agent"
-        );
-
-        let other =
-            Url::parse("https://cdn.example.invalid/page.jpg").expect("valid synthetic url");
-        assert_eq!(
-            proxy_image_max_in_flight(&other),
             DEFAULT_PROXY_IMAGE_MAX_IN_FLIGHT,
             "generic image hosts keep default proxy concurrency cap"
         );
-        let (other_referer, _) =
-            resolve_proxy_image_headers(&other, Some(&mismatched), &resolved_headers);
+        let (referer, resolved_headers) =
+            resolve_proxy_image_headers(&url, Some(&page_ref), &headers);
         assert_eq!(
-            other_referer.as_ref().map(Url::as_str),
+            referer.as_ref().map(Url::as_str),
             Some("https://reader.example.invalid/chapter/1"),
-            "non-MangaDex hosts must keep their signed referer"
+            "signed referer must be preserved verbatim without domain hardcoding"
+        );
+        assert_eq!(
+            resolved_headers.get("Origin").map(String::as_str),
+            Some("https://reader.example.invalid"),
+            "explicit headers must be preserved verbatim"
         );
     }
 }

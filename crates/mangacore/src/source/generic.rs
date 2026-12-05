@@ -201,10 +201,7 @@ impl GenericSource {
     ) -> Result<CatalogPage, ScrapeError> {
         let doc = Html::parse_document(html);
         let base = effective_base_url(&doc, page_url);
-        let host = page_url
-            .host_str()
-            .unwrap_or("unknown")
-            .to_ascii_lowercase();
+        let host = normalize_catalog_host(page_url.host_str().unwrap_or("unknown"));
 
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
@@ -219,7 +216,7 @@ impl GenericSource {
             let Some(url) = abs_url(&base, href) else {
                 continue;
             };
-            if url.host_str().unwrap_or("").to_ascii_lowercase() != host {
+            if normalize_catalog_host(url.host_str().unwrap_or("")) != host {
                 continue;
             }
             if url.path() == page_url.path() || url.path().trim_matches('/').is_empty() {
@@ -535,7 +532,7 @@ fn discover_category_links(doc: &Html, base: &Url, host: &str) -> Vec<NavLink> {
         let Some(u) = abs_url(base, href) else {
             continue;
         };
-        if u.host_str().unwrap_or("").to_ascii_lowercase() != host {
+        if normalize_catalog_host(u.host_str().unwrap_or("")) != host {
             continue;
         }
         let path_low = u.path().to_ascii_lowercase();
@@ -575,6 +572,15 @@ fn discover_category_links(doc: &Html, base: &Url, host: &str) -> Vec<NavLink> {
         }
     }
     out
+}
+
+fn normalize_catalog_host(host: &str) -> String {
+    let lower = host.trim().to_ascii_lowercase();
+    let without_www = lower.strip_prefix("www.").unwrap_or(&lower);
+    without_www
+        .strip_prefix("m.")
+        .unwrap_or(without_www)
+        .to_owned()
 }
 
 fn find_generic_card_ancestor(anchor: ElementRef<'_>) -> ElementRef<'_> {

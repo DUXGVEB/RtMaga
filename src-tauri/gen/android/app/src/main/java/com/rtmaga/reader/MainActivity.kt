@@ -115,9 +115,11 @@ class MainActivity : TauriActivity() {
     if (isFinishing) {
       mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
       AiRuntimePlugin.hardUnloadActiveInstance()
+      OffscreenWebViewPlugin.abortActiveSession()
       StorageCleaner.purgeTransientPageCache(applicationContext)
     } else if (!isChangingConfigurations) {
-      // Keep model weights warm across brief app switches; unload after grace window if still hidden.
+      // Abort ephemeral offscreen WebView when backgrounded; keep AI weights warm across brief switches.
+      OffscreenWebViewPlugin.abortActiveSession()
       mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
       mainHandler.postDelayed(aiBackgroundUnloadRunnable, AI_BACKGROUND_UNLOAD_DELAY_MS)
     }
@@ -152,6 +154,7 @@ class MainActivity : TauriActivity() {
     pendingLayoutReassert = null
     mainHandler.removeCallbacksAndMessages(null)
     AiRuntimePlugin.hardUnloadActiveInstance()
+    OffscreenWebViewPlugin.abortActiveSession()
     StorageCleaner.purgeTransientPageCache(applicationContext)
     restoreSystemBars()
     super.onDestroy()
@@ -166,6 +169,7 @@ class MainActivity : TauriActivity() {
     if (severeMemoryPressure) {
       mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
       AiRuntimePlugin.hardUnloadActiveInstance()
+      OffscreenWebViewPlugin.abortActiveSession()
       if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
         webViewRef?.clearCache(false)
       }
@@ -175,6 +179,7 @@ class MainActivity : TauriActivity() {
   override fun onLowMemory() {
     super.onLowMemory()
     AiRuntimePlugin.hardUnloadActiveInstance()
+    OffscreenWebViewPlugin.abortActiveSession()
   }
 
   private fun configureCutoutAndWindow() {

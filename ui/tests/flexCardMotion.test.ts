@@ -8,12 +8,10 @@ import {
   computeChromaticAberration,
   computeFlipMorphTransform,
   computePointerTiltTarget,
-  computeRadiantOrbTransforms,
   computeSpecularGlare,
   computeUnderlyingDetailsState,
   createGyroTiltState,
   formatCardTiltTransformCss,
-  shouldAnimateRadiantPreview,
   stepGyroTilt,
   stepSpring,
   type RectLike,
@@ -339,75 +337,4 @@ test("computeChromaticAberration yields zero shift at rest and symmetric bounded
   assert.ok(strong.edgeCyanTransformCss.startsWith("translate3d("));
   assert.ok(strong.titleRedTransformCss.startsWith("translate3d("));
   assert.ok(strong.titleCyanTransformCss.startsWith("translate3d("));
-});
-
-test("live Radiant gradient motion gates properly and closes seamlessly over 2*PI", () => {
-  assert.equal(
-    shouldAnimateRadiantPreview({
-      bgMode: "radiant",
-      isOpen: true,
-      isExporting: false,
-      reducedMotion: false,
-      pageVisible: true,
-    }),
-    true
-  );
-
-  // Must automatically pause in Solid mode, on close, during export, hidden tab, or reduced motion
-  assert.equal(
-    shouldAnimateRadiantPreview({
-      bgMode: "solid",
-      isOpen: true,
-      isExporting: false,
-      reducedMotion: false,
-    }),
-    false
-  );
-  assert.equal(
-    shouldAnimateRadiantPreview({
-      bgMode: "radiant",
-      isOpen: false,
-      isExporting: false,
-      reducedMotion: false,
-    }),
-    false
-  );
-  assert.equal(
-    shouldAnimateRadiantPreview({
-      bgMode: "radiant",
-      isOpen: true,
-      isExporting: true,
-      reducedMotion: false,
-    }),
-    false
-  );
-  assert.equal(
-    shouldAnimateRadiantPreview({
-      bgMode: "radiant",
-      isOpen: true,
-      isExporting: false,
-      reducedMotion: true,
-    }),
-    false
-  );
-  assert.equal(
-    shouldAnimateRadiantPreview({
-      bgMode: "radiant",
-      isOpen: true,
-      isExporting: false,
-      reducedMotion: false,
-      pageVisible: false,
-    }),
-    false
-  );
-
-  // Seamless periodic loop closure
-  const start = computeRadiantOrbTransforms(0);
-  const fullCycle = computeRadiantOrbTransforms(Math.PI * 2);
-  assert.ok(Math.abs(start.orbAXPct - fullCycle.orbAXPct) < 1e-9);
-  assert.ok(Math.abs(start.orbAYPct - fullCycle.orbAYPct) < 1e-9);
-  assert.ok(Math.abs(start.orbBXPct - fullCycle.orbBXPct) < 1e-9);
-  assert.ok(Math.abs(start.orbBYPct - fullCycle.orbBYPct) < 1e-9);
-  assert.ok(start.orbATransform.includes("translate3d("));
-  assert.ok(start.sheenTransform.includes("rotate("));
 });

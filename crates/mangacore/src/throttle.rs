@@ -11,16 +11,11 @@ use dashmap::DashMap;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-use crate::source::jp::is_jp_portal_or_cdn_host;
-
 /// Maximum configurable speed limit in KiB/s (100 MiB/s).
 pub const MAX_SPEED_LIMIT_KBPS: u32 = 102_400;
 
 /// Conservative default maximum concurrent fetches per general external host.
 pub const DEFAULT_MAX_CONCURRENT_PER_HOST: usize = 4;
-
-/// Conservative maximum concurrent fetches per Japanese official manga portal or CDN host.
-pub const JP_PORTAL_MAX_CONCURRENT_PER_HOST: usize = 3;
 
 /// Maximum burst credit window (200ms) so idle connections start responsively without spikes.
 const MAX_BURST_WINDOW: Duration = Duration::from_millis(200);
@@ -97,12 +92,12 @@ impl HostSemaphoreSlot {
 /// Bounded per-host concurrency gate backed by `DashMap<String, Arc<HostSemaphoreSlot>>`.
 ///
 /// All `DashMap` shard guards are dropped strictly before awaiting [`Semaphore::acquire_owned`],
-/// preventing lock contention or deadlock across `.await` points. Japanese official portals and
-/// their image CDNs are automatically clamped to [`JP_PORTAL_MAX_CONCURRENT_PER_HOST`] so rapid
-/// page preloading never triggers upstream rate limiting.
+/// preventing lock contention or deadlock across `.await` points. Per-host overrides can shrink
+/// concurrency adaptively when upstream returns HTTP 429.
 #[derive(Debug, Clone)]
 pub struct HostConcurrencyLimiter {
     default_limit: Arc<AtomicUsize>,
+    host_overrides: Arc<DashMap<String, usize>>,
     semaphores: Arc<DashMap<String, Arc<HostSemaphoreSlot>>>,
 }
 
@@ -118,6 +113,7 @@ impl HostConcurrencyLimiter {
     pub fn new(default_limit: usize) -> Self {
         Self {
             default_limit: Arc::new(AtomicUsize::new(default_limit.max(1))),
+            host_overrides: Arc::new(DashMap::new()),
             semaphores: Arc::new(DashMap::new()),
         }
     }
@@ -126,6 +122,17 @@ impl HostConcurrencyLimiter {
     #[must_use]
     pub fn default_limit(&self) -> usize {
         self.default_limit.load(Ordering::Acquire)
+    }
+
+    /// Applies an adaptive per-host concurrency override (e.g. from `SiteProfile.max_in_flight`
+    /// or after HTTP 429) without allocating a fresh semaphore.
+    pub fn set_host_limit(&self, host: &str, limit: usize) {
+        let key = normalize_host_key(host);
+        let clamped = limit.max(1);
+        self.host_overrides.insert(key.clone(), clamped);
+        if let Some(slot) = self.semaphores.get(&key).map(|e| Arc::clone(e.value())) {
+            slot.resize_to(clamped.min(self.default_limit.load(Ordering::Acquire).max(1)));
+        }
     }
 
     /// Updates the default per-host concurrency cap live by resizing existing semaphores in-place
@@ -140,11 +147,10 @@ impl HostConcurrencyLimiter {
                 .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
                 .collect();
             for (host, slot) in entries {
-                let target = if is_jp_portal_or_cdn_host(&host) {
-                    clamped.min(JP_PORTAL_MAX_CONCURRENT_PER_HOST)
-                } else {
-                    clamped
-                };
+                let target = self
+                    .host_overrides
+                    .get(&host)
+                    .map_or(clamped, |ov| clamped.min(*ov.value()));
                 slot.resize_to(target);
             }
         }
@@ -155,11 +161,9 @@ impl HostConcurrencyLimiter {
     pub fn effective_limit_for_host(&self, host: &str) -> usize {
         let key = normalize_host_key(host);
         let base = self.default_limit.load(Ordering::Acquire).max(1);
-        if is_jp_portal_or_cdn_host(&key) {
-            base.min(JP_PORTAL_MAX_CONCURRENT_PER_HOST)
-        } else {
-            base
-        }
+        self.host_overrides
+            .get(&key)
+            .map_or(base, |ov| base.min((*ov.value()).max(1)))
     }
 
     fn slot_for_host(&self, host: &str) -> Arc<HostSemaphoreSlot> {
@@ -339,15 +343,11 @@ mod tests {
     #[tokio::test]
     async fn per_host_concurrency_limiter_enforces_ceiling_and_isolates_hosts() {
         let limiter = HostConcurrencyLimiter::new(4);
+        limiter.set_host_limit("throttled.example.org", 2);
         assert_eq!(
-            limiter.effective_limit_for_host("shonenjumpplus.com"),
-            JP_PORTAL_MAX_CONCURRENT_PER_HOST,
-            "JP portals must clamp to conservative 3-permit cap"
-        );
-        assert_eq!(
-            limiter.effective_limit_for_host("cdn-ak-img.shonenjumpplus.com"),
-            JP_PORTAL_MAX_CONCURRENT_PER_HOST,
-            "JP portal image CDNs must inherit conservative 3-permit cap"
+            limiter.effective_limit_for_host("throttled.example.org"),
+            2,
+            "explicit adaptive per-host override must clamp concurrency to 2"
         );
         assert_eq!(
             limiter.effective_limit_for_host("example.org"),
@@ -355,32 +355,32 @@ mod tests {
             "general external hosts must use configured 4-permit cap"
         );
 
-        let active_jp = Arc::new(AtomicUsize::new(0));
-        let peak_jp = Arc::new(AtomicUsize::new(0));
-        let mut jp_tasks = Vec::new();
-        for _ in 0..10 {
+        let active_host = Arc::new(AtomicUsize::new(0));
+        let peak_host = Arc::new(AtomicUsize::new(0));
+        let mut host_tasks = Vec::new();
+        for _ in 0..8 {
             let lim = limiter.clone();
-            let active = Arc::clone(&active_jp);
-            let peak = Arc::clone(&peak_jp);
-            jp_tasks.push(tokio::spawn(async move {
-                let _permit = lim.acquire("SHONENJUMPPLUS.COM").await;
+            let active = Arc::clone(&active_host);
+            let peak = Arc::clone(&peak_host);
+            host_tasks.push(tokio::spawn(async move {
+                let _permit = lim.acquire("THROTTLED.EXAMPLE.ORG").await;
                 let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 active.fetch_sub(1, Ordering::SeqCst);
             }));
         }
-        for handle in jp_tasks {
-            handle.await.expect("jp concurrency task must not panic");
+        for handle in host_tasks {
+            handle.await.expect("concurrency task must not panic");
         }
         assert!(
-            peak_jp.load(Ordering::SeqCst) <= JP_PORTAL_MAX_CONCURRENT_PER_HOST,
-            "peak concurrent JP portal requests must never exceed cap (got {})",
-            peak_jp.load(Ordering::SeqCst)
+            peak_host.load(Ordering::SeqCst) <= 2,
+            "peak concurrent requests must never exceed adaptive cap (got {})",
+            peak_host.load(Ordering::SeqCst)
         );
         assert_eq!(
-            limiter.available_permits("shonenjumpplus.com"),
-            JP_PORTAL_MAX_CONCURRENT_PER_HOST,
+            limiter.available_permits("throttled.example.org"),
+            2,
             "all permits must be released after tasks complete"
         );
 

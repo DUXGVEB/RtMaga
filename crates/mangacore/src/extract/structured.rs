@@ -591,6 +591,219 @@ fn find_first_string_key(val: &Value, keys: &[&str], depth: u8) -> Option<String
     None
 }
 
+/// Discovered image array inside an arbitrary JSON response (used by Tier 0 API replay
+/// and Tier 3 XHR/Fetch JSON interception to synthesize `api_template`).
+#[derive(Debug, Clone)]
+pub struct JsonImageDiscovery {
+    /// RFC 6901 JSON Pointer locating the winning image array (e.g. `"/data/pages"`).
+    pub pointer: String,
+    /// Object field key used when items are objects (e.g. `"url"` or `"src"`), or `None` for strings.
+    pub url_field: Option<String>,
+    /// Resolved, validated chapter page images preserving order.
+    pub pages: Vec<crate::model::PageImage>,
+}
+
+/// Discovers the richest image array inside an arbitrary JSON value along with its RFC 6901
+/// pointer so callers can replay the endpoint directly via `api_template`.
+#[must_use]
+pub fn discover_images_in_json(
+    val: &Value,
+    page_url: &Url,
+    base: &Url,
+    explicit_pointer: Option<&str>,
+    explicit_url_field: Option<&str>,
+) -> Option<JsonImageDiscovery> {
+    if let Some(ptr) = explicit_pointer
+        && let Some(target) = val.pointer(ptr)
+        && let Some((cands, field)) =
+            collect_image_candidates_with_field(target, page_url, explicit_url_field, 0)
+    {
+        let resolved = resolve_page_images(cands, base);
+        if !resolved.pages.is_empty() {
+            return Some(JsonImageDiscovery {
+                pointer: ptr.to_owned(),
+                url_field: field,
+                pages: resolved.pages,
+            });
+        }
+    }
+
+    let mut best: Option<(String, Option<String>, Vec<RawImageCandidate>)> = None;
+    walk_json_for_images(val, String::new(), page_url, 0, &mut best);
+    let (pointer, url_field, cands) = best?;
+    let resolved = resolve_page_images(cands, base);
+    if resolved.pages.is_empty() {
+        return None;
+    }
+    Some(JsonImageDiscovery {
+        pointer,
+        url_field,
+        pages: resolved.pages,
+    })
+}
+
+/// Extracts an ordered chapter list from an arbitrary JSON payload (with optional explicit pointer).
+#[must_use]
+pub fn extract_chapters_from_json_value(
+    val: &Value,
+    base: &Url,
+    explicit_pointer: Option<&str>,
+) -> Option<Vec<ChapterRef>> {
+    if let Some(ptr) = explicit_pointer
+        && let Some(arr) = val.pointer(ptr).and_then(Value::as_array)
+    {
+        let parsed = parse_chapter_array_items(arr, base);
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+    find_chapters_array(val, base, 0)
+}
+
+fn walk_json_for_images(
+    val: &Value,
+    path: String,
+    page_url: &Url,
+    depth: u8,
+    best: &mut Option<(String, Option<String>, Vec<RawImageCandidate>)>,
+) {
+    if depth > 10 {
+        return;
+    }
+    match val {
+        Value::Array(_) => {
+            if let Some((cands, field)) =
+                collect_image_candidates_with_field(val, page_url, None, depth)
+                && best.as_ref().is_none_or(|b| cands.len() > b.2.len())
+            {
+                *best = Some((path, field, cands));
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let escaped = k.replace('~', "~0").replace('/', "~1");
+                let child_path = format!("{path}/{escaped}");
+                walk_json_for_images(v, child_path, page_url, depth + 1, best);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_image_candidates_with_field(
+    val: &Value,
+    page_url: &Url,
+    explicit_url_field: Option<&str>,
+    depth: u8,
+) -> Option<(Vec<RawImageCandidate>, Option<String>)> {
+    if depth > 12 {
+        return None;
+    }
+    let arr = val.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(arr.len());
+    let mut detected_field: Option<String> = explicit_url_field.map(str::to_owned);
+    for item in arr {
+        match item {
+            Value::String(s) if looks_like_candidate_url_or_path(s) => {
+                out.push(RawImageCandidate {
+                    raw_url: s.clone(),
+                    fallbacks: Vec::new(),
+                    referer: page_url.clone(),
+                    origin: CandidateOrigin::StructuredJson,
+                });
+            }
+            Value::Object(map) => {
+                let mut primary: Option<(&str, &str)> = None;
+                if let Some(k) = explicit_url_field
+                    && let Some(v) = map.get(k).and_then(Value::as_str)
+                {
+                    primary = Some((k, v));
+                }
+                if primary.is_none() {
+                    primary = [
+                        "url",
+                        "src",
+                        "image",
+                        "imageUrl",
+                        "image_url",
+                        "contentUrl",
+                        "primaryUrl",
+                        "path",
+                        "file",
+                    ]
+                    .iter()
+                    .find_map(|key| map.get(*key).and_then(Value::as_str).map(|v| (*key, v)));
+                }
+                if let Some((key, p)) = primary
+                    && looks_like_candidate_url_or_path(p)
+                {
+                    if detected_field.is_none() {
+                        detected_field = Some(key.to_owned());
+                    }
+                    let mut fallbacks = Vec::new();
+                    for fb_key in ["fallback", "fallbackUrl", "backup", "cdn"] {
+                        if let Some(fb) = map.get(fb_key).and_then(Value::as_str)
+                            && looks_like_candidate_url_or_path(fb)
+                        {
+                            fallbacks.push(fb.to_owned());
+                        }
+                    }
+                    out.push(RawImageCandidate {
+                        raw_url: p.to_owned(),
+                        fallbacks,
+                        referer: page_url.clone(),
+                        origin: CandidateOrigin::StructuredJson,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some((out, detected_field))
+    }
+}
+
+fn parse_chapter_array_items(arr: &[Value], base: &Url) -> Vec<ChapterRef> {
+    let mut refs = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let url_raw = obj
+            .get("url")
+            .or_else(|| obj.get("href"))
+            .or_else(|| obj.get("link"))
+            .and_then(Value::as_str);
+        let Some(url) = url_raw.and_then(|u| abs_url(base, u)) else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("title"))
+            .and_then(Value::as_str)
+            .map(clean_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Chapter".to_owned());
+        let number = extract_chapter_number(&name).or_else(|| extract_chapter_number(url.path()));
+        refs.push(ChapterRef::simple(url, name, number));
+    }
+    if !refs.is_empty() {
+        refs.sort_by(|a, b| match (a.number, b.number) {
+            (Some(na), Some(nb)) => na.total_cmp(&nb),
+            _ => std::cmp::Ordering::Equal,
+        });
+    }
+    refs
+}
+
 /// Slices a balanced JSON object (`{...}`) or array (`[...]`) starting from the first `open`
 /// byte after leading whitespace while respecting string literals and backslash escapes.
 fn slice_balanced_json(input: &str, open: u8, close: u8) -> Option<&str> {

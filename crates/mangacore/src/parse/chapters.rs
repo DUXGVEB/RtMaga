@@ -178,6 +178,142 @@ fn shared_manga_prefix(dominant: &[(usize, ChapterRef)], base: &Url) -> Option<S
     None
 }
 
+/// Derives a replayable CSS selector (`"<container> a[href]"`) for the dominant chapter list
+/// container when present, enabling Tier 0 cached detail extraction on repeat visits.
+#[must_use]
+pub fn derive_chapter_link_selector(doc: &Html, base: &Url) -> Option<String> {
+    let page_host = base.host_str().unwrap_or("").to_ascii_lowercase();
+    let mut container_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for link in doc.select(&LINK_SEL) {
+        if is_inside_chrome(link) {
+            continue;
+        }
+        let Some(href) = link.value().attr("href") else {
+            continue;
+        };
+        let Some(url) = abs_url(base, href) else {
+            continue;
+        };
+        if url.host_str().unwrap_or("").to_ascii_lowercase() != page_host {
+            continue;
+        }
+        let text = clean_text(&link.text().collect::<String>());
+        if extract_chapter_number(&text)
+            .or_else(|| extract_chapter_number(url.path()))
+            .is_none()
+        {
+            continue;
+        }
+        for ancestor in link
+            .ancestors()
+            .filter_map(scraper::ElementRef::wrap)
+            .take(3)
+        {
+            if matches!(ancestor.value().name(), "body" | "html") {
+                continue;
+            }
+            if let Some(sel) = derive_safe_container_selector(ancestor) {
+                *container_counts.entry(sel).or_insert(0) += 1;
+                break;
+            }
+        }
+    }
+
+    container_counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 2)
+        .max_by_key(|(_, count)| *count)
+        .map(|(sel, _)| format!("{sel} a[href]"))
+}
+
+fn derive_safe_container_selector(el: scraper::ElementRef<'_>) -> Option<String> {
+    let val = el.value();
+    let is_safe = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 36
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && !s.as_bytes()[0].is_ascii_digit()
+            && !s.chars().any(|c| c.is_ascii_digit())
+    };
+    if let Some(id) = val.attr("id").map(str::trim)
+        && is_safe(id)
+    {
+        return Some(format!("#{id}"));
+    }
+    if let Some(cls) = val.attr("class") {
+        let classes: Vec<&str> = cls
+            .split_whitespace()
+            .filter(|c| is_safe(c))
+            .take(2)
+            .collect();
+        if !classes.is_empty() {
+            return Some(format!("{}.{}", val.name(), classes.join(".")));
+        }
+    }
+    None
+}
+
+/// Extracts chapters directly using a cached CSS link selector from a learned
+/// [`crate::profile::SiteProfile`] (Tier 0 fast path).
+#[must_use]
+pub fn extract_chapters_with_selector(
+    doc: &Html,
+    base: &Url,
+    selector_str: &str,
+) -> Vec<ChapterRef> {
+    let Ok(sel) = Selector::parse(selector_str) else {
+        return Vec::new();
+    };
+    let page_host = base.host_str().unwrap_or("").to_ascii_lowercase();
+    let mut seen = HashSet::new();
+    let mut found: Vec<(usize, ChapterRef)> = Vec::new();
+
+    for (dom_idx, link) in doc.select(&sel).enumerate() {
+        if is_inside_chrome(link) {
+            continue;
+        }
+        let Some(href) = link.value().attr("href") else {
+            continue;
+        };
+        let Some(url) = abs_url(base, href) else {
+            continue;
+        };
+        if url.host_str().unwrap_or("").to_ascii_lowercase() != page_host {
+            continue;
+        }
+        if url.path() == base.path() && url.query() == base.query() {
+            continue;
+        }
+        let norm = url.as_str().trim_end_matches('/').to_owned();
+        if !seen.insert(norm) {
+            continue;
+        }
+        let text = clean_text(&link.text().collect::<String>());
+        let number = extract_chapter_number(&text)
+            .or_else(|| extract_chapter_number(url.path()))
+            .or_else(|| url.query().and_then(extract_chapter_number));
+        let name = if text.is_empty() {
+            number.map_or_else(
+                || url.path().to_owned(),
+                |n| format!("Chapter {}", format_chapter_num(n)),
+            )
+        } else {
+            text
+        };
+        found.push((dom_idx, ChapterRef::simple(url, name, number)));
+    }
+
+    found.sort_by(|(idx_a, a), (idx_b, b)| match (a.number, b.number) {
+        (Some(na), Some(nb)) => na.total_cmp(&nb).then_with(|| idx_a.cmp(idx_b)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => idx_a.cmp(idx_b),
+    });
+    found.into_iter().map(|(_, ch)| ch).collect()
+}
+
 /// Formats a chapter number without redundant `.0` for integer values.
 pub fn format_chapter_num(n: f32) -> String {
     if (n.fract()).abs() < f32::EPSILON {

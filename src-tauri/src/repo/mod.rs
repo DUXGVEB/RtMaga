@@ -9,6 +9,7 @@ pub(crate) mod manga;
 pub(crate) mod notification;
 pub(crate) mod session;
 pub(crate) mod settings;
+pub(crate) mod site_profiles;
 pub(crate) mod sources;
 pub(crate) mod sync;
 
@@ -1187,51 +1188,51 @@ mod tests {
     async fn source_id_prevents_duplicates_without_merging_similar_titles() {
         let db = Database::open_in_memory().await.unwrap();
         let mut first = Manga::minimal(
-            Url::parse("https://example.com/truyen-tranh/alpha-100").unwrap(),
-            SiteId::known("truyenqq"),
+            Url::parse("https://example.com/series/alpha-100").unwrap(),
+            SiteId::generic("example.com"),
             "Alpha Tale".to_owned(),
             None,
             vec![ch(
-                "https://example.com/truyen-tranh/alpha-100-chap-1",
+                "https://example.com/series/alpha-100-chap-1",
                 "Ch 1",
                 Some(1.0),
             )],
         );
-        first.source_id = Some("truyenqq:100".to_owned());
+        first.source_id = Some("example.com:100".to_owned());
         first.authors = vec!["Author A".to_owned()];
 
         let mut renamed_url = Manga::minimal(
-            Url::parse("https://example.com/truyen-tranh/alpha-renamed-100").unwrap(),
-            SiteId::known("truyenqq"),
+            Url::parse("https://example.com/series/alpha-renamed-100").unwrap(),
+            SiteId::generic("example.com"),
             "Alpha Tale".to_owned(),
             None,
             vec![
                 ch(
-                    "https://example.com/truyen-tranh/alpha-100-chap-1",
+                    "https://example.com/series/alpha-100-chap-1",
                     "Ch 1",
                     Some(1.0),
                 ),
                 ch(
-                    "https://example.com/truyen-tranh/alpha-100-chap-2",
+                    "https://example.com/series/alpha-100-chap-2",
                     "Ch 2",
                     Some(2.0),
                 ),
             ],
         );
-        renamed_url.source_id = Some("truyenqq:100".to_owned());
+        renamed_url.source_id = Some("example.com:100".to_owned());
 
         let mut distinct_same_title = Manga::minimal(
-            Url::parse("https://example.com/truyen-tranh/alpha-200").unwrap(),
-            SiteId::known("truyenqq"),
+            Url::parse("https://example.com/series/alpha-200").unwrap(),
+            SiteId::generic("example.com"),
             "Alpha Tale".to_owned(),
             None,
             vec![ch(
-                "https://example.com/truyen-tranh/alpha-200-chap-1",
+                "https://example.com/series/alpha-200-chap-1",
                 "Ch 1",
                 Some(1.0),
             )],
         );
-        distinct_same_title.source_id = Some("truyenqq:200".to_owned());
+        distinct_same_title.source_id = Some("example.com:200".to_owned());
 
         let id1 = db.upsert_manga(&first).await.unwrap();
         let id2 = db.upsert_manga(&renamed_url).await.unwrap();

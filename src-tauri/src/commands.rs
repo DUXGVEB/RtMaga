@@ -40,7 +40,7 @@ use crate::services::library::{
     LocalMangaLookup, MangaView, NotificationItemView, ResolveResponse,
 };
 use crate::services::reader::{
-    ChapterLoadPriority, ChapterView, SavedImageOutcome, SetCoverOutcome,
+    ChapterLoadEvent, ChapterLoadPriority, ChapterView, SavedImageOutcome, SetCoverOutcome,
 };
 use crate::services::rtmaga_codec::BackupBlockSelection;
 use crate::services::sources::{
@@ -157,6 +157,26 @@ pub(crate) async fn get_chapter(
     priority: Option<ChapterLoadPriority>,
 ) -> Result<ChapterView, AppError> {
     reader::get_chapter(&state, &url, manga_id, priority.unwrap_or_default()).await
+}
+
+/// Fetches a chapter while streaming incremental `pageReady` image tokens over `on_event`
+/// during Tier 3 sliding-window Canvas extraction.
+#[tauri::command]
+pub(crate) async fn get_chapter_stream(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+    manga_id: Option<i64>,
+    priority: Option<ChapterLoadPriority>,
+    on_event: Channel<ChapterLoadEvent>,
+) -> Result<ChapterView, AppError> {
+    reader::get_chapter_stream(
+        &state,
+        &url,
+        manga_id,
+        priority.unwrap_or_default(),
+        on_event,
+    )
+    .await
 }
 
 /// Cancels any in-flight primary chapter fetch when navigating away or unmounting the reader.
@@ -2160,15 +2180,7 @@ pub(crate) fn take_pending_reading_notification_action(
     crate::android_notifications::handle_take_pending_reading_notification_action(&app)
 }
 
-/// Encodes Radiant Flex Card RGBA frames off the async runtime into an infinite-loop `GIF89a` binary response.
-#[tauri::command]
-pub(crate) async fn export_flex_card_gif(
-    request: tauri::ipc::Request<'_>,
-) -> Result<tauri::ipc::Response, AppError> {
-    flex_card::export_flex_card_gif(&request).await
-}
-
-/// Saves a rendered Flex Card PNG or Radiant GIF to user storage (Windows Save dialog / Android `MediaStore`).
+/// Saves a rendered Flex Card PNG to user storage (Windows Save dialog / Android `MediaStore`).
 #[tauri::command]
 pub(crate) async fn save_flex_card_media(
     app: AppHandle,
@@ -2177,7 +2189,7 @@ pub(crate) async fn save_flex_card_media(
     flex_card::save_flex_card_media(&app, &request).await
 }
 
-/// Copies a rendered Flex Card PNG or Radiant GIF to the native OS clipboard (Windows `arboard` / Android `FileProvider` URI).
+/// Copies a rendered Flex Card PNG to the native OS clipboard (Windows `arboard` / Android `FileProvider` URI).
 #[tauri::command]
 pub(crate) async fn copy_flex_card_to_clipboard(
     app: AppHandle,
@@ -2186,7 +2198,7 @@ pub(crate) async fn copy_flex_card_to_clipboard(
     flex_card::copy_flex_card_to_clipboard(&app, &request).await
 }
 
-/// Shares a rendered Flex Card PNG or Radiant GIF via native OS share sheet (Android `ACTION_SEND` / desktop clipboard fallback).
+/// Shares a rendered Flex Card PNG via native OS share sheet (Android `ACTION_SEND` / desktop clipboard fallback).
 #[tauri::command]
 pub(crate) async fn share_flex_card_media(
     app: AppHandle,

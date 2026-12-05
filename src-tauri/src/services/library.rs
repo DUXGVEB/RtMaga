@@ -6,8 +6,7 @@ use mangacore::{
     CatalogFilterQuery, CatalogPage, ChapterAccessState, CmsKind, RecognitionDiagnostic,
     RecognitionStatus, RequestPriority, Resolved, ScrapeError, SiteFilterSchema, UrlKind,
     UserQueryKind, apply_page_to_template, browse_or_filter_cms, classify_user_input,
-    match_builtin_adapter_id, merge_filter_schemas, normalize_url, resolve_exact_from_source,
-    rewrite_domain_override,
+    merge_filter_schemas, normalize_url, resolve_exact_from_source, rewrite_domain_override,
 };
 use serde::Serialize;
 use url::Url;
@@ -20,8 +19,8 @@ use crate::repo::history::{HistoryEntryRow, HistoryProgressRow, LastReadingDesti
 use crate::repo::manga::{ChapterRow, HideAction, MangaRow};
 use crate::repo::notification::NotificationRow;
 use crate::services::sources::{
-    AutoRecordDeps, default_schema_for_host_or_parser, spawn_auto_record_from_catalog,
-    spawn_auto_record_from_manga, spawn_next_catalog_page_prefetch,
+    AutoRecordDeps, spawn_auto_record_from_catalog, spawn_auto_record_from_manga,
+    spawn_next_catalog_page_prefetch,
 };
 use crate::settings::ReaderSettings;
 use crate::state::AppState;
@@ -363,11 +362,18 @@ pub(crate) async fn resolve_url(
 /// Browses, paginates, or applies multi-tag/chapter/recency filters directly against an arbitrary
 /// catalog/category/homepage URL, backed by RAM `CatalogCache` and next-page prefetching.
 ///
+async fn learned_search_template(state: &AppState, host: &str) -> Option<String> {
+    mangacore::ProfileStore::get_by_host(&state.profiles, host)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|p| p.search_url_template)
+}
+
 /// # Errors
 ///
 /// Returns [`AppError`] on invalid URL or upstream scraping failure.
 #[expect(
-    clippy::too_many_lines,
     clippy::fn_params_excessive_bools,
     reason = "handles cached catalog browsing, pagination jumps, and dynamic filter pushdown"
 )]
@@ -439,16 +445,10 @@ pub(crate) async fn browse_catalog_url(
                     Url::parse(&saved.base_url).unwrap_or_else(|_| parsed_url.clone()),
                 )
             } else {
-                let builtin = match_builtin_adapter_id(host);
-                let kind = if builtin.is_some() {
-                    CmsKind::BuiltInAdapter
-                } else {
-                    CmsKind::UniversalHeuristic
-                };
                 (
-                    kind,
-                    builtin.map(str::to_owned),
+                    CmsKind::UniversalHeuristic,
                     None,
+                    learned_search_template(state, host).await,
                     mangacore::normalize_source_root(parsed_url.as_str())
                         .unwrap_or_else(|_| parsed_url.clone()),
                 )
@@ -490,8 +490,7 @@ async fn load_known_schema_for_url(
     saved: Option<&crate::repo::sources::SavedSourceRow>,
     host: &str,
 ) -> SiteFilterSchema {
-    let mut base =
-        default_schema_for_host_or_parser(Some(host), saved.and_then(|s| s.parser_ref.as_deref()));
+    let mut base = SiteFilterSchema::default();
     if let Some(s) = saved
         && let Some(ref raw) = s.filter_schema_json
         && let Ok(parsed) = serde_json::from_str::<SiteFilterSchema>(raw)
@@ -521,14 +520,6 @@ pub(crate) async fn enrich_and_cache_catalog_view(
             .ok()
             .flatten()
     };
-
-    let builtin_schema = default_schema_for_host_or_parser(
-        Some(&host),
-        matched_source
-            .as_ref()
-            .and_then(|s| s.parser_ref.as_deref()),
-    );
-    cat.filter_schema = merge_filter_schemas(Some(&builtin_schema), cat.filter_schema);
 
     if !host.is_empty()
         && let Ok(Some(cached_host)) = state.db.get_host_filter_schema(&host).await

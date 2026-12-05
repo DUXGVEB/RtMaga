@@ -385,8 +385,8 @@ impl UnhandledFilterMask {
     }
 }
 
-/// Parses raw HTML and extracts a website's dynamic [`SiteFilterSchema`] (using dedicated adapter
-/// extractors when `page_url` matches a known host, falling back to generic HTML discovery).
+/// Parses raw HTML and extracts a website's dynamic [`SiteFilterSchema`] purely from DOM
+/// `<form>`, `<select>`, checkbox, and category-link structure.
 #[must_use]
 pub fn extract_filter_schema_from_html(
     html: &str,
@@ -395,19 +395,6 @@ pub fn extract_filter_schema_from_html(
 ) -> SiteFilterSchema {
     let doc = Html::parse_document(html);
     let base = crate::parse::dom::effective_base_url(&doc, page_url);
-    let host = base.host_str().unwrap_or("").to_ascii_lowercase();
-    if crate::source::moetruyen::is_moetruyen_host(&host) {
-        return crate::source::moetruyen::moetruyen_filter_schema(&base, Some(&doc));
-    }
-    if crate::source::truyenqq::is_truyenqq_host(&host) {
-        let desktop = crate::source::truyenqq::canonical_desktop_url(&base);
-        let origin = format!(
-            "{}://{}",
-            desktop.scheme(),
-            desktop.host_str().unwrap_or("truyenqq.com.vn")
-        );
-        return crate::source::truyenqq::truyenqq_filter_schema(&origin, Some(&doc), Some(&base));
-    }
     let detected = cms_kind.or_else(|| crate::cms::detect_cms_from_html(&doc, html));
     extract_generic_filter_schema(&doc, &base, detected)
 }
@@ -869,33 +856,7 @@ pub fn build_filtered_catalog_url(
     let normalized = filters.normalized();
     let filters = &normalized;
     let clean_q = filters.query.as_deref();
-
-    // Delegate to dedicated first-party adapter filter routing when applicable.
-    if let Some(res) = crate::source::try_build_builtin_filtered_url(
-        base_url,
-        current_url,
-        parser_ref,
-        clean_q,
-        filters,
-        page_num,
-    ) {
-        return res;
-    }
-
-    if parser_ref == Some("moetruyen")
-        || base_url
-            .host_str()
-            .is_some_and(|h| crate::source::moetruyen::is_moetruyen_host(&h.to_ascii_lowercase()))
-    {
-        return crate::source::moetruyen::build_moetruyen_filtered_url(
-            base_url,
-            current_url,
-            schema,
-            clean_q,
-            filters,
-            page_num,
-        );
-    }
+    let _ = parser_ref;
 
     let mut unhandled = UnhandledFilterMask {
         include_tags: !filters.include_tags.is_empty(),
@@ -1312,9 +1273,20 @@ fn resolve_tag_candidate_groups(schema: &SiteFilterSchema, ids: &[String]) -> Ve
         .collect()
 }
 
+fn is_rfc4122_uuid(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    b.iter().enumerate().all(|(i, c)| match i {
+        8 | 13 | 18 | 23 => *c == b'-',
+        _ => c.is_ascii_hexdigit(),
+    })
+}
+
 fn is_opaque_tag_id(raw: &str) -> bool {
     let trimmed = raw.trim();
-    trimmed.bytes().all(|b| b.is_ascii_digit()) || crate::source::mangadex::is_uuid(trimmed)
+    trimmed.bytes().all(|b| b.is_ascii_digit()) || is_rfc4122_uuid(trimmed)
 }
 
 fn tag_tokens_match(entry_norm: &str, req_norm: &str) -> bool {
@@ -1755,124 +1727,41 @@ mod tests {
     }
 
     #[test]
-    fn mangadex_and_truyenqq_adapters_route_and_deselect_tags() {
-        // 1. MangaDex: resolves tag labels to UUIDs, pushes updatedAtSince, respects order=createdAt
-        let md_base = Url::parse("https://mangadex.org").expect("valid url");
-        let md_schema = crate::source::mangadex::mangadex_filter_schema();
-        assert_eq!(md_schema.extra_axes[0].options[0].value, "");
-        let mut md_extra = BTreeMap::new();
-        md_extra.insert("order".to_owned(), vec!["createdAt".to_owned()]);
-        let md_filters = CatalogFilterQuery {
-            include_tags: vec!["Action".to_owned(), "Isekai".to_owned()],
-            exclude_tags: vec!["Horror".to_owned()],
-            updated_within: UpdatedWithinFilter::Days7,
-            extra: md_extra,
-            ..CatalogFilterQuery::default()
+    fn generic_filter_routing_handles_tags_and_card_genres_without_domain_rules() {
+        let base = Url::parse("https://demo.example").expect("valid url");
+        let schema = SiteFilterSchema {
+            tags: vec![FilterTagOption {
+                id: "action".to_owned(),
+                label: "Action".to_owned(),
+                url: Some("https://demo.example/genre/action".to_owned()),
+            }],
+            ..SiteFilterSchema::default()
         };
-        let (md_url, md_mask) = build_filtered_catalog_url(
-            &md_base,
-            None,
-            CmsKind::BuiltInAdapter,
-            Some("mangadex"),
-            None,
-            &md_schema,
-            &md_filters,
-            1,
-        )
-        .expect("mangadex filtered url");
-        assert!(!md_mask.include_tags && !md_mask.exclude_tags && !md_mask.updated_within);
-        assert!(
-            md_url
-                .as_str()
-                .contains("includedTags%5B%5D=391b0423-d847-456f-aff0-8b0cfc03066b")
-        );
-        assert!(
-            md_url
-                .as_str()
-                .contains("includedTags%5B%5D=ace04997-f6bd-436e-b261-779182193d3d")
-        );
-        assert!(md_url.as_str().contains("order=createdAt"));
-        assert!(md_url.as_str().contains("updatedAtSince="));
-
-        // 2. TruyenQQ: status="0" (Ongoing) stays active, deselection resets filtered URL
-        let tqq_base = Url::parse("https://truyenqq.com.vn").expect("valid url");
-        let tqq_schema =
-            crate::source::truyenqq::truyenqq_filter_schema("https://truyenqq.com.vn", None, None);
-        let mut tqq_extra = BTreeMap::new();
-        tqq_extra.insert("status".to_owned(), vec!["0".to_owned()]);
-        let tqq_ongoing = CatalogFilterQuery {
+        let query = CatalogFilterQuery {
             include_tags: vec!["action".to_owned()],
-            extra: tqq_extra,
             ..CatalogFilterQuery::default()
         };
-        let (tqq_url, _) = build_filtered_catalog_url(
-            &tqq_base,
+        let (tag_url, mask) = build_filtered_catalog_url(
+            &base,
             None,
-            CmsKind::BuiltInAdapter,
-            Some("truyenqq"),
+            CmsKind::UniversalHeuristic,
             None,
-            &tqq_schema,
-            &tqq_ongoing,
+            None,
+            &schema,
+            &query,
             1,
         )
-        .expect("truyenqq filtered url");
-        assert!(tqq_url.as_str().contains("category=26"));
-        assert!(tqq_url.as_str().contains("status=0"));
-
-        let (tqq_reset, _) = build_filtered_catalog_url(
-            &tqq_base,
-            Some(&tqq_url),
-            CmsKind::BuiltInAdapter,
-            Some("truyenqq"),
-            None,
-            &tqq_schema,
-            &CatalogFilterQuery::default(),
-            1,
-        )
-        .expect("truyenqq reset url");
+        .expect("generic single tag url");
         assert_eq!(
-            tqq_reset.as_str(),
-            "https://truyenqq.com.vn/truyen-moi-cap-nhat.html"
+            tag_url.as_str(),
+            "https://demo.example/genre/action",
+            "single tag without form param should route directly to discovered tag link"
         );
-    }
+        assert!(
+            !mask.include_tags,
+            "single tag route must be marked handled server-side"
+        );
 
-    #[test]
-    fn moetruyen_and_generic_adapters_route_tags_and_extract_card_genres() {
-        // 3. MoeTruyen: routes single tag to /genres/<slug> and resets cleanly to /manga
-        let moe_base = Url::parse("https://moetruyen.net").expect("valid url");
-        let moe_schema = crate::source::moetruyen::moetruyen_filter_schema(&moe_base, None);
-        let moe_tag = CatalogFilterQuery {
-            include_tags: vec!["action".to_owned()],
-            ..CatalogFilterQuery::default()
-        };
-        let (moe_url, moe_mask) = build_filtered_catalog_url(
-            &moe_base,
-            None,
-            CmsKind::BuiltInAdapter,
-            Some("moetruyen"),
-            None,
-            &moe_schema,
-            &moe_tag,
-            1,
-        )
-        .expect("moetruyen tag url");
-        assert_eq!(moe_url.as_str(), "https://moetruyen.net/genres/action");
-        assert!(!moe_mask.include_tags);
-
-        let (moe_reset, _) = build_filtered_catalog_url(
-            &moe_base,
-            Some(&moe_url),
-            CmsKind::BuiltInAdapter,
-            Some("moetruyen"),
-            None,
-            &moe_schema,
-            &CatalogFilterQuery::default(),
-            1,
-        )
-        .expect("moetruyen reset url");
-        assert_eq!(moe_reset.as_str(), "https://moetruyen.net/manga");
-
-        // 4. GenericSource: extracts card genres and accepts 1-3 entries on filtered tag pages
         let filtered_html = r#"<html><body>
           <div class="manga-card">
             <a href="/manga/alpha" title="Alpha"><img src="/covers/a.jpg" /></a>
@@ -1887,8 +1776,20 @@ mod tests {
             crate::recognize::UrlKind::CatalogPage,
         )
         .expect("filtered page with 1 card must parse");
-        assert_eq!(parsed.entries.len(), 1);
-        assert_eq!(parsed.entries[0].genres, vec!["Action", "Mecha"]);
-        assert_eq!(parsed.entries[0].chapter_count, Some(42));
+        assert_eq!(
+            parsed.entries.len(),
+            1,
+            "filtered catalog page should accept a single card"
+        );
+        assert_eq!(
+            parsed.entries[0].genres,
+            vec!["Action", "Mecha"],
+            "generic card genres must be extracted"
+        );
+        assert_eq!(
+            parsed.entries[0].chapter_count,
+            Some(42),
+            "generic card latest chapter count must be parsed"
+        );
     }
 }

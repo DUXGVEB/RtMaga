@@ -6,6 +6,7 @@
 mod android_env;
 mod android_installer;
 mod android_notifications;
+mod android_webview;
 mod cache;
 mod commands;
 mod error;
@@ -26,6 +27,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::cache::ImageCache;
 use crate::repo::Database;
+use crate::repo::site_profiles::SqliteProfileStore;
 use crate::services::{app_release, updater};
 use crate::state::AppState;
 
@@ -56,6 +58,7 @@ pub fn run() {
         .plugin(android_env::init_plugin())
         .plugin(android_env::init_ai_plugin())
         .plugin(android_notifications::init_plugin())
+        .plugin(android_webview::init_plugin())
         .plugin(services::flex_card::init_plugin())
         .plugin(services::extension_runtime::jvm_dex_runtime::init_plugin());
 
@@ -78,6 +81,7 @@ pub fn run() {
             commands::open_manual_verification,
             commands::open_browser_login_session,
             commands::get_chapter,
+            commands::get_chapter_stream,
             commands::cancel_chapter_fetch,
             commands::save_progress,
             commands::get_last_reading_destination,
@@ -210,7 +214,6 @@ pub fn run() {
             commands::update_reading_progress_notification,
             commands::dismiss_reading_progress_notification,
             commands::take_pending_reading_notification_action,
-            commands::export_flex_card_gif,
             commands::save_flex_card_media,
             commands::copy_flex_card_to_clipboard,
             commands::share_flex_card_media,
@@ -251,6 +254,7 @@ fn handle_run_event(handle: &tauri::AppHandle, event: &tauri::RunEvent) {
                 .hard_unload_and_purge(Some(&handle_clone))
                 .await;
             let _ = state_ref.ext_runtime.unload_all(Some(&handle_clone)).await;
+            state_ref.registry.shutdown_tier3().await;
             chapters.invalidate_all();
             catalogs.invalidate_all();
             images.clear_all_chapter_pages().await
@@ -321,7 +325,9 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     install_panic_hook(crash_file.clone());
 
     let startup_ts = repo::now_unix_secs();
+    let app_handle_init = app.handle().clone();
     let app_state = match tauri::async_runtime::block_on(init_app_state(
+        app_handle_init,
         data_dir,
         &db_path,
         cache_dir,
@@ -360,6 +366,13 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .ext_runtime
             .purge_stale_temp_dirs(std::time::Duration::from_secs(60))
             .await;
+        let _ = tokio::fs::remove_dir_all(
+            state_for_maintenance
+                .data_dir
+                .join("cache")
+                .join("tier3_tmp"),
+        )
+        .await;
         state_for_maintenance
             .images
             .clear_stale_chapter_pages_before(startup_ts)
@@ -408,6 +421,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn init_app_state(
+    app_handle: tauri::AppHandle,
     data_dir: std::path::PathBuf,
     db_path: &std::path::Path,
     cache_dir: std::path::PathBuf,
@@ -434,11 +448,29 @@ async fn init_app_state(
             HttpClient::new().map_err(error::AppError::from)?
         }
     };
-    let registry = Registry::with_http(http);
+
+    let profiles = SqliteProfileStore::new(db.clone());
+    profiles.warm_cache().await;
+    let tier3: Arc<dyn mangacore::Tier3BrowserBackend> = {
+        #[cfg(target_os = "android")]
+        {
+            let staging_dir = data_dir.join("cache").join("tier3_tmp");
+            Arc::new(android_webview::AndroidWebViewBackend::new(
+                app_handle,
+                staging_dir,
+            ))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = app_handle;
+            mangacore::default_tier3_backend()
+        }
+    };
+    let registry = Registry::with_adaptive(http, Arc::new(profiles.clone()), tier3);
     let images = ImageCache::new(cache_dir, db.clone()).await?;
 
     Ok(AppState::new(
-        data_dir, db, registry, images, settings, proxy_key,
+        data_dir, db, profiles, registry, images, settings, proxy_key,
     ))
 }
 

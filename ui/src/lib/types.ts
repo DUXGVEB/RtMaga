@@ -741,6 +741,17 @@ export interface ChapterView {
   lockReason: string | null;
 }
 
+export type ChapterLoadEvent =
+  | { event: "started"; url: string }
+  | {
+      event: "pageReady";
+      pageIndex: number;
+      totalPagesHint: number | null;
+      imageToken: string;
+    }
+  | { event: "completed"; chapter: ChapterView; partial: boolean }
+  | { event: "failed"; message: string };
+
 export interface HistoryItemView {
   mangaId: number;
   mangaUrl: string;
@@ -1414,13 +1425,12 @@ export interface ExtensionPageItem {
 
 export type {
   FlexCardAspectRatio,
-  FlexCardBgMode,
   FlexCardClipboardResult,
   FlexCardCoverTransform,
-  FlexCardExportFormat,
-  FlexCardGifPreset,
-  FlexCardLogoVariant,
+  FlexCardLayoutDirection,
   FlexCardMediaSaveResult,
   FlexCardShareResult,
   FlexCardStaticPreset,
+  FlexCardSurfacePalette,
+  FlexCardVariantGroup,
 } from "./flexCard";

@@ -2129,14 +2129,20 @@ mod tests {
         let db = crate::repo::Database::open_in_memory()
             .await
             .expect("open in-memory db");
+        let profiles = crate::repo::site_profiles::SqliteProfileStore::new(db.clone());
         let http = mangacore::HttpClient::new().expect("init http client");
-        let registry = mangacore::Registry::with_http(http);
+        let registry = mangacore::Registry::with_adaptive(
+            http,
+            Arc::new(profiles.clone()),
+            Arc::new(mangacore::NoopTier3Backend),
+        );
         let images = crate::cache::ImageCache::new(root.join("cache").join("img"), db.clone())
             .await
             .expect("init image cache");
         AppState::new(
             root.to_path_buf(),
             db,
+            profiles,
             registry,
             images,
             crate::settings::Settings::default(),

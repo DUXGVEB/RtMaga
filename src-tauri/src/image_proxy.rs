@@ -175,7 +175,8 @@ static IMAGE_FLIGHTS: LazyLock<DashMap<String, watch::Sender<Option<Arc<ImageFet
 static IMAGE_NEGATIVE_CACHE: LazyLock<DashMap<String, (Arc<ImageFetchOutcome>, Instant)>> =
     LazyLock::new(DashMap::new);
 static HOST_COOLDOWNS: LazyLock<DashMap<String, Instant>> = LazyLock::new(DashMap::new);
-static HOST_FETCH_PERMITS: LazyLock<DashMap<String, Arc<Semaphore>>> = LazyLock::new(DashMap::new);
+static HOST_FETCH_PERMITS: LazyLock<DashMap<String, (usize, Arc<Semaphore>)>> =
+    LazyLock::new(DashMap::new);
 static DIAGNOSTIC_LAST_SEEN: LazyLock<DashMap<String, Instant>> = LazyLock::new(DashMap::new);
 
 /// Canonical URL identity: strip fragments and common tracking parameters.
@@ -282,13 +283,21 @@ fn host_is_cooling_down(url: &Url) -> Option<Duration> {
     (!remaining.is_zero()).then_some(remaining)
 }
 
-fn host_fetch_permit(url: &Url) -> Arc<Semaphore> {
+fn host_fetch_permit(state: &AppState, url: &Url) -> Arc<Semaphore> {
     let host = host_key(url).unwrap_or_else(|| "unknown".to_owned());
-    let permits = mangacore::http::proxy_image_max_in_flight(url);
-    let entry = HOST_FETCH_PERMITS
-        .entry(host)
-        .or_insert_with(|| Arc::new(Semaphore::new(permits)));
-    Arc::clone(entry.value())
+    let permits = state
+        .profiles
+        .get_cached_sync(&host)
+        .and_then(|p| usize::try_from(p.max_in_flight.clamp(1, 12)).ok())
+        .unwrap_or_else(|| mangacore::http::proxy_image_max_in_flight(url));
+    if let Some(existing) = HOST_FETCH_PERMITS.get(&host)
+        && existing.0 == permits
+    {
+        return Arc::clone(&existing.1);
+    }
+    let sem = Arc::new(Semaphore::new(permits));
+    HOST_FETCH_PERMITS.insert(host, (permits, Arc::clone(&sem)));
+    sem
 }
 
 /// Runs one fetch per key; concurrent callers await the leader and receive its exact outcome.
@@ -341,13 +350,46 @@ where
     ))
 }
 
-/// Delegates host-specific canonical `Referer` and `User-Agent` overrides to `mangacore::http`.
+/// Merges learned per-host [`mangacore::SiteProfile`] headers/referer policy with explicit
+/// token headers before delegating canonical shaping to `mangacore::http`.
 fn proxy_request_headers(
     url: &Url,
     referer: Option<&Url>,
     headers: &BTreeMap<String, String>,
+    profile: Option<&mangacore::SiteProfile>,
 ) -> (Option<Url>, BTreeMap<String, String>) {
-    mangacore::http::resolve_proxy_image_headers(url, referer, headers)
+    let mut merged = BTreeMap::new();
+    let mut effective_referer = referer.cloned();
+    if let Some(p) = profile {
+        for (k, v) in &p.headers {
+            merged.insert(k.clone(), v.clone());
+        }
+        match p.referer_policy {
+            mangacore::RefererPolicy::None => {
+                effective_referer = None;
+            }
+            mangacore::RefererPolicy::Origin => {
+                if let Some(ref r) = effective_referer
+                    && let Ok(origin) =
+                        Url::parse(&format!("{}/", r.origin().ascii_serialization()))
+                {
+                    effective_referer = Some(origin);
+                }
+            }
+            mangacore::RefererPolicy::Custom => {
+                if let Some(ref custom) = p.custom_referer
+                    && let Ok(parsed) = Url::parse(custom)
+                {
+                    effective_referer = Some(parsed);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (k, v) in headers {
+        merged.insert(k.clone(), v.clone());
+    }
+    mangacore::http::resolve_proxy_image_headers(url, effective_referer.as_ref(), &merged)
 }
 
 /// Coalesced, negatively cached, host-throttled image fetch used by every proxy path.
@@ -360,8 +402,16 @@ async fn fetch_image_candidate_dedup(
     opts: ImageFetchOptions,
     cancel: Option<CancellationToken>,
 ) -> Result<(Bytes, String), ScrapeError> {
+    let profile = referer
+        .and_then(|r| r.host_str())
+        .and_then(|h| state.profiles.get_cached_sync(h))
+        .or_else(|| {
+            candidate_url
+                .host_str()
+                .and_then(|h| state.profiles.get_cached_sync(h))
+        });
     let (effective_referer, effective_headers) =
-        proxy_request_headers(candidate_url, referer, headers);
+        proxy_request_headers(candidate_url, referer, headers, profile.as_ref());
     let key = normalized_image_key(
         candidate_url,
         effective_referer.as_ref(),
@@ -394,7 +444,7 @@ async fn fetch_image_candidate_dedup(
         let fetch_headers = fetch_headers.clone();
         let fetch_descramble = fetch_descramble.clone();
         async move {
-            let permit = host_fetch_permit(&fetch_url);
+            let permit = host_fetch_permit(fetch_state, &fetch_url);
             let Ok(_permit) = permit.acquire().await else {
                 return ImageFetchOutcome::failed(
                     StatusCode::BAD_GATEWAY,
@@ -451,9 +501,17 @@ fn should_record_diagnostic(key: String) -> bool {
     }
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T signature"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct TokenPayload {
-    /// Primary image URL.
+    /// Primary image URL (or `rtmaga-canvas://` cache-only key).
     u: String,
     /// Fallback mirror URLs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -469,6 +527,9 @@ struct TokenPayload {
     /// `true` for persistent cover thumbnails, `false` for transient chapter page images.
     #[serde(default)]
     c: bool,
+    /// `true` for Tier 3 streamed canvas pages served strictly from local disk/RAM cache (never HTTP).
+    #[serde(default, skip_serializing_if = "is_false")]
+    co: bool,
     /// Optional owning chapter URL for post-chapter cache reclamation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ch: Option<String>,
@@ -494,6 +555,10 @@ pub(crate) fn encode_page_token(
             .host_str()
             .map(|h| h.trim_start_matches("www.").to_ascii_lowercase())
     });
+    let cache_only = image
+        .url
+        .as_str()
+        .starts_with(mangacore::CANVAS_CACHE_SCHEME_PREFIX);
     let payload = TokenPayload {
         u: image.url.as_str().to_owned(),
         f: image
@@ -505,9 +570,41 @@ pub(crate) fn encode_page_token(
         m: manga_id,
         s: derived_site,
         c: false,
+        co: cache_only,
         ch: chapter_url.map(str::to_owned),
         d: image.descramble.clone(),
         h: image.headers.clone(),
+    };
+    sign_payload(&payload, key)
+}
+
+/// Encodes a Tier 3 streamed canvas page cache URI (`rtmaga-canvas://...`) into a cache-only
+/// signed `img://` token that never falls through to upstream HTTP.
+pub(crate) fn encode_canvas_page_token(
+    cache_uri: &str,
+    referer_url: &str,
+    manga_id: Option<i64>,
+    site: Option<&str>,
+    chapter_url: Option<&str>,
+    key: &[u8; 32],
+) -> String {
+    let derived_site = site.map(str::to_owned).or_else(|| {
+        Url::parse(referer_url).ok().and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_start_matches("www.").to_ascii_lowercase())
+        })
+    });
+    let payload = TokenPayload {
+        u: cache_uri.to_owned(),
+        f: Vec::new(),
+        r: referer_url.to_owned(),
+        m: manga_id,
+        s: derived_site,
+        c: false,
+        co: true,
+        ch: chapter_url.map(str::to_owned),
+        d: None,
+        h: BTreeMap::new(),
     };
     sign_payload(&payload, key)
 }
@@ -533,6 +630,7 @@ pub(crate) fn encode_cover_token(
         m: manga_id,
         s: derived_site,
         c: true,
+        co: false,
         ch: None,
         d: None,
         h: BTreeMap::new(),
@@ -572,6 +670,7 @@ pub(crate) struct VerifiedImageToken {
     pub manga_id: Option<i64>,
     pub site: Option<String>,
     pub is_cover: bool,
+    pub cache_only: bool,
     pub chapter_url: Option<String>,
     pub descramble: Option<DescrambleSpec>,
     pub headers: BTreeMap<String, String>,
@@ -580,6 +679,7 @@ pub(crate) struct VerifiedImageToken {
 /// Verifies an HMAC-signed `img://` token and returns its trusted metadata.
 pub(crate) fn verify_image_token(token: &str, key: &[u8; 32]) -> Option<VerifiedImageToken> {
     let payload = decode_and_verify(token, key)?;
+    let cache_only = payload.co || payload.u.starts_with(mangacore::CANVAS_CACHE_SCHEME_PREFIX);
     Some(VerifiedImageToken {
         url: payload.u,
         fallbacks: payload.f,
@@ -587,6 +687,7 @@ pub(crate) fn verify_image_token(token: &str, key: &[u8; 32]) -> Option<Verified
         manga_id: payload.m,
         site: payload.s,
         is_cover: payload.c,
+        cache_only,
         chapter_url: payload.ch,
         descramble: payload.d,
         headers: payload.h,
@@ -715,6 +816,12 @@ pub(crate) async fn resolve_image_bytes(
     };
     if let Some(hit) = cached_hit {
         return Ok((hit.bytes.to_vec(), hit.content_type, verified));
+    }
+
+    if verified.cache_only {
+        return Err(crate::error::AppError::NotFound {
+            message: "streamed canvas page evicted from local cache; reload chapter".to_owned(),
+        });
     }
 
     if crate::services::comics::is_local_comic_url(&verified.url) {
@@ -926,6 +1033,10 @@ async fn is_page_already_cached(
 }
 
 /// Handles an incoming `img://` (or `http://img.localhost/`) protocol request asynchronously.
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies signed token and routes local, cache-only canvas, cover, and HTTP image paths"
+)]
 pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Response<Vec<u8>> {
     let Ok(parsed_uri) = Url::parse(uri) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid proxy uri");
@@ -1000,10 +1111,12 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
         return fetch_full_cover_image(state, &payload, &cache_key, lookup).await;
     }
 
+    let cache_only = payload.co || payload.u.starts_with(mangacore::CANVAS_CACHE_SCHEME_PREFIX);
+
     // Always check persistent shared cover store first for cover requests (`payload.c == true`)
     // so Home, Sources/Browse, Bookmarks, History, Manga detail, and Random share ONE file and
-    // never re-download once persisted.
-    if !bypass_cache {
+    // never re-download once persisted. Cache-only canvas pages always serve from local cache.
+    if !bypass_cache || cache_only {
         let cached = if payload.c {
             state.images.get_cover(&cache_key, meta.clone()).await
         } else {
@@ -1012,6 +1125,13 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
         if let Some(hit) = cached {
             return image_ok_response(hit.bytes.to_vec(), &hit.content_type, policy);
         }
+    }
+
+    if cache_only {
+        return error_response(
+            StatusCode::GONE,
+            "streamed canvas page evicted from cache; reload chapter",
+        );
     }
 
     if crate::services::comics::is_local_comic_url(&payload.u) {
@@ -1086,9 +1206,7 @@ async fn fetch_full_cover_image(
     };
 
     let referer = Url::parse(&payload.r).ok();
-    // Upgrade resized thumbnail cover URLs to full-resolution original artwork when supported by the source adapter.
-    let upgraded = mangacore::upgrade_original_cover_url(&payload.u);
-    let urls_to_try = build_full_cover_candidates(payload, upgraded.as_deref());
+    let urls_to_try = build_full_cover_candidates(payload, None);
 
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_detail = "failed to fetch full cover image".to_owned();
@@ -1684,7 +1802,7 @@ mod tests {
         headers.insert("Accept".to_owned(), "image/webp,*/*".to_owned());
 
         let (other_referer, resolved_headers) =
-            proxy_request_headers(&other, Some(&signed), &headers);
+            proxy_request_headers(&other, Some(&signed), &headers, None);
         assert_eq!(
             other_referer.as_ref().map(Url::as_str),
             Some("https://reader.example.invalid/chapter/1"),

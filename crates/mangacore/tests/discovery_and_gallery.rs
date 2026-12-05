@@ -5,15 +5,12 @@ use std::collections::BTreeMap;
 
 use mangacore::{
     CatalogEntry, CatalogFilterQuery, CmsKind, SiteFilterSchema, UnhandledFilterMask,
-    UpdatedWithinFilter, UrlKind, UserQueryKind, apply_page_to_template,
-    build_filtered_catalog_url, classify_normalized_url, classify_user_input, detect_cms_from_html,
-    extract_generic_filter_schema, extract_universal_pagination, filter_entries_client_side,
-    normalize_source_root,
+    UpdatedWithinFilter, UserQueryKind, apply_page_to_template, classify_user_input,
+    detect_cms_from_html, extract_generic_filter_schema, extract_universal_pagination,
+    filter_entries_client_side, normalize_source_root,
     parse::gallery::{parse_gallery_chapter, parse_gallery_manga, promote_thumbnail_to_fullsize},
     parse::meta::{detect_adult_signals, extract_creators, extract_tags_and_genres},
-    rewrite_domain_override,
-    source::truyenqq::{is_truyenqq_host, parse_catalog_html as parse_truyenqq_catalog},
-    within_edit_ratio,
+    rewrite_domain_override, within_edit_ratio,
 };
 use scraper::Html;
 use url::Url;
@@ -134,99 +131,6 @@ fn extracts_tags_with_counts_stripped_and_parses_single_work_gallery() {
         "https://cdn.gallery-archive.example/g/99/7.png"
     );
     assert!(fbs.iter().any(|u| u.as_str().ends_with("/7.jpg")));
-}
-
-#[test]
-fn truyenqq_com_vn_homepage_pagination_and_multi_tag_filters_work() {
-    assert!(is_truyenqq_host("truyenqq.com.vn"));
-    assert!(is_truyenqq_host("m.truyenqq.com.vn"));
-    assert!(is_truyenqq_host("www.truyenqq.com.vn"));
-
-    let home_url = Url::parse("https://truyenqq.com.vn/").unwrap();
-    let (adapter, _, kind) = classify_normalized_url(&home_url, "truyenqq.com.vn");
-    assert_eq!(adapter, Some("truyenqq"));
-    assert_eq!(kind, UrlKind::WebsiteHome);
-
-    let sample_html = r#"
-    <html>
-      <head><title>TruyenQQ</title></head>
-      <body>
-        <nav>
-          <a href="/the-loai/action-26.html">Action</a>
-          <a href="/the-loai/fantasy-30.html">Fantasy</a>
-          <a href="/the-loai/horror-44.html">Horror</a>
-        </nav>
-        <ul class="list_grid">
-          <li>
-            <div class="book_avatar">
-              <a href="/truyen-tranh/kiem-thanh-tai-the-1001"><img src="https://cdn.example/c1.jpg" alt="Kiếm Thánh" /></a>
-              <span class="time-ago">2 giờ trước</span>
-            </div>
-            <div class="book_name"><a href="/truyen-tranh/kiem-thanh-tai-the-1001" title="Kiếm Thánh Tái Thế">Kiếm Thánh Tái Thế</a></div>
-            <div class="last_chapter"><a href="/truyen-tranh/kiem-thanh-tai-the-1001-chap-125.html">Chương 125</a></div>
-            <div class="more-info">
-              <div class="info"><p>Tình trạng: Đang Cập Nhật</p></div>
-              <div class="list-tags"><a href="/the-loai/action-26.html">Action</a><a href="/the-loai/fantasy-30.html">Fantasy</a></div>
-            </div>
-          </li>
-        </ul>
-      </body>
-    </html>"#;
-
-    let cat = parse_truyenqq_catalog(sample_html, &home_url, UrlKind::WebsiteHome).unwrap();
-    assert_eq!(cat.entries.len(), 1);
-    assert_eq!(cat.entries[0].chapter_count, Some(125));
-    assert_eq!(cat.entries[0].updated_at.as_deref(), Some("2 giờ trước"));
-    assert_eq!(cat.entries[0].genres, vec!["Action", "Fantasy"]);
-    assert_eq!(
-        cat.pagination.next_url.as_ref().map(Url::as_str),
-        Some("https://truyenqq.com.vn/truyen-moi-cap-nhat/trang-2.html"),
-        "homepage must wire seamless page 2 navigation"
-    );
-    assert_eq!(
-        cat.pagination.page_url_template.as_deref(),
-        Some("https://truyenqq.com.vn/truyen-moi-cap-nhat/trang-{page}.html")
-    );
-    assert_ne!(cat.filter_schema.tags, []);
-
-    let schema =
-        mangacore::source::truyenqq::truyenqq_filter_schema("https://truyenqq.com.vn", None, None);
-    let mut extra = BTreeMap::new();
-    extra.insert("status".to_owned(), vec!["2".to_owned()]);
-    let filters = CatalogFilterQuery {
-        query: None,
-        include_tags: vec!["26".to_owned(), "30".to_owned()],
-        exclude_tags: vec!["44".to_owned()],
-        min_chapters: Some(50),
-        updated_within: UpdatedWithinFilter::Days7,
-        extra,
-    };
-    let (built_url, unhandled) = build_filtered_catalog_url(
-        &home_url,
-        Some(&home_url),
-        CmsKind::BuiltInAdapter,
-        Some("truyenqq"),
-        None,
-        &schema,
-        &filters,
-        3,
-    )
-    .unwrap();
-    assert!(
-        built_url
-            .as_str()
-            .starts_with("https://truyenqq.com.vn/tim-kiem-nang-cao/trang-3.html?"),
-        "got {built_url}"
-    );
-    assert!(built_url.as_str().contains("category=26%2C30"));
-    assert!(built_url.as_str().contains("notcategory=44"));
-    assert!(built_url.as_str().contains("minchapter=50"));
-    assert!(built_url.as_str().contains("status=2"));
-    assert!(!unhandled.include_tags && !unhandled.exclude_tags && !unhandled.min_chapters);
-    assert!(
-        unhandled.updated_within,
-        "recency window falls back cleanly to client filter"
-    );
 }
 
 #[test]

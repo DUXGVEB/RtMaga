@@ -63,8 +63,6 @@ class FlexSharePlugin(private val activity: Activity) : Plugin(activity) {
       0x1A,
       0x0A,
     )
-    private val GIF89_MAGIC = byteArrayOf(0x47, 0x49, 0x46, 0x38, 0x39, 0x61)
-    private val GIF87_MAGIC = byteArrayOf(0x47, 0x49, 0x46, 0x38, 0x37, 0x61)
     private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
       Thread(runnable, "rtmaga-flex-share-io").apply { isDaemon = true }
     }
@@ -80,14 +78,10 @@ class FlexSharePlugin(private val activity: Activity) : Plugin(activity) {
     val header = ByteArray(8)
     val read = FileInputStream(file).use { input -> input.read(header) }
     val isPng = read >= 8 && header.indices.all { header[it] == PNG_MAGIC[it] }
-    val isGif = read >= 6 && (
-      (0 until 6).all { header[it] == GIF89_MAGIC[it] } ||
-        (0 until 6).all { header[it] == GIF87_MAGIC[it] }
-      )
-    val detected = when {
-      isPng -> "image/png"
-      isGif -> "image/gif"
-      else -> throw IllegalArgumentException("Flex Card media must be a valid PNG or GIF image")
+    val detected = if (isPng) {
+      "image/png"
+    } else {
+      throw IllegalArgumentException("Flex Card media must be a valid PNG image")
     }
     val normDeclared = declaredMime.trim().lowercase()
     if (normDeclared.isNotEmpty() && normDeclared != detected) {
@@ -98,18 +92,15 @@ class FlexSharePlugin(private val activity: Activity) : Plugin(activity) {
     return detected
   }
 
-  private fun sanitizeFileName(raw: String, mime: String): String {
-    val ext = if (mime == "image/gif") "gif" else "png"
+  private fun sanitizeFileName(raw: String): String {
     val base = File(raw).name
       .removeSuffix(".png")
       .removeSuffix(".PNG")
-      .removeSuffix(".gif")
-      .removeSuffix(".GIF")
       .replace(Regex("[^A-Za-z0-9._-]"), "_")
       .trim('_', '-', '.')
       .take(64)
       .ifBlank { "rtmaga_flex_card" }
-    return "$base.$ext"
+    return "$base.png"
   }
 
   private fun sweepOldShareCacheFiles(shareDir: File, keepFile: File?) {
@@ -135,7 +126,7 @@ class FlexSharePlugin(private val activity: Activity) : Plugin(activity) {
       ioExecutor.execute {
         try {
           val mime = detectVerifiedMime(srcFile, args.mimeType)
-          val safeName = sanitizeFileName(args.fileName, mime)
+          val safeName = sanitizeFileName(args.fileName)
 
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
@@ -229,7 +220,7 @@ class FlexSharePlugin(private val activity: Activity) : Plugin(activity) {
       ioExecutor.execute {
         try {
           val mime = detectVerifiedMime(srcFile, args.mimeType)
-          val safeName = sanitizeFileName(args.fileName, mime)
+          val safeName = sanitizeFileName(args.fileName)
           val shareDir = File(activity.cacheDir, FLEX_SHARE_CACHE_SUBDIR)
           if (!shareDir.exists()) {
             shareDir.mkdirs()
@@ -294,7 +285,7 @@ class FlexSharePlugin(private val activity: Activity) : Plugin(activity) {
       ioExecutor.execute {
         try {
           val mime = detectVerifiedMime(srcFile, args.mimeType)
-          val safeName = sanitizeFileName(args.fileName, mime)
+          val safeName = sanitizeFileName(args.fileName)
           val shareDir = File(activity.cacheDir, FLEX_SHARE_CACHE_SUBDIR)
           if (!shareDir.exists()) {
             shareDir.mkdirs()

@@ -7,7 +7,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use async_trait::async_trait;
 use mangacore::detect::{
     AccessGateKind, PageInspectInput, ReadingDirectionHint, SessionPresence, analyze_html_page,
 };
@@ -17,11 +16,10 @@ use mangacore::extract::{
     extract_structured_manga, is_unsupported_api_payload,
 };
 use mangacore::http::{HttpClient, HttpPolicy, ProxyConfig, ProxyEndpoint, ProxyProtocol};
-use mangacore::model::{Chapter, Resolved};
 use mangacore::resolver::{DetectedImageFormat, ImageValidationError, inspect_image_bytes};
 use mangacore::{
-    ExtractionStrategyKind, HeadlessPolicy, Registry, Source, SourceErrorCode, UrlKind,
-    describe_error_code, redact_url_for_diagnostics,
+    ExtractionStrategyKind, HeadlessPolicy, InMemoryProfileStore, NoopTier3Backend, ProfileStore,
+    Registry, SourceErrorCode, UrlKind, describe_error_code, redact_url_for_diagnostics,
 };
 use scraper::Html;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -349,6 +347,10 @@ fn universal_page_detector_identifies_series_chapter_and_non_comic() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers login, paywall, challenge, geo, Widevine DRM, and canvas/scramble fixtures"
+)]
 fn universal_page_detector_identifies_access_gates_and_spa_shells() {
     let chapter_url = parse_url("https://demo-comics.example.com/series/nebula/chapter-1");
 
@@ -434,7 +436,7 @@ fn universal_page_detector_identifies_access_gates_and_spa_shells() {
     });
     assert_eq!(geo.access_gate, Some(AccessGateKind::GeoRestriction));
 
-    let drm_html = r#"<html><body><canvas id="page" data-imgx="t.truyen.moe/taint.png" data-storagekey="abc"></canvas></body></html>"#;
+    let drm_html = r#"<html><body><script>navigator.requestMediaKeySystemAccess("com.widevine.alpha", []);</script></body></html>"#;
     let drm_doc = Html::parse_document(drm_html);
     let drm = analyze_html_page(PageInspectInput {
         submitted_url: &chapter_url,
@@ -445,7 +447,31 @@ fn universal_page_detector_identifies_access_gates_and_spa_shells() {
         doc: &drm_doc,
         session: SessionPresence::NoCookies,
     });
-    assert_eq!(drm.access_gate, Some(AccessGateKind::DrmProtected));
+    assert_eq!(
+        drm.access_gate,
+        Some(AccessGateKind::DrmProtected),
+        "Widevine EME must be classified as DrmProtected"
+    );
+
+    let canvas_html = r#"<html><body><canvas class="reader-page"></canvas><script>ctx.drawImage(img, 0, 0, 100, 100, 0, 0, 100, 100);</script></body></html>"#;
+    let canvas_doc = Html::parse_document(canvas_html);
+    let canvas = analyze_html_page(PageInspectInput {
+        submitted_url: &chapter_url,
+        final_url: &chapter_url,
+        status: 200,
+        content_type: Some("text/html"),
+        html: canvas_html,
+        doc: &canvas_doc,
+        session: SessionPresence::NoCookies,
+    });
+    assert_eq!(
+        canvas.access_gate, None,
+        "canvas viewer is not terminal Widevine DRM; it routes to Tier 3 CanvasStream"
+    );
+    assert!(
+        canvas.canvas_or_scramble_detected,
+        "canvas drawImage scramble must flag canvas_or_scramble_detected"
+    );
 }
 
 #[test]
@@ -597,50 +623,6 @@ fn strategy_c_extracts_next_data_ts_reader_madara_json_ld_and_flags_protobuf() {
     );
 }
 
-#[derive(Debug)]
-struct OutdatedDemoAdapter;
-
-#[async_trait]
-impl Source for OutdatedDemoAdapter {
-    fn id(&self) -> &'static str {
-        "outdated-demo"
-    }
-
-    fn matches(&self, url: &Url) -> bool {
-        url.host_str() == Some("mock-fallback.example.com")
-    }
-
-    async fn resolve(&self, _http: &HttpClient, url: &Url) -> Result<Resolved, ScrapeError> {
-        Err(ScrapeError::MissingImages { url: url.clone() })
-    }
-
-    async fn chapter(&self, _http: &HttpClient, url: &Url) -> Result<Chapter, ScrapeError> {
-        Err(ScrapeError::MissingImages { url: url.clone() })
-    }
-}
-
-#[derive(Debug)]
-struct PanickingAdapter;
-
-#[async_trait]
-impl Source for PanickingAdapter {
-    fn id(&self) -> &'static str {
-        "panic-demo"
-    }
-
-    fn matches(&self, url: &Url) -> bool {
-        url.host_str() == Some("mock-panic.example.com")
-    }
-
-    async fn resolve(&self, _http: &HttpClient, _url: &Url) -> Result<Resolved, ScrapeError> {
-        panic!("simulated unexpected DOM panic in adapter")
-    }
-
-    async fn chapter(&self, _http: &HttpClient, _url: &Url) -> Result<Chapter, ScrapeError> {
-        panic!("simulated chapter panic in adapter")
-    }
-}
-
 async fn spawn_mock_http_proxy(
     responses: Vec<(&'static str, &'static str, &'static str, &'static str)>,
 ) -> (HttpClient, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
@@ -695,7 +677,7 @@ async fn spawn_mock_http_proxy(
 }
 
 #[tokio::test]
-async fn orchestrator_falls_back_from_outdated_adapter_and_isolates_panics_and_js_shells() {
+async fn adaptive_engine_extracts_structured_tier1_and_detects_js_shells() {
     let body_structured = r#"<!doctype html><html><head><title>Demo Chapter 7</title></head><body><script>ts_reader.run({"sources":[{"images":["https://cdn.example.com/7/01.jpg","https://cdn.example.com/7/02.jpg"]}]});</script></body></html>"#;
     let body_js_shell = r#"<!doctype html><html><head><title>JS Reader</title></head><body><div id="__next"></div><script src="/bundle.js"></script></body></html>"#;
 
@@ -715,43 +697,23 @@ async fn orchestrator_falls_back_from_outdated_adapter_and_isolates_panics_and_j
     ])
     .await;
 
-    let registry = Registry::with_adapters(
-        client,
-        vec![Box::new(OutdatedDemoAdapter), Box::new(PanickingAdapter)],
-    );
+    let profiles: Arc<dyn ProfileStore> = Arc::new(InMemoryProfileStore::new());
+    let registry = Registry::with_adaptive(client, profiles, Arc::new(NoopTier3Backend));
 
-    // 1. Outdated adapter fails -> orchestrator falls back to Strategy C structured extraction!
+    // 1. Tier 1 structured extraction succeeds and learns a SiteProfile.
     let fallback_url = parse_url("http://mock-fallback.example.com/series/demo/chapter-7");
     let (ch, report) = registry
         .chapter_with_diagnostics(&fallback_url, HeadlessPolicy::Disabled)
         .await
-        .expect("outdated adapter must recover via structured fallback");
-    assert_eq!(ch.images.len(), 2);
+        .expect("structured script chapter must resolve via Tier 1");
+    assert_eq!(ch.images.len(), 2, "must extract both pages");
     assert_eq!(
         report.selected_strategy,
-        Some(ExtractionStrategyKind::StructuredDataAndApi)
-    );
-    assert!(
-        report.evidence.iter().any(|e| e.contains("outdated-demo")),
-        "diagnostic report must mention fallback from outdated adapter"
+        Some(ExtractionStrategyKind::StructuredDataAndApi),
+        "must report structured extraction strategy"
     );
 
-    // 2. Panicking adapter must NOT crash process; surfaces AdapterExecutionFailed cleanly.
-    let panic_url = parse_url("http://mock-panic.example.com/series/demo/chapter-1");
-    let panic_err = registry
-        .chapter_with_diagnostics(&panic_url, HeadlessPolicy::Disabled)
-        .await
-        .expect_err("panicking adapter must be isolated");
-    assert_eq!(
-        panic_err.0.error_code(),
-        SourceErrorCode::AdapterExecutionFailed
-    );
-    assert_eq!(
-        panic_err.1.error_code,
-        Some(SourceErrorCode::AdapterExecutionFailed)
-    );
-
-    // 3. JS SPA empty shell with HeadlessPolicy::Disabled surfaces JavascriptRenderRequired.
+    // 2. JS SPA empty shell with HeadlessPolicy::Disabled surfaces JavascriptRenderRequired.
     let js_url = parse_url("http://mock-js.example.com/series/spa/chapter-2");
     let js_err = registry
         .chapter_with_diagnostics(&js_url, HeadlessPolicy::Disabled)
@@ -759,7 +721,8 @@ async fn orchestrator_falls_back_from_outdated_adapter_and_isolates_panics_and_j
         .expect_err("SPA shell without headless must explain JavascriptRenderRequired");
     assert_eq!(
         js_err.0.error_code(),
-        SourceErrorCode::JavascriptRenderRequired
+        SourceErrorCode::JavascriptRenderRequired,
+        "must report JavascriptRenderRequired"
     );
 
     server.abort();

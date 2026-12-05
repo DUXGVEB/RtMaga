@@ -26,7 +26,6 @@
     adaptiveOverlay,
     backdropFade,
     badgePop,
-    collapseReveal,
     createOverlayGuard,
     pressable,
     viewReveal,
@@ -185,7 +184,9 @@
     }
   }
 
-  $effect(() => {
+  // Prepare the deck synchronously BEFORE the DOM mounts so Frame 0 already renders the
+  // populated carousel instead of flashing Skeleton -> DepthCarousel mid-transition on mobile.
+  $effect.pre(() => {
     const open = randomMangaStore.isOpen;
     if (!open) {
       hydrateVersion += 1;
@@ -195,24 +196,13 @@
       return;
     }
 
-    const version = ++hydrateVersion;
-    const unregisterBack = router.registerBackInterceptor(() => {
-      if (!randomMangaStore.isOpen) return false;
-      if (!isSpinning) {
-        randomMangaStore.close();
-      }
-      return true;
-    });
-
-    // Run open setup untracked so background cache hydration (bookmarks/meta) NEVER
-    // re-triggers this effect, resets selected scope/genre, or double-shuffles the deck.
     untrack(() => {
       const nextScope = randomMangaStore.scope;
       const avoidId = randomMangaStore.lastPickedId;
       scope = nextScope;
       selectedGenre = "__all__";
       isSpinning = false;
-      overlayGuard.lock(140);
+      overlayGuard.lock(180);
 
       const initialItems = buildUnifiedLibraryItems(
         libraryCache.history,
@@ -235,9 +225,28 @@
         initializedForOpen = !needsTargetLoad;
         loadingLibrary = needsTargetLoad;
       }
+    });
+  });
+
+  $effect(() => {
+    const open = randomMangaStore.isOpen;
+    if (!open) return;
+
+    const version = ++hydrateVersion;
+    const unregisterBack = router.registerBackInterceptor(() => {
+      if (!randomMangaStore.isOpen) return false;
+      if (!isSpinning) {
+        randomMangaStore.close();
+      }
+      return true;
+    });
+
+    // Run background hydration untracked so cache updates never re-trigger this effect.
+    untrack(() => {
+      const avoidId = randomMangaStore.lastPickedId;
+      const hadPool = poolIds.length > 0;
 
       void (async () => {
-        const hadPool = initialItems.length > 0;
         const loadedNew = await ensureLibraryDataLoaded(version, hadPool);
         if (version !== hydrateVersion || !randomMangaStore.isOpen) return;
 
@@ -386,7 +395,7 @@
     <div
       transition:adaptiveOverlay|local={{ isMobile: isCompactMobile, duration: 175 }}
       class="relative z-10 flex max-h-[calc(100dvh-0.75rem-var(--safe-top))] w-full max-w-5xl min-w-0 flex-col overflow-hidden rounded-t-3xl border-t sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-2xl sm:border"
-      style="background-color: var(--surface); border-color: var(--border); color: var(--text); box-shadow: var(--shadow-lg); padding-bottom: var(--safe-bottom); contain: layout style;"
+      style="background-color: var(--surface); border-color: var(--border); color: var(--text); box-shadow: var(--shadow-lg); padding-bottom: var(--safe-bottom);"
     >
       <div class="sheet-handle sm:hidden" aria-hidden="true"></div>
 
@@ -468,7 +477,6 @@
       <!-- Quick Genre Filter Bar (clean single dropdown on compact mobile when many genres exist; never clips or duplicates) -->
       {#if genreStats.length > 0}
         <div
-          transition:collapseReveal|local
           class="flex shrink-0 flex-col gap-2 border-b px-4 py-2.5 sm:flex-row sm:items-center sm:px-5"
           style="background-color: var(--surface-subtle); border-color: var(--border);"
         >

@@ -218,59 +218,20 @@ pub fn classify_url_pre_fetch(
     })
 }
 
-/// Classifies an already-normalized URL into `(adapter_id, website_label, UrlKind)`.
+/// Classifies an already-normalized URL into `(adapter_id, website_label, UrlKind)` using
+/// domain-agnostic path and query shape heuristics only.
 #[must_use]
 pub fn classify_normalized_url(
     url: &Url,
     host_lower: &str,
 ) -> (Option<&'static str>, String, UrlKind) {
+    let site = host_lower.trim_start_matches("www.").to_owned();
     if is_direct_image_url(url) {
-        let adapter = detect_known_adapter(host_lower);
-        let site = adapter.map_or_else(
-            || host_lower.trim_start_matches("www.").to_owned(),
-            adapter_display_name,
-        );
-        return (adapter, site, UrlKind::ImageUrl);
-    }
-
-    if let Some(kind) = crate::source::mangadex::classify_url(url) {
-        return (Some("mangadex"), "MangaDex".to_owned(), kind);
-    }
-    if let Some(kind) = crate::source::truyenqq::classify_url(url) {
-        return (Some("truyenqq"), "TruyenQQ".to_owned(), kind);
-    }
-    if let Some(kind) = crate::source::moetruyen::classify_url(url) {
-        return (Some("moetruyen"), "MoeTruyen".to_owned(), kind);
-    }
-    if let Some((adapter_id, display, kind)) = crate::source::jp::classify_jp_url(url) {
-        return (Some(adapter_id), display.to_owned(), kind);
+        return (None, site, UrlKind::ImageUrl);
     }
 
     let kind = classify_generic_url_kind(url);
-    let site = host_lower.trim_start_matches("www.").to_owned();
     (None, site, kind)
-}
-
-fn detect_known_adapter(host_lower: &str) -> Option<&'static str> {
-    if host_lower == "mangadex.org" || host_lower.ends_with(".mangadex.org") {
-        Some("mangadex")
-    } else if crate::source::truyenqq::is_truyenqq_host(host_lower) {
-        Some("truyenqq")
-    } else if crate::source::moetruyen::is_moetruyen_host(host_lower) {
-        Some("moetruyen")
-    } else {
-        crate::source::jp::match_jp_adapter_id(host_lower, None)
-    }
-}
-
-fn adapter_display_name(id: &str) -> String {
-    match id {
-        "mangadex" => "MangaDex".to_owned(),
-        "truyenqq" => "TruyenQQ".to_owned(),
-        "moetruyen" => "MoeTruyen".to_owned(),
-        other => crate::source::jp::portal_by_id(other)
-            .map_or_else(|| other.to_owned(), |p| p.name.to_owned()),
-    }
 }
 
 fn is_direct_image_url(url: &Url) -> bool {

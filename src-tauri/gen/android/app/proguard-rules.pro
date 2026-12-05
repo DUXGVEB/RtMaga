@@ -59,3 +59,13 @@
 -keep class com.rtmaga.reader.LoadExtensionArgs { *; }
 -keep class com.rtmaga.reader.InvokeExtensionArgs { *; }
 -keep class com.rtmaga.reader.UnloadExtensionArgs { *; }
+
+# Keep Android Tier 3 Offscreen WebView plugin, IPC args, and @JavascriptInterface methods.
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.rtmaga.reader.OffscreenWebViewPlugin { *; }
+-keep class com.rtmaga.reader.OffscreenWebViewPlugin$* { *; }
+-keep class com.rtmaga.reader.StartExtractArgs { *; }
+-keep class com.rtmaga.reader.PollExtractArgs { *; }
+-keep class com.rtmaga.reader.CancelExtractArgs { *; }

@@ -20,6 +20,7 @@ import type {
   CacheSourceStats,
   CatalogFilterQuery,
   CatalogPageView,
+  ChapterLoadEvent,
   ChapterLoadPriority,
   ChapterView,
   CrashRecoverySession,
@@ -469,6 +470,23 @@ export const api = {
     invoke<BrowserAuthOutcome>("open_browser_login_session", { url }),
   getChapter: (url: string, mangaId?: number | null, priority?: ChapterLoadPriority) =>
     invoke<ChapterView>("get_chapter", { url, mangaId: mangaId ?? null, priority: priority ?? "primary" }),
+  getChapterStream: (
+    url: string,
+    mangaId?: number | null,
+    onEvent?: (ev: ChapterLoadEvent) => void,
+    priority?: ChapterLoadPriority
+  ) => {
+    const channel = new Channel<ChapterLoadEvent>();
+    if (onEvent) {
+      channel.onmessage = onEvent;
+    }
+    return invoke<ChapterView>("get_chapter_stream", {
+      url,
+      mangaId: mangaId ?? null,
+      priority: priority ?? "primary",
+      onEvent: channel,
+    });
+  },
   cancelChapterFetch: () => invoke<void>("cancel_chapter_fetch"),
   saveProgress: (
     mangaId: number,
@@ -955,8 +973,6 @@ export const api = {
   takePendingReadingNotificationAction: () =>
     invoke<ReadingNotificationDeepLink | null>("take_pending_reading_notification_action"),
 
-  exportFlexCardGif: (packedEnvelope: Uint8Array | ArrayBuffer) =>
-    invoke<ArrayBuffer>("export_flex_card_gif", packedEnvelope),
   saveFlexCardMedia: (packedEnvelope: Uint8Array | ArrayBuffer) =>
     invoke<FlexCardMediaSaveResult>("save_flex_card_media", packedEnvelope),
   copyFlexCardToClipboard: (packedEnvelope: Uint8Array | ArrayBuffer) =>

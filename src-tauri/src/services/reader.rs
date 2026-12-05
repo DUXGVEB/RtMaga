@@ -4,12 +4,15 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use mangacore::{
     CancellationToken, ChapterAccessState, RequestPriority, ScrapeError, SourceDiagnosticReport,
-    SourceErrorCode, UrlKind, normalize_url, redact_url_for_diagnostics,
+    SourceErrorCode, StreamedCanvasPage, Tier3PageSink, UrlKind, canvas_page_cache_uri,
+    normalize_url, redact_url_for_diagnostics,
 };
 use serde::{Deserialize, Serialize};
+use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 use tokio::sync::Semaphore;
 
@@ -17,7 +20,8 @@ use crate::cache::ImageCache;
 use crate::cache::image::{CacheEntryMeta, compress_cover_thumbnail};
 use crate::error::AppError;
 use crate::image_proxy::{
-    encode_cover_token, encode_page_token, prefetch_page_token_for_generation, resolve_image_bytes,
+    encode_canvas_page_token, encode_cover_token, encode_page_token,
+    prefetch_page_token_for_generation, resolve_image_bytes,
 };
 use crate::repo::diagnostics::NewDiagnosticLog;
 use crate::repo::manga::ChapterRow;
@@ -28,6 +32,28 @@ static NEXT_CHAPTER_WARM_SEM: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::
 
 /// Number of leading pages pre-warmed into RAM/disk when prefetching the next chapter.
 const NEXT_CHAPTER_WARM_PAGES: usize = 4;
+
+/// Hard upper bound for a single chapter scrape (leaves headroom beyond Tier 0–2 + 48s Tier 3).
+const CHAPTER_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(56);
+
+async fn resolve_mirrored_chapter_url(state: &AppState, url: &url::Url) -> url::Url {
+    let Some(host) = url.host_str() else {
+        return url.clone();
+    };
+    let Ok(Some(saved)) = state.db.find_matching_saved_source(None, Some(host)).await else {
+        return url.clone();
+    };
+    let Ok(mirror_base) = url::Url::parse(&saved.base_url) else {
+        return url.clone();
+    };
+    if mirror_base
+        .host_str()
+        .is_some_and(|mh| !mh.eq_ignore_ascii_case(host))
+    {
+        return mangacore::rewrite_domain_override(url, &mirror_base);
+    }
+    url.clone()
+}
 
 /// Outcome returned when saving a reader page image directly to Pictures/Gallery.
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +83,87 @@ pub(crate) enum ChapterLoadPriority {
     Primary,
     /// Speculative prefetch for seamless auto-append reading.
     Prefetch,
+}
+
+/// Incremental events streamed to the Reader UI while loading a chapter (used for Tier 3
+/// sliding-window Canvas extraction so pages appear as soon as each WebP hits disk cache).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "event", rename_all = "camelCase")]
+#[non_exhaustive]
+pub(crate) enum ChapterLoadEvent {
+    /// Emitted once chapter loading starts for `url`.
+    Started { url: String },
+    /// Emitted immediately as each Tier 3 Canvas WebP page is written to local disk cache.
+    #[serde(rename_all = "camelCase")]
+    PageReady {
+        page_index: usize,
+        total_pages_hint: Option<usize>,
+        image_token: String,
+    },
+    /// Emitted once chapter resolution completes (possibly with `partial: true` on 50s timeout).
+    Completed {
+        chapter: Box<ChapterView>,
+        partial: bool,
+    },
+    /// Emitted if chapter loading fails before returning pages.
+    Failed { message: String },
+}
+
+/// [`Tier3PageSink`] that writes each streamed Canvas WebP page straight into [`ImageCache`],
+/// signs a cache-only `img://` token, emits [`ChapterLoadEvent::PageReady`], and drops the byte
+/// buffer immediately to keep peak RAM minimal.
+struct ImageCachePageSink {
+    state: Arc<AppState>,
+    chapter_url: url::Url,
+    manga_id: Option<i64>,
+    site_for_cache: Option<String>,
+    on_event: Option<Channel<ChapterLoadEvent>>,
+}
+
+impl std::fmt::Debug for ImageCachePageSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageCachePageSink")
+            .field("chapter_url", &self.chapter_url)
+            .field("manga_id", &self.manga_id)
+            .field("site_for_cache", &self.site_for_cache)
+            .field("has_stream", &self.on_event.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Tier3PageSink for ImageCachePageSink {
+    async fn on_canvas_page(&self, page: StreamedCanvasPage) -> Result<(), ScrapeError> {
+        let uri = canvas_page_cache_uri(&self.chapter_url, page.page_index);
+        let cache_key = ImageCache::key_for_url(&uri);
+        let max_mb = self.state.max_cache_mb.load(Ordering::Relaxed);
+        let meta = CacheEntryMeta {
+            site: self.site_for_cache.as_deref(),
+            manga_id: self.manga_id,
+            is_cover: false,
+            chapter_url: Some(self.chapter_url.as_str()),
+        };
+        self.state
+            .images
+            .put(&cache_key, &page.webp_bytes, &page.mime_type, max_mb, meta)
+            .await;
+        let token = encode_canvas_page_token(
+            &uri,
+            self.chapter_url.as_str(),
+            self.manga_id,
+            self.site_for_cache.as_deref(),
+            Some(self.chapter_url.as_str()),
+            &self.state.proxy_key,
+        );
+        if let Some(ref channel) = self.on_event {
+            let _ = channel.send(ChapterLoadEvent::PageReady {
+                page_index: page.page_index,
+                total_pages_hint: page.total_hint,
+                image_token: token,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Resolved chapter payload delivered to the Svelte vertical/horizontal reader.
@@ -240,23 +347,63 @@ fn build_locked_chapter_view(
 /// Fetches a chapter's ordered image tokens and neighbor URLs, cancelling obsolete in-flight
 /// primary loads if the user switches chapters rapidly.
 ///
-/// When a chapter is marked [`ChapterAccessState::Locked`] in SQLite or upstream returns a
-/// paywall/locked state with zero readable pages, returns a structured [`ChapterView`] carrying
-/// the chapter's [`ChapterAccessState`] and nearest free neighbor links instead of a generic
-/// broken-image error.
-///
 /// # Errors
 ///
 /// Returns [`AppError`] on invalid URL, scraping failure, superseded cancellation, or database error.
-#[expect(
-    clippy::too_many_lines,
-    reason = "coordinates local archive dispatch, locked-chapter short-circuiting, scrape cancellation, and warm prefetch"
-)]
 pub(crate) async fn get_chapter(
     state: &Arc<AppState>,
     raw_url: &str,
     known_manga_id: Option<i64>,
     priority: ChapterLoadPriority,
+) -> Result<ChapterView, AppError> {
+    get_chapter_inner(state, raw_url, known_manga_id, priority, None).await
+}
+
+/// Fetches a chapter while streaming incremental [`ChapterLoadEvent::PageReady`] events over
+/// `on_event` whenever Tier 3 sliding-window Canvas extraction produces pages.
+///
+/// # Errors
+///
+/// Returns [`AppError`] on invalid URL, scraping failure, superseded cancellation, or database error.
+pub(crate) async fn get_chapter_stream(
+    state: &Arc<AppState>,
+    raw_url: &str,
+    known_manga_id: Option<i64>,
+    priority: ChapterLoadPriority,
+    on_event: Channel<ChapterLoadEvent>,
+) -> Result<ChapterView, AppError> {
+    let _ = on_event.send(ChapterLoadEvent::Started {
+        url: raw_url.to_owned(),
+    });
+    match get_chapter_inner(
+        state,
+        raw_url,
+        known_manga_id,
+        priority,
+        Some(on_event.clone()),
+    )
+    .await
+    {
+        Ok(view) => Ok(view),
+        Err(err) => {
+            let _ = on_event.send(ChapterLoadEvent::Failed {
+                message: err.to_string(),
+            });
+            Err(err)
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "coordinates local archive dispatch, locked-chapter short-circuiting, streaming Tier 3 sink, scrape cancellation, and warm prefetch"
+)]
+async fn get_chapter_inner(
+    state: &Arc<AppState>,
+    raw_url: &str,
+    known_manga_id: Option<i64>,
+    priority: ChapterLoadPriority,
+    on_event: Option<Channel<ChapterLoadEvent>>,
 ) -> Result<ChapterView, AppError> {
     let chapter_seq = if priority == ChapterLoadPriority::Primary {
         let next = state.chapter_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -285,18 +432,26 @@ pub(crate) async fn get_chapter(
             None,
         )
         .await?;
-        return Ok(build_chapter_view_with_context(state, &chapter, &ctx));
+        let view = build_chapter_view_with_context(state, &chapter, &ctx);
+        if let Some(ref channel) = on_event {
+            let _ = channel.send(ChapterLoadEvent::Completed {
+                chapter: Box::new(view.clone()),
+                partial: false,
+            });
+        }
+        return Ok(view);
     }
 
     let url = normalize_url(raw_url)?;
-    let fallback_host = url
+    let fetch_url = resolve_mirrored_chapter_url(state, &url).await;
+    let fallback_host = fetch_url
         .host_str()
         .map(|h| h.trim_start_matches("www.").to_ascii_lowercase());
     let ctx =
         load_stored_chapter_context(state, url.as_str(), known_manga_id, fallback_host).await?;
 
     if ctx.access_state == ChapterAccessState::Locked {
-        return Ok(build_locked_chapter_view(
+        let view = build_locked_chapter_view(
             url.as_str(),
             None,
             None,
@@ -304,17 +459,68 @@ pub(crate) async fn get_chapter(
             &ctx,
             ChapterAccessState::Locked,
             None,
-        ));
+        );
+        if let Some(ref channel) = on_event {
+            let _ = channel.send(ChapterLoadEvent::Completed {
+                chapter: Box::new(view.clone()),
+                partial: false,
+            });
+        }
+        return Ok(view);
     }
 
-    let chapter = if let Some(cached) = state.chapters.get(&url).await {
+    let mut partial_extract = false;
+    let cached_chapter = if let Some(cached) = state.chapters.get(&fetch_url).await {
+        let missing_canvas = cached.images.iter().any(|img| {
+            let s = img.url.as_str();
+            s.starts_with(mangacore::CANVAS_CACHE_SCHEME_PREFIX) && !state.images.has_cached_url(s)
+        });
+        if missing_canvas {
+            state.chapters.invalidate(&fetch_url).await;
+            None
+        } else {
+            Some(cached)
+        }
+    } else {
+        None
+    };
+    let chapter = if let Some(cached) = cached_chapter {
         cached
     } else {
         let policy = state.current_settings().await.headless_policy();
-        let scrape_res =
-            fetch_chapter_respecting_cancel(state, &url, policy, priority, chapter_seq).await?;
+        let page_sink: Arc<dyn Tier3PageSink> = Arc::new(ImageCachePageSink {
+            state: Arc::clone(state),
+            chapter_url: fetch_url.clone(),
+            manga_id: ctx.manga_id,
+            site_for_cache: ctx.site_for_cache.clone(),
+            on_event: on_event.clone(),
+        });
+        let scrape_res = tokio::time::timeout(
+            CHAPTER_FETCH_TIMEOUT,
+            fetch_chapter_respecting_cancel(
+                state,
+                &fetch_url,
+                policy,
+                priority,
+                chapter_seq,
+                page_sink,
+            ),
+        )
+        .await
+        .map_err(|_| AppError::Timeout {
+            message: format!(
+                "Chapter load timed out after {}s ({})",
+                CHAPTER_FETCH_TIMEOUT.as_secs(),
+                fetch_url
+            ),
+            timeout_secs: CHAPTER_FETCH_TIMEOUT.as_secs(),
+        })??;
         let fetched = match scrape_res {
             Ok((c, report)) => {
+                partial_extract = report
+                    .evidence
+                    .iter()
+                    .any(|e| e.starts_with("canvas_partial_pages="));
                 if c.images.is_empty()
                     && (ctx.access_state.is_restricted() || is_paywall_diagnostic(&report))
                 {
@@ -323,7 +529,7 @@ pub(crate) async fn get_chapter(
                     } else {
                         ChapterAccessState::Locked
                     };
-                    return Ok(build_locked_chapter_view(
+                    let view = build_locked_chapter_view(
                         c.url.as_str(),
                         Some(c.name.as_str()),
                         c.prev.as_ref().map(|u| u.as_str().to_owned()),
@@ -331,7 +537,14 @@ pub(crate) async fn get_chapter(
                         &ctx,
                         effective_state,
                         extract_lock_reason(&report),
-                    ));
+                    );
+                    if let Some(ref channel) = on_event {
+                        let _ = channel.send(ChapterLoadEvent::Completed {
+                            chapter: Box::new(view.clone()),
+                            partial: false,
+                        });
+                    }
+                    return Ok(view);
                 }
                 Arc::new(c)
             }
@@ -346,7 +559,7 @@ pub(crate) async fn get_chapter(
                     } else {
                         ChapterAccessState::Locked
                     };
-                    return Ok(build_locked_chapter_view(
+                    let view = build_locked_chapter_view(
                         url.as_str(),
                         None,
                         None,
@@ -354,7 +567,14 @@ pub(crate) async fn get_chapter(
                         &ctx,
                         effective_state,
                         extract_lock_reason(&report),
-                    ));
+                    );
+                    if let Some(ref channel) = on_event {
+                        let _ = channel.send(ChapterLoadEvent::Completed {
+                            chapter: Box::new(view.clone()),
+                            partial: false,
+                        });
+                    }
+                    return Ok(view);
                 }
                 let detail_json =
                     serde_json::to_string_pretty(&report).unwrap_or_else(|_| err.to_string());
@@ -385,12 +605,18 @@ pub(crate) async fn get_chapter(
         };
         state
             .chapters
-            .insert(url.clone(), Arc::clone(&fetched))
+            .insert(fetch_url.clone(), Arc::clone(&fetched))
             .await;
         fetched
     };
 
     let view = build_chapter_view_with_context(state, &chapter, &ctx);
+    if let Some(ref channel) = on_event {
+        let _ = channel.send(ChapterLoadEvent::Completed {
+            chapter: Box::new(view.clone()),
+            partial: partial_extract,
+        });
+    }
 
     // When prefetching the next chapter, warm its first few page images in the background at
     // Prefetch priority so flipping chapters paints page 1 immediately from RAM, aborting
@@ -452,6 +678,7 @@ async fn fetch_chapter_respecting_cancel(
     policy: mangacore::HeadlessPolicy,
     priority: ChapterLoadPriority,
     my_seq: u64,
+    page_sink: Arc<dyn Tier3PageSink>,
 ) -> Result<
     Result<
         (mangacore::Chapter, mangacore::SourceDiagnosticReport),
@@ -477,11 +704,12 @@ async fn fetch_chapter_respecting_cancel(
             wait_until_seq_superseded(&mut rx, my_seq).await;
             cancel_for_watcher.cancel();
         } => Err(AppError::Cancelled { code: "cancelled" }),
-        res = state.registry.chapter_with_diagnostics_and_cancel(
+        res = state.registry.chapter_with_stream(
             url,
             policy,
             req_priority,
             Some(cancel_token),
+            page_sink,
         ) => Ok(res),
     }
 }

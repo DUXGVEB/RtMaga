@@ -5,7 +5,6 @@
  * - Synchronized underlying details view scale (`1.0 -> 0.95`) & scrim dim (`0 -> 0.48`)
  * - Interactive 3D tilt (mobile gyroscope with dynamic neutral calibration + PC pointer parallax)
  * - GPU-composited specular glare sweep & angle-reactive RGB chromatic aberration
- * - Live continuous Radiant gradient orb motion gating & periodic transforms
  *
  * Strictly DOM-free and side-effect-free for deterministic Node testing and 60–120fps execution.
  */
@@ -116,25 +115,6 @@ export interface ChromaticAberrationState {
   edgeCyanTransformCss: string;
   titleRedTransformCss: string;
   titleCyanTransformCss: string;
-}
-
-export interface RadiantMotionGateInput {
-  bgMode: "solid" | "radiant";
-  isOpen: boolean;
-  isExporting: boolean;
-  reducedMotion: boolean;
-  pageVisible?: boolean;
-}
-
-export interface RadiantOrbMotionFrame {
-  orbAXPct: number;
-  orbAYPct: number;
-  orbBXPct: number;
-  orbBYPct: number;
-  sheenDeg: number;
-  orbATransform: string;
-  orbBTransform: string;
-  sheenTransform: string;
 }
 
 /**
@@ -594,46 +574,5 @@ export function computeChromaticAberration(
     edgeCyanTransformCss: `translate3d(${cyanOffsetX.toFixed(3)}px, ${cyanOffsetY.toFixed(3)}px, 0)`,
     titleRedTransformCss: `translate3d(${titleRedOffsetX.toFixed(3)}px, ${titleRedOffsetY.toFixed(3)}px, 0)`,
     titleCyanTransformCss: `translate3d(${titleCyanOffsetX.toFixed(3)}px, ${titleCyanOffsetY.toFixed(3)}px, 0)`,
-  };
-}
-
-/**
- * Determines whether live continuous Radiant background orb motion should run.
- * Automatically pauses in Solid mode, during close, during export, when hidden, or under reduced motion.
- */
-export function shouldAnimateRadiantPreview(input: Readonly<RadiantMotionGateInput>): boolean {
-  if (input.reducedMotion) return false;
-  if (input.bgMode !== "radiant") return false;
-  if (!input.isOpen) return false;
-  if (input.isExporting) return false;
-  if (input.pageVisible === false) return false;
-  return true;
-}
-
-/**
- * Computes seamless `2π`-periodic GPU transforms (`translate3d`, `rotate`, `scale`)
- * for the live Radiant preview gradient orb layers.
- */
-export function computeRadiantOrbTransforms(phaseRadians: number): RadiantOrbMotionFrame {
-  const theta = Number.isFinite(phaseRadians) ? phaseRadians : 0;
-  const orbAXPct = Math.cos(theta) * 14;
-  const orbAYPct = Math.sin(theta) * 11;
-  const orbAScale = 1 + 0.08 * Math.sin(theta);
-
-  const orbBXPct = -Math.cos(theta + Math.PI * 0.35) * 16;
-  const orbBYPct = -Math.sin(theta + Math.PI * 0.35) * 13;
-  const orbBScale = 1 + 0.09 * Math.cos(theta + Math.PI * 0.35);
-
-  const sheenDeg = ((theta * 180) / Math.PI) % 360;
-
-  return {
-    orbAXPct,
-    orbAYPct,
-    orbBXPct,
-    orbBYPct,
-    sheenDeg,
-    orbATransform: `translate3d(${orbAXPct.toFixed(2)}%, ${orbAYPct.toFixed(2)}%, 0) scale(${orbAScale.toFixed(4)})`,
-    orbBTransform: `translate3d(${orbBXPct.toFixed(2)}%, ${orbBYPct.toFixed(2)}%, 0) scale(${orbBScale.toFixed(4)})`,
-    sheenTransform: `translate3d(0, 0, 0) rotate(${sheenDeg.toFixed(2)}deg) scale(1.18)`,
   };
 }

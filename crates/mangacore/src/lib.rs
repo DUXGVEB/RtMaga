@@ -1,14 +1,15 @@
 // Copyright (c) 2025-2026 RtMaga (DUXGVEB). Source-available, not Open Source.
 // See LICENSE and COPYRIGHT.md in the repository root for permitted uses and restrictions.
 
-//! Core manga scraping, parsing, and URL resolution library for `RtMaga`.
+//! Domain-agnostic Adaptive Source Engine for `RtMaga`.
 //!
-//! `mangacore` has no dependency on Tauri or SQLite. Its HTML parsing heuristics live in [`parse`]
-//! as pure functions that operate on HTML strings and URLs, making them fast to test offline
-//! against saved fixtures.
+//! `mangacore` has no dependency on Tauri or SQLite. Persistence ([`ProfileStore`]) and
+//! platform Tier 3 browser runtimes ([`Tier3BrowserBackend`]) are injected via traits while
+//! HTML/JSON extraction heuristics live as pure functions testable offline against fixtures.
 
 #![warn(missing_docs)]
 
+pub mod adaptive;
 pub mod cms;
 pub mod descramble;
 pub mod detect;
@@ -20,18 +21,19 @@ pub mod http;
 pub mod link_matcher;
 pub mod model;
 pub mod parse;
+pub mod profile;
 pub mod recognize;
 pub mod registry;
 pub mod resolver;
 pub mod source;
 pub mod throttle;
+pub mod tier3;
 
-pub use source::upgrade_original_cover_url;
-
+pub use adaptive::{AdaptiveSourceEngine, CANVAS_CACHE_SCHEME_PREFIX, canvas_page_cache_uri};
 pub use cms::{
     CmsKind, SiteDetectionOutcome, SiteReachability, browse_or_filter_cms, browse_or_search_cms,
-    detect_cms_from_html, detect_site_structure, fetch_madara_chapters_ajax,
-    match_builtin_adapter_id, normalize_source_root,
+    browse_or_search_with_profile, detect_cms_from_html, detect_site_structure,
+    fetch_madara_chapters_ajax, normalize_source_root,
 };
 pub use descramble::{
     DescrambledImage, decode_hex_key, descramble_image, invert_permutation,
@@ -71,16 +73,27 @@ pub use parse::pagination::{
     apply_page_to_template, extract_page_number_from_url, extract_universal_pagination,
     template_from_numbered_url,
 };
+pub use profile::{
+    ApiEndpointTemplate, CatalogApiTemplate, DEFAULT_PROFILE_MAX_IN_FLIGHT, InMemoryProfileStore,
+    LearnedApiTemplates, MAX_PROFILE_COOLDOWN_SECS, MAX_RELEARN_ATTEMPTS_PER_CYCLE, ProfileStore,
+    ProfileStrategy, RefererPolicy, SiteProfile, SiteSelectors, SkeletonRole,
+    compute_cooldown_secs, compute_dom_skeleton_hash, current_profile_ts, normalize_host_key,
+    sanitize_safe_headers,
+};
 pub use recognize::{
     PreFetchClassification, RecognitionDiagnostic, RecognitionStatus, UrlKind,
     classify_normalized_url, classify_url_pre_fetch, diagnostic_from_error,
 };
-pub use registry::{HeadlessPolicy, Registry, ResolveFullOutput};
+pub use registry::{HeadlessPolicy, Registry, ResolveFullOutput, default_tier3_backend};
 pub use resolver::{
     CandidateOrigin, DetectedImageFormat, ImageHeaderInfo, ImageValidationError, RawImageCandidate,
     ResolvedImageCollection, inspect_image_bytes,
 };
 pub use source::Source;
-pub use source::default_filter_schema_for_adapter;
-pub use source::jp::{JpPortalEngine, JpPortalInfo, jp_portal_catalog};
 pub use throttle::{BandwidthLimiter, MAX_SPEED_LIMIT_KBPS};
+pub use tier3::{
+    CapturedXhrJson, InteractiveSessionMode, MAX_CANVAS_PAGE_BYTES, MAX_CAPTURED_XHR_BYTES,
+    MAX_CAPTURED_XHR_ENTRIES, NoopTier3Backend, NullPageSink, StreamedCanvasPage,
+    TIER3_EXTRACT_TIMEOUT, TIER3_HARD_TIMEOUT, TIER3_XHR_HOOK_JS, Tier3BrowserBackend, Tier3Mode,
+    Tier3Output, Tier3PageSink, Tier3Request, should_abort_tier3_resource,
+};

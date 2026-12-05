@@ -140,9 +140,8 @@ test("Vietnamese locale enforces standardized consistent terminology", () => {
   assert.equal(vi.chapterAccessFree, "Miễn phí");
   assert.equal(vi.chapterAccessWaitFree, "Chờ miễn phí");
   assert.equal(vi.chapterAccessLocked, "Đã khóa");
-  assert.equal(vi.flexCardBgSolid, "Màu đơn sắc");
-  assert.equal(vi.flexCardBgRadiant, "Chuyển sắc rạng rỡ");
   assert.equal(vi.flexCardDropShadowToggle, "Đổ bóng");
+  assert.equal(vi.flexCardAvatarLabel, "Ảnh đại diện");
   assert.equal(vi.mangaStatusOngoing, "Đang tiến hành");
   assert.equal(vi.mangaStatusCompleted, "Đã hoàn thành");
 });

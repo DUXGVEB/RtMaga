@@ -34,7 +34,11 @@
     isChapterAccessLocked,
     isPaywallAppError,
   } from "../lib/api";
-  import { shouldIgnoreChapterLoadFailure } from "../lib/chapterLoadRace";
+  import {
+    isChapterCancellation,
+    isStaleChapterLoad,
+    shouldIgnoreChapterLoadFailure,
+  } from "../lib/chapterLoadRace";
   import BubbleMagnifierCard from "../lib/components/BubbleMagnifierCard.svelte";
   import ChapterAccessBadge from "../lib/components/ChapterAccessBadge.svelte";
   import ChapterLockState from "../lib/components/ChapterLockState.svelte";
@@ -2228,7 +2232,12 @@
     lastScrollOffset = target;
   }
 
-  async function loadInitial(targetUrl: string, scrollRatio: number, pageIndex: number) {
+  async function loadInitial(
+    targetUrl: string,
+    scrollRatio: number,
+    pageIndex: number,
+    attempt = 0
+  ) {
     chapterLoadController?.abort();
     const controller = new AbortController();
     chapterLoadController = controller;
@@ -2270,9 +2279,43 @@
       const cachedManga = libraryCache.getMangaDetail(mangaId);
       let mangaData: MangaView | null = cachedManga;
       let chapterData: ChapterView;
+      const streamedSlots: Array<string | undefined> = [];
+      let hadStreamedPages = false;
+      const handleChapterStream = (ev: import("../lib/types").ChapterLoadEvent) => {
+        if (signal.aborted || seq !== loadGeneration || ev.event !== "pageReady") return;
+        streamedSlots[ev.pageIndex] = ev.imageToken;
+        // Emit only the contiguous ready prefix 0..k so out-of-order arrivals never shift page indices.
+        const readyImages: string[] = [];
+        for (let i = 0; i < streamedSlots.length; i += 1) {
+          const tok = streamedSlots[i];
+          if (!tok) break;
+          readyImages.push(tok);
+        }
+        if (readyImages.length === 0) return;
+        hadStreamedPages = true;
+        const baseChapter: ChapterView = strip[0]?.url === targetUrl
+          ? strip[0]
+          : {
+              url: targetUrl,
+              name: cachedManga?.chapters.find((c) => c.url === targetUrl)?.name ?? targetUrl,
+              images: [],
+              prev: null,
+              next: null,
+              prevFree: null,
+              nextFree: null,
+              mangaId,
+              accessState: "free",
+              waitFreeAt: null,
+              scanlationGroup: null,
+              lockReason: null,
+            };
+        strip = [{ ...baseChapter, images: readyImages }];
+        activeUrl = targetUrl;
+        loadingInitial = false;
+      };
       if (cachedManga) {
         manga = cachedManga;
-        chapterData = await api.getChapter(targetUrl, mangaId);
+        chapterData = await api.getChapterStream(targetUrl, mangaId, handleChapterStream);
         if (signal.aborted || seq !== loadGeneration) return;
         void api
           .getManga(mangaId)
@@ -2286,7 +2329,7 @@
       } else {
         [mangaData, chapterData] = await Promise.all([
           api.getManga(mangaId).catch(() => null),
-          api.getChapter(targetUrl, mangaId),
+          api.getChapterStream(targetUrl, mangaId, handleChapterStream),
         ]);
         if (signal.aborted || seq !== loadGeneration) return;
         if (mangaData) {
@@ -2323,6 +2366,9 @@
           restoredInitialScroll = true;
           updateFocusNow();
         }, 260);
+      } else if (hadStreamedPages && lastScrollOffset > 40) {
+        restoredInitialScroll = true;
+        updateFocusNow();
       } else {
         scrollToStartOfContainer();
         restoredInitialScroll = true;
@@ -2411,7 +2457,11 @@
       wakeFloatingControls();
       scheduleToolbarAutoHide();
     } catch (err) {
-      if (shouldIgnoreChapterLoadFailure(err, seq, loadGeneration)) return;
+      if (signal.aborted || isStaleChapterLoad(seq, loadGeneration)) return;
+      if (isChapterCancellation(err) && attempt < 1) {
+        void loadInitial(targetUrl, scrollRatio, pageIndex, attempt + 1);
+        return;
+      }
       errorState = formatAppError(err, settingsStore.value.language);
       loadingInitial = false;
     }
@@ -2499,6 +2549,7 @@
       loadGeneration += 1;
       chapterLoadController?.abort();
       chapterLoadController = null;
+      void api.cancelChapterFetch().catch(() => {});
       abortPendingImagePreloads();
       prefetchingUrls.clear();
       captureCurrentProgressNow(false);
@@ -2592,6 +2643,7 @@
       loadGeneration += 1;
       chapterLoadController?.abort();
       chapterLoadController = null;
+      void api.cancelChapterFetch().catch(() => {});
       abortPendingImagePreloads();
       prefetchingUrls.clear();
       clearPendingTimers(true, !closingReader);
