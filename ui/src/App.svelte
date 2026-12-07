@@ -8,8 +8,6 @@
     Download,
     ExternalLink,
     Home as HomeIcon,
-    Maximize,
-    Minimize,
     Moon,
     RefreshCw,
     Settings as SettingsIcon,
@@ -19,7 +17,6 @@
   } from "lucide-svelte";
   import { onMount } from "svelte";
   import { api } from "./lib/api";
-  import AiFirstUseModal from "./lib/components/AiFirstUseModal.svelte";
   import FloatingControls from "./lib/components/FloatingControls.svelte";
   import HeroTransitionLayer from "./lib/components/HeroTransitionLayer.svelte";
   import NotificationDrawer from "./lib/components/NotificationDrawer.svelte";
@@ -37,7 +34,6 @@
     prefersReducedMotion,
     tabSlide,
   } from "./lib/motion";
-  import { aiTranslateStore } from "./lib/stores/aiTranslate.svelte";
   import { appReleaseStore } from "./lib/stores/appRelease.svelte";
   import { deviceEnv } from "./lib/stores/deviceEnv.svelte";
   import { heroTransitionStore } from "./lib/stores/heroTransition.svelte";
@@ -49,6 +45,7 @@
   import { splashTransitionStore } from "./lib/stores/splashTransition.svelte";
   import { updatesStore } from "./lib/stores/updates.svelte";
   import { normalizeNavOrder } from "./lib/themeAccent";
+  import { installGlobalTouchClickGuard } from "./lib/touchGuard";
   import type { FloatingScreenKey } from "./lib/types";
   import Bookmarks from "./pages/Bookmarks.svelte";
   import Browse from "./pages/Browse.svelte";
@@ -61,6 +58,7 @@
 
   let mainEl = $state<HTMLElement | null>(null);
   let showMainScrollTop = $state(false);
+  let brandWordmarkCollapsed = $state(false);
   let resolveBootReady: (() => void) | null = null;
   const bootReadyPromise = new Promise<void>((resolve) => {
     resolveBootReady = resolve;
@@ -68,12 +66,12 @@
 
   onMount(() => {
     router.installBackBridge();
+    const stopTouchGuard = installGlobalTouchClickGuard();
     const coreInit = Promise.allSettled([deviceEnv.init(), settingsStore.init()]);
     void coreInit.finally(() => {
       resolveBootReady?.();
       resolveBootReady = null;
     });
-    void aiTranslateStore.init();
     void updatesStore.init();
     void notificationsStore.init();
     void appReleaseStore.init();
@@ -133,24 +131,21 @@
       forwardClientError("ui_rejection", msg, detail);
     };
 
-    const onGlobalKeydown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || deviceEnv.isAndroid) return;
-      if (e.key === "F11" && router.current.name !== "reader") {
-        e.preventDefault();
-        void deviceEnv.toggleDesktopFullscreen();
-      }
+    const syncVisibility = () => {
+      document.documentElement.dataset.pageHidden = document.hidden ? "true" : "false";
     };
-
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
     window.addEventListener("error", onWindowError);
     window.addEventListener("unhandledrejection", onUnhandledRejection);
-    window.addEventListener("keydown", onGlobalKeydown);
     return () => {
+      stopTouchGuard();
       resolveBootReady?.();
       resolveBootReady = null;
       stopReadingNotifDeepLinks();
+      document.removeEventListener("visibilitychange", syncVisibility);
       window.removeEventListener("error", onWindowError);
       window.removeEventListener("unhandledrejection", onUnhandledRejection);
-      window.removeEventListener("keydown", onGlobalKeydown);
     };
   });
 
@@ -160,9 +155,7 @@
   const t = $derived(settingsStore.t);
   const activeScreen = $derived<FloatingScreenKey>(router.current.name);
   const navOrder = $derived(normalizeNavOrder(settingsStore.value.ui.navOrder));
-  const oneHandedMode = $derived(
-    deviceEnv.isMobile ? settingsStore.value.accessibility.oneHandedMode : "default"
-  );
+  const oneHandedMode = $derived(settingsStore.value.accessibility.oneHandedMode);
   const routeViewKey = $derived(() => {
     const r = router.current;
     if (r.name === "manga") return `manga:${r.id}`;
@@ -182,9 +175,6 @@
     showMainScrollTop = false;
     if (mainEl && !isReader) {
       mainEl.scrollTop = 0;
-    }
-    if (deviceEnv.isAndroid) {
-      void deviceEnv.reassertImmersive();
     }
   });
 
@@ -227,18 +217,25 @@
           : ''}"
         style="padding-top: calc(0.45rem + var(--safe-top)); padding-bottom: 0.45rem; padding-left: max(0.65rem, var(--safe-left)); padding-right: max(0.65rem, var(--safe-right)); border-color: var(--border);"
       >
-        <button
-          type="button"
-          onclick={() => router.goHome()}
-          class="gpu-press flex min-h-[40px] min-w-0 shrink items-center overflow-hidden rounded-xl px-1 text-left"
-        >
-          <span data-splash-logo-target="header" class="relative z-10 inline-flex shrink-0">
-            <RtMagaLogo size={26} class="shrink-0" />
-          </span>
+        <div class="flex min-w-0 shrink items-center overflow-hidden">
+          <button
+            type="button"
+            onclick={() => {
+              brandWordmarkCollapsed = !brandWordmarkCollapsed;
+            }}
+            aria-label="RtMaga"
+            aria-expanded={!brandWordmarkCollapsed}
+            title="RtMaga"
+            class="gpu-press relative z-10 flex min-h-[40px] shrink-0 items-center rounded-xl px-1 text-left"
+          >
+            <span data-splash-logo-target="header" class="relative z-10 inline-flex shrink-0">
+              <RtMagaLogo size={26} class="shrink-0" />
+            </span>
+          </button>
           <div class="min-w-0 truncate leading-tight">
-            <RtMagaWordmark />
+            <RtMagaWordmark collapsed={brandWordmarkCollapsed} />
           </div>
-        </button>
+        </div>
 
         <div data-splash-reveal class="flex shrink-0 items-center gap-0.5 {oneHandedMode === 'left' ? 'flex-row-reverse' : ''}">
           <button
@@ -266,27 +263,6 @@
           >
             <RefreshCw size={17} class={checkingAny ? "animate-spin" : ""} />
           </button>
-
-          {#if !deviceEnv.isAndroid}
-            <button
-              type="button"
-              onclick={() => void deviceEnv.toggleDesktopFullscreen()}
-              class="compact-header-btn gpu-press flex items-center justify-center rounded-xl"
-              style="color: var(--text-muted);"
-              title={deviceEnv.desktopFullscreen ? t.appFullscreenExit : t.appFullscreenEnter}
-              aria-label={deviceEnv.desktopFullscreen ? t.appFullscreenExit : t.appFullscreenEnter}
-            >
-              {#key deviceEnv.desktopFullscreen}
-                <span in:badgePop|local={{ duration: 140, start: 0.72 }} class="inline-flex">
-                  {#if deviceEnv.desktopFullscreen}
-                    <Minimize size={16} />
-                  {:else}
-                    <Maximize size={16} />
-                  {/if}
-                </span>
-              {/key}
-            </button>
-          {/if}
 
           <button
             type="button"
@@ -467,6 +443,8 @@
           <button
             type="button"
             onclick={() => router.goHome()}
+            aria-label={t.navHome}
+            title={t.navHome}
             class="gpu-press relative flex min-h-[46px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl px-1 py-1 text-[11px] font-medium"
             style="color: {active ? 'var(--accent)' : 'var(--text-muted)'};"
             aria-current={active ? "page" : undefined}
@@ -486,13 +464,14 @@
                 </span>
               {/if}
             </span>
-            <span class="w-full max-w-full truncate text-center leading-tight {active ? 'font-semibold' : ''}">{t.navHome}</span>
           </button>
         {:else if dest === "sources"}
           {@const active = router.current.name === "sources" || router.current.name === "browse"}
           <button
             type="button"
             onclick={() => router.goSources()}
+            aria-label={t.navSources}
+            title={t.navSources}
             class="gpu-press flex min-h-[46px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl px-1 py-1 text-[11px] font-medium"
             style="color: {active ? 'var(--accent)' : 'var(--text-muted)'};"
             aria-current={active ? "page" : undefined}
@@ -503,13 +482,14 @@
             >
               <Compass size={19} strokeWidth={active ? 2.25 : 1.85} />
             </span>
-            <span class="w-full max-w-full truncate text-center leading-tight {active ? 'font-semibold' : ''}">{t.navSources}</span>
           </button>
         {:else if dest === "bookmarks"}
           {@const active = router.current.name === "bookmarks"}
           <button
             type="button"
             onclick={() => router.goBookmarks()}
+            aria-label={t.navBookmarks}
+            title={t.navBookmarks}
             class="gpu-press flex min-h-[46px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl px-1 py-1 text-[11px] font-medium"
             style="color: {active ? 'var(--accent)' : 'var(--text-muted)'};"
             aria-current={active ? "page" : undefined}
@@ -520,17 +500,17 @@
             >
               <Bookmark size={19} strokeWidth={active ? 2.25 : 1.85} />
             </span>
-            <span class="w-full max-w-full truncate text-center leading-tight {active ? 'font-semibold' : ''}">{t.navBookmarks}</span>
           </button>
         {:else if dest === "history"}
           {@const active = router.current.name === "history"}
           <button
             type="button"
             onclick={() => void router.goHistoryOrResume()}
+            aria-label={t.navHistory}
             class="gpu-press flex min-h-[46px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl px-1 py-1 text-[11px] font-medium"
             style="color: {active ? 'var(--accent)' : 'var(--text-muted)'};"
             aria-current={active ? "page" : undefined}
-            title={t.historyResumeHint}
+            title={`${t.navHistory} — ${t.historyResumeHint}`}
           >
             <span
               class="nav-pill-bg flex h-7 w-10 items-center justify-center rounded-full sm:w-12"
@@ -538,13 +518,14 @@
             >
               <Clock size={19} strokeWidth={active ? 2.25 : 1.85} />
             </span>
-            <span class="w-full max-w-full truncate text-center leading-tight {active ? 'font-semibold' : ''}">{t.navHistory}</span>
           </button>
         {:else}
           {@const active = router.current.name === "settings"}
           <button
             type="button"
             onclick={() => router.goSettings()}
+            aria-label={t.navSettings}
+            title={t.navSettings}
             class="gpu-press flex min-h-[46px] min-w-0 flex-1 flex-col items-center justify-center gap-0.5 overflow-hidden rounded-2xl px-1 py-1 text-[11px] font-medium"
             style="color: {active ? 'var(--accent)' : 'var(--text-muted)'};"
             aria-current={active ? "page" : undefined}
@@ -555,7 +536,6 @@
             >
               <SettingsIcon size={19} strokeWidth={active ? 2.25 : 1.85} />
             </span>
-            <span class="w-full max-w-full truncate text-center leading-tight {active ? 'font-semibold' : ''}">{t.navSettings}</span>
           </button>
         {/if}
       {/each}
@@ -565,10 +545,9 @@
 
   <NotificationDrawer />
   <HeroTransitionLayer />
-  <AiFirstUseModal />
+  <RandomMangaModal />
 
   {#if !isReader}
-    <RandomMangaModal />
     <UpdatePromptModal />
   {/if}
 

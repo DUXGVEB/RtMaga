@@ -98,17 +98,34 @@ pub struct CapturedXhrJson {
     pub body: String,
 }
 
-/// Single canvas-rendered page streamed directly from Tier 3 as WebP bytes.
+/// Single canvas-rendered or element-cropped page streamed from Tier 3 as WebP bytes.
 #[derive(Debug, Clone)]
 pub struct StreamedCanvasPage {
     /// Zero-based sequential page index in reading order.
     pub page_index: usize,
     /// Best-effort total canvas page count hint when known.
     pub total_hint: Option<usize>,
-    /// Encoded WebP image bytes (`canvas.toBlob('image/webp', 0.92)`).
+    /// Encoded WebP image bytes (`canvas.toBlob('image/webp', 0.92)` or L9 element crop).
     pub webp_bytes: Bytes,
     /// Verified MIME content type (typically `"image/webp"`).
     pub mime_type: String,
+    /// Capture mechanism (`CanvasWebp` or `ElementScreenshot`).
+    pub capture_kind: crate::model::PageCaptureKind,
+}
+
+/// DOM image element metadata collected in L8 `WebView` with layout bounding info.
+#[derive(Debug, Clone)]
+pub struct Tier3DomImage {
+    /// Image URL.
+    pub url: Url,
+    /// Natural pixel width reported by the browser.
+    pub natural_width: u32,
+    /// Natural pixel height reported by the browser.
+    pub natural_height: u32,
+    /// Ratio of rendered width to viewport width (`0.0..=1.0`).
+    pub viewport_width_ratio: f32,
+    /// Vertical document position (`rect.top + scrollY`) for top-to-bottom ordering.
+    pub order_y: i32,
 }
 
 /// Complete outcome returned when a Tier 3 ephemeral browser session finishes and tears down.
@@ -120,12 +137,20 @@ pub struct Tier3Output {
     pub rendered_html: String,
     /// Intercepted JSON XHR/Fetch payloads for `api_template` learning.
     pub captured_xhr: Vec<CapturedXhrJson>,
-    /// Number of canvas pages streamed to [`Tier3PageSink`].
+    /// Number of canvas/cropped pages streamed to [`Tier3PageSink`].
     pub canvas_pages_streamed: usize,
     /// `true` when extraction hit the hard deadline after streaming at least one page.
     pub partial: bool,
     /// Learned CSS selector matching reader `<canvas>` nodes, if detected.
     pub canvas_selector_detected: Option<String>,
+    /// Public HTTP image URLs observed in `shouldInterceptRequest` network log.
+    pub captured_image_urls: Vec<Url>,
+    /// Filtered layout DOM images collected by L8.
+    pub layout_dom_images: Vec<Tier3DomImage>,
+    /// Exact `User-Agent` string used by the `WebView` session (paired with harvested cookies).
+    pub harvested_user_agent: Option<String>,
+    /// Interactive gate detected by `WebView` (e.g. CAPTCHA / Login / Paywall).
+    pub access_gate_detected: Option<crate::detect::AccessGateKind>,
 }
 
 /// Streaming sink invoked as soon as each canvas WebP page is encoded in Tier 3 so disk cache

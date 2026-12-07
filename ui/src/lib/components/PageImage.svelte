@@ -5,7 +5,6 @@
   import type { PageLoadMode } from "../readerLayout";
   import { settingsStore } from "../stores/settings.svelte";
   import LatticeLoader from "./LatticeLoader.svelte";
-  import ReaderAiOverlay from "./ReaderAiOverlay.svelte";
 
   const BACKOFF_DELAYS_MS = [600, 1500, 3000];
 
@@ -14,46 +13,27 @@
     index,
     pageKey = "",
     loadMode = "idle",
-    horizontal = false,
-    continuousHorizontal = false,
-    pageGapPx = 8,
     dimEnabled = false,
     dimBrightness = 1,
     snapPage = false,
     snapStopAlways = false,
-    groupPageCount = 1,
     skipBroken = false,
-    bubbleZoomEnabled = false,
-    translationEnabled = false,
-    peekOriginal = false,
-    activeBubbleKey = null,
     onImageLoaded,
   }: {
     token: string;
     index: number;
     pageKey?: string;
     loadMode?: PageLoadMode;
-    horizontal?: boolean;
-    continuousHorizontal?: boolean;
-    pageGapPx?: number;
     dimEnabled?: boolean;
     dimBrightness?: number;
     snapPage?: boolean;
     snapStopAlways?: boolean;
-    groupPageCount?: number;
     skipBroken?: boolean;
-    bubbleZoomEnabled?: boolean;
-    translationEnabled?: boolean;
-    peekOriginal?: boolean;
-    activeBubbleKey?: string | null;
     onImageLoaded?: (info: { index: number; width: number; height: number }) => void;
   } = $props();
 
   let containerEl = $state<HTMLDivElement | null>(null);
   let imgEl = $state<HTMLImageElement | null>(null);
-  let imgOverlayBox = $state<{ left: number; top: number; width: number; height: number } | null>(
-    null
-  );
   let shouldLoad = $state(false);
   let lockedPriority = $state<"high" | "prefetch">("high");
   let loaded = $state(false);
@@ -62,7 +42,6 @@
   let autoAttempts = $state(0);
   let knownAspect = $state<number | null>(null);
   let retryTimer: number | null = null;
-  let overlayRaf: number | null = null;
   let imageGen = 0;
   let abortingLoad = false;
   let lastToken = "";
@@ -71,10 +50,6 @@
     if (retryTimer !== null) {
       window.clearTimeout(retryTimer);
       retryTimer = null;
-    }
-    if (overlayRaf !== null) {
-      window.cancelAnimationFrame(overlayRaf);
-      overlayRaf = null;
     }
   }
 
@@ -125,12 +100,11 @@
     }
   });
 
-  // Fallback observer only for `idle` pages very close to viewport.
+  // Fallback observer only for `preload` pages very close to viewport.
   $effect(() => {
-    if (shouldLoad || loadMode === "unload") return;
+    if (shouldLoad || loadMode !== "preload") return;
     if (!containerEl) return;
 
-    const rootMargin = horizontal ? "0px 420px" : "420px 0px";
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) {
@@ -138,7 +112,7 @@
           observer.disconnect();
         }
       },
-      { rootMargin }
+      { rootMargin: "420px 0px" }
     );
 
     observer.observe(containerEl);
@@ -162,18 +136,6 @@
     dimBrightness < 0.999 ? Number(Math.max(0, Math.min(0.85, 1 - dimBrightness)).toFixed(4)) : 0
   );
 
-  const horizontalBoxStyle = $derived(() => {
-    if (!horizontal) return "";
-    if (continuousHorizontal) {
-      return "width: auto; max-width: calc(100dvw - var(--safe-left) - var(--safe-right));";
-    }
-    if (groupPageCount <= 1) {
-      return "width: 100%; max-width: 100%;";
-    }
-    const totalGap = Math.max(0, (groupPageCount - 1) * pageGapPx);
-    return `max-width: calc((100% - ${totalGap}px) / ${groupPageCount});`;
-  });
-
   const snapStyle = $derived(() => {
     const parts: string[] = [];
     if (snapPage) {
@@ -190,33 +152,6 @@
       return `aspect-ratio: ${knownAspect}; background-color: rgba(128, 128, 140, 0.08);`;
     }
     return "background-color: rgba(128, 128, 140, 0.10);";
-  });
-
-  $effect(() => {
-    if (!loaded || (!bubbleZoomEnabled && !translationEnabled) || !imgEl) {
-      imgOverlayBox = null;
-      return;
-    }
-    const targetImg = imgEl;
-    const syncBox = () => {
-      if (!targetImg) return;
-      const w = targetImg.offsetWidth;
-      const h = targetImg.offsetHeight;
-      if (w > 16 && h > 16) {
-        imgOverlayBox = {
-          left: targetImg.offsetLeft,
-          top: targetImg.offsetTop,
-          width: w,
-          height: h,
-        };
-      }
-    };
-    syncBox();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(syncBox);
-    ro.observe(targetImg);
-    if (containerEl) ro.observe(containerEl);
-    return () => ro.disconnect();
   });
 
   function handleLoad(e: Event) {
@@ -240,23 +175,6 @@
     }
     loaded = true;
     failed = false;
-    if (bubbleZoomEnabled || translationEnabled) {
-      if (overlayRaf !== null) {
-        window.cancelAnimationFrame(overlayRaf);
-      }
-      overlayRaf = window.requestAnimationFrame(() => {
-        overlayRaf = null;
-        if (gen !== imageGen || !loaded) return;
-        if (img.offsetWidth > 16 && img.offsetHeight > 16) {
-          imgOverlayBox = {
-            left: img.offsetLeft,
-            top: img.offsetTop,
-            width: img.offsetWidth,
-            height: img.offsetHeight,
-          };
-        }
-      });
-    }
   }
 
   function handleError(e?: Event) {
@@ -300,10 +218,8 @@
   data-page-key={pageKey}
   data-page-idx={index}
   data-page-token={token}
-  class={horizontal
-    ? "relative flex h-full shrink-0 items-center justify-center"
-    : "relative flex w-full justify-center"}
-  style="{horizontalBoxStyle()} {snapStyle()}"
+  class="relative flex w-full justify-center"
+  style={snapStyle()}
 >
   {#if failed}
     {#if skipBroken}
@@ -327,9 +243,7 @@
     {:else}
       <div
         in:viewReveal|local={{ duration: 150, y: 4 }}
-        class="flex flex-col items-center justify-center gap-3 rounded-lg border px-4 py-8 text-center {horizontal
-          ? 'h-[72dvh] w-[62dvw] max-w-[420px]'
-          : 'min-h-[240px] w-full'}"
+        class="flex min-h-[240px] w-full flex-col items-center justify-center gap-3 rounded-lg border px-4 py-8 text-center"
         style="background-color: var(--surface); border-color: var(--border);"
       >
         <AlertCircle size={22} style="color: var(--danger);" />
@@ -350,17 +264,17 @@
   {:else if effectiveShouldLoad}
     {#if !loaded}
       <div
-        class="flex flex-col items-center justify-center gap-2 text-[11px] {horizontal
-          ? 'h-full max-h-full aspect-[5/7] max-w-full rounded'
-          : 'aspect-[5/7] w-full'}"
+        class="aspect-[5/7] flex w-full flex-col items-center justify-center gap-2 text-[11px]"
         style="{placeholderStyle()} color: var(--text-muted);"
       >
-        <LatticeLoader
-          size="md"
-          label={autoAttempts > 0
-            ? settingsStore.t.retryingPage(index + 1, autoAttempts)
-            : settingsStore.t.pageAlt(index + 1)}
-        />
+        {#if loadMode === "high"}
+          <LatticeLoader
+            size="md"
+            label={autoAttempts > 0
+              ? settingsStore.t.retryingPage(index + 1, autoAttempts)
+              : settingsStore.t.pageAlt(index + 1)}
+          />
+        {/if}
       </div>
     {/if}
     <img
@@ -369,42 +283,23 @@
       alt={settingsStore.t.pageAlt(index + 1)}
       crossorigin="anonymous"
       draggable="false"
-      decoding={loadMode === "high" || loaded ? "sync" : "async"}
+      decoding="async"
+      loading={loadMode === "high" ? "eager" : "lazy"}
       fetchpriority={loadMode === "high" ? "high" : "auto"}
       onload={handleLoad}
       onerror={handleError}
       style="backface-visibility: hidden; -webkit-touch-callout: none; -webkit-user-select: none;"
-      class={horizontal
-        ? "block max-h-full w-auto max-w-full object-contain select-none"
-        : "block h-auto w-full select-none"}
+      class="block h-auto w-full select-none"
       class:hidden={!loaded}
       class:img-reveal={loaded}
     />
-    {#if loaded && (bubbleZoomEnabled || translationEnabled) && imgOverlayBox && imgOverlayBox.width > 16}
-      <div
-        class="pointer-events-none absolute z-20"
-        style="left: {imgOverlayBox.left}px; top: {imgOverlayBox.top}px; width: {imgOverlayBox.width}px; height: {imgOverlayBox.height}px;"
-      >
-        <ReaderAiOverlay
-          pageToken={token}
-          overlayWidth={imgOverlayBox.width}
-          overlayHeight={imgOverlayBox.height}
-          {bubbleZoomEnabled}
-          {translationEnabled}
-          {peekOriginal}
-          {activeBubbleKey}
-        />
-      </div>
-    {/if}
   {:else}
     <div
-      class={horizontal
-        ? "h-full max-h-full aspect-[5/7] max-w-full rounded"
-        : "aspect-[5/7] w-full"}
+      class="aspect-[5/7] w-full"
       style={placeholderStyle()}
     ></div>
   {/if}
-  {#if !horizontal && (dimEnabled || fallbackDimOpacity > 0.001)}
+  {#if dimEnabled || fallbackDimOpacity > 0.001}
     <div
       data-page-dim-scrim
       aria-hidden="true"

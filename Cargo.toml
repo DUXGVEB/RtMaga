@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.1.2-beta.2"
+version = "4.1.2-beta.3"
 edition = "2024"
 rust-version = "1.92"
 license-file = "LICENSE"
@@ -14,16 +14,17 @@ publish = false
 authors = ["RtMaga"]
 
 [workspace.dependencies]
-arboard = { version = "3", default-features = false, features = ["image-data"] }
+aes = "0.8"
 async-trait = "0.1"
 base64 = "0.22"
 boa_engine = { version = "0.22", default-features = false }
 bytes = "1"
-chromiumoxide = { version = "0.9", default-features = false }
+cbc = "0.1"
+chardetng = "0.1"
 crc32fast = "1"
 dashmap = "6"
+encoding_rs = "0.8"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-futures = "0.3"
 hayro = "0.9"
 hmac = "0.12"
 http = "1"
@@ -32,7 +33,6 @@ imagesize = "0.13"
 infer = { version = "0.19", default-features = false }
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 moka = { version = "0.12", features = ["future"] }
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["download-binaries", "tls-native", "std", "directml", "api-17"] }
 piccolo = "0.3"
 prost = "0.13"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
@@ -58,6 +58,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
 url = { version = "2", features = ["serde"] }
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch"] }
 
@@ -110,4 +111,7 @@ module_inception = "allow"
 enum_glob_use = "allow"
 
 [profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
 strip = "symbols"

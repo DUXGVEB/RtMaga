@@ -1,5 +1,10 @@
 import type { ActionReturn } from "svelte/action";
 import type { TransitionConfig } from "svelte/transition";
+import {
+  exceedsTouchSlop,
+  PRESS_CONFIRM_DELAY_MS,
+  TOUCH_SLOP_PX,
+} from "./touchGuard.ts";
 
 export const MOTION_EASING = {
   snappyCss: "cubic-bezier(0.2, 0, 0, 1)",
@@ -380,7 +385,8 @@ export function itemExit(
 
 /**
  * Svelte action for tactile pointerdown press feedback (`scale(0.97)`) with strict VRAM hygiene:
- * promotes `will-change: transform` ONLY during the active press/release and clears it immediately after.
+ * delays touch press confirmation briefly (`PRESS_CONFIRM_DELAY_MS`), cancels if pointer exceeds
+ * `TOUCH_SLOP_PX`, and clears `will-change: transform` right after release.
  */
 export function pressable(
   node: HTMLElement,
@@ -388,7 +394,19 @@ export function pressable(
 ): ActionReturn<boolean | undefined> {
   let active = enabled;
   let clearTimer: number | null = null;
+  let confirmTimer: number | null = null;
   let pressed = false;
+  let trackingPointerId: number | null = null;
+  let startX = 0;
+  let startY = 0;
+
+  const clearConfirm = () => {
+    if (confirmTimer !== null) {
+      window.clearTimeout(confirmTimer);
+      confirmTimer = null;
+    }
+    delete node.dataset.pressPending;
+  };
 
   const clearWillChange = () => {
     if (clearTimer !== null) {
@@ -399,6 +417,8 @@ export function pressable(
   };
 
   const release = () => {
+    trackingPointerId = null;
+    clearConfirm();
     if (!pressed) return;
     pressed = false;
     delete node.dataset.pressed;
@@ -406,17 +426,43 @@ export function pressable(
     clearTimer = window.setTimeout(clearWillChange, MOTION_DURATION.fast + 40);
   };
 
-  const onPointerDown = (e: PointerEvent) => {
-    if (!active || prefersReducedMotion()) return;
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    if (node instanceof HTMLButtonElement && node.disabled) return;
+  const engagePress = () => {
     if (clearTimer !== null) {
       window.clearTimeout(clearTimer);
       clearTimer = null;
     }
     pressed = true;
+    delete node.dataset.pressPending;
     node.style.willChange = "transform";
     node.dataset.pressed = "true";
+  };
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (!active || prefersReducedMotion()) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (node instanceof HTMLButtonElement && node.disabled) return;
+    clearConfirm();
+    trackingPointerId = e.pointerId;
+    startX = e.clientX;
+    startY = e.clientY;
+    if (e.pointerType === "mouse") {
+      engagePress();
+      return;
+    }
+    node.dataset.pressPending = "true";
+    confirmTimer = window.setTimeout(() => {
+      confirmTimer = null;
+      if (trackingPointerId === e.pointerId) {
+        engagePress();
+      }
+    }, PRESS_CONFIRM_DELAY_MS);
+  };
+
+  const onPointerMove = (e: PointerEvent) => {
+    if (trackingPointerId !== e.pointerId) return;
+    if (exceedsTouchSlop(startX, startY, e.clientX, e.clientY, TOUCH_SLOP_PX)) {
+      release();
+    }
   };
 
   const onTransitionEnd = (e: TransitionEvent) => {
@@ -426,6 +472,7 @@ export function pressable(
   };
 
   node.addEventListener("pointerdown", onPointerDown, { passive: true });
+  node.addEventListener("pointermove", onPointerMove, { passive: true });
   node.addEventListener("pointerup", release, { passive: true });
   node.addEventListener("pointercancel", release, { passive: true });
   node.addEventListener("pointerleave", release, { passive: true });
@@ -443,6 +490,7 @@ export function pressable(
       release();
       clearWillChange();
       node.removeEventListener("pointerdown", onPointerDown);
+      node.removeEventListener("pointermove", onPointerMove);
       node.removeEventListener("pointerup", release);
       node.removeEventListener("pointercancel", release);
       node.removeEventListener("pointerleave", release);

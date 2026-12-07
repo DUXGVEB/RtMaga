@@ -1,6 +1,5 @@
 //! Native Android APK installer bridge backed by `ApkInstallerPlugin.kt`.
 
-#[cfg(target_os = "android")]
 mod imp {
     use std::path::Path;
 
@@ -54,5 +53,4 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "android")]
 pub(crate) use imp::{init_plugin, install_apk};

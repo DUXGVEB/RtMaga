@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { RotateCcw } from "lucide-svelte";
+  import { Plus, RotateCcw } from "lucide-svelte";
+  import { tick } from "svelte";
   import type { FullDictionary } from "../../i18n";
   import { viewReveal } from "../../motion";
   import type { Settings, SettingsSection } from "../../types";
@@ -29,6 +30,16 @@
     onPatch,
     onResetSection,
   }: Props = $props();
+
+  let sourceManager = $state<SourceManagerPanel | null>(null);
+
+  async function openAddSource() {
+    if (!supplementalOpen) {
+      supplementalOpen = true;
+      await tick();
+    }
+    sourceManager?.openAddModal();
+  }
 
   const speedPresets: {
     kbps: number;
@@ -134,7 +145,17 @@
     title={t.suppSourcesTitle}
     bind:open={supplementalOpen}
   >
-    <SourceManagerPanel scope="supplemental" />
+    {#snippet headerAction()}
+      <button
+        type="button"
+        onclick={openAddSource}
+        class="btn-3d btn-3d-accent inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-semibold"
+      >
+        <Plus size={14} aria-hidden="true" />
+        <span class="whitespace-nowrap">{t.sourcesAddBtn}</span>
+      </button>
+    {/snippet}
+    <SourceManagerPanel bind:this={sourceManager} scope="supplemental" />
   </SettingAccordion>
 </div>
 
@@ -186,11 +207,6 @@
     background-color: var(--surface-subtle);
     color: var(--text-muted);
     cursor: pointer;
-  }
-
-  .setting-icon-btn:hover:not(:disabled) {
-    color: var(--text);
-    background-color: var(--surface-hover);
   }
 
   .setting-icon-btn:disabled {

@@ -394,10 +394,6 @@
     transition: opacity 120ms ease;
   }
 
-  .net-reset-btn:hover:not(:disabled) {
-    color: var(--text);
-  }
-
   .net-reset-btn:disabled {
     opacity: 0.5;
     cursor: default;

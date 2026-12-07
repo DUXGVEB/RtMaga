@@ -1,14 +1,4 @@
-export interface PageGroupItem<T> {
-  token: T;
-  pageIdx: number;
-}
-
-export interface PageGroup<T> {
-  groupIdx: number;
-  items: PageGroupItem<T>[];
-}
-
-export interface PageDimensionSample {
+﻿export interface PageDimensionSample {
   index: number;
   width: number;
   height: number;
@@ -24,24 +14,6 @@ export interface WebtoonDetectionResult {
 }
 
 export type PageLoadMode = "high" | "preload" | "idle" | "unload";
-
-/**
- * Partitions an ordered chapter image list into contiguous groups of `pagesPerGroup` (clamped 1..8).
- * Any final group with fewer images contains only its real pages — never dummy slots or duplicates.
- */
-export function partitionPages<T>(images: T[], pagesPerGroup: number): PageGroup<T>[] {
-  const size = Math.max(1, Math.min(8, Math.floor(pagesPerGroup) || 1));
-  const groups: PageGroup<T>[] = [];
-  for (let i = 0; i < images.length; i += size) {
-    const items: PageGroupItem<T>[] = [];
-    const end = Math.min(i + size, images.length);
-    for (let j = i; j < end; j += 1) {
-      items.push({ token: images[j], pageIdx: j });
-    }
-    groups.push({ groupIdx: groups.length, items });
-  }
-  return groups;
-}
 
 /**
  * Computes CSS `brightness()` multiplier for focus dimming:
@@ -69,7 +41,7 @@ export function focusBrightness(
  * - Requires at least 2 qualifying images before deciding.
  * - NEVER flips on a single tall credit/promo banner (`tallStripCount < 2` -> never Webtoon).
  * - Requires EITHER median aspect ratio >= 1.85 with >= 2 tall strips, OR majority tall strips
- *   with matching width continuity (±8%), OR >= 2 consecutive tall strips sharing width (±8%)
+ *   with matching width continuity (Â±8%), OR >= 2 consecutive tall strips sharing width (Â±8%)
  *   when standard manga-ratio pages (`1.15..1.68`) are not the clear majority.
  */
 export function detectWebtoonFromDimensions(
@@ -107,7 +79,7 @@ export function detectWebtoonFromDimensions(
   const widthsMatch = (w1: number, w2: number) =>
     Math.abs(w1 - w2) <= Math.max(w1, w2) * 0.08;
 
-  // Require at least 2 consecutive tall strips (`>= 1.85`) sharing width within ±8%.
+  // Require at least 2 consecutive tall strips (`>= 1.85`) sharing width within Â±8%.
   let hasConsecutiveTallStrips = false;
   for (let i = 1; i < qualifying.length; i += 1) {
     const prev = qualifying[i - 1];
@@ -165,10 +137,10 @@ export function computePageLoadMode(
   isActiveChapter: boolean
 ): PageLoadMode {
   if (!isActiveChapter) {
-    return pageIdx <= 3 ? "preload" : "idle";
+    return pageIdx <= 1 ? "preload" : "unload";
   }
 
-  const clampedWindow = Math.max(5, Math.min(8, Math.round(windowSize) || 6));
+  const clampedWindow = Math.max(2, Math.min(5, Math.round(windowSize) || 3));
   const delta = pageIdx - focusedIdx;
 
   if (delta >= 0 && delta <= 1) {
@@ -177,7 +149,7 @@ export function computePageLoadMode(
   if (delta >= -2 && delta <= clampedWindow) {
     return "preload";
   }
-  if (delta < -12 || delta > clampedWindow + 12) {
+  if (delta < -5 || delta > clampedWindow + 5) {
     return "unload";
   }
   return "idle";
@@ -336,55 +308,11 @@ export function computeFocusedZoom(
 }
 
 /**
- * Maps user navigation speed (`1..=10`) to horizontal step cooldown in milliseconds so mouse
- * wheel notches and held arrow keys never double-skip images while staying responsive.
- */
-export function computeNavStepCooldownMs(speed: number): number {
-  const s = Math.max(1, Math.min(10, Math.round(speed) || 5));
-  return Math.round(320 - (s - 1) * 26);
-}
-
-/**
  * Maps user navigation speed (`1..=10`) to vertical scroll step multiplier (`0.55x..1.85x`).
  */
 export function computeVerticalSpeedMultiplier(speed: number): number {
   const s = Math.max(1, Math.min(10, Math.round(speed) || 5));
   return Number((0.55 + (s - 1) * 0.145).toFixed(3));
-}
-
-export interface HorizontalTrackMetrics {
-  slotWidth: number;
-  gapPx: number;
-  stride: number;
-}
-
-/**
- * Computes slide slot width, inter-slide gap, and stride for the Horizontal RTL center-focus
- * "peek" layout so the active page fits cleanly in the center while adjacent Previous (right)
- * and Next (left) slides remain visibly peeking across desktop, mobile portrait, and landscape.
- */
-export function computeHorizontalTrackMetrics(
-  vpWidth: number,
-  vpHeight: number,
-  pagesPerGroup: number,
-  configuredGapPx = 16
-): HorizontalTrackMetrics {
-  const safeW = Math.max(240, vpWidth);
-  const safeH = Math.max(200, vpHeight);
-  const count = Math.max(1, Math.min(8, Math.floor(pagesPerGroup) || 1));
-  const maxFraction =
-    count > 1 ? (safeW < 480 ? 0.88 : 0.84) : safeW < 480 ? 0.84 : safeW < 640 ? 0.8 : 0.78;
-  const idealByHeight = safeH * 0.75 * count;
-  const minSlot = Math.min(safeW * 0.78, count > 1 ? 300 : 220);
-  const slotWidth = Math.round(Math.max(minSlot, Math.min(safeW * maxFraction, idealByHeight)));
-  const maxGapForPeek = Math.max(8, Math.floor((safeW - slotWidth) / 2) - 4);
-  const rawGap = Math.max(10, Math.min(48, Math.round(configuredGapPx || 16)));
-  const gapPx = Math.min(rawGap, maxGapForPeek);
-  return {
-    slotWidth,
-    gapPx,
-    stride: slotWidth + gapPx,
-  };
 }
 
 /**
@@ -450,188 +378,6 @@ export function computeAnchoredVerticalScrollTop(params: VerticalAnchorTargetPar
   const safeMax = Math.max(0, params.maxScrollTop);
   return Math.max(0, Math.min(safeMax, rawScrollTop));
 }
-
-/**
- * Maps an anchored page index to its horizontal slide/group index after viewport resize or
- * spread-count changes (such as collapsing a 2-page spread into 1-page portrait).
- */
-export function computeAnchoredHorizontalGroupIndex(
-  anchoredPageIdx: number,
-  pagesPerGroup: number,
-  totalGroups: number
-): number {
-  if (totalGroups <= 1) return 0;
-  const perGroup = Math.max(1, Math.min(8, Math.floor(pagesPerGroup) || 1));
-  const safePage = Math.max(0, Math.floor(anchoredPageIdx));
-  return Math.max(0, Math.min(totalGroups - 1, Math.floor(safePage / perGroup)));
-}
-
-/**
- * Returns the screen-space center X offset (in px relative to viewport center) of `slideIdx`
- * inside a Horizontal center-focus track for either `"rtl"` or `"ltr"` reading direction:
- * - `slideIdx === activeSlideIdx` -> `0` (dead center)
- * - In `"rtl"`: Previous pages sit RIGHT (`+`), Next pages & End Card sit LEFT (`-`).
- * - In `"ltr"`: Previous pages sit LEFT (`-`), Next pages & End Card sit RIGHT (`+`).
- */
-export function computeHorizontalSlideOffset(
-  slideIdx: number,
-  activeSlideIdx: number,
-  stride: number,
-  direction: "ltr" | "rtl",
-  dragOffsetPx = 0
-): number {
-  const dirSign = direction === "rtl" ? 1 : -1;
-  return dirSign * (activeSlideIdx - slideIdx) * stride + dragOffsetPx;
-}
-
-/**
- * Shorthand for strict Right-to-Left (RTL) horizontal slide offset.
- */
-export function computeHorizontalRtlSlideOffset(
-  slideIdx: number,
-  activeSlideIdx: number,
-  stride: number,
-  dragOffsetPx = 0
-): number {
-  return computeHorizontalSlideOffset(slideIdx, activeSlideIdx, stride, "rtl", dragOffsetPx);
-}
-
-/**
- * Computes the horizontal `translateX` (in px) for a seamless 0px-gap edge-to-edge track
- * so that the slide occupying `[activeSlideLeft, activeSlideLeft + activeSlideWidth]` locks
- * dead-center inside a viewport of width `vpWidth` while tracking live `dragOffsetPx`.
- */
-export function computeSeamlessTrackTranslateX(
-  vpWidth: number,
-  activeSlideLeft: number,
-  activeSlideWidth: number,
-  dragOffsetPx = 0
-): number {
-  const activeCenter = activeSlideLeft + activeSlideWidth / 2;
-  return Math.round(vpWidth / 2 - activeCenter + dragOffsetPx);
-}
-
-export type NormalizedBbox = [number, number, number, number];
-
-export interface BubbleZoomResult extends ZoomTransform {
-  bubbleCenterX: number;
-  bubbleCenterY: number;
-  bubbleRect: RectBox;
-}
-
-/**
- * Maps a `[0..1000]` normalized speech-bubble bbox `[x1, y1, x2, y2]` onto rendered
- * image pixel coordinates inside the viewport.
- */
-export function mapNormalizedBboxToRect(bbox: NormalizedBbox, imageRect: RectBox): RectBox {
-  const x1 = Math.max(0, Math.min(1000, bbox[0]));
-  const y1 = Math.max(0, Math.min(1000, bbox[1]));
-  const x2 = Math.max(x1, Math.min(1000, bbox[2]));
-  const y2 = Math.max(y1, Math.min(1000, bbox[3]));
-  return {
-    left: Number((imageRect.left + (x1 * imageRect.width) / 1000).toFixed(2)),
-    top: Number((imageRect.top + (y1 * imageRect.height) / 1000).toFixed(2)),
-    width: Math.max(1, Number((((x2 - x1) * imageRect.width) / 1000).toFixed(2))),
-    height: Math.max(1, Number((((y2 - y1) * imageRect.height) / 1000).toFixed(2))),
-  };
-}
-
-/**
- * Computes the exact `(scale, tx, ty)` zoom transform that smoothly magnifies and centers
- * a tapped speech bubble (`bbox` in `[0..1000]`) inside the viewport with comfortable padding,
- * clamped strictly to the page content bounds.
- */
-export function computeBubbleZoom(
-  bbox: NormalizedBbox,
-  unscaledImageRect: RectBox,
-  vpWidth: number,
-  vpHeight: number,
-  contentRect: RectBox,
-  originLeft = 0,
-  originTop = 0,
-  opts: { minScale?: number; maxScale?: number; fillRatioX?: number; fillRatioY?: number } = {}
-): BubbleZoomResult {
-  const minScale = opts.minScale ?? 1.6;
-  const maxScale = opts.maxScale ?? 3.2;
-  const fillX = opts.fillRatioX ?? 0.64;
-  const fillY = opts.fillRatioY ?? 0.54;
-
-  const bubbleRect = mapNormalizedBboxToRect(bbox, unscaledImageRect);
-  const bubbleCenterX = bubbleRect.left + bubbleRect.width / 2;
-  const bubbleCenterY = bubbleRect.top + bubbleRect.height / 2;
-
-  const fitScaleX = (vpWidth * fillX) / Math.max(16, bubbleRect.width);
-  const fitScaleY = (vpHeight * fillY) / Math.max(16, bubbleRect.height);
-  const rawScale = Math.min(fitScaleX, fitScaleY);
-  const targetScale = Number(Math.max(minScale, Math.min(maxScale, rawScale)).toFixed(2));
-
-  const focused = computeFocusedZoom(
-    bubbleCenterX,
-    bubbleCenterY,
-    { scale: 1, tx: 0, ty: 0 },
-    targetScale,
-    vpWidth,
-    vpHeight,
-    contentRect,
-    originLeft,
-    originTop
-  );
-
-  return {
-    ...focused,
-    bubbleCenterX: Number(bubbleCenterX.toFixed(2)),
-    bubbleCenterY: Number(bubbleCenterY.toFixed(2)),
-    bubbleRect,
-  };
-}
-
-export type HorizontalTapAction = "prev" | "next" | "toolbar";
-
-/**
- * Resolves a horizontal reader tap `(relX, relY)` in `[0..1]` into `"prev"`, `"next"`, or
- * `"toolbar"`, respecting both reading direction (`isRtl`) and mobile One-Handed ergonomics.
- *
- * In One-Handed `"left"` / `"right"` mode, the active thumb edge (`<= 0.35` left or `>= 0.65`
- * right) is split vertically so the user can turn forward (lower half) or backward (upper half)
- * with one thumb while keeping the center area for toggling HUD toolbars.
- */
-export function resolveHorizontalTapAction(
-  relX: number,
-  relY: number,
-  opts: { isRtl: boolean; oneHandedMode: "default" | "left" | "right" }
-): HorizontalTapAction {
-  const x = Math.max(0, Math.min(1, relX));
-  const y = Math.max(0, Math.min(1, relY));
-
-  if (opts.oneHandedMode === "right") {
-    if (x >= 0.65) {
-      return y >= 0.5 ? "next" : "prev";
-    }
-    if (x <= 0.22) {
-      return "prev";
-    }
-    return "toolbar";
-  }
-
-  if (opts.oneHandedMode === "left") {
-    if (x <= 0.35) {
-      return y >= 0.5 ? "next" : "prev";
-    }
-    if (x >= 0.78) {
-      return "prev";
-    }
-    return "toolbar";
-  }
-
-  if (x <= 0.27) {
-    return opts.isRtl ? "next" : "prev";
-  }
-  if (x >= 0.73) {
-    return opts.isRtl ? "prev" : "next";
-  }
-  return "toolbar";
-}
-
 export interface RafBatcherHooks {
   raf?: (cb: FrameRequestCallback) => number;
   cancelRaf?: (id: number) => void;

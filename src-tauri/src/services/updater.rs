@@ -9,7 +9,6 @@ use mangacore::{HeadlessPolicy, RequestPriority};
 use rand::Rng;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
-use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -299,6 +298,7 @@ async fn check_host_bucket(
     let mut found = Vec::new();
     let mut created_notifications = 0_usize;
 
+    let bucket_len = bucket.len();
     for (idx, manga_row) in bucket.into_iter().enumerate() {
         if *cancel_rx.borrow() != run_gen {
             break;
@@ -312,12 +312,15 @@ async fn check_host_bucket(
             }
         }
 
+        let effective_url =
+            crate::services::library::rewrite_raw_url_if_mirrored(state, &manga_row.url).await;
+
         // Background updater NEVER launches headless Chromium and always yields to foreground traffic.
         let resolved_opt = tokio::select! {
             biased;
             () = wait_for_update_cancel(&mut cancel_rx, run_gen) => break,
             res = state.registry.resolve_with_priority(
-                &manga_row.url,
+                &effective_url,
                 HeadlessPolicy::Disabled,
                 RequestPriority::Background,
             ) => res,
@@ -327,6 +330,7 @@ async fn check_host_bucket(
             break;
         }
 
+        let mut halt_host_bucket = false;
         match resolved_opt {
             Ok(resolved) => {
                 if let Some(resolved_manga) = resolved.as_manga()
@@ -365,8 +369,29 @@ async fn check_host_bucket(
                 }
             }
             Err(err) => {
-                warn!(url = %manga_row.url, %err, "failed to check manga for updates");
+                if matches!(
+                    err,
+                    mangacore::ScrapeError::RateLimited { .. }
+                        | mangacore::ScrapeError::Blocked { .. }
+                ) {
+                    warn!(
+                        url = %effective_url,
+                        %err,
+                        remaining = bucket_len.saturating_sub(idx + 1),
+                        "host rate-limited or blocked during update check; aborting remaining bucket titles"
+                    );
+                    halt_host_bucket = true;
+                } else {
+                    warn!(url = %effective_url, %err, "failed to check manga for updates");
+                }
             }
+        }
+
+        if halt_host_bucket {
+            let remaining = bucket_len.saturating_sub(idx);
+            let done = done_counter.fetch_add(remaining, Ordering::Relaxed) + remaining;
+            let _ = app.emit("updates://progress", UpdateProgress { done, total });
+            break;
         }
 
         let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -402,15 +427,17 @@ fn send_os_notification(app: &AppHandle, found: &[FoundUpdate], language: Langua
         }
     };
 
-    #[cfg(target_os = "android")]
-    {
-        let notif_id = i32::try_from(found[0].manga_id.rem_euclid(100_000) + 1000).unwrap_or(1001);
-        if crate::android_env::send_android_notification(app, title, &body, notif_id) {
-            return;
+    let notif_id = i32::try_from(found[0].manga_id.rem_euclid(100_000) + 1000).unwrap_or(1001);
+    let handle = app.clone();
+    let title_owned = title.to_owned();
+    tauri::async_runtime::spawn(async move {
+        let sent = tokio::task::spawn_blocking(move || {
+            crate::android_env::send_android_notification(&handle, &title_owned, &body, notif_id)
+        })
+        .await
+        .unwrap_or(false);
+        if !sent {
+            warn!("failed to dispatch Android update notification");
         }
-    }
-
-    if let Err(err) = app.notification().builder().title(title).body(body).show() {
-        warn!(%err, "failed to display OS notification");
-    }
+    });
 }

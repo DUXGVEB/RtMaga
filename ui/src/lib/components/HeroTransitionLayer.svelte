@@ -199,7 +199,7 @@
   .hero-flight-layer {
     position: fixed;
     inset: 0;
-    z-index: 70;
+    z-index: 55;
     pointer-events: none;
     overflow: hidden;
   }

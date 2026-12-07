@@ -207,7 +207,6 @@ test("zh/ja/ru/ko/th locales provide localized V5-V10 dictionaries without falli
     "browseTitle", // V5
     "accentColorTitle", // V6
     "sourcesPageTitle", // V7
-    "landscapeAutoSpreadLabel", // V8
     "rtmagaBackupExportBtn", // V9
     "randomMangaSpinBtn", // V10
   ] as const;

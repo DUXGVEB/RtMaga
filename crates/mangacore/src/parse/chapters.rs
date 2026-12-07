@@ -15,25 +15,48 @@ static LINK_SEL: LazyLock<Selector> =
 
 static CHAPTER_NUM_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(?:chapter|chap|chương|chuong|ch\.?|episode|ep\.?|tập|tap)[\s\-_.:/#]*(\d+)(?:([.,\-])(\d+))?",
+        r"(?i)(?:chapter|chap|chương|chuong|ch\.?|episode|ep\.?|tập|tap|cap[ií]tulo|cap\.?|chapitre|kapitel|глава|ตอน(?:ที่)?|bab|第)[\s\-_.:/#]*(\d+)(?:([.,\-])(\d+))?",
     )
     .expect("static regex is valid")
 });
 
-/// Parses a chapter number (including fractional chapters like `12.5` or `12-5`) from text or URL.
-///
-/// Hyphen-separated suffixes with 3+ digits (e.g. `chap-10-2026` dates or numeric slug IDs) are
-/// NOT treated as decimal fractions so chapter sort order is never corrupted.
+static JP_WA_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\d+(?:\.\d+)?)\s*(?:話|话|화|章|巻|回|巻|권|편|集|話数)")
+        .expect("static regex is valid")
+});
+
+static CJK_CH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"第?\s*([〇零一二三四五六七八九十百千]+)\s*(?:話|话|章|回|集|巻)")
+        .expect("static regex is valid")
+});
+
+/// Parses a chapter number (including fractional chapters like `12.5` or `12-5`, fullwidth digits,
+/// and CJK kanji numerals like `第十二話`) from text or URL.
 pub fn extract_chapter_number(input: &str) -> Option<f32> {
-    let caps = CHAPTER_NUM_RE.captures(input)?;
-    let whole = caps.get(1)?.as_str();
-    if let (Some(sep), Some(frac)) = (caps.get(2), caps.get(3)) {
-        let is_valid_fraction = sep.as_str() != "-" || frac.as_str().len() <= 2;
-        if is_valid_fraction {
-            return format!("{whole}.{}", frac.as_str()).parse::<f32>().ok();
+    let norm = crate::encoding::normalize_nfkc_for_matching(input);
+    if let Some(caps) = CHAPTER_NUM_RE.captures(&norm) {
+        let whole = caps.get(1)?.as_str();
+        if whole.len() >= 10 {
+            return None;
+        }
+        if let (Some(sep), Some(frac)) = (caps.get(2), caps.get(3)) {
+            let is_valid_fraction = sep.as_str() != "-" || frac.as_str().len() <= 2;
+            if is_valid_fraction {
+                return format!("{whole}.{}", frac.as_str()).parse::<f32>().ok();
+            }
+        }
+        return whole.parse::<f32>().ok();
+    }
+    if let Some(jp_caps) = JP_WA_RE.captures(&norm) {
+        let num = jp_caps.get(1)?.as_str();
+        if num.len() < 10 {
+            return num.parse::<f32>().ok();
         }
     }
-    whole.parse::<f32>().ok()
+    if let Some(cjk_caps) = CJK_CH_RE.captures(&norm) {
+        return crate::parse::cjk_numerals::parse_cjk_number(cjk_caps.get(1)?.as_str());
+    }
+    None
 }
 
 /// Extracts the dominant chapter list from an arbitrary manga HTML page, ordered ascending.

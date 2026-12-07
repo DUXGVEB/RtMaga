@@ -3,7 +3,6 @@ import {
   V5_EXTRA_LOCALES,
   V6_EXTRA_LOCALES,
   V7_EXTRA_LOCALES,
-  V8_EXTRA_LOCALES,
   V9_EXTRA_LOCALES,
   V10_EXTRA_LOCALES,
 } from "./i18nV5ToV10Locales";
@@ -32,12 +31,10 @@ export interface Dictionary {
   darkMode: string;
 
   // Home
-  homeTitle: string;
   newChapters: string;
   continueReading: string;
   viewAllHistory: string;
   noRecentTitle: string;
-  noRecentDesc: string;
 
   // Link input
   linkPlaceholder: string;
@@ -195,21 +192,11 @@ export interface Dictionary {
   errGenericTitle: string;
 
   // Reader modes (v2.0)
-  readingModeLabel: string;
-  readingModeDesc: string;
   modeVertical: string;
-  modeHorizontal: string;
   verticalStyleLabel: string;
   verticalStyleDesc: string;
   verticalContinuous: string;
   verticalGrouped: string;
-  horizontalDirLabel: string;
-  dirLtr: string;
-  dirRtl: string;
-  pagesPerGroupLabel: string;
-  pagesPerGroupDesc: string;
-  pageGapLabel: (px: number) => string;
-  groupGapLabel: (px: number) => string;
   snapModeLabel: string;
   snapNone: string;
   snapPage: string;
@@ -218,8 +205,6 @@ export interface Dictionary {
   groupAlignLabel: string;
   alignCenter: string;
   alignStart: string;
-  centerGroupsLabel: string;
-  centerGroupsDesc: string;
   dimUnfocusedLabel: string;
   dimUnfocusedDesc: string;
   dimLevelLabel: (pct: number) => string;
@@ -304,13 +289,10 @@ const en: Dictionary = {
   lightMode: "Light mode",
   darkMode: "Dark mode",
 
-  homeTitle: "Paste a manga link to start reading",
   newChapters: "New Chapters",
   continueReading: "Continue Reading",
   viewAllHistory: "View all history",
   noRecentTitle: "No recent manga yet",
-  noRecentDesc:
-    "Paste any manga link above to start reading. Your reading progress will appear here automatically.",
 
   linkPlaceholder: "Paste manga/chapter URL or search by title...",
   fetching: "Fetching",
@@ -400,11 +382,11 @@ const en: Dictionary = {
   autoCheckDesc: "Runs in the background at your selected interval.",
   checkIntervalLabel: "Check interval",
   everyHours: (h) => (h === 1 ? "Every 1 hour" : `Every ${h} hours`),
-  notificationsLabel: "Desktop notifications",
-  notificationsDesc: "Show an OS notification when new chapters are found.",
+  notificationsLabel: "Notifications",
+  notificationsDesc: "Show an Android notification when new chapters are found.",
   sourcesSection: "Sources",
-  headlessLabel: "Background browser mode",
-  headlessDesc: "Automatically used on Windows when a site loads page images via JavaScript.",
+  headlessLabel: "Background WebView mode",
+  headlessDesc: "Automatically used via Android WebView when a site loads page images with JavaScript.",
   cacheSection: "Image Cache",
   cacheUsageLabel: "Current disk usage",
   cacheUsageDesc: (size, files) => `${size} (${files} cached images)`,
@@ -466,21 +448,11 @@ const en: Dictionary = {
   errAppTitle: "Application error",
   errGenericTitle: "Something went wrong",
 
-  readingModeLabel: "Reading mode",
-  readingModeDesc: "Switch between vertical scrolling and horizontal page or spread scrolling.",
   modeVertical: "Vertical",
-  modeHorizontal: "Horizontal",
   verticalStyleLabel: "Vertical layout",
   verticalStyleDesc: "Choose seamless continuous scrolling or grouped pages per view.",
   verticalContinuous: "Continuous strip",
   verticalGrouped: "Grouped pages",
-  horizontalDirLabel: "Reading direction",
-  dirLtr: "Left to Right (LTR)",
-  dirRtl: "Right to Left (RTL)",
-  pagesPerGroupLabel: "Pages per group",
-  pagesPerGroupDesc: "Display 1, 2, 3, or a custom number of pages together (1-8).",
-  pageGapLabel: (px) => `Spacing inside group (${px} px)`,
-  groupGapLabel: (px) => `Spacing between groups (${px} px)`,
   snapModeLabel: "Snap behavior",
   snapNone: "Free",
   snapPage: "Page",
@@ -489,8 +461,6 @@ const en: Dictionary = {
   groupAlignLabel: "Group alignment",
   alignCenter: "Center",
   alignStart: "Top / Start",
-  centerGroupsLabel: "Center groups in viewport",
-  centerGroupsDesc: "Center active page spreads horizontally in the viewport.",
   dimUnfocusedLabel: "Dim unfocused pages",
   dimUnfocusedDesc: "Softly dim pages or groups outside your current focus area.",
   dimLevelLabel: (pct) => `Dim intensity (${pct}%)`,
@@ -581,13 +551,10 @@ const vi: Dictionary = {
   lightMode: "Chế độ sáng",
   darkMode: "Chế độ tối",
 
-  homeTitle: "Dán liên kết truyện để đọc ngay",
   newChapters: "Có chương mới",
   continueReading: "Đọc tiếp",
   viewAllHistory: "Xem tất cả lịch sử",
   noRecentTitle: "Chưa có truyện nào gần đây",
-  noRecentDesc:
-    "Dán một liên kết truyện vào ô phía trên để bắt đầu. Tiến độ đọc sẽ tự động lưu tại đây.",
 
   linkPlaceholder: "Dán liên kết truyện/chương hoặc nhập tên để tìm...",
   fetching: "Đang tải",
@@ -742,21 +709,11 @@ const vi: Dictionary = {
   errAppTitle: "Lỗi ứng dụng",
   errGenericTitle: "Đã xảy ra lỗi",
 
-  readingModeLabel: "Chế độ đọc",
-  readingModeDesc: "Chuyển đổi giữa cuộn dọc và cuộn ngang theo trang hoặc nhóm trang.",
   modeVertical: "Cuộn dọc",
-  modeHorizontal: "Cuộn ngang",
   verticalStyleLabel: "Kiểu cuộn dọc",
   verticalStyleDesc: "Chọn cuộn liên tục liền mạch hoặc gom nhiều trang thành từng nhóm.",
   verticalContinuous: "Cuộn liên tục",
   verticalGrouped: "Gom nhóm trang",
-  horizontalDirLabel: "Hướng đọc ngang",
-  dirLtr: "Trái sang phải",
-  dirRtl: "Phải sang trái",
-  pagesPerGroupLabel: "Số trang mỗi nhóm",
-  pagesPerGroupDesc: "Hiển thị 1, 2, 3 hoặc số trang tùy chỉnh trong mỗi nhóm (1–8).",
-  pageGapLabel: (px) => `Khoảng cách trong nhóm (${px} px)`,
-  groupGapLabel: (px) => `Khoảng cách giữa các nhóm (${px} px)`,
   snapModeLabel: "Chế độ căn dừng",
   snapNone: "Tự do",
   snapPage: "Theo trang",
@@ -765,8 +722,6 @@ const vi: Dictionary = {
   groupAlignLabel: "Căn lề nhóm trang",
   alignCenter: "Giữa khung",
   alignStart: "Đầu khung",
-  centerGroupsLabel: "Căn giữa nhóm trang",
-  centerGroupsDesc: "Căn giữa nhóm trang đang đọc theo chiều ngang màn hình.",
   dimUnfocusedLabel: "Làm tối trang ngoài vùng đọc",
   dimUnfocusedDesc: "Giảm độ sáng nhẹ cho các trang hoặc nhóm nằm ngoài vùng đang tập trung.",
   dimLevelLabel: (pct) => `Mức độ làm tối (${pct}%)`,
@@ -858,12 +813,10 @@ const zh: Dictionary = {
   lightMode: "浅色模式",
   darkMode: "深色模式",
 
-  homeTitle: "粘贴漫画链接即可开始阅读",
   newChapters: "有新章节",
   continueReading: "继续阅读",
   viewAllHistory: "查看全部历史",
   noRecentTitle: "暂无阅读记录",
-  noRecentDesc: "在上方粘贴漫画链接开始阅读，您的进度会自动保存在这里。",
 
   linkPlaceholder: "粘贴漫画或章节链接",
   fetching: "获取中",
@@ -1013,21 +966,11 @@ const zh: Dictionary = {
   errAppTitle: "应用错误",
   errGenericTitle: "发生错误",
 
-  readingModeLabel: "阅读模式",
-  readingModeDesc: "在竖向滚动与横向分页/分组滚动之间切换。",
   modeVertical: "竖向滚动",
-  modeHorizontal: "横向滚动",
   verticalStyleLabel: "竖向排版",
   verticalStyleDesc: "选择无缝连续长图滚动或按页分组显示。",
   verticalContinuous: "连续长图",
   verticalGrouped: "分组页面",
-  horizontalDirLabel: "翻页方向",
-  dirLtr: "从左到右 (LTR)",
-  dirRtl: "从右到左 (RTL)",
-  pagesPerGroupLabel: "每组页数",
-  pagesPerGroupDesc: "每组同时显示 1、2、3 或自定义页数 (1-8)。",
-  pageGapLabel: (px) => `组内页距 (${px} px)`,
-  groupGapLabel: (px) => `组间距离 (${px} px)`,
   snapModeLabel: "吸附对齐",
   snapNone: "自由",
   snapPage: "按页",
@@ -1036,8 +979,6 @@ const zh: Dictionary = {
   groupAlignLabel: "分组对齐方式",
   alignCenter: "居中",
   alignStart: "靠前/顶部",
-  centerGroupsLabel: "页面组水平居中",
-  centerGroupsDesc: "在视口中水平居中当前显示的页面组。",
   dimUnfocusedLabel: "调暗非聚焦页面",
   dimUnfocusedDesc: "柔和压暗当前阅读焦点之外的页面或分组。",
   dimLevelLabel: (pct) => `调暗强度 (${pct}%)`,
@@ -1125,12 +1066,10 @@ const ja: Dictionary = {
   lightMode: "ライトモード",
   darkMode: "ダークモード",
 
-  homeTitle: "マンガのリンクを貼ってすぐ読む",
   newChapters: "新着チャプター",
   continueReading: "続きを読む",
   viewAllHistory: "履歴をすべて見る",
   noRecentTitle: "最近読んだ作品はありません",
-  noRecentDesc: "上の入力欄にリンクを貼ると読み始められ、進捗がここに保存されます。",
 
   linkPlaceholder: "作品またはチャプターの URL を貼り付け",
   fetching: "取得中",
@@ -1283,21 +1222,11 @@ const ja: Dictionary = {
   errAppTitle: "アプリエラー",
   errGenericTitle: "エラーが発生しました",
 
-  readingModeLabel: "閲覧モード",
-  readingModeDesc: "縦スクロールと横スクロール（見開き/グループ表示）を切り替えます。",
   modeVertical: "縦スクロール",
-  modeHorizontal: "横スクロール",
   verticalStyleLabel: "縦レイアウト",
   verticalStyleDesc: "連続スクロールまたは複数ページをまとめたグループ表示を選択します。",
   verticalContinuous: "連続表示",
   verticalGrouped: "グループ表示",
-  horizontalDirLabel: "読む方向",
-  dirLtr: "左から右 (LTR)",
-  dirRtl: "右から左 (RTL)",
-  pagesPerGroupLabel: "1グループあたりのページ数",
-  pagesPerGroupDesc: "1、2、3 ページまたはカスタム数 (1-8) をまとめて表示します。",
-  pageGapLabel: (px) => `グループ内の間隔 (${px} px)`,
-  groupGapLabel: (px) => `グループ間の間隔 (${px} px)`,
   snapModeLabel: "スナップ動作",
   snapNone: "自由",
   snapPage: "ページ",
@@ -1306,8 +1235,6 @@ const ja: Dictionary = {
   groupAlignLabel: "グループ配置",
   alignCenter: "中央",
   alignStart: "先頭",
-  centerGroupsLabel: "グループを中央揃え",
-  centerGroupsDesc: "現在のページグループを画面中央に配置します。",
   dimUnfocusedLabel: "フォーカス外を暗くする",
   dimUnfocusedDesc: "現在読んでいる領域以外のページを控えめに暗くします。",
   dimLevelLabel: (pct) => `暗さレベル (${pct}%)`,
@@ -1397,13 +1324,10 @@ const ru: Dictionary = {
   lightMode: "Светлая тема",
   darkMode: "Тёмная тема",
 
-  homeTitle: "Вставьте ссылку на мангу, чтобы начать читать",
   newChapters: "Новые главы",
   continueReading: "Продолжить чтение",
   viewAllHistory: "Вся история",
   noRecentTitle: "Недавней манги пока нет",
-  noRecentDesc:
-    "Вставьте ссылку выше, чтобы начать. Прогресс чтения будет сохраняться здесь автоматически.",
 
   linkPlaceholder: "Вставьте ссылку на мангу или главу",
   fetching: "Загрузка",
@@ -1558,21 +1482,11 @@ const ru: Dictionary = {
   errAppTitle: "Ошибка приложения",
   errGenericTitle: "Произошла ошибка",
 
-  readingModeLabel: "Режим чтения",
-  readingModeDesc: "Переключение между вертикальной и горизонтальной прокруткой.",
   modeVertical: "Вертикальный",
-  modeHorizontal: "Горизонтальный",
   verticalStyleLabel: "Вертикальная раскладка",
   verticalStyleDesc: "Бесшовная лента или группировка нескольких страниц.",
   verticalContinuous: "Непрерывная лента",
   verticalGrouped: "Группы страниц",
-  horizontalDirLabel: "Направление чтения",
-  dirLtr: "Слева направо (LTR)",
-  dirRtl: "Справа налево (RTL)",
-  pagesPerGroupLabel: "Страниц в группе",
-  pagesPerGroupDesc: "Отображение 1, 2, 3 или произвольного числа страниц вместе (1-8).",
-  pageGapLabel: (px) => `Отступ внутри группы (${px} px)`,
-  groupGapLabel: (px) => `Отступ между группами (${px} px)`,
   snapModeLabel: "Привязка (Snap)",
   snapNone: "Свободно",
   snapPage: "Страница",
@@ -1581,8 +1495,6 @@ const ru: Dictionary = {
   groupAlignLabel: "Выравнивание групп",
   alignCenter: "По центру",
   alignStart: "По верху / началу",
-  centerGroupsLabel: "Центрировать группы",
-  centerGroupsDesc: "Центрировать активную группу страниц по горизонтали.",
   dimUnfocusedLabel: "Затемнять неактивные страницы",
   dimUnfocusedDesc: "Мягко затемнять страницы вне текущей области чтения.",
   dimLevelLabel: (pct) => `Интенсивность затемнения (${pct}%)`,
@@ -1671,12 +1583,10 @@ const ko: Dictionary = {
   lightMode: "라이트 모드",
   darkMode: "다크 모드",
 
-  homeTitle: "만화 링크를 붙여넣어 바로 읽기",
   newChapters: "새 챕터",
   continueReading: "이어서 읽기",
   viewAllHistory: "전체 기록 보기",
   noRecentTitle: "최근 읽은 만화가 없습니다",
-  noRecentDesc: "위에 만화 링크를 붙여넣어 시작하세요. 읽기 진행 상황이 자동으로 저장됩니다.",
 
   linkPlaceholder: "만화 또는 챕터 URL 붙여넣기",
   fetching: "불러오는 중",
@@ -1829,21 +1739,11 @@ const ko: Dictionary = {
   errAppTitle: "애플리케이션 오류",
   errGenericTitle: "오류가 발생했습니다",
 
-  readingModeLabel: "읽기 모드",
-  readingModeDesc: "세로 스크롤과 가로 페이지/그룹 스크롤을 전환합니다.",
   modeVertical: "세로 스크롤",
-  modeHorizontal: "가로 스크롤",
   verticalStyleLabel: "세로 레이아웃",
   verticalStyleDesc: "연속 스크롤 또는 여러 페이지를 묶어 보는 그룹 표시를 선택합니다.",
   verticalContinuous: "연속 스크롤",
   verticalGrouped: "페이지 그룹",
-  horizontalDirLabel: "읽기 방향",
-  dirLtr: "왼쪽에서 오른쪽 (LTR)",
-  dirRtl: "오른쪽에서 왼쪽 (RTL)",
-  pagesPerGroupLabel: "그룹당 페이지 수",
-  pagesPerGroupDesc: "1, 2, 3 또는 사용자 지정 개수(1-8)의 페이지를 함께 표시합니다.",
-  pageGapLabel: (px) => `그룹 내 간격 (${px} px)`,
-  groupGapLabel: (px) => `그룹 간 간격 (${px} px)`,
   snapModeLabel: "스냅 동작",
   snapNone: "자유",
   snapPage: "페이지",
@@ -1852,8 +1752,6 @@ const ko: Dictionary = {
   groupAlignLabel: "그룹 정렬",
   alignCenter: "가운데",
   alignStart: "상단 / 시작",
-  centerGroupsLabel: "뷰포트 가운데 정렬",
-  centerGroupsDesc: "현재 페이지 그룹을 화면 가로 중앙에 배치합니다.",
   dimUnfocusedLabel: "비초점 페이지 어둡게",
   dimUnfocusedDesc: "현재 읽고 있는 영역 바깥의 페이지를 은은하게 어둡게 합니다.",
   dimLevelLabel: (pct) => `어두움 강도 (${pct}%)`,
@@ -1942,12 +1840,10 @@ const th: Dictionary = {
   lightMode: "โหมดสว่าง",
   darkMode: "โหมดมืด",
 
-  homeTitle: "วางลิงก์มังงะเพื่อเริ่มอ่านทันที",
   newChapters: "มีตอนใหม่",
   continueReading: "อ่านต่อ",
   viewAllHistory: "ดูประวัติทั้งหมด",
   noRecentTitle: "ยังไม่มีประวัติการอ่าน",
-  noRecentDesc: "วางลิงก์มังงะด้านบนเพื่อเริ่มอ่าน ความคืบหน้าจะถูกบันทึกไว้ที่นี่อัตโนมัติ",
 
   linkPlaceholder: "วางลิงก์มังงะหรือลิงก์ตอน",
   fetching: "กำลังดึงข้อมูล",
@@ -2102,21 +1998,11 @@ const th: Dictionary = {
   errAppTitle: "ข้อผิดพลาดของแอป",
   errGenericTitle: "เกิดข้อผิดพลาด",
 
-  readingModeLabel: "โหมดการอ่าน",
-  readingModeDesc: "สลับระหว่างการเลื่อนแนวตั้งและการเลื่อนแนวนอนแบบหน้าเดียวหรือกลุ่มหน้า",
   modeVertical: "แนวตั้ง",
-  modeHorizontal: "แนวนอน",
   verticalStyleLabel: "รูปแบบแนวตั้ง",
   verticalStyleDesc: "เลือกเลื่อนต่อเนื่องแบบไร้รอยต่อหรือจัดกลุ่มหน้าต่อมุมมอง",
   verticalContinuous: "เลื่อนต่อเนื่อง",
   verticalGrouped: "จัดกลุ่มหน้า",
-  horizontalDirLabel: "ทิศทางการอ่าน",
-  dirLtr: "ซ้ายไปขวา (LTR)",
-  dirRtl: "ขวาไปซ้าย (RTL)",
-  pagesPerGroupLabel: "จำนวนหน้าต่อกลุ่ม",
-  pagesPerGroupDesc: "แสดง 1, 2, 3 หรือกำหนดจำนวนหน้าเองพร้อมกัน (1-8)",
-  pageGapLabel: (px) => `ระยะห่างภายในกลุ่ม (${px} px)`,
-  groupGapLabel: (px) => `ระยะห่างระหว่างกลุ่ม (${px} px)`,
   snapModeLabel: "การล็อกตำแหน่ง (Snap)",
   snapNone: "อิสระ",
   snapPage: "ทีละหน้า",
@@ -2125,8 +2011,6 @@ const th: Dictionary = {
   groupAlignLabel: "การจัดวางกลุ่ม",
   alignCenter: "กึ่งกลาง",
   alignStart: "ด้านบน / จุดเริ่มต้น",
-  centerGroupsLabel: "จัดกลุ่มให้อยู่กึ่งกลางจอ",
-  centerGroupsDesc: "จัดกลุ่มหน้าที่กำลังอ่านให้อยู่กึ่งกลางแนวนอน",
   dimUnfocusedLabel: "ลดแสงหน้านอกโฟกัส",
   dimUnfocusedDesc: "ทำให้หน้าหรือกลุ่มที่อยู่นอกระยะโฟกัสมืดลงเล็กน้อย",
   dimLevelLabel: (pct) => `ระดับความมืด (${pct}%)`,
@@ -2242,8 +2126,6 @@ interface V3Dictionary {
   readerOverrideActive: string;
   readerResetToAuto: string;
   readerOverrideResetToast: string;
-  tapZonesLabel: string;
-  tapZonesDesc: string;
 
   deviceIdentitySection: string;
   deviceDetectedLabel: string;
@@ -2330,8 +2212,6 @@ const V3_EN: V3Dictionary = {
   readerOverrideActive: "Custom mode for this manga",
   readerResetToAuto: "Reset to Auto",
   readerOverrideResetToast: "Reset to automatic reading mode",
-  tapZonesLabel: "Horizontal edge tap zones",
-  tapZonesDesc: "Tap left/right edges to turn pages and tap center to toggle controls in horizontal mode.",
 
   deviceIdentitySection: "Device Identity",
   deviceDetectedLabel: "Detected device",
@@ -2419,8 +2299,6 @@ const V3_VI: V3Dictionary = {
   readerOverrideActive: "Chế độ riêng cho truyện này",
   readerResetToAuto: "Về tự động",
   readerOverrideResetToast: "Đã đặt lại chế độ đọc tự động",
-  tapZonesLabel: "Chạm cạnh trái/phải để chuyển trang",
-  tapZonesDesc: "Trong chế độ đọc ngang: chạm cạnh trái/phải để sang trang, chạm giữa để ẩn/hiện thanh công cụ.",
 
   deviceIdentitySection: "Tên thiết bị",
   deviceDetectedLabel: "Thiết bị được nhận diện",
@@ -2504,8 +2382,6 @@ const V3_ZH: V3Dictionary = {
   readerOverrideActive: "此漫画已手动指定模式",
   readerResetToAuto: "恢复自动",
   readerOverrideResetToast: "已恢复自动阅读模式",
-  tapZonesLabel: "横向边缘点击翻页",
-  tapZonesDesc: "在横向模式中点击左右边缘翻页，点击中间切换工具栏。",
   deviceIdentitySection: "设备名称",
   deviceDetectedLabel: "检测到的设备",
   deviceCustomNameLabel: "自定义名称 (局域网同步)",
@@ -2795,16 +2671,13 @@ export interface V4Dictionary {
   diagnosticsExportFailed: string;
 
   // Searchable Settings, Behavior, Speed Limit, Scoped Cache, Hidden Manga, Reset All
-  settingsSearchPlaceholder: string;
   settingsSearchClear: string;
   settingsSearchEmpty: (query: string) => string;
   resetSectionBtn: string;
   verticalMarginLabel: (px: number) => string;
   verticalMarginDesc: string;
   dimLevelDesc: string;
-  horizontalDirDesc: string;
   pageGapDesc: string;
-  groupGapDesc: string;
   snapModeDesc: string;
   doubleTapActionLabel: string;
   doubleTapActionDesc: string;
@@ -2921,16 +2794,13 @@ const V4_EN: V4Dictionary = {
   diagnosticsCleared: "Diagnostic logs cleared.",
   diagnosticsExportFailed: "Could not export diagnostic logs.",
 
-  settingsSearchPlaceholder: "Search settings (e.g. speed, cache, gap, double tap, hidden, logs)...",
   settingsSearchClear: "Clear search",
   settingsSearchEmpty: (q) => `No settings match "${q}".`,
   resetSectionBtn: "Reset",
   verticalMarginLabel: (px) => `Vertical side margin (${px} px)`,
   verticalMarginDesc: "Add breathing room on the left and right edges in vertical reading mode.",
   dimLevelDesc: "Adjust how strongly non-focused pages are dimmed.",
-  horizontalDirDesc: "Choose Western (LTR) or Japanese manga (RTL) page progression.",
   pageGapDesc: "Spacing between individual pages inside a spread group.",
-  groupGapDesc: "Spacing separating consecutive page groups in horizontal mode.",
   snapModeDesc: "Automatically snap scrolling to individual pages, groups, or scroll freely.",
   doubleTapActionLabel: "Double-tap action",
   doubleTapActionDesc: "Choose what happens when you double-tap inside the reader.",
@@ -3049,16 +2919,13 @@ const V4_VI: V4Dictionary = {
   diagnosticsCleared: "Đã xóa toàn bộ nhật ký lỗi.",
   diagnosticsExportFailed: "Không thể xuất nhật ký lỗi.",
 
-  settingsSearchPlaceholder: "Tìm kiếm cài đặt (vd: tốc độ, bộ nhớ đệm, lề, chạm đúp, truyện ẩn, nhật ký)...",
   settingsSearchClear: "Xóa tìm kiếm",
   settingsSearchEmpty: (q) => `Không có cài đặt nào khớp với "${q}".`,
   resetSectionBtn: "Đặt lại",
   verticalMarginLabel: (px) => `Lề trái/phải khi cuộn dọc (${px} px)`,
   verticalMarginDesc: "Thêm khoảng trống hai bên lề màn hình ở chế độ đọc dọc.",
   dimLevelDesc: "Điều chỉnh mức độ làm tối các trang nằm ngoài vùng đang tập trung.",
-  horizontalDirDesc: "Chọn chiều đọc từ trái sang phải hoặc kiểu truyện Nhật từ phải sang trái.",
   pageGapDesc: "Khoảng cách giữa các trang bên trong cùng một nhóm trang ngang.",
-  groupGapDesc: "Khoảng cách ngăn cách giữa các nhóm trang liên tiếp khi cuộn ngang.",
   snapModeDesc: "Tự căn dừng theo từng trang, từng nhóm trang hoặc cuộn tự do.",
   doubleTapActionLabel: "Thao tác khi chạm đúp",
   doubleTapActionDesc: "Chọn hành động khi bạn chạm nhanh 2 lần trong trình đọc.",
@@ -3150,7 +3017,6 @@ const V4_ZH: V4Dictionary = {
   deleteMangaConfirmBtn: "永久删除",
   visualPreviewTitle: "实时布局预览",
   diagnosticsSection: "崩溃与错误日志",
-  settingsSearchPlaceholder: "搜索设置（如：限速、缓存、无间隙、双击、隐藏、日志）...",
   resetSectionBtn: "重置",
   doubleTapActionLabel: "双击操作",
   doubleTapZoom: "缩放 (1x ↔ 1.8x)",
@@ -3199,7 +3065,6 @@ const V4_JA: V4Dictionary = {
   deleteMangaConfirmBtn: "完全に削除",
   visualPreviewTitle: "リアルタイムレイアウトプレビュー",
   diagnosticsSection: "クラッシュ・エラーログ",
-  settingsSearchPlaceholder: "設定を検索...",
   resetSectionBtn: "リセット",
   doubleTapActionLabel: "ダブルタップ動作",
   toolbarAutoHideLabel: "ツールバー自動非表示",
@@ -3224,7 +3089,6 @@ const V4_RU: V4Dictionary = {
   deleteMangaBtn: "Удалить навсегда",
   visualPreviewTitle: "Предпросмотр макета",
   diagnosticsSection: "Журнал ошибок и сбоев",
-  settingsSearchPlaceholder: "Поиск настроек...",
   resetSectionBtn: "Сброс",
   noGapModeLabel: "Без отступов",
   keepScreenOnLabel: "Не выключать экран",
@@ -3248,7 +3112,6 @@ const V4_KO: V4Dictionary = {
   deleteMangaBtn: "영구 삭제",
   visualPreviewTitle: "실시간 레이아웃 미리보기",
   diagnosticsSection: "충돌 및 오류 로그",
-  settingsSearchPlaceholder: "설정 검색...",
   resetSectionBtn: "초기화",
   noGapModeLabel: "여백 없음 모드",
   keepScreenOnLabel: "읽는 동안 화면 켜짐 유지",
@@ -3272,7 +3135,6 @@ const V4_TH: V4Dictionary = {
   deleteMangaBtn: "ลบถาวร",
   visualPreviewTitle: "ตัวอย่างการจัดวางแบบเรียลไทม์",
   diagnosticsSection: "บันทึกข้อผิดพลาดและปัญหา",
-  settingsSearchPlaceholder: "ค้นหาการตั้งค่า...",
   resetSectionBtn: "รีเซ็ต",
   noGapModeLabel: "โหมดไร้ช่องว่าง",
   keepScreenOnLabel: "เปิดหน้าจอค้างไว้ขณะอ่าน",
@@ -3356,18 +3218,6 @@ export interface V5Dictionary {
 
   // Horizontal RTL Reader End-of-Chapter Interstitial & Zones
   prevChapter: string;
-  endCardFinishedLabel: string;
-  endCardPagesSummary: (pages: number) => string;
-  endCardMetadataHeading: string;
-  endCardCreditsLabel: string;
-  endCardCreditsPlaceholder: string;
-  endCardSourceLabel: string;
-  endCardReturnLastPage: string;
-  zoneNextPageLabel: string;
-  zonePrevPageLabel: string;
-  zoneToggleHudLabel: string;
-  horizontalNoGapLabel: string;
-  horizontalNoGapDesc: string;
 
   // Compact Settings Tabs & Mobile Hub
   settingsTabGeneral: string;
@@ -3452,18 +3302,6 @@ const V5_EN: V5Dictionary = {
   appFullscreenExit: "Windowed Mode (F11)",
 
   prevChapter: "Previous Chapter",
-  endCardFinishedLabel: "Chapter Completed",
-  endCardPagesSummary: (pages) => `${pages} ${pages === 1 ? "page" : "pages"} read`,
-  endCardMetadataHeading: "Chapter Metadata & Credits",
-  endCardCreditsLabel: "Credits",
-  endCardCreditsPlaceholder: "Translation group credits unavailable",
-  endCardSourceLabel: "Source",
-  endCardReturnLastPage: "Back to Last Page",
-  zoneNextPageLabel: "Next page",
-  zonePrevPageLabel: "Previous page",
-  zoneToggleHudLabel: "Toggle reader toolbar",
-  horizontalNoGapLabel: "Join pages seamlessly",
-  horizontalNoGapDesc: "Attach horizontal pages edge-to-edge with zero spacing between pages.",
 
   settingsTabGeneral: "General",
   settingsTabReader: "Reader",
@@ -3547,18 +3385,6 @@ const V5_VI: V5Dictionary = {
   appFullscreenExit: "Chế độ cửa sổ (F11)",
 
   prevChapter: "Chương trước",
-  endCardFinishedLabel: "Đã hoàn thành chương",
-  endCardPagesSummary: (pages) => `Đã đọc ${pages} trang`,
-  endCardMetadataHeading: "Thông tin chương & nhóm dịch",
-  endCardCreditsLabel: "Nhóm dịch / Ghi công",
-  endCardCreditsPlaceholder: "Chưa có thông tin nhóm dịch",
-  endCardSourceLabel: "Nguồn",
-  endCardReturnLastPage: "Quay lại trang cuối",
-  zoneNextPageLabel: "Trang tiếp theo",
-  zonePrevPageLabel: "Trang trước",
-  zoneToggleHudLabel: "Ẩn/hiện thanh công cụ",
-  horizontalNoGapLabel: "Dính liền các trang",
-  horizontalNoGapDesc: "Nối liền các trang sát mép nhau không có khoảng cách ở chế độ cuộn ngang.",
 
   settingsTabGeneral: "Chung",
   settingsTabReader: "Trình đọc",
@@ -3639,8 +3465,6 @@ export interface V6Dictionary {
   accentResetModeBtn: string;
   navOrderSection: string;
   navOrderDesc: string;
-  navMoveUp: string;
-  navMoveDown: string;
   navResetOrderBtn: string;
 }
 
@@ -3690,8 +3514,6 @@ const V6_EN: V6Dictionary = {
   accentResetModeBtn: "Default",
   navOrderSection: "Navigation order",
   navOrderDesc: "Reorder sidebar & bottom navigation tabs",
-  navMoveUp: "Move up",
-  navMoveDown: "Move down",
   navResetOrderBtn: "Reset order",
 };
 
@@ -3741,8 +3563,6 @@ const V6_VI: V6Dictionary = {
   accentResetModeBtn: "Mặc định",
   navOrderSection: "Thứ tự thanh điều hướng",
   navOrderDesc: "Sắp xếp vị trí Trang chủ, Nguồn, Đánh dấu, Lịch sử, Cài đặt",
-  navMoveUp: "Đưa lên",
-  navMoveDown: "Đưa xuống",
   navResetOrderBtn: "Đặt lại thứ tự",
 };
 
@@ -4203,24 +4023,6 @@ const V7_DICTIONARIES: Record<Language, V7Dictionary> = {
   ...V7_EXTRA_LOCALES,
 };
 
-export interface V8Dictionary {
-  landscapeAutoSpreadLabel: string;
-}
-
-const V8_EN: V8Dictionary = {
-  landscapeAutoSpreadLabel: "Auto 2-page spread in landscape",
-};
-
-const V8_VI: V8Dictionary = {
-  landscapeAutoSpreadLabel: "Tự động ghép 2 trang khi xoay ngang",
-};
-
-const V8_DICTIONARIES: Record<Language, V8Dictionary> = {
-  en: V8_EN,
-  vi: V8_VI,
-  ...V8_EXTRA_LOCALES,
-};
-
 export interface V9Dictionary {
   // Native .rtmaga Backup (Settings -> Storage)
   rtmagaBackupTitle: string;
@@ -4491,6 +4293,7 @@ interface V11Dictionary {
   aiEngineGgLabel: string;
   aiEngineGgDesc: string;
   aiEngineLocalLabel: string;
+  aiEngineCloudLabel: string;
   aiEngineLocalDesc: string;
   aiPillGgBadge: string;
   aiPillLocalBadge: string;
@@ -4498,6 +4301,7 @@ interface V11Dictionary {
   aiPillContextBadge: string;
   aiStatusActiveEngine: (engine: string) => string;
   aiStatusOcrReady: string;
+  aiStatusUnavailable: string;
   aiStatusOcrMissing: string;
   aiStatusLocalModelReady: string;
   aiStatusLocalModelMissing: string;
@@ -4521,6 +4325,7 @@ interface V11Dictionary {
   a11yStatusReady: string;
   a11yStatusNotDownloaded: string;
   a11yStatusDownloading: string;
+  a11yStatusVerifying: string;
   a11yStatusPaused: string;
   a11yDownloadBtn: string;
   a11yPauseDownloadBtn: string;
@@ -4586,6 +4391,7 @@ const V11_EN: V11Dictionary = {
   aiEngineGgLabel: "Quick Translate",
   aiEngineGgDesc: "Fast · Light",
   aiEngineLocalLabel: "Local AI",
+  aiEngineCloudLabel: "Cloud AI",
   aiEngineLocalDesc: "Context",
   aiPillGgBadge: "Quick Translate",
   aiPillLocalBadge: "Local AI",
@@ -4593,6 +4399,7 @@ const V11_EN: V11Dictionary = {
   aiPillContextBadge: "AI Context",
   aiStatusActiveEngine: (engine) => `Running: ${engine}`,
   aiStatusOcrReady: "OCR: Ready",
+  aiStatusUnavailable: "Status unavailable",
   aiStatusOcrMissing: "OCR: Missing",
   aiStatusLocalModelReady: "Local AI: Ready",
   aiStatusLocalModelMissing: "Local AI: Not downloaded",
@@ -4611,11 +4418,12 @@ const V11_EN: V11Dictionary = {
   a11yModelSectionTitle: "Translation Model",
   a11yModelLiteTitle: "Lite (Built-in)",
   a11yModelLiteBadge: "Lite",
-  a11yModelTier2Title: "Qwen3-VL-2B (High Accuracy)",
+  a11yModelTier2Title: "Hy-MT3 1.8B (Offline AI)",
   a11yModelTier2Badge: "Qwen3-VL-2B",
   a11yStatusReady: "Ready",
   a11yStatusNotDownloaded: "Not Downloaded",
   a11yStatusDownloading: "Downloading",
+  a11yStatusVerifying: "Verifying",
   a11yStatusPaused: "Paused",
   a11yDownloadBtn: "Download",
   a11yPauseDownloadBtn: "Pause",
@@ -4682,6 +4490,7 @@ const V11_VI: V11Dictionary = {
   aiEngineGgLabel: "Dịch nhanh",
   aiEngineGgDesc: "Nhanh · Nhẹ",
   aiEngineLocalLabel: "AI cục bộ",
+  aiEngineCloudLabel: "AI đám mây",
   aiEngineLocalDesc: "Ngữ cảnh",
   aiPillGgBadge: "Dịch nhanh",
   aiPillLocalBadge: "AI cục bộ",
@@ -4689,6 +4498,7 @@ const V11_VI: V11Dictionary = {
   aiPillContextBadge: "Ngữ cảnh AI",
   aiStatusActiveEngine: (engine) => `Đang chạy: ${engine}`,
   aiStatusOcrReady: "OCR: Sẵn sàng",
+  aiStatusUnavailable: "Không thể kiểm tra trạng thái",
   aiStatusOcrMissing: "OCR: Thiếu gói nhận diện",
   aiStatusLocalModelReady: "AI cục bộ: Sẵn sàng",
   aiStatusLocalModelMissing: "AI cục bộ: Chưa tải",
@@ -4707,11 +4517,12 @@ const V11_VI: V11Dictionary = {
   a11yModelSectionTitle: "Mô hình dịch thuật",
   a11yModelLiteTitle: "Gọn nhẹ (Tích hợp sẵn)",
   a11yModelLiteBadge: "Gọn nhẹ",
-  a11yModelTier2Title: "Qwen3-VL-2B (Độ chính xác cao)",
+  a11yModelTier2Title: "Hy-MT3 1.8B (AI cục bộ)",
   a11yModelTier2Badge: "Qwen3-VL-2B",
   a11yStatusReady: "Sẵn sàng",
   a11yStatusNotDownloaded: "Chưa tải",
   a11yStatusDownloading: "Đang tải",
+  a11yStatusVerifying: "Đang xác minh",
   a11yStatusPaused: "Đã tạm dừng",
   a11yDownloadBtn: "Tải xuống",
   a11yPauseDownloadBtn: "Tạm dừng",
@@ -4775,6 +4586,7 @@ const V11_ZH: V11Dictionary = {
   aiEngineGgLabel: "GG 翻译",
   aiEngineGgDesc: "快速 · 轻量",
   aiEngineLocalLabel: "本地 AI",
+  aiEngineCloudLabel: "云端 AI",
   aiEngineLocalDesc: "上下文",
   aiPillGgBadge: "GG Translate",
   aiPillLocalBadge: "本地 AI",
@@ -4782,6 +4594,7 @@ const V11_ZH: V11Dictionary = {
   aiPillContextBadge: "AI 上下文",
   aiStatusActiveEngine: (engine) => `当前引擎：${engine}`,
   aiStatusOcrReady: "OCR：就绪",
+  aiStatusUnavailable: "状态不可用",
   aiStatusOcrMissing: "OCR：缺失",
   aiStatusLocalModelReady: "本地 AI：就绪",
   aiStatusLocalModelMissing: "本地 AI：未下载",
@@ -4800,11 +4613,12 @@ const V11_ZH: V11Dictionary = {
   a11yModelSectionTitle: "翻译模型",
   a11yModelLiteTitle: "Lite（内置）",
   a11yModelLiteBadge: "Lite",
-  a11yModelTier2Title: "Qwen3-VL-2B（高精度）",
+  a11yModelTier2Title: "Hy-MT3 1.8B（本地 AI）",
   a11yModelTier2Badge: "Qwen3-VL-2B",
   a11yStatusReady: "已就绪",
   a11yStatusNotDownloaded: "未下载",
   a11yStatusDownloading: "下载中",
+  a11yStatusVerifying: "校验中",
   a11yStatusPaused: "已暂停",
   a11yDownloadBtn: "下载",
   a11yPauseDownloadBtn: "暂停",
@@ -4869,6 +4683,7 @@ const V11_JA: V11Dictionary = {
   aiEngineGgLabel: "GG 翻訳",
   aiEngineGgDesc: "高速・軽量",
   aiEngineLocalLabel: "ローカル AI",
+  aiEngineCloudLabel: "クラウド AI",
   aiEngineLocalDesc: "文脈",
   aiPillGgBadge: "GG 翻訳",
   aiPillLocalBadge: "ローカル AI",
@@ -4876,6 +4691,7 @@ const V11_JA: V11Dictionary = {
   aiPillContextBadge: "AI 文脈",
   aiStatusActiveEngine: (engine) => `実行中: ${engine}`,
   aiStatusOcrReady: "OCR: 準備完了",
+  aiStatusUnavailable: "状態を取得できません",
   aiStatusOcrMissing: "OCR: 未導入",
   aiStatusLocalModelReady: "ローカル AI: 準備完了",
   aiStatusLocalModelMissing: "ローカル AI: 未ダウンロード",
@@ -4894,11 +4710,12 @@ const V11_JA: V11Dictionary = {
   a11yModelSectionTitle: "翻訳モデル",
   a11yModelLiteTitle: "Lite（内蔵）",
   a11yModelLiteBadge: "Lite",
-  a11yModelTier2Title: "Qwen3-VL-2B（高精度）",
+  a11yModelTier2Title: "Hy-MT3 1.8B（本地 AI）",
   a11yModelTier2Badge: "Qwen3-VL-2B",
   a11yStatusReady: "準備完了",
   a11yStatusNotDownloaded: "未ダウンロード",
   a11yStatusDownloading: "ダウンロード中",
+  a11yStatusVerifying: "検証中",
   a11yStatusPaused: "一時停止中",
   a11yDownloadBtn: "ダウンロード",
   a11yPauseDownloadBtn: "一時停止",
@@ -4965,6 +4782,7 @@ const V11_RU: V11Dictionary = {
   aiEngineGgLabel: "GG Перевод",
   aiEngineGgDesc: "Быстрый · Лёгкий",
   aiEngineLocalLabel: "Локальный ИИ",
+  aiEngineCloudLabel: "Облачный ИИ",
   aiEngineLocalDesc: "Контекст",
   aiPillGgBadge: "GG Перевод",
   aiPillLocalBadge: "Локальный ИИ",
@@ -4972,6 +4790,7 @@ const V11_RU: V11Dictionary = {
   aiPillContextBadge: "ИИ-контекст",
   aiStatusActiveEngine: (engine) => `Активно: ${engine}`,
   aiStatusOcrReady: "OCR: Готов",
+  aiStatusUnavailable: "Статус недоступен",
   aiStatusOcrMissing: "OCR: Не установлен",
   aiStatusLocalModelReady: "Локальный ИИ: Готов",
   aiStatusLocalModelMissing: "Локальный ИИ: Не скачан",
@@ -4990,11 +4809,12 @@ const V11_RU: V11Dictionary = {
   a11yModelSectionTitle: "Модель перевода",
   a11yModelLiteTitle: "Lite (Встроенная)",
   a11yModelLiteBadge: "Lite",
-  a11yModelTier2Title: "Qwen3-VL-2B (Высокая точность)",
+  a11yModelTier2Title: "Hy-MT3 1.8B (Локальный ИИ)",
   a11yModelTier2Badge: "Qwen3-VL-2B",
   a11yStatusReady: "Готово",
   a11yStatusNotDownloaded: "Не загружена",
   a11yStatusDownloading: "Загрузка",
+  a11yStatusVerifying: "Проверка",
   a11yStatusPaused: "Пауза",
   a11yDownloadBtn: "Скачать",
   a11yPauseDownloadBtn: "Пауза",
@@ -5060,6 +4880,7 @@ const V11_KO: V11Dictionary = {
   aiEngineGgLabel: "GG 번역",
   aiEngineGgDesc: "빠름 · 가벼움",
   aiEngineLocalLabel: "로컬 AI",
+  aiEngineCloudLabel: "클라우드 AI",
   aiEngineLocalDesc: "문맥",
   aiPillGgBadge: "GG 번역",
   aiPillLocalBadge: "로컬 AI",
@@ -5067,6 +4888,7 @@ const V11_KO: V11Dictionary = {
   aiPillContextBadge: "AI 문맥",
   aiStatusActiveEngine: (engine) => `실행 중: ${engine}`,
   aiStatusOcrReady: "OCR: 준비됨",
+  aiStatusUnavailable: "상태를 확인할 수 없음",
   aiStatusOcrMissing: "OCR: 누락됨",
   aiStatusLocalModelReady: "로컬 AI: 준비됨",
   aiStatusLocalModelMissing: "로컬 AI: 다운로드 안 됨",
@@ -5085,11 +4907,12 @@ const V11_KO: V11Dictionary = {
   a11yModelSectionTitle: "번역 모델",
   a11yModelLiteTitle: "Lite (기본 내장)",
   a11yModelLiteBadge: "Lite",
-  a11yModelTier2Title: "Qwen3-VL-2B (고정확도)",
+  a11yModelTier2Title: "Hy-MT3 1.8B (로컬 AI)",
   a11yModelTier2Badge: "Qwen3-VL-2B",
   a11yStatusReady: "준비됨",
   a11yStatusNotDownloaded: "다운로드 안 됨",
   a11yStatusDownloading: "다운로드 중",
+  a11yStatusVerifying: "검증 중",
   a11yStatusPaused: "일시정지됨",
   a11yDownloadBtn: "다운로드",
   a11yPauseDownloadBtn: "일시정지",
@@ -5155,6 +4978,7 @@ const V11_TH: V11Dictionary = {
   aiEngineGgLabel: "GG แปลภาษา",
   aiEngineGgDesc: "เร็ว · เบา",
   aiEngineLocalLabel: "AI ในเครื่อง",
+  aiEngineCloudLabel: "AI บนคลาวด์",
   aiEngineLocalDesc: "บริบท",
   aiPillGgBadge: "GG แปลภาษา",
   aiPillLocalBadge: "AI ในเครื่อง",
@@ -5162,6 +4986,7 @@ const V11_TH: V11Dictionary = {
   aiPillContextBadge: "AI บริบท",
   aiStatusActiveEngine: (engine) => `กำลังทำงาน: ${engine}`,
   aiStatusOcrReady: "OCR: พร้อมใช้งาน",
+  aiStatusUnavailable: "ไม่สามารถตรวจสอบสถานะได้",
   aiStatusOcrMissing: "OCR: ไม่พบแพ็ก",
   aiStatusLocalModelReady: "AI ในเครื่อง: พร้อมใช้งาน",
   aiStatusLocalModelMissing: "AI ในเครื่อง: ยังไม่ได้ดาวน์โหลด",
@@ -5180,11 +5005,12 @@ const V11_TH: V11Dictionary = {
   a11yModelSectionTitle: "โมเดลแปลภาษา",
   a11yModelLiteTitle: "Lite (ในตัว)",
   a11yModelLiteBadge: "Lite",
-  a11yModelTier2Title: "Qwen3-VL-2B (ความแม่นยำสูง)",
+  a11yModelTier2Title: "Hy-MT3 1.8B (AI ในเครื่อง)",
   a11yModelTier2Badge: "Qwen3-VL-2B",
   a11yStatusReady: "พร้อมใช้งาน",
   a11yStatusNotDownloaded: "ยังไม่ดาวน์โหลด",
   a11yStatusDownloading: "กำลังดาวน์โหลด",
+  a11yStatusVerifying: "กำลังตรวจสอบ",
   a11yStatusPaused: "หยุดชั่วคราว",
   a11yDownloadBtn: "ดาวน์โหลด",
   a11yPauseDownloadBtn: "หยุดชั่วคราว",
@@ -5484,12 +5310,6 @@ export interface V13Dictionary {
   readingNotifSection: string;
   readingNotifEnableLabel: string;
   readingNotifEnableDesc: string;
-  readingNotifTimeoutLabel: string;
-  readingNotifTimeout15m: string;
-  readingNotifTimeout30m: string;
-  readingNotifTimeout1h: string;
-  readingNotifTimeout2h: string;
-  readingNotifTimeoutOff: string;
   readingNotifPrivacyLabel: string;
   readingNotifPrivacyDesc: string;
   readingNotifPrivacyAuto: string;
@@ -5550,12 +5370,6 @@ const V13_EN: V13Dictionary = {
   readingNotifSection: "Reading Progress Notification",
   readingNotifEnableLabel: "Show reading progress",
   readingNotifEnableDesc: "Silent notification to resume or open in pop-up",
-  readingNotifTimeoutLabel: "Auto-dismiss after",
-  readingNotifTimeout15m: "15m",
-  readingNotifTimeout30m: "30m",
-  readingNotifTimeout1h: "1h",
-  readingNotifTimeout2h: "2h",
-  readingNotifTimeoutOff: "Off",
   readingNotifPrivacyLabel: "Privacy Mode",
   readingNotifPrivacyDesc: "Mask sensitive titles and covers on lock screen",
   readingNotifPrivacyAuto: "Auto",
@@ -5616,12 +5430,6 @@ const V13_VI: V13Dictionary = {
   readingNotifSection: "Thông báo tiến trình đọc",
   readingNotifEnableLabel: "Hiển thị tiến trình đọc",
   readingNotifEnableDesc: "Thông báo im lặng để đọc tiếp hoặc mở cửa sổ nổi",
-  readingNotifTimeoutLabel: "Tự ẩn sau",
-  readingNotifTimeout15m: "15 phút",
-  readingNotifTimeout30m: "30 phút",
-  readingNotifTimeout1h: "1 giờ",
-  readingNotifTimeout2h: "2 giờ",
-  readingNotifTimeoutOff: "Tắt",
   readingNotifPrivacyLabel: "Chế độ riêng tư",
   readingNotifPrivacyDesc: "Ẩn tiêu đề và ảnh bìa nhạy cảm trên màn hình khóa",
   readingNotifPrivacyAuto: "Tự động",
@@ -5681,12 +5489,6 @@ const V13_ZH: V13Dictionary = {
   readingNotifSection: "阅读进度通知",
   readingNotifEnableLabel: "显示阅读进度",
   readingNotifEnableDesc: "静默通知，快速继续阅读或以悬浮窗打开",
-  readingNotifTimeoutLabel: "自动关闭延迟",
-  readingNotifTimeout15m: "15分钟",
-  readingNotifTimeout30m: "30分钟",
-  readingNotifTimeout1h: "1小时",
-  readingNotifTimeout2h: "2小时",
-  readingNotifTimeoutOff: "关闭",
   readingNotifPrivacyLabel: "隐私模式",
   readingNotifPrivacyDesc: "在锁屏界面隐藏敏感标题与封面",
   readingNotifPrivacyAuto: "自动",
@@ -5747,12 +5549,6 @@ const V13_JA: V13Dictionary = {
   readingNotifSection: "読書進捗通知",
   readingNotifEnableLabel: "読書進捗を表示",
   readingNotifEnableDesc: "静音通知から続き読みやポップアップ表示",
-  readingNotifTimeoutLabel: "自動消去までの時間",
-  readingNotifTimeout15m: "15分",
-  readingNotifTimeout30m: "30分",
-  readingNotifTimeout1h: "1時間",
-  readingNotifTimeout2h: "2時間",
-  readingNotifTimeoutOff: "オフ",
   readingNotifPrivacyLabel: "プライバシーモード",
   readingNotifPrivacyDesc: "ロック画面で対象作品のタイトルと表紙を隠す",
   readingNotifPrivacyAuto: "自動",
@@ -5813,12 +5609,6 @@ const V13_RU: V13Dictionary = {
   readingNotifSection: "Уведомление о чтении",
   readingNotifEnableLabel: "Показывать прогресс чтения",
   readingNotifEnableDesc: "Тихое уведомление для продолжения или всплывающего окна",
-  readingNotifTimeoutLabel: "Автоскрытие через",
-  readingNotifTimeout15m: "15 мин",
-  readingNotifTimeout30m: "30 мин",
-  readingNotifTimeout1h: "1 ч",
-  readingNotifTimeout2h: "2 ч",
-  readingNotifTimeoutOff: "Выкл",
   readingNotifPrivacyLabel: "Режим приватности",
   readingNotifPrivacyDesc: "Скрывать чувствительные названия и обложки на экране блокировки",
   readingNotifPrivacyAuto: "Авто",
@@ -5879,12 +5669,6 @@ const V13_KO: V13Dictionary = {
   readingNotifSection: "읽기 진행 알림",
   readingNotifEnableLabel: "읽기 진행 표시",
   readingNotifEnableDesc: "무음 알림으로 이어 읽기 또는 팝업 열기",
-  readingNotifTimeoutLabel: "자동 닫기 시간",
-  readingNotifTimeout15m: "15분",
-  readingNotifTimeout30m: "30분",
-  readingNotifTimeout1h: "1시간",
-  readingNotifTimeout2h: "2시간",
-  readingNotifTimeoutOff: "끄기",
   readingNotifPrivacyLabel: "프라이버시 모드",
   readingNotifPrivacyDesc: "잠금 화면에서 민감한 제목과 표지 가리기",
   readingNotifPrivacyAuto: "자동",
@@ -5945,12 +5729,6 @@ const V13_TH: V13Dictionary = {
   readingNotifSection: "การแจ้งเตือนความคืบหน้าการอ่าน",
   readingNotifEnableLabel: "แสดงความคืบหน้าการอ่าน",
   readingNotifEnableDesc: "การแจ้งเตือนแบบเงียบเพื่ออ่านต่อหรือเปิดหน้าต่างลอย",
-  readingNotifTimeoutLabel: "ซ่อนอัตโนมัติหลัง",
-  readingNotifTimeout15m: "15 นาที",
-  readingNotifTimeout30m: "30 นาที",
-  readingNotifTimeout1h: "1 ชม.",
-  readingNotifTimeout2h: "2 ชม.",
-  readingNotifTimeoutOff: "ปิด",
   readingNotifPrivacyLabel: "โหมดความเป็นส่วนตัว",
   readingNotifPrivacyDesc: "ซ่อนชื่อเรื่องและภาพปกที่ละเอียดอ่อนบนหน้าจอล็อก",
   readingNotifPrivacyAuto: "อัตโนมัติ",
@@ -6137,8 +5915,6 @@ export interface V15Dictionary {
   syncDevicePcFallback: string;
   syncDevicePhoneFallback: string;
 
-  dirLtrShort: string;
-  dirRtlShort: string;
   hoursShort: (h: number) => string;
 
   aiPillCompactQuick: string;
@@ -6154,6 +5930,10 @@ export interface V15Dictionary {
   cbzFilterArchives: string;
   cbzFilterDocs: string;
   cbzFilterImages: string;
+  a11yLocalAiBackendLabel: string;
+  a11yLocalAiBackendAuto: string;
+  a11yLocalAiBackendCpu: string;
+  a11yLocalAiBackendVulkan: string;
 }
 
 const V15_EN: V15Dictionary = {
@@ -6199,8 +5979,6 @@ const V15_EN: V15Dictionary = {
   syncDevicePcFallback: "PC",
   syncDevicePhoneFallback: "Phone",
 
-  dirLtrShort: "LTR",
-  dirRtlShort: "RTL",
   hoursShort: (h) => `${h}h`,
 
   aiPillCompactQuick: "QT",
@@ -6216,6 +5994,10 @@ const V15_EN: V15Dictionary = {
   cbzFilterArchives: "Comic Archives (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
   cbzFilterDocs: "Ebooks & Documents (EPUB, PDF)",
   cbzFilterImages: "Images (JPG, PNG, WebP, AVIF, GIF, BMP)",
+  a11yLocalAiBackendLabel: "Inference Backend",
+  a11yLocalAiBackendAuto: "Auto",
+  a11yLocalAiBackendCpu: "CPU",
+  a11yLocalAiBackendVulkan: "Vulkan",
 };
 
 const V15_VI: V15Dictionary = {
@@ -6261,8 +6043,6 @@ const V15_VI: V15Dictionary = {
   syncDevicePcFallback: "Máy tính",
   syncDevicePhoneFallback: "Điện thoại",
 
-  dirLtrShort: "Trái → Phải",
-  dirRtlShort: "Phải → Trái",
   hoursShort: (h) => `${h} giờ`,
 
   aiPillCompactQuick: "Dịch",
@@ -6278,6 +6058,10 @@ const V15_VI: V15Dictionary = {
   cbzFilterArchives: "Tệp nén truyện (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
   cbzFilterDocs: "Sách điện tử & Tài liệu (EPUB, PDF)",
   cbzFilterImages: "Hình ảnh (JPG, PNG, WebP, AVIF, GIF, BMP)",
+  a11yLocalAiBackendLabel: "Bộ xử lý AI cục bộ",
+  a11yLocalAiBackendAuto: "Tự động",
+  a11yLocalAiBackendCpu: "CPU",
+  a11yLocalAiBackendVulkan: "Vulkan",
 };
 
 const V15_ZH: V15Dictionary = {
@@ -6323,8 +6107,6 @@ const V15_ZH: V15Dictionary = {
   syncDevicePcFallback: "电脑",
   syncDevicePhoneFallback: "手机",
 
-  dirLtrShort: "左→右",
-  dirRtlShort: "右→左",
   hoursShort: (h) => `${h} 小时`,
 
   aiPillCompactQuick: "快译",
@@ -6340,6 +6122,10 @@ const V15_ZH: V15Dictionary = {
   cbzFilterArchives: "漫画压缩包 (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
   cbzFilterDocs: "电子书与文档 (EPUB, PDF)",
   cbzFilterImages: "图片 (JPG, PNG, WebP, AVIF, GIF, BMP)",
+  a11yLocalAiBackendLabel: "推理后端",
+  a11yLocalAiBackendAuto: "自动",
+  a11yLocalAiBackendCpu: "CPU",
+  a11yLocalAiBackendVulkan: "Vulkan",
 };
 
 const V15_JA: V15Dictionary = {
@@ -6385,8 +6171,6 @@ const V15_JA: V15Dictionary = {
   syncDevicePcFallback: "PC",
   syncDevicePhoneFallback: "スマートフォン",
 
-  dirLtrShort: "左→右",
-  dirRtlShort: "右→左",
   hoursShort: (h) => `${h}時間`,
 
   aiPillCompactQuick: "翻訳",
@@ -6402,6 +6186,10 @@ const V15_JA: V15Dictionary = {
   cbzFilterArchives: "コミックアーカイブ (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
   cbzFilterDocs: "電子書籍・文書 (EPUB, PDF)",
   cbzFilterImages: "画像 (JPG, PNG, WebP, AVIF, GIF, BMP)",
+  a11yLocalAiBackendLabel: "推論バックエンド",
+  a11yLocalAiBackendAuto: "自動",
+  a11yLocalAiBackendCpu: "CPU",
+  a11yLocalAiBackendVulkan: "Vulkan",
 };
 
 const V15_RU: V15Dictionary = {
@@ -6447,8 +6235,6 @@ const V15_RU: V15Dictionary = {
   syncDevicePcFallback: "ПК",
   syncDevicePhoneFallback: "Телефон",
 
-  dirLtrShort: "Слева→",
-  dirRtlShort: "←Справа",
   hoursShort: (h) => `${h} ч`,
 
   aiPillCompactQuick: "БП",
@@ -6464,6 +6250,10 @@ const V15_RU: V15Dictionary = {
   cbzFilterArchives: "Архивы комиксов (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
   cbzFilterDocs: "Электронные книги и документы (EPUB, PDF)",
   cbzFilterImages: "Изображения (JPG, PNG, WebP, AVIF, GIF, BMP)",
+  a11yLocalAiBackendLabel: "Бэкенд ИИ",
+  a11yLocalAiBackendAuto: "Авто",
+  a11yLocalAiBackendCpu: "CPU",
+  a11yLocalAiBackendVulkan: "Vulkan",
 };
 
 const V15_KO: V15Dictionary = {
@@ -6509,8 +6299,6 @@ const V15_KO: V15Dictionary = {
   syncDevicePcFallback: "PC",
   syncDevicePhoneFallback: "휴대전화",
 
-  dirLtrShort: "좌→우",
-  dirRtlShort: "우→좌",
   hoursShort: (h) => `${h}시간`,
 
   aiPillCompactQuick: "번역",
@@ -6526,6 +6314,10 @@ const V15_KO: V15Dictionary = {
   cbzFilterArchives: "만화 압축 파일 (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
   cbzFilterDocs: "전자책 및 문서 (EPUB, PDF)",
   cbzFilterImages: "이미지 (JPG, PNG, WebP, AVIF, GIF, BMP)",
+  a11yLocalAiBackendLabel: "추론 백엔드",
+  a11yLocalAiBackendAuto: "자동",
+  a11yLocalAiBackendCpu: "CPU",
+  a11yLocalAiBackendVulkan: "Vulkan",
 };
 
 const V15_TH: V15Dictionary = {
@@ -6571,8 +6363,6 @@ const V15_TH: V15Dictionary = {
   syncDevicePcFallback: "คอมพิวเตอร์",
   syncDevicePhoneFallback: "โทรศัพท์",
 
-  dirLtrShort: "ซ้าย→ขวา",
-  dirRtlShort: "ขวา→ซ้าย",
   hoursShort: (h) => `${h} ชม.`,
 
   aiPillCompactQuick: "แปล",
@@ -6588,6 +6378,10 @@ const V15_TH: V15Dictionary = {
   cbzFilterArchives: "ไฟล์บีบอัดการ์ตูน (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
   cbzFilterDocs: "อีบุ๊กและเอกสาร (EPUB, PDF)",
   cbzFilterImages: "รูปภาพ (JPG, PNG, WebP, AVIF, GIF, BMP)",
+  a11yLocalAiBackendLabel: "ตัวประมวลผล AI",
+  a11yLocalAiBackendAuto: "อัตโนมัติ",
+  a11yLocalAiBackendCpu: "CPU",
+  a11yLocalAiBackendVulkan: "Vulkan",
 };
 
 const V15_DICTIONARIES: Record<Language, V15Dictionary> = {
@@ -6816,7 +6610,6 @@ export type FullDictionary = Dictionary &
   V5Dictionary &
   V6Dictionary &
   V7Dictionary &
-  V8Dictionary &
   V9Dictionary &
   V10Dictionary &
   V11Dictionary &
@@ -6836,7 +6629,6 @@ export function getDict(lang: Language): FullDictionary {
     ...(V5_DICTIONARIES[lang] ?? V5_EN),
     ...(V6_DICTIONARIES[lang] ?? V6_EN),
     ...(V7_DICTIONARIES[lang] ?? V7_EN),
-    ...(V8_DICTIONARIES[lang] ?? V8_EN),
     ...(V9_DICTIONARIES[lang] ?? V9_EN),
     ...(V10_DICTIONARIES[lang] ?? V10_EN),
     ...(V11_DICTIONARIES[lang] ?? V11_EN),

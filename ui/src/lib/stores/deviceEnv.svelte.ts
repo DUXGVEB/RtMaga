@@ -1,19 +1,18 @@
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "../api";
 import type { DeviceEnvInfo, OrientationLockMode } from "../types";
 
 const DEFAULT_ENV: DeviceEnvInfo = {
-  platform: "windows",
+  platform: "android",
   sdkInt: 0,
   manufacturer: "",
   model: "",
-  skin: "desktop",
-  realDeviceName: "RtMaga Device",
-  orientation: "landscape",
+  skin: "aosp",
+  realDeviceName: "Android Device",
+  orientation: "portrait",
   orientationLock: "auto",
-  viewportWidthDp: 1280,
-  viewportHeightDp: 800,
-  immersive: false,
+  viewportWidthDp: 412,
+  viewportHeightDp: 915,
+  immersive: true,
   insets: {
     cutoutTop: 0,
     cutoutBottom: 0,
@@ -27,66 +26,33 @@ const DEFAULT_ENV: DeviceEnvInfo = {
 
 class DeviceEnvStore {
   info = $state<DeviceEnvInfo>(structuredClone(DEFAULT_ENV));
-  viewportWidth = $state(typeof window !== "undefined" ? window.innerWidth : 1280);
-  viewportHeight = $state(typeof window !== "undefined" ? window.innerHeight : 800);
+  viewportWidth = $state(typeof window !== "undefined" ? window.innerWidth : 412);
+  viewportHeight = $state(typeof window !== "undefined" ? window.innerHeight : 915);
   lastOrientationChangeAt = $state(0);
-  desktopFullscreen = $state(false);
 
-  isAndroid = $derived(this.info.platform === "android");
-  isMobile = $derived(this.info.platform === "android" || this.viewportWidth < 768);
+  isAndroid = $derived(true);
+  isMobile = $derived(true);
   isLandscape = $derived(
     this.viewportWidth !== this.viewportHeight
       ? this.viewportWidth > this.viewportHeight
       : this.info.orientation === "landscape"
   );
-  layoutTier = $derived<"compact" | "rail" | "desktop">(
-    this.viewportWidth < 768 ? "compact" : this.viewportWidth <= 1024 ? "rail" : "desktop"
+  layoutTier = $derived<"compact" | "rail">(
+    this.viewportWidth < 768 ? "compact" : "rail"
   );
 
   private initialized = false;
 
-  private syncPlatformDataset(platform: string) {
+  private syncPlatformDataset() {
     if (typeof document === "undefined") return;
-    const normalized = platform === "android" ? "android" : platform === "windows" ? "windows" : "other";
-    document.documentElement.dataset.platform = normalized;
-  }
-
-  async syncDesktopFullscreen() {
-    if (this.isAndroid) {
-      this.desktopFullscreen = false;
-      return;
-    }
-    try {
-      this.desktopFullscreen = await getCurrentWindow().isFullscreen();
-    } catch {
-      // Standalone browser preview fallback.
-      this.desktopFullscreen = Boolean(document.fullscreenElement);
-    }
-  }
-
-  async toggleDesktopFullscreen(): Promise<boolean> {
-    if (this.isAndroid) return false;
-    try {
-      const win = getCurrentWindow();
-      const next = !(await win.isFullscreen());
-      await win.setFullscreen(next);
-      this.desktopFullscreen = next;
-      return next;
-    } catch {
-      return this.desktopFullscreen;
-    }
+    document.documentElement.dataset.platform = "android";
   }
 
   async init() {
     if (this.initialized) return;
     this.initialized = true;
 
-    // Set platform attribute synchronously from UA before Tauri IPC resolves so Android
-    // WebView skips expensive backdrop-filter passes from the very first paint.
-    if (typeof navigator !== "undefined" && /android/i.test(navigator.userAgent)) {
-      this.info = { ...this.info, platform: "android" };
-    }
-    this.syncPlatformDataset(this.info.platform);
+    this.syncPlatformDataset();
 
     const updateViewport = () => {
       const h = Math.round(window.visualViewport?.height ?? window.innerHeight);
@@ -95,9 +61,6 @@ class DeviceEnvStore {
       this.viewportHeight = h > 0 ? h : window.innerHeight;
       document.documentElement.style.setProperty("--app-height", `${this.viewportHeight}px`);
       document.documentElement.style.setProperty("--app-width", `${this.viewportWidth}px`);
-      if (!this.isAndroid) {
-        void this.syncDesktopFullscreen();
-      }
     };
     updateViewport();
     window.addEventListener("resize", updateViewport);
@@ -115,12 +78,13 @@ class DeviceEnvStore {
         this.info = {
           ...this.info,
           ...detail,
+          platform: "android",
           insets: {
             ...this.info.insets,
             ...(detail.insets ?? {}),
           },
         };
-        this.syncPlatformDataset(this.info.platform);
+        this.syncPlatformDataset();
       }
       updateViewport();
     });
@@ -142,24 +106,16 @@ class DeviceEnvStore {
       this.info = {
         ...DEFAULT_ENV,
         ...env,
+        platform: "android",
         insets: {
           ...DEFAULT_ENV.insets,
           ...(env.insets ?? {}),
         },
       };
-      this.syncPlatformDataset(this.info.platform);
-      if (env.platform === "android") {
-        void api.setImmersive(true).catch(() => {});
-      } else {
-        await this.syncDesktopFullscreen();
-      }
+      this.syncPlatformDataset();
+      void api.setImmersive(true).catch(() => {});
     } catch {
-      // Browser preview fallback.
-      const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
-      if (/android/i.test(ua)) {
-        this.info = { ...this.info, platform: "android", skin: "aosp" };
-      }
-      this.syncPlatformDataset(this.info.platform);
+      this.syncPlatformDataset();
     }
   }
 
@@ -174,7 +130,6 @@ class DeviceEnvStore {
   }
 
   async reassertImmersive() {
-    if (!this.isAndroid) return;
     try {
       await api.setImmersive(true);
     } catch {

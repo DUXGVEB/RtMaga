@@ -10,7 +10,7 @@ import {
   normalizeHexColor,
   normalizeNavOrder,
 } from "../themeAccent";
-import type { FloatingScreenKey, Settings, SettingsSection, Theme } from "../types";
+import type { FloatingScreenKey, ReaderSettings, Settings, SettingsSection, Theme } from "../types";
 import { toasts } from "./toast.svelte";
 
 const ALL_FLOATING_SCREENS: FloatingScreenKey[] = [
@@ -59,12 +59,12 @@ export const DEFAULT_SETTINGS: Settings = {
     horizontal: {
       pagesPerGroup: 1,
       pageGapPx: 8,
-      groupGapPx: 36,
+      groupGapPx: 32,
       direction: "ltr",
       snapMode: "group",
       centerGroups: true,
-      dimUnfocused: true,
-      dimLevel: 55,
+      dimUnfocused: false,
+      dimLevel: 50,
       noGapMode: false,
     },
     behavior: {
@@ -100,18 +100,10 @@ export const DEFAULT_SETTINGS: Settings = {
   },
   accessibility: {
     oneHandedMode: "default",
-    bubbleAutoZoom: false,
-    aiTranslationOverlay: false,
-    translationEngine: "gg_translate",
-    newCharacterPromptEnabled: true,
-    translationModelTier: "lite",
-    translationTargetLang: null,
-    firstAiPromptSeen: false,
     reduceMotion: false,
   },
   readingNotification: {
     enabled: true,
-    autoDismissMinutes: 30,
     privacyMode: "auto",
   },
   updates: {
@@ -149,25 +141,82 @@ export const DEFAULT_SETTINGS: Settings = {
   },
 };
 
+function pickReadingNotification(
+  raw: Partial<Settings["readingNotification"]> | undefined,
+): Partial<Settings["readingNotification"]> {
+  const out: Partial<Settings["readingNotification"]> = {};
+  if (typeof raw?.enabled === "boolean") out.enabled = raw.enabled;
+  if (raw?.privacyMode) out.privacyMode = raw.privacyMode;
+  return out;
+}
+
+export function normalizeReaderSettings(
+  rawReader?: Partial<ReaderSettings> | null,
+  fallback: ReaderSettings = DEFAULT_SETTINGS.reader,
+): ReaderSettings {
+  const src = rawReader ?? {};
+  const mergedVertical = {
+    ...fallback.vertical,
+    ...(src.vertical ?? {}),
+  };
+  if (
+    src.vertical?.pageGapPx === undefined &&
+    typeof src.gapPx === "number" &&
+    src.gapPx > 0
+  ) {
+    mergedVertical.pageGapPx = src.gapPx;
+  }
+  const mergedHorizontal = {
+    ...fallback.horizontal,
+    ...(src.horizontal ?? {}),
+  };
+  mergedHorizontal.pagesPerGroup = Math.max(
+    1,
+    Math.min(8, Math.round(Number(mergedHorizontal.pagesPerGroup) || fallback.horizontal.pagesPerGroup)),
+  );
+  mergedHorizontal.pageGapPx = Math.max(
+    0,
+    Math.min(48, Math.round(Number(mergedHorizontal.pageGapPx ?? fallback.horizontal.pageGapPx) || 0)),
+  );
+  mergedHorizontal.groupGapPx = Math.max(
+    8,
+    Math.min(96, Math.round(Number(mergedHorizontal.groupGapPx ?? fallback.horizontal.groupGapPx) || 32)),
+  );
+  mergedHorizontal.dimLevel = Math.max(
+    0,
+    Math.min(100, Math.round(Number(mergedHorizontal.dimLevel ?? fallback.horizontal.dimLevel) || 50)),
+  );
+  if (mergedHorizontal.direction !== "rtl" && mergedHorizontal.direction !== "ltr") {
+    mergedHorizontal.direction = fallback.horizontal.direction;
+  }
+  const preloadRaw = src.preloadImages ?? fallback.preloadImages;
+  const clampedPreload = Math.max(5, Math.min(8, Number(preloadRaw) || fallback.preloadImages));
+  const orientation =
+    src.orientation === "horizontal" || src.orientation === "vertical"
+      ? src.orientation
+      : fallback.orientation;
+
+  return {
+    ...fallback,
+    ...src,
+    orientation,
+    preloadImages: clampedPreload,
+    tapZonesEnabled:
+      typeof src.tapZonesEnabled === "boolean" ? src.tapZonesEnabled : fallback.tapZonesEnabled,
+    vertical: mergedVertical,
+    horizontal: mergedHorizontal,
+    behavior: {
+      ...fallback.behavior,
+      ...(src.behavior ?? {}),
+    },
+  };
+}
+
 function mergeSettings(raw: Partial<Settings>): Settings {
   const rawUi = raw.ui ?? ({} as Partial<Settings["ui"]>);
-  const rawReader = raw.reader ?? ({} as Partial<Settings["reader"]>);
   const rawFloating = raw.floating ?? ({} as Partial<Settings["floating"]>);
   const rawProxy = raw.proxy ?? ({} as Partial<Settings["proxy"]>);
   const rawDoh = raw.doh ?? ({} as Partial<Settings["doh"]>);
-  const mergedVertical = {
-    ...DEFAULT_SETTINGS.reader.vertical,
-    ...(rawReader.vertical ?? {}),
-  };
-  if (
-    rawReader.vertical?.pageGapPx === undefined &&
-    typeof rawReader.gapPx === "number" &&
-    rawReader.gapPx > 0
-  ) {
-    mergedVertical.pageGapPx = rawReader.gapPx;
-  }
-  const preloadRaw = rawReader.preloadImages ?? DEFAULT_SETTINGS.reader.preloadImages;
-  const clampedPreload = Math.max(5, Math.min(8, preloadRaw));
 
   return {
     language: raw.language ?? DEFAULT_SETTINGS.language,
@@ -181,20 +230,7 @@ function mergeSettings(raw: Partial<Settings>): Settings {
       ...DEFAULT_SETTINGS.device,
       ...(raw.device ?? {}),
     },
-    reader: {
-      ...DEFAULT_SETTINGS.reader,
-      ...rawReader,
-      preloadImages: clampedPreload,
-      vertical: mergedVertical,
-      horizontal: {
-        ...DEFAULT_SETTINGS.reader.horizontal,
-        ...(rawReader.horizontal ?? {}),
-      },
-      behavior: {
-        ...DEFAULT_SETTINGS.reader.behavior,
-        ...(rawReader.behavior ?? {}),
-      },
-    },
+    reader: normalizeReaderSettings(raw.reader, DEFAULT_SETTINGS.reader),
     floating: {
       ...DEFAULT_SETTINGS.floating,
       ...rawFloating,
@@ -220,7 +256,8 @@ function mergeSettings(raw: Partial<Settings>): Settings {
     },
     readingNotification: {
       ...DEFAULT_SETTINGS.readingNotification,
-      ...(raw.readingNotification ?? {}),
+      // Pick known fields only so the removed legacy autoDismissMinutes key is dropped.
+      ...pickReadingNotification(raw.readingNotification),
     },
     updates: { ...DEFAULT_SETTINGS.updates, ...(raw.updates ?? {}) },
     sources: { ...DEFAULT_SETTINGS.sources, ...(raw.sources ?? {}) },

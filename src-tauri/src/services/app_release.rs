@@ -18,10 +18,10 @@ use crate::error::AppError;
 use crate::state::AppState;
 
 /// Official release metadata endpoint queried at startup and on manual check.
-const LATEST_RELEASE_API_URL: &str = "https://api.github.com/repos/DUXGVEB/Rt-Maga/releases/latest";
+const LATEST_RELEASE_API_URL: &str = "https://api.github.com/repos/DUXGVEB/RtMaga/releases/latest";
 
 /// Fallback releases page URL if a release payload omits or alters `html_url`.
-const FALLBACK_RELEASES_URL: &str = "https://github.com/DUXGVEB/Rt-Maga/releases";
+const FALLBACK_RELEASES_URL: &str = "https://github.com/DUXGVEB/RtMaga/releases";
 
 /// Current compiled application version from `Cargo.toml`.
 pub(crate) const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -92,25 +92,11 @@ pub(crate) struct UpdateDownloadProgress {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub(crate) enum InstallStatus {
-    /// Windows installer launched in passive update + auto-relaunch mode; app is exiting.
-    #[cfg_attr(
-        not(target_os = "windows"),
-        expect(dead_code, reason = "constructed on Windows targets")
-    )]
-    InstallingAndRestarting,
     /// Android system package installer dialog launched over the app.
-    #[cfg_attr(
-        not(target_os = "android"),
-        expect(dead_code, reason = "constructed on Android targets")
-    )]
     InstallerLaunched,
     /// Android *Install unknown apps* settings opened; user should grant permission and retry.
-    #[cfg_attr(
-        not(target_os = "android"),
-        expect(dead_code, reason = "constructed on Android targets")
-    )]
     PermissionRequired,
-    /// Fallback for platforms without an integrated installer (opened release page in browser).
+    /// Fallback when direct APK install is unavailable (opened release page in browser).
     OpenedBrowser,
 }
 
@@ -541,74 +527,26 @@ async fn write_response_to_tmp(
     Ok((downloaded, hex_digest(hasher.finalize())))
 }
 
-#[cfg(target_os = "windows")]
-async fn launch_platform_installer(
-    app: &AppHandle,
-    state: &AppState,
-    installer_path: &Path,
-    _release_url: &str,
-) -> Result<InstallUpdateOutcome, AppError> {
-    let ext = installer_path
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    let mut cmd = if ext == "msi" {
-        let mut c = std::process::Command::new("msiexec");
-        c.arg("/i").arg(installer_path).arg("/passive");
-        c
-    } else {
-        // Tauri NSIS installer flags:
-        // /P      = passive progress UI (auto-closes when done)
-        // /UPDATE = in-place update (never deletes app data in %LOCALAPPDATA%\com.rtmaga.reader)
-        // /R      = automatically relaunches RtMaga once installation succeeds
-        let mut c = std::process::Command::new(installer_path);
-        c.args(["/P", "/UPDATE", "/R"]);
-        c
-    };
-
-    cmd.spawn().map_err(|e| AppError::Internal {
-        message: format!("failed to start Windows installer: {e}"),
-    })?;
-
-    // Release SQLite pool locks cleanly now that the installer process is running, then exit.
-    state.db.close().await;
-    let app_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        app_handle.exit(0);
-    });
-
-    Ok(InstallUpdateOutcome {
-        status: InstallStatus::InstallingAndRestarting,
-    })
-}
-
-#[cfg(target_os = "android")]
 async fn launch_platform_installer(
     app: &AppHandle,
     _state: &AppState,
     installer_path: &Path,
     _release_url: &str,
 ) -> Result<InstallUpdateOutcome, AppError> {
-    let status = crate::android_installer::install_apk(app, installer_path)?;
+    let handle = app.clone();
+    let path = installer_path.to_path_buf();
+    let status =
+        tokio::task::spawn_blocking(move || crate::android_installer::install_apk(&handle, &path))
+            .await
+            .map_err(|e| AppError::Internal {
+                message: format!("Android installer worker failed: {e}"),
+            })??;
     let mapped = if status == "permission_required" {
         InstallStatus::PermissionRequired
     } else {
         InstallStatus::InstallerLaunched
     };
     Ok(InstallUpdateOutcome { status: mapped })
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "android")))]
-async fn launch_platform_installer(
-    app: &AppHandle,
-    _state: &AppState,
-    _installer_path: &Path,
-    release_url: &str,
-) -> Result<InstallUpdateOutcome, AppError> {
-    open_fallback_browser(app, release_url)
 }
 
 fn open_fallback_browser(
@@ -663,7 +601,7 @@ pub(crate) fn is_allowed_release_url(raw: &str) -> bool {
     }
     url.path()
         .to_ascii_lowercase()
-        .starts_with("/duxgveb/rt-maga/")
+        .starts_with("/duxgveb/rtmaga/")
 }
 
 /// Validates redirect hops while downloading a release asset (allows HTTPS on `github.com`
@@ -695,8 +633,7 @@ fn build_release_info(current_version: &str, payload: &RemoteRelease) -> AppRele
     let update_available = !payload.draft
         && !payload.prerelease
         && is_newer_version(current_version, &payload.tag_name);
-    let can_auto_install =
-        download_url.is_some() && (cfg!(target_os = "windows") || cfg!(target_os = "android"));
+    let can_auto_install = download_url.is_some();
 
     AppReleaseInfo {
         current_version: current_version.to_owned(),
@@ -713,36 +650,10 @@ fn build_release_info(current_version: &str, payload: &RemoteRelease) -> AppRele
 }
 
 fn pick_platform_asset(assets: &[RemoteAsset]) -> Option<&RemoteAsset> {
-    let valid: Vec<&RemoteAsset> = assets
+    assets
         .iter()
         .filter(|a| is_allowed_release_url(&a.browser_download_url))
-        .collect();
-
-    if cfg!(target_os = "windows") {
-        valid
-            .iter()
-            .copied()
-            .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
-            .or_else(|| {
-                valid
-                    .iter()
-                    .copied()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".msi"))
-            })
-            .or_else(|| {
-                valid
-                    .iter()
-                    .copied()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-            })
-    } else if cfg!(target_os = "android") {
-        valid
-            .iter()
-            .copied()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".apk"))
-    } else {
-        None
-    }
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".apk"))
 }
 
 fn parse_sha256_digest(raw: &str) -> Option<String> {
@@ -780,11 +691,7 @@ fn sanitize_installer_filename(download_url: &str, version: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
         .collect();
-    if cfg!(target_os = "android") {
-        format!("RtMaga_{safe_ver}.apk")
-    } else {
-        format!("RtMaga_{safe_ver}-setup.exe")
-    }
+    format!("RtMaga_{safe_ver}.apk")
 }
 
 async fn file_sha256_matches(path: &Path, expected_hex: &str) -> bool {
@@ -880,13 +787,13 @@ mod tests {
     #[test]
     fn allows_only_official_https_repository_urls() {
         assert!(is_allowed_release_url(
-            "https://github.com/DUXGVEB/Rt-Maga/releases/tag/release-1.1.0"
+            "https://github.com/DUXGVEB/RtMaga/releases/tag/release-1.1.0"
         ));
         assert!(is_allowed_release_url(
-            "https://github.com/DUXGVEB/Rt-Maga/releases/download/release-1.1.0/RtMaga_1.1.0_windows_x64-setup.exe"
+            "https://github.com/DUXGVEB/RtMaga/releases/download/release-1.1.0/RtMaga_1.1.0_windows_x64-setup.exe"
         ));
         assert!(!is_allowed_release_url(
-            "http://github.com/DUXGVEB/Rt-Maga/releases"
+            "http://github.com/DUXGVEB/RtMaga/releases"
         ));
         assert!(!is_allowed_release_url("https://evil.example/payload.exe"));
         assert!(!is_allowed_release_url("javascript:alert(1)"));
@@ -921,7 +828,7 @@ mod tests {
 
         assert_eq!(
             sanitize_installer_filename(
-                "https://github.com/DUXGVEB/Rt-Maga/releases/download/release-1.2.0/RtMaga_1.2.0_windows_x64-setup.exe",
+                "https://github.com/DUXGVEB/RtMaga/releases/download/release-1.2.0/RtMaga_1.2.0_windows_x64-setup.exe",
                 "1.2.0"
             ),
             "RtMaga_1.2.0_windows_x64-setup.exe"

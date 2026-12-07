@@ -18,12 +18,15 @@ class UpdatesStore {
     this.initialized = true;
     try {
       await api.onUpdatesProgress((p) => {
-        if (this.cancelled && p.total > 0) return;
         if (p.total === 0) {
           this.progress = null;
           this.checking = false;
+          // Clear cancel flag on terminal completion/cancel event so future scheduled background
+          // update checks are never permanently muted.
+          this.cancelled = false;
           return;
         }
+        if (this.cancelled) return;
         this.progress = p;
         this.checking = p.done < p.total;
       });

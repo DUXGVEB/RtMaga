@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
   import {
     AlertTriangle,
     ArrowLeft,
@@ -30,6 +29,7 @@
     popoverPop,
     pressable,
   } from "../motion";
+  import { bodyPortal } from "../portal";
   import { deviceEnv } from "../stores/deviceEnv.svelte";
   import { router } from "../stores/router.svelte";
   import { settingsStore } from "../stores/settings.svelte";
@@ -43,9 +43,16 @@
     ExtensionRepoView,
     FormattedAppError,
     InstalledExtensionView,
+    SavedSourceView,
   } from "../types";
   import LatticeLoader from "./LatticeLoader.svelte";
   import SquishSwitch from "./SquishSwitch.svelte";
+
+  let {
+    onSourceAdded,
+  }: {
+    onSourceAdded?: (source: SavedSourceView) => void;
+  } = $props();
 
   type ImportMode = "repo" | "url" | "file";
   type PanelTab = "repos" | "extensions";
@@ -55,7 +62,6 @@
   let loading = $state(false);
   let expanded = $state(false);
   let activeTab = $state<PanelTab>("extensions");
-  let platform = $state<"windows" | "android" | "other">("windows");
 
   let importModalOpen = $state(false);
   let importMode = $state<ImportMode>("repo");
@@ -63,7 +69,6 @@
   let repoNameInput = $state("");
   let directUrlInput = $state("");
   let submitting = $state(false);
-  let dragOver = $state(false);
   let modalError = $state<FormattedAppError | null>(null);
   let panelError = $state<FormattedAppError | null>(null);
 
@@ -109,14 +114,6 @@
   }
 
   onMount(() => {
-    let disposed = false;
-    void api
-      .getPlatform()
-      .then((p) => {
-        if (!disposed) platform = p;
-      })
-      .catch(() => {});
-
     void refreshAll(true);
 
     const unregisterBack = router.registerBackInterceptor(() => {
@@ -127,17 +124,8 @@
       return false;
     });
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && importModalOpen && !submitting) {
-        importModalOpen = false;
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-
     return () => {
-      disposed = true;
       unregisterBack();
-      window.removeEventListener("keydown", onKeyDown);
     };
   });
 
@@ -146,7 +134,6 @@
     modalGuard.lock();
     importMode = mode;
     modalError = null;
-    dragOver = false;
     importModalOpen = true;
   }
 
@@ -156,7 +143,6 @@
     modalGuard.lock();
     importModalOpen = false;
     modalError = null;
-    dragOver = false;
   }
 
   async function submitRepoImport() {
@@ -189,13 +175,22 @@
     modalError = null;
     panelError = null;
     try {
-      const installed = await api.importExtensionFromUrl(url);
+      const outcome = await api.importDirectUrlOrSource(url);
       directUrlInput = "";
       importModalOpen = false;
-      expanded = true;
-      activeTab = "extensions";
-      await refreshAll();
-      toasts.push(t.extInstalledToast(installed.name), "success", 3200);
+      if (outcome.kind === "savedSource") {
+        onSourceAdded?.(outcome.source);
+        toasts.push(
+          t.sourcesAddedToast(outcome.source.displayName, outcome.source.isSupplemental),
+          "success",
+          3200
+        );
+      } else {
+        expanded = true;
+        activeTab = "extensions";
+        await refreshAll();
+        toasts.push(t.extInstalledToast(outcome.extension.name), "success", 3200);
+      }
     } catch (err) {
       modalError = formatExtensionError(err, settingsStore.value.language);
     } finally {
@@ -203,65 +198,10 @@
     }
   }
 
-  async function pickLocalPackage() {
+  function pickLocalPackage() {
     if (submitting) return;
     modalError = null;
-
-    if (platform === "android") {
-      fileInputEl?.click();
-      return;
-    }
-
-    try {
-      const selected = await openNativeDialog({
-        multiple: false,
-        directory: false,
-        title: t.extChooseFileBtn,
-        filters: [
-          {
-            name: t.extChooseFileBtn,
-            extensions: [
-              "json",
-              "zip",
-              "wasm",
-              "aix",
-              "js",
-              "mjs",
-              "cjs",
-              "ts",
-              "stt",
-              "lua",
-              "apk",
-              "cs3",
-              "dex",
-            ],
-          },
-          {
-            name: "*",
-            extensions: ["*"],
-          },
-        ],
-      });
-      if (!selected) return;
-      const chosenPath = Array.isArray(selected) ? selected[0] : selected;
-      if (!chosenPath || typeof chosenPath !== "string") return;
-
-      submitting = true;
-      const installed = await api.importExtensionFromFile({ path: chosenPath });
-      importModalOpen = false;
-      expanded = true;
-      activeTab = "extensions";
-      await refreshAll();
-      toasts.push(t.extInstalledToast(installed.name), "success", 3200);
-    } catch (err) {
-      if (err instanceof Error && /plugin|dialog/i.test(err.message)) {
-        fileInputEl?.click();
-        return;
-      }
-      modalError = formatExtensionError(err, settingsStore.value.language);
-    } finally {
-      submitting = false;
-    }
+    fileInputEl?.click();
   }
 
   async function handleBrowserFileList(files: FileList | null) {
@@ -285,13 +225,6 @@
         fileInputEl.value = "";
       }
     }
-  }
-
-  function handleDrop(e: DragEvent) {
-    e.preventDefault();
-    dragOver = false;
-    if (submitting) return;
-    void handleBrowserFileList(e.dataTransfer?.files ?? null);
   }
 
   async function handleRefreshRepo(repo: ExtensionRepoView) {
@@ -1074,7 +1007,8 @@
 <!-- Unified Import Modal (Repository URL | Direct URL | Local File) -->
 {#if importModalOpen}
   <div
-    class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
+    use:bodyPortal={{ zIndex: 65 }}
+    class="fixed inset-0 z-[65] isolate flex items-end justify-center p-0 sm:items-center sm:p-4"
     style="padding-top: max(1rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
     role="dialog"
     aria-modal="true"
@@ -1083,15 +1017,15 @@
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      transition:backdropFade|local
+      transition:backdropFade|local={{ duration: 180 }}
       onclick={closeImportModal}
       class="modal-backdrop fixed inset-0"
     ></div>
 
     <div
-      transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact" }}
+      transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact", duration: 180 }}
       class="modal-cq relative z-10 flex max-h-[calc(100dvh-1.5rem-var(--safe-top))] w-full max-w-md flex-col gap-4 overflow-y-auto overscroll-contain rounded-t-3xl border-t p-5 sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-2xl sm:border"
-      style="background-color: var(--surface); border-color: var(--border); box-shadow: var(--shadow-lg); padding-bottom: max(1.25rem, var(--safe-bottom));"
+      style="background-color: var(--surface); border-color: var(--border); box-shadow: var(--shadow-lg); padding-bottom: max(1.25rem, var(--safe-bottom)); transform-origin: center center;"
     >
       <div class="sheet-handle -mt-2 sm:hidden" aria-hidden="true"></div>
 
@@ -1254,7 +1188,8 @@
           <label class="flex flex-col gap-1 text-xs">
             <span class="font-medium">{t.extDirectUrlLabel}</span>
             <input
-              type="url"
+              type="text"
+              inputmode="url"
               required
               bind:value={directUrlInput}
               placeholder={t.extDirectUrlPlaceholder}
@@ -1289,28 +1224,17 @@
       {:else}
         <div
           role="region"
-          ondragover={(e) => {
-            e.preventDefault();
-            dragOver = true;
-          }}
-          ondragleave={() => {
-            dragOver = false;
-          }}
-          ondrop={handleDrop}
           class="flex flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed px-4 py-7 text-center transition-colors"
-          style="border-color: {dragOver ? 'var(--accent)' : 'var(--border)'}; background-color: {dragOver
-            ? 'var(--accent-soft)'
-            : 'var(--surface-subtle)'};"
+          style="border-color: var(--border); background-color: var(--surface-subtle);"
         >
           <FileUp size={24} style="color: var(--accent);" />
           <div class="text-xs font-medium">{t.extLocalFileHint}</div>
-          <div class="text-[11px]" style="color: var(--text-muted);">{t.extDropFileHint}</div>
 
           <button
             type="button"
             use:pressable
             disabled={submitting}
-            onclick={() => void pickLocalPackage()}
+            onclick={() => pickLocalPackage()}
             class="btn-3d btn-3d-accent inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
           >
             {#if submitting}

@@ -112,6 +112,8 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
     @Volatile var proxyApplied: Boolean = false,
     @Volatile var watchdog: Runnable? = null,
     @Volatile var extractionStarted: Boolean = false,
+    val corsProxyHosts: ConcurrentHashMap.KeySetView<String, Boolean> = ConcurrentHashMap.newKeySet(),
+    val capturedImageUrls: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf()),
   )
 
   companion object {
@@ -600,7 +602,15 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
     }
   }
 
-  private fun captureTaintedCanvasFallback(session: SessionHandle, totalHint: Int) {
+  private fun captureElementCropFallback(
+    session: SessionHandle,
+    left: Float,
+    top: Float,
+    width: Float,
+    height: Float,
+    dpr: Float,
+    totalHint: Int,
+  ) {
     if (session.finished.get()) return
     val latch = CountDownLatch(1)
     var capturedBitmap: Bitmap? = null
@@ -610,10 +620,21 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
         if (wv != null && !session.finished.get()) {
           val w = wv.width.coerceIn(1, VIEWPORT_WIDTH_PX)
           val h = wv.height.coerceIn(1, VIEWPORT_HEIGHT_PX)
-          val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-          val canvas = Canvas(bmp)
+          val fullBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+          val canvas = Canvas(fullBmp)
           wv.draw(canvas)
-          capturedBitmap = bmp
+          val scale = if (dpr > 0f) dpr else 1f
+          val cx = (left * scale).toInt().coerceIn(0, w - 1)
+          val cy = (top * scale).toInt().coerceIn(0, h - 1)
+          val cw = (width * scale).toInt().coerceIn(1, w - cx)
+          val ch = (height * scale).toInt().coerceIn(1, h - cy)
+          capturedBitmap = if (cw < w || ch < h) {
+            val cropped = Bitmap.createBitmap(fullBmp, cx, cy, cw, ch)
+            fullBmp.recycle()
+            cropped
+          } else {
+            fullBmp
+          }
         }
       } catch (_: Throwable) {
         capturedBitmap?.recycle()
@@ -656,6 +677,7 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
             put("stagedPath", staged.absolutePath)
             put("byteLen", len)
             put("mime", "image/webp")
+            put("captureKind", "element_screenshot")
           })
         } else {
           tmpFile.delete()
@@ -700,7 +722,33 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
     @JavascriptInterface
     fun onCanvasTainted(sessionId: String, @Suppress("UNUSED_PARAMETER") pageIndex: Int, totalHint: Int) {
       if (sessionId != session.sessionId || session.finished.get()) return
-      captureTaintedCanvasFallback(session, totalHint)
+      captureElementCropFallback(session, 0f, 0f, VIEWPORT_WIDTH_PX.toFloat(), VIEWPORT_HEIGHT_PX.toFloat(), 1f, totalHint)
+    }
+
+    @JavascriptInterface
+    fun onElementCropCapture(
+      sessionId: String,
+      left: Float,
+      top: Float,
+      width: Float,
+      height: Float,
+      dpr: Float,
+      totalHint: Int,
+    ) {
+      if (sessionId != session.sessionId || session.finished.get()) return
+      captureElementCropFallback(session, left, top, width, height, dpr, totalHint)
+    }
+
+    @JavascriptInterface
+    fun onCanvasCorsNeeded(sessionId: String, hostsJson: String) {
+      if (sessionId != session.sessionId || session.finished.get()) return
+      runCatching {
+        val arr = org.json.JSONArray(hostsJson)
+        for (i in 0 until arr.length()) {
+          val h = arr.optString(i, "").trim().lowercase()
+          if (h.isNotEmpty()) session.corsProxyHosts.add(h)
+        }
+      }
     }
 
     @JavascriptInterface

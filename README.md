@@ -1,75 +1,59 @@
-# 📚 RtMaga
+# RtMaga
 
-> **100% Serverless, Local-First Manga Reader** — built with **Rust**, **Tauri 2**, **Svelte 5**, and **SQLite WAL** for **Windows x64** and **Android ARM64**.
+> **100% Serverless, Offline-First Android Manga Reader** — built with **Rust**, **Tauri 2**, **Svelte 5**, **Kotlin**, and **SQLite WAL** strictly for **Android ARM64 (`arm64-v8a`)**.
 > Zero backend server • Zero cloud database • Zero accounts • Zero telemetry.
 
----
+## Architecture
 
-## ✨ Features
+- **Platform:** Android-only (`minSdk 24`, `compileSdk 37`, `arm64-v8a`), developed and debugged in **Android Studio** (`src-tauri/gen/android/`).
+- **Core Scraping (`crates/mangacore/`):** Pure-Rust domain-agnostic URL resolver, adaptive site-profile engine, structured/HTML parsers, DoH/proxy networking, and Tier 3 `Tier3BrowserBackend` trait.
+- **App Runtime (`src-tauri/src/`):** Tauri 2 mobile Rust library (`cdylib`/`staticlib`/`rlib`), SQLite WAL persistence (`sqlx`), HMAC-signed `img://` image proxy, bounded disk/RAM LRU cache, offline multi-format comic reader (`.cbz`/`.cbr`/`.cb7`/`.cbt`/`.epub`/`.pdf`), `.rtmaga`/`.tachibk` backups, LAN Wi-Fi sync, extension runtimes (`JVM/DEX`, `WASM`, `JS`, `Lua`, `HTTP Manifest`), and on-device AI translation orchestration.
+- **Native Android Bridge (`src-tauri/gen/android/`):** Kotlin plugins (`MainActivity`, `DeviceEnvPlugin`, `AiRuntimePlugin`, `ApkInstallerPlugin`, `ExtensionRuntimePlugin`, `FlexSharePlugin`, `OffscreenWebViewPlugin`, `ReadingProgressPlugin`, `ReadingProgressActionReceiver`, `TaskRemovedCleanupService`) + C++/CMake JNI bridge (`llama_mtmd_jni.cpp`) with Vulkan/CPU acceleration.
+- **Frontend (`ui/`):** Mobile-first Svelte 5 (runes) + TypeScript + Tailwind CSS 4 compiled via Vite into `ui/dist`.
 
-- 🔍 **Universal Link & Multi-Source Discovery:** Paste any series, chapter, or catalog URL — or search by manga title directly inside the **Sources** tab across your saved sources. Supports built-in adapters, automatic CMS detection, single-work gallery extraction, mirror domain overrides, and custom JSON CSS-selector rule packs.
-- 🗂️ **Saved Sources & Supplemental Isolation:** Auto-saves discovered sources on browse/read, caches site icons, supports custom names & mirror domains, and keeps 18+/mature sources discreetly isolated under **Settings → Network → Supplemental Sources**.
-- 📖 **Adaptive Reader (Vertical & Horizontal):** Continuous/No-Gap Webtoon mode, multi-page horizontal spreads (`1–8` pages, LTR/RTL), snap physics, focus dimming, smooth double-tap zoom, Quick Chapter Jump, and per-series layout overrides.
-- ⚡ **Persistent Cover Cache & Low Footprint:** HMAC-signed `img://` image proxy with persistent local cover cache (`covers/`), in-memory hit indexing, SSRF/redirect/magic-byte guards, and automatic cleanup of transient chapter pages on chapter/manga exit.
-- 🛡️ **Built-In Privacy & Networking:** RFC 8484 DNS-over-HTTPS (`DoH`), HTTP/HTTPS/`socks5h://` proxy routing with per-domain rules and latency testers.
-- 🔄 **Direct LAN Device Sync (PC ↔ Android):** Offline peer-to-peer library, bookmark, and progress transfer over Wi-Fi via one-time QR code or 6-digit pairing PIN.
-- 🐞 **Feedback & Bug Report Composer:** Draft bug reports or suggestions inside Settings, selectively attach specific sanitized logs, and export Markdown or open a pre-filled GitHub Issue.
+## Features
 
----
+- **Universal Link & Multi-Source Discovery:** Paste any series, chapter, or catalog URL or search across saved sources with adaptive site profiles and offscreen Android WebView fallback.
+- **Adaptive Mobile Reader:** Continuous Webtoon and horizontal spread modes (`1–8` pages, LTR/RTL), double-tap & pinch zoom, one-handed ergonomics, display cutout/IME safe-area handling, orientation lock, immersive system bars, and reading-progress notifications.
+- **On-Device AI Translation:** Bundled Tier 1 `PP-OCRv6_tiny` ONNX (XNNPACK/NNAPI) + ML Kit offline translation, plus optional user-downloaded Tier 2 `Qwen3-VL-2B` GGUF via native Android JNI (`llama.cpp` Vulkan/CPU) with instant unload and cache purge.
+- **Local Comics, Backups & Sharing:** Import offline archives/folders/PDFs/EPUBs, export/restore `.rtmaga` backups via Android SAF, import `.tachibk` backups, sync over local Wi-Fi (QR/PIN), and share rendered Manga Flex Cards via Android `MediaStore` / share sheet.
+- **Privacy & Networking:** RFC 8484 DNS-over-HTTPS (`DoH`), HTTP/HTTPS/`socks5h://` proxy routing with fail-closed validation, SSRF protection, and automatic transient chapter-page cleanup.
 
-## 🚀 Why RtMaga?
+## Important Limitations
 
-- **🔒 Truly Private & Offline-First:** Your reading history, bookmarks, covers, and sources stay locally on your device inside SQLite WAL.
-- **💨 Fast & Light:** Native Rust scraper + bounded background prefetching + low RAM usage even on mobile devices.
-- **🎨 Clean UX:** Light/Dark/System themes, customizable accent colors, reorderable navigation bar, 7 UI languages, and adaptive mobile portrait/landscape controls.
+- **Public Pages Only:** RtMaga cannot bypass paywalls, VIP coin gates, or DRM-encrypted image protection.
 
----
+## Downloads
 
-## 📖 How to Use
+Signed **Android ARM64 (`.apk`)** releases are published on [GitHub Releases](https://github.com/DUXGVEB/RtMaga/releases).
 
-1. **Paste a Link or Search:** On **Home**, paste any manga/chapter/website URL or enter a title keyword to jump into **Sources** multi-source search.
-2. **Manage Sources:** Open **Sources** to browse saved sites, edit mirror domains, import JSON rule packs, or manage isolated sources in **Settings → Network → Supplemental Sources**.
-3. **Read & Customize:** Open any chapter and use tap zones, double-tap zoom, or the gear menu for layout, gap, and per-series overrides.
-4. **Sync Between Devices:** Open **Settings → Network → LAN Sync** on both PC and Android to sync bookmarks and reading progress over local Wi-Fi.
+## Build & Test in Android Studio
 
----
+### Prerequisites
 
-## ⚠️ Important Limitations
+- **Rust 1.92+** with target `aarch64-linux-android` (`rustup target add aarch64-linux-android`)
+- **Node.js 20+**
+- **Android Studio** with JDK 21, Android SDK (`compileSdk 37`, `build-tools;36.0.0`), NDK `28.2.13676358`, and CMake `3.22.1`
 
-> **Public Pages Only — No Login / Paid / DRM Content:**
-> - **RtMaga CANNOT extract manga or comics from websites that require account login, paid subscriptions, VIP coins/tickets, or DRM-encrypted image protection.**
-> - Only publicly accessible web pages and public APIs are supported.
-
----
-
-## 📦 Downloads
-
-Pre-built **Windows x64** (`.exe` / `.msi`) and **Android ARM64** (`.apk`) installers are published on [Releases](https://github.com/DUXGVEB/Rt-Maga/releases).
-
-> Only builds from `https://github.com/DUXGVEB/Rt-Maga/releases` verified against published SHA-256 checksums are official releases.
-
----
-
-## 🛠️ Build from Source
-
-Requires **Rust 1.85+** and **Node.js 20+** (plus Android SDK/NDK for `.apk`).
+### Setup & Verification
 
 ```powershell
 npm install
 npm --prefix ui install
-npm run dev                                  # Run desktop dev app
-npm run build                                # Build Windows .exe / .msi
-npx tauri android build --apk --target aarch64  # Build Android ARM64 .apk
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
+.\scripts\fetch-tier1-models.ps1            # Populate Android Tier 1 ONNX assets
+npm run ui:check                            # Svelte + TypeScript typecheck
+npm run ui:build                            # Build Vite production bundle (ui/dist)
+cargo test -p mangacore                     # Pure-Rust offline parser & engine tests
+npm run android:dev                         # Launch live Tauri Android dev session
+npm run android:build                       # Build signed Android ARM64 APK
 ```
 
----
+To debug in **Android Studio**, start `npm run android:dev` (or run `npx tauri android build --target aarch64 --debug --apk` for a debug ARM64 APK; on Windows hosts without a host Vulkan shader toolchain, set `RTMAGA_ANDROID_VULKAN=OFF`) and open `src-tauri/gen/android/`. Gradle invokes `npm run -- tauri android android-studio-script` via `buildSrc` automatically. See [ANDROID-SIGNING.md](ANDROID-SIGNING.md) for local release keystore configuration.
 
-## 📜 License & Legal
+## License
 
 `Copyright (c) 2025-2026 RtMaga (DUXGVEB). All rights reserved.`
 
-**RtMaga is source-available — NOT OSI Open Source.** Subject to the **RtMaga Source-Available License v1.0** (personal/educational builds permitted; redistribution or commercial use requires written permission):
+**RtMaga is source-available — NOT OSI Open Source.** Subject to the **RtMaga Source-Available License v1.0**:
 
 - [LICENSE](LICENSE) · [COPYRIGHT.md](COPYRIGHT.md) · [NOTICE](NOTICE) · [CONTRIBUTING.md](CONTRIBUTING.md) · [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) · [CHANGELOG.md](CHANGELOG.md)

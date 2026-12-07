@@ -71,6 +71,133 @@ const TIER2_CONFIDENCE_THRESHOLD: f32 = 0.65;
 /// Deterministic synthetic URL prefix for Tier 3 canvas WebP pages written directly to disk cache.
 pub const CANVAS_CACHE_SCHEME_PREFIX: &str = "rtmaga-canvas://";
 
+fn screen_extended_layer_chapter(
+    mut ch: Chapter,
+    strategy: ExtractionStrategyKind,
+    label: &'static str,
+    started_at: Instant,
+    report: &mut SourceDiagnosticReport,
+) -> Option<Chapter> {
+    let screened = crate::pipeline_filter::screen_pages_offline(ch.images, &[], 3);
+    if screened.outcome != crate::pipeline_filter::LayerPassOutcome::Passed {
+        return None;
+    }
+    ch.has_signed_urls = screened
+        .pages
+        .iter()
+        .any(|p| crate::url_template::has_expiring_signature(&p.url));
+    ch.images = screened.pages;
+    report.selected_strategy = Some(strategy);
+    record_trace(
+        report,
+        strategy,
+        Some(label),
+        "succeeded",
+        ch.images.len(),
+        ch.images.len(),
+        started_at,
+    );
+    Some(ch)
+}
+
+async fn try_extended_http_layers_l2_to_l7(
+    http: &HttpClient,
+    page: &FetchedPage,
+    report: &mut SourceDiagnosticReport,
+) -> Option<Chapter> {
+    let (base, fallback_title, fallback_manga_url) = {
+        let doc = Html::parse_document(&page.html);
+        let base = effective_base_url(&doc, &page.final_url);
+        let title = extract_title(&doc).unwrap_or_else(|| "Chapter".to_owned());
+        let manga_url = extract_manga_url_from_chapter(&doc, &page.final_url, &base);
+        (base, title, manga_url)
+    };
+
+    let t2 = Instant::now();
+    if let Ok(Some(ch)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::extract::variants::probe_l2_variants(http, page),
+    )
+    .await
+        && let Some(hit) = screen_extended_layer_chapter(
+            ch,
+            ExtractionStrategyKind::NativeHtml,
+            "l2_variants",
+            t2,
+            report,
+        )
+    {
+        return Some(hit);
+    }
+
+    let t4 = Instant::now();
+    if let Ok(Some(ch)) = tokio::time::timeout(
+        Duration::from_secs(8),
+        crate::extract::api_probe::probe_l4_external_js(http, &page.html, &page.final_url),
+    )
+    .await
+        && let Some(hit) = screen_extended_layer_chapter(
+            ch,
+            ExtractionStrategyKind::StructuredDataAndApi,
+            "l4_external_js",
+            t4,
+            report,
+        )
+    {
+        return Some(hit);
+    }
+
+    let t5 = Instant::now();
+    if let Ok(l5_pages) = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::extract::js_deobfuscate::probe_l5_light_js(&page.html, &page.final_url, &base),
+    )
+    .await
+        && let Some(hit) = screen_extended_layer_chapter(
+            Chapter {
+                url: page.final_url.clone(),
+                name: fallback_title,
+                images: l5_pages,
+                prev: None,
+                next: None,
+                manga_url: fallback_manga_url,
+                is_partial: false,
+                has_signed_urls: false,
+            },
+            ExtractionStrategyKind::StructuredDataAndApi,
+            "l5_light_js",
+            t5,
+            report,
+        )
+    {
+        return Some(hit);
+    }
+
+    let t7 = Instant::now();
+    if let Ok(Some(ch)) = tokio::time::timeout(
+        Duration::from_secs(8),
+        crate::extract::sequence_probe::probe_l7_paginated_reader(
+            http,
+            &page.html,
+            &page.final_url,
+            Vec::new(),
+        ),
+    )
+    .await
+        && let Some(hit) = screen_extended_layer_chapter(
+            ch,
+            ExtractionStrategyKind::NativeHtml,
+            "l7_paginated_reader",
+            t7,
+            report,
+        )
+    {
+        return Some(hit);
+    }
+
+    None
+}
+
 /// Builds the deterministic `rtmaga-canvas://<chapter_sha256>/<page_index>` URI shared by
 /// [`Tier3PageSink`] disk writers and signed `cache_only` `img://` tokens.
 #[must_use]
@@ -173,7 +300,7 @@ impl AdaptiveSourceEngine {
         report.final_url = Some(redact_url_for_diagnostics(url.as_str()));
         report.detection_confidence = 0.72;
 
-        // Tier 0A: Load existing profile & honor active 429/re-learn cooldowns.
+        // Tier 0A: Load existing profile & honor active 429 cooldowns before ANY adapter runs.
         let mut profile = self.profiles.get_by_host(&host).await.ok().flatten();
         if let Some(ref p) = profile {
             scoped_http
@@ -193,6 +320,76 @@ impl AdaptiveSourceEngine {
                     "tier0_cooldown",
                     report,
                 ));
+            }
+        }
+
+        if let Some(outcome) =
+            crate::source::try_resolve_dedicated_adapter(&scoped_http, &url).await
+        {
+            let t0 = Instant::now();
+            match outcome.result {
+                Ok(resolved) => {
+                    record_trace(
+                        &mut report,
+                        ExtractionStrategyKind::StructuredDataAndApi,
+                        Some(outcome.adapter_id),
+                        "succeeded",
+                        1,
+                        1,
+                        t0,
+                    );
+                    report.selected_strategy = Some(ExtractionStrategyKind::StructuredDataAndApi);
+                    report.extraction_confidence = outcome.confidence;
+                    let diag = build_success_diagnostic(
+                        raw_url,
+                        &resolved,
+                        &pre,
+                        outcome.adapter_id,
+                        report,
+                    );
+                    return Ok(ResolveFullOutput {
+                        resolved,
+                        diagnostic: diag,
+                        parsed_chapter: None,
+                    });
+                }
+                Err(err) => {
+                    if let ScrapeError::RateLimited {
+                        retry_after_secs, ..
+                    } = &err
+                    {
+                        let _ = self
+                            .profiles
+                            .record_failure_cooldown(
+                                &host,
+                                Some(429),
+                                *retry_after_secs,
+                                false,
+                                now,
+                            )
+                            .await;
+                    }
+                    report
+                        .evidence
+                        .push(format!("{}_fallback: {err}", outcome.adapter_id));
+                    // On TLS peer reset (e.g. os error 104) fall through to Tier 3 WebView when enabled.
+                    if !matches!(
+                        err,
+                        ScrapeError::TlsFailure { .. } | ScrapeError::Blocked { .. }
+                    ) || headless_policy != HeadlessPolicy::Enabled
+                        || !self.tier3.is_available()
+                    {
+                        report.http_status = status_from_scrape_error(&err);
+                        return Err(finalize_resolve_failure(
+                            err,
+                            raw_url,
+                            &url,
+                            &pre,
+                            outcome.adapter_id,
+                            report,
+                        ));
+                    }
+                }
             }
         }
 
@@ -292,6 +489,40 @@ impl AdaptiveSourceEngine {
                 }
                 report.http_status = status_from_scrape_error(&err);
                 report.evidence.push(err.to_string());
+                // Auto-escalate TLS peer reset (`os error 104`) or anti-bot blocks to Tier 3
+                // background WebView/browser using the OS TLS stack when enabled.
+                if matches!(
+                    err,
+                    ScrapeError::TlsFailure { .. } | ScrapeError::Blocked { .. }
+                ) && headless_policy == HeadlessPolicy::Enabled
+                    && self.tier3.is_available()
+                {
+                    let fallback_analysis = PageAnalysis {
+                        page_kind: pre.url_kind,
+                        confidence: 0.4,
+                        signals: vec![format!("http_fetch_escalated: {err}")],
+                        js_shell_detected: true,
+                        canvas_or_scramble_detected: false,
+                        access_gate: None,
+                        non_json_api_payload: false,
+                        metadata: crate::detect::PageMetadataHints::default(),
+                    };
+                    return self
+                        .try_tier3_resolve(
+                            &scoped_http,
+                            raw_url,
+                            &url,
+                            &url,
+                            &host,
+                            "",
+                            &pre,
+                            &fallback_analysis,
+                            profile.as_ref(),
+                            false,
+                            report,
+                        )
+                        .await;
+                }
                 return Err(finalize_resolve_failure(
                     err,
                     raw_url,
@@ -688,6 +919,80 @@ impl AdaptiveSourceEngine {
             }
         }
 
+        if let Some(outcome) =
+            crate::source::try_fetch_chapter_dedicated_adapter(&scoped_http, url).await
+        {
+            let t0 = Instant::now();
+            match outcome.result {
+                Ok(ch) => {
+                    report.image_candidates_count = ch.images.len();
+                    report.validated_images_count = ch.images.len();
+                    report.extraction_confidence = outcome.confidence;
+                    report.selected_strategy = Some(ExtractionStrategyKind::StructuredDataAndApi);
+                    record_trace(
+                        &mut report,
+                        ExtractionStrategyKind::StructuredDataAndApi,
+                        Some(outcome.adapter_id),
+                        "succeeded",
+                        ch.images.len(),
+                        ch.images.len(),
+                        t0,
+                    );
+                    return Ok((ch, report));
+                }
+                Err(err) => {
+                    if let ScrapeError::RateLimited {
+                        retry_after_secs, ..
+                    } = &err
+                    {
+                        let _ = self
+                            .profiles
+                            .record_failure_cooldown(
+                                &host,
+                                Some(429),
+                                *retry_after_secs,
+                                false,
+                                now,
+                            )
+                            .await;
+                    }
+                    if matches!(
+                        err,
+                        ScrapeError::TlsFailure { .. } | ScrapeError::Blocked { .. }
+                    ) && headless_policy == HeadlessPolicy::Enabled
+                        && self.tier3.is_available()
+                    {
+                        report.evidence.push(format!(
+                            "{}_chapter_tier3_escalation: {err}",
+                            outcome.adapter_id
+                        ));
+                        return self
+                            .try_tier3_chapter(
+                                &scoped_http,
+                                url,
+                                url,
+                                &host,
+                                "",
+                                None,
+                                profile.as_ref(),
+                                false,
+                                Tier3Mode::XhrOrDom,
+                                page_sink,
+                                cancel_tok,
+                                report,
+                            )
+                            .await;
+                    }
+                    report.apply_failure(
+                        err.error_code(),
+                        outcome.adapter_id,
+                        BrowserFallbackAvailability::Available,
+                    );
+                    return Err(Box::new((err, report)));
+                }
+            }
+        }
+
         // Tier 0A: Cached pure-HTTP API template fast-path (learned from prior XHR capture).
         if let Some(ref p) = profile
             && !p.stale
@@ -787,6 +1092,32 @@ impl AdaptiveSourceEngine {
                     let _ = self
                         .profiles
                         .record_failure_cooldown(&host, Some(429), *retry_after_secs, false, now)
+                        .await;
+                }
+                if matches!(
+                    err,
+                    ScrapeError::TlsFailure { .. } | ScrapeError::Blocked { .. }
+                ) && headless_policy == HeadlessPolicy::Enabled
+                    && self.tier3.is_available()
+                {
+                    report
+                        .evidence
+                        .push(format!("chapter_http_tier3_escalation: {err}"));
+                    return self
+                        .try_tier3_chapter(
+                            &scoped_http,
+                            url,
+                            url,
+                            &host,
+                            "",
+                            None,
+                            profile.as_ref(),
+                            false,
+                            Tier3Mode::XhrOrDom,
+                            page_sink,
+                            cancel_tok,
+                            report,
+                        )
                         .await;
                 }
                 report.http_status = status_from_scrape_error(&err);
@@ -969,6 +1300,16 @@ impl AdaptiveSourceEngine {
             return Ok((ch, report));
         }
 
+        if extracted_opt.is_none()
+            && let Some(mut ch) =
+                try_extended_http_layers_l2_to_l7(&scoped_http, &page, &mut report).await
+        {
+            if let Some(ref p) = profile {
+                apply_profile_headers_to_chapter(&mut ch, p);
+            }
+            return Ok((ch, report));
+        }
+
         // Mark stale & enforce max-1 re-learn guard before launching Tier 3.
         let mut is_relearn = false;
         if let Some(ref p) = profile {
@@ -1141,12 +1482,20 @@ impl AdaptiveSourceEngine {
             }
         };
 
-        // 3A: Learn detail API template from intercepted JSON XHR/Fetch payloads first.
-        if let Some((manga, api_tmpl_opt)) = try_extract_manga_from_captured_xhr(
-            &output.captured_xhr,
-            &output.final_url,
-            &output.rendered_html,
-        ) {
+        // 3A: Learn detail API template from intercepted JSON XHR/Fetch payloads first
+        // (skip on WebsiteHome/CatalogPage/SearchPage so SPA catalog XHRs are not misclassified
+        // as a single Manga detail).
+        let allow_xhr_manga = !matches!(
+            pre.url_kind,
+            UrlKind::WebsiteHome | UrlKind::CatalogPage | UrlKind::SearchPage
+        );
+        if allow_xhr_manga
+            && let Some((manga, api_tmpl_opt)) = try_extract_manga_from_captured_xhr(
+                &output.captured_xhr,
+                &output.final_url,
+                &output.rendered_html,
+            )
+        {
             let resolved = Resolved::Manga(Box::new(manga));
             let has_api = api_tmpl_opt.is_some();
             let learned = LearnedResolveMeta {
@@ -1195,6 +1544,8 @@ impl AdaptiveSourceEngine {
             status: 200,
             content_type: Some("text/html".to_owned()),
             response_bytes: 0,
+            link_headers: Vec::new(),
+            detected_encoding: Some("UTF-8".to_owned()),
         };
         record_fetched_page_meta(&rendered_page, &mut report);
 
@@ -1470,6 +1821,8 @@ impl AdaptiveSourceEngine {
                     prev: nav_prev,
                     next: nav_next,
                     manga_url,
+                    is_partial: false,
+                    has_signed_urls: false,
                 },
                 report,
             ));
@@ -1482,6 +1835,8 @@ impl AdaptiveSourceEngine {
             status: 200,
             content_type: Some("text/html".to_owned()),
             response_bytes: 0,
+            link_headers: Vec::new(),
+            detected_encoding: Some("UTF-8".to_owned()),
         };
         record_fetched_page_meta(&rendered_page, &mut report);
 
@@ -2135,6 +2490,8 @@ async fn execute_chapter_api_template(
         prev,
         next,
         manga_url: None,
+        is_partial: false,
+        has_signed_urls: false,
     };
     apply_profile_headers_to_chapter(&mut ch, profile);
     Ok(ch)
@@ -2224,6 +2581,8 @@ fn try_extract_chapter_from_captured_xhr(
         prev: None,
         next: None,
         manga_url: None,
+        is_partial: false,
+        has_signed_urls: false,
     };
     for img in &mut ch.images {
         for (k, v) in &safe_headers {

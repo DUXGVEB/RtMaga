@@ -8,7 +8,7 @@
 
 {#if toasts.items.length > 0}
   <div
-    class="pointer-events-none fixed right-3 bottom-20 left-3 z-50 flex flex-col items-end gap-2 sm:right-5 sm:left-auto md:bottom-5"
+    class="pointer-events-none fixed right-3 bottom-20 left-3 z-[95] flex flex-col items-end gap-2 sm:right-5 sm:left-auto md:bottom-5"
     style="padding-bottom: var(--safe-bottom); padding-left: var(--safe-left); padding-right: var(--safe-right);"
   >
     {#each toasts.items as toast (toast.id)}

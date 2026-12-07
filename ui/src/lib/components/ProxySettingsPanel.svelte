@@ -146,15 +146,13 @@
 </script>
 
 <section class="settings-card">
-  <div class="flex items-start justify-between gap-3">
-    <div>
-      <h2 class="section-title flex items-center gap-2">
-        <Globe size={15} />
-        <span>{t.proxySection}</span>
-      </h2>
-    </div>
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <h2 class="section-title flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap">
+      <Globe size={15} class="shrink-0" />
+      <span class="whitespace-nowrap">{t.proxySection}</span>
+    </h2>
 
-    <div class="flex shrink-0 gap-1.5">
+    <div class="flex shrink-0 flex-nowrap gap-1.5 whitespace-nowrap">
       <button
         type="button"
         onclick={() => {
@@ -315,7 +313,7 @@
             type="button"
             onclick={runConnectionTest}
             disabled={testing || !proxy.defaultProxy.host.trim()}
-            class="btn-3d btn-3d-accent gpu-press inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-45"
+            class="btn-3d btn-3d-accent gpu-press inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-45"
             style="background-color: var(--accent); color: var(--accent-fg);"
           >
             <Activity size={13} class={testing ? "animate-pulse" : ""} />
@@ -491,6 +489,7 @@
     color: var(--text);
     font-size: 0.75rem;
     font-weight: 500;
+    white-space: nowrap;
     cursor: pointer;
     transition:
       transform var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1)),

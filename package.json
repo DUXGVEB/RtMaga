@@ -1,11 +1,11 @@
 {
   "name": "rtmaga-workspace",
-  "version": "4.1.2-beta.2",
+  "version": "4.1.2-beta.3",
   "private": true,
   "scripts": {
     "tauri": "tauri",
-    "dev": "tauri dev",
-    "build": "tauri build",
+    "android:dev": "tauri android dev",
+    "android:build": "tauri android build --target aarch64 --apk",
     "ui:dev": "npm --prefix ui run dev",
     "ui:build": "npm --prefix ui run build",
     "ui:check": "npm --prefix ui run check"

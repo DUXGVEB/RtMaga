@@ -239,9 +239,7 @@ class AppReleaseStore {
     try {
       const outcome = await api.downloadAndInstallUpdate();
       this.installStatus = outcome.status;
-      if (outcome.status !== "installing_and_restarting") {
-        this.installing = false;
-      }
+      this.installing = false;
     } catch (err) {
       const formatted = formatAppError(err, settingsStore.value.language);
       this.installError = formatted.detail || formatted.title;

@@ -585,8 +585,8 @@ fn describe_loading_code(code: SourceErrorCode) -> ErrorCodeDescriptor {
             explanation_vi: "Trang web này tải ảnh chương bằng JavaScript sau khi mở trang. Mã HTML ban đầu chưa chứa các trang truyện thật.",
             title_en: "JavaScript rendering required",
             explanation_en: "This website loads chapter images dynamically using JavaScript. The initial HTML does not contain the actual comic pages.",
-            suggested_action_vi: "Bật Headless Browser trong Cài đặt -> Nguồn truyện (trên Windows) hoặc dùng chế độ đọc qua trình duyệt.",
-            suggested_action_en: "Open in browser-based reading mode or enable Headless Browser fallback in Settings.",
+            suggested_action_vi: "Bật WebView nền trong Cài đặt -> Nguồn truyện hoặc dùng chế độ đọc qua trình duyệt.",
+            suggested_action_en: "Open in browser-based reading mode or enable Offscreen WebView fallback in Settings.",
             retryable: true,
             user_interaction_required: false,
             actions: vec![
@@ -597,10 +597,10 @@ fn describe_loading_code(code: SourceErrorCode) -> ErrorCodeDescriptor {
         },
         SourceErrorCode::BrowserEngineUnavailable => ErrorCodeDescriptor {
             group: FailureCategoryGroup::ContentLoading,
-            title_vi: "Không khả dụng trình duyệt nền trên thiết bị này",
-            explanation_vi: "Trang web yêu cầu chạy JavaScript để hiển thị nội dung, nhưng không tìm thấy trình duyệt nền (Chromium/Edge) khả dụng để kết xuất tự động.",
+            title_vi: "Không khả dụng WebView nền trên thiết bị này",
+            explanation_vi: "Trang web yêu cầu chạy JavaScript để hiển thị nội dung, nhưng không thể khởi tạo Android WebView nền trên thiết bị này.",
             title_en: "Browser rendering engine unavailable",
-            explanation_en: "JavaScript rendering is required for this source, but no local Chromium/headless browser runtime is available on this device.",
+            explanation_en: "JavaScript rendering is required for this source, but Android WebView rendering is unavailable on this device.",
             suggested_action_vi: "Mở trực tiếp chương truyện bằng chế độ đọc qua trình duyệt hệ thống.",
             suggested_action_en: "Open this page in browser-based reading mode.",
             retryable: false,
@@ -946,14 +946,14 @@ fn describe_network_and_adapter_code(code: SourceErrorCode) -> ErrorCodeDescript
 fn describe_request_cancelled_code() -> ErrorCodeDescriptor {
     ErrorCodeDescriptor {
         group: FailureCategoryGroup::Network,
-        title_vi: "Yêu cầu đã được hủy",
-        explanation_vi: "Yêu cầu tải trước đó đã được hủy do người dùng chuyển trang hoặc đóng trình đọc.",
-        title_en: "Request cancelled",
-        explanation_en: "The in-flight request was cancelled because navigation moved elsewhere.",
-        suggested_action_vi: "Không cần thao tác thêm.",
-        suggested_action_en: "No action needed.",
-        retryable: false,
+        title_vi: "Tải chương bị gián đoạn",
+        explanation_vi: "Yêu cầu tải trước đó đã bị hủy giữa chừng do chuyển trang hoặc hệ thống tạm dừng tác vụ nền.",
+        title_en: "Chapter load interrupted",
+        explanation_en: "The in-flight request was cancelled before finishing.",
+        suggested_action_vi: "Nhấn Thử lại để tải lại chương này.",
+        suggested_action_en: "Tap Retry to reload this chapter.",
+        retryable: true,
         user_interaction_required: false,
-        actions: Vec::new(),
+        actions: vec![RecoveryActionKind::Retry],
     }
 }

@@ -55,6 +55,38 @@ static CARD_TIME_SEL: LazyLock<Selector> = LazyLock::new(|| {
         .expect("valid static selector")
 });
 
+const NON_SERIES_PROMO_PREFIXES: &[&str] = &[
+    "/subscription",
+    "/subscribe",
+    "/campaign",
+    "/news",
+    "/info",
+    "/about",
+    "/contact",
+    "/login",
+    "/signin",
+    "/signup",
+    "/register",
+    "/account",
+    "/help",
+    "/faq",
+    "/terms",
+    "/privacy",
+    "/policy",
+    "/app",
+    "/store",
+    "/shop",
+    "/article",
+    "/notice",
+];
+
+fn is_non_series_promo_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    NON_SERIES_PROMO_PREFIXES
+        .iter()
+        .any(|prefix| lower == *prefix || lower.starts_with(&format!("{prefix}/")))
+}
+
 /// Generic heuristic manga source for websites without a dedicated adapter.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GenericSource;
@@ -170,6 +202,8 @@ impl GenericSource {
                 prev: nav.prev,
                 next: nav.next,
                 manga_url,
+                is_partial: false,
+                has_signed_urls: false,
             });
         }
 
@@ -222,11 +256,38 @@ impl GenericSource {
             if url.path() == page_url.path() || url.path().trim_matches('/').is_empty() {
                 continue;
             }
+            if is_non_series_promo_path(url.path()) {
+                continue;
+            }
             // Skip obvious chapter links in favor of manga detail cards.
             if extract_chapter_number(url.path()).is_some() {
                 continue;
             }
-            let Some(img) = a.select(&IMG_SEL).next() else {
+            let card = find_generic_card_ancestor(a);
+            let img = a.select(&IMG_SEL).next().or_else(|| {
+                let lower_path = url.path().to_ascii_lowercase();
+                let is_taxonomy_path = [
+                    "/genre/",
+                    "/genres/",
+                    "/tag/",
+                    "/tags/",
+                    "/category/",
+                    "/categories/",
+                    "/author/",
+                    "/artist/",
+                ]
+                .iter()
+                .any(|p| lower_path.starts_with(p));
+                let card_has_image_link = card
+                    .select(&CARD_LINK_SEL)
+                    .any(|link| link.select(&IMG_SEL).next().is_some());
+                if is_taxonomy_path || card_has_image_link {
+                    None
+                } else {
+                    card.select(&IMG_SEL).next()
+                }
+            });
+            let Some(img) = img else {
                 continue;
             };
             let cover = image_candidates(img, &base).into_iter().next();
@@ -256,8 +317,6 @@ impl GenericSource {
             if !seen.insert(key) {
                 continue;
             }
-
-            let card = find_generic_card_ancestor(a);
             let genres = extract_generic_card_genres(card);
             let latest_chapter = extract_generic_card_latest_chapter(card);
             let chapter_count = latest_chapter

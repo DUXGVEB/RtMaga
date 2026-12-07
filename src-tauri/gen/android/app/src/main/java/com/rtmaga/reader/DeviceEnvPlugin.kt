@@ -91,10 +91,13 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Volatile
   private var pendingExportTempPath: String? = null
+  @Volatile
+  private var channelInitialized: Boolean = false
 
   private fun mainActivity(): MainActivity? = activity as? MainActivity
 
   private fun ensureChannelInternal() {
+    if (channelInitialized) return
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val mgr = activity.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         ?: return
@@ -110,12 +113,15 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
         mgr.createNotificationChannel(channel)
       }
     }
+    channelInitialized = true
   }
 
   @Command
   fun getDeviceEnv(invoke: Invoke) {
     try {
-      ensureChannelInternal()
+      if (!channelInitialized) {
+        ioExecutor.execute { runCatching { ensureChannelInternal() } }
+      }
       val json = mainActivity()?.buildDeviceEnvJson()
       if (json != null) {
         invoke.resolve(JSObject(json.toString()))
@@ -173,98 +179,111 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun checkNotificationPermission(invoke: Invoke) {
-    try {
-      ensureChannelInternal()
-      val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        ContextCompat.checkSelfPermission(
-          activity,
-          Manifest.permission.POST_NOTIFICATIONS
-        ) == PackageManager.PERMISSION_GRANTED
-      } else {
-        NotificationManagerCompat.from(activity).areNotificationsEnabled()
+    ioExecutor.execute {
+      try {
+        ensureChannelInternal()
+        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          ContextCompat.checkSelfPermission(
+            activity,
+            Manifest.permission.POST_NOTIFICATIONS
+          ) == PackageManager.PERMISSION_GRANTED
+        } else {
+          NotificationManagerCompat.from(activity).areNotificationsEnabled()
+        }
+        val res = JSObject()
+        res.put("granted", granted)
+        res.put("canRequest", Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+        invoke.resolve(res)
+      } catch (ex: Exception) {
+        invoke.reject(ex.message ?: ex.toString())
       }
-      val res = JSObject()
-      res.put("granted", granted)
-      res.put("canRequest", Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
-      invoke.resolve(res)
-    } catch (ex: Exception) {
-      invoke.reject(ex.message ?: ex.toString())
     }
   }
 
   @Command
   fun requestNotificationPermission(invoke: Invoke) {
-    try {
-      ensureChannelInternal()
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        val granted = ContextCompat.checkSelfPermission(
-          activity,
-          Manifest.permission.POST_NOTIFICATIONS
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!granted) {
-          ActivityCompat.requestPermissions(
+    ioExecutor.execute {
+      try {
+        ensureChannelInternal()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          val granted = ContextCompat.checkSelfPermission(
             activity,
-            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-            REQ_POST_NOTIFICATIONS
-          )
+            Manifest.permission.POST_NOTIFICATIONS
+          ) == PackageManager.PERMISSION_GRANTED
+          if (!granted) {
+            activity.runOnUiThread {
+              ActivityCompat.requestPermissions(
+                activity,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_POST_NOTIFICATIONS
+              )
+            }
+          }
+          val res = JSObject()
+          res.put("granted", granted)
+          res.put("requested", !granted)
+          invoke.resolve(res)
+        } else {
+          val res = JSObject()
+          res.put("granted", NotificationManagerCompat.from(activity).areNotificationsEnabled())
+          res.put("requested", false)
+          invoke.resolve(res)
         }
-        val res = JSObject()
-        res.put("granted", granted)
-        res.put("requested", !granted)
-        invoke.resolve(res)
-      } else {
-        val res = JSObject()
-        res.put("granted", NotificationManagerCompat.from(activity).areNotificationsEnabled())
-        res.put("requested", false)
-        invoke.resolve(res)
+      } catch (ex: Exception) {
+        invoke.reject(ex.message ?: ex.toString())
       }
-    } catch (ex: Exception) {
-      invoke.reject(ex.message ?: ex.toString())
     }
   }
 
   @Command
   fun sendLocalNotification(invoke: Invoke) {
-    try {
-      val args = invoke.parseArgs(LocalNotificationArgs::class.java)
-      ensureChannelInternal()
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-          ContextCompat.checkSelfPermission(
-            activity,
-            Manifest.permission.POST_NOTIFICATIONS
-          ) != PackageManager.PERMISSION_GRANTED
-      ) {
-        val res = JSObject()
-        res.put("sent", false)
-        invoke.resolve(res)
-        return
-      }
-
-      val launchIntent = Intent(activity, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-      }
-      val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-      } else {
-        PendingIntent.FLAG_UPDATE_CURRENT
-      }
-      val pending = PendingIntent.getActivity(activity, 0, launchIntent, pendingFlags)
-
-      val builder = NotificationCompat.Builder(activity, CHANNEL_ID)
-        .setSmallIcon(R.mipmap.ic_launcher)
-        .setContentTitle(args.title)
-        .setContentText(args.body)
-        .setStyle(NotificationCompat.BigTextStyle().bigText(args.body))
-        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-        .setAutoCancel(true)
-        .setContentIntent(pending)
-
-      NotificationManagerCompat.from(activity).notify(args.notificationId, builder.build())
-      val res = JSObject()
-      res.put("sent", true)
-      invoke.resolve(res)
+    val args = try {
+      invoke.parseArgs(LocalNotificationArgs::class.java)
     } catch (ex: Exception) {
-      invoke.reject(ex.message ?: ex.toString())
+      invoke.reject(ex.message ?: "Invalid sendLocalNotification arguments")
+      return
+    }
+    ioExecutor.execute {
+      try {
+        ensureChannelInternal()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+              activity,
+              Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+          val res = JSObject()
+          res.put("sent", false)
+          invoke.resolve(res)
+          return@execute
+        }
+
+        val launchIntent = Intent(activity, MainActivity::class.java).apply {
+          flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+          PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        val pending = PendingIntent.getActivity(activity, 0, launchIntent, pendingFlags)
+
+        val builder = NotificationCompat.Builder(activity, CHANNEL_ID)
+          .setSmallIcon(R.mipmap.ic_launcher)
+          .setContentTitle(args.title)
+          .setContentText(args.body)
+          .setStyle(NotificationCompat.BigTextStyle().bigText(args.body))
+          .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+          .setAutoCancel(true)
+          .setContentIntent(pending)
+
+        NotificationManagerCompat.from(activity).notify(args.notificationId, builder.build())
+        val res = JSObject()
+        res.put("sent", true)
+        invoke.resolve(res)
+      } catch (ex: Exception) {
+        invoke.reject(ex.message ?: ex.toString())
+      }
     }
   }
 
@@ -300,7 +319,7 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
         ?.use { cursor ->
           if (cursor.moveToFirst()) {
             val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0) cursor.getString(idx) else null
+            if (idx >= 0 && !cursor.isNull(idx)) cursor.getString(idx) else null
           } else {
             null
           }
@@ -335,45 +354,77 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun exportBackupSaf(invoke: Invoke) {
-    try {
-      val args = invoke.parseArgs(ExportBackupSafArgs::class.java)
-      val srcFile = File(args.tempPath)
-      if (!srcFile.exists() || !isInsideCacheDir(srcFile)) {
-        invoke.reject("Backup temp file is missing or outside app cache directory")
-        return
-      }
-      pendingExportTempPath = srcFile.canonicalPath
-      val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-        addCategory(Intent.CATEGORY_OPENABLE)
-        // Use application/octet-stream so Android SAF preserves the `.rtmaga` extension reliably.
-        type = "application/octet-stream"
-        putExtra(Intent.EXTRA_TITLE, args.fileName.ifBlank { "rtmaga_backup.rtmaga" })
-      }
-      startActivityForResult(invoke, intent, "onExportBackupResult")
+    val args = try {
+      invoke.parseArgs(ExportBackupSafArgs::class.java)
     } catch (ex: Exception) {
-      pendingExportTempPath = null
-      invoke.reject(ex.message ?: ex.toString())
+      invoke.reject(ex.message ?: "Invalid exportBackupSaf arguments")
+      return
+    }
+    ioExecutor.execute {
+      try {
+        val srcFile = File(args.tempPath)
+        if (!srcFile.exists() || !isInsideCacheDir(srcFile)) {
+          invoke.reject("Backup temp file is missing or outside app cache directory")
+          return@execute
+        }
+        pendingExportTempPath = srcFile.canonicalPath
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+          addCategory(Intent.CATEGORY_OPENABLE)
+          // Use application/octet-stream so Android SAF preserves the `.rtmaga` extension reliably.
+          type = "application/octet-stream"
+          putExtra(Intent.EXTRA_TITLE, args.fileName.ifBlank { "rtmaga_backup.rtmaga" })
+          putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+        }
+        activity.runOnUiThread {
+          try {
+            if (activity.isFinishing || activity.isDestroyed) {
+              pendingExportTempPath = null
+              invoke.reject("Activity unavailable")
+              return@runOnUiThread
+            }
+            val main = mainActivity()
+            if (main != null) {
+              main.launchSafCreateDocument(intent) { result ->
+                onExportBackupResult(invoke, result)
+              }
+            } else {
+              startActivityForResult(invoke, intent, "onExportBackupResult")
+            }
+          } catch (uiEx: Exception) {
+            pendingExportTempPath = null
+            invoke.reject(uiEx.message ?: uiEx.toString())
+          }
+        }
+      } catch (ex: Exception) {
+        pendingExportTempPath = null
+        invoke.reject(ex.message ?: ex.toString())
+      }
     }
   }
 
   @ActivityCallback
   fun onExportBackupResult(invoke: Invoke, result: ActivityResult) {
-    val srcPath = pendingExportTempPath
-    pendingExportTempPath = null
-    val uri = result.data?.data
+    try {
+      val srcPath = pendingExportTempPath
+      pendingExportTempPath = null
+      val dataIntent = result.data
+      val uri = dataIntent?.data
+        ?: dataIntent?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
     if (result.resultCode != Activity.RESULT_OK || uri == null || srcPath.isNullOrBlank()) {
-      if (!srcPath.isNullOrBlank()) {
-        runCatching {
-          val temp = File(srcPath)
-          if (temp.exists() && isInsideCacheDir(temp)) {
-            temp.delete()
+      ioExecutor.execute {
+        if (!srcPath.isNullOrBlank()) {
+          runCatching {
+            val temp = File(srcPath)
+            if (temp.exists() && isInsideCacheDir(temp)) {
+              temp.delete()
+            }
           }
         }
+        val res = JSObject()
+        res.put("cancelled", true)
+        res.put("bytes", 0L)
+        invoke.resolve(res)
       }
-      val res = JSObject()
-      res.put("cancelled", true)
-      res.put("bytes", 0L)
-      invoke.resolve(res)
       return
     }
 
@@ -435,6 +486,9 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
         buffer = null
       }
     }
+    } catch (ex: Throwable) {
+      runCatching { invoke.reject(ex.message ?: ex.toString()) }
+    }
   }
 
   @Command
@@ -442,10 +496,31 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
     try {
       val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
         addCategory(Intent.CATEGORY_OPENABLE)
-        // Accept */* so Android OS never grays out `.rtmaga` backup files.
+        // Accept */* without EXTRA_MIME_TYPES wildcard array so MIUI/HyperOS DocumentsUI
+        // never hits null Bundle.getString during deliverResultsIfNeeded.
         type = "*/*"
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+        putExtra(Intent.EXTRA_LOCAL_ONLY, true)
       }
-      startActivityForResult(invoke, intent, "onPickBackupResult")
+      activity.runOnUiThread {
+        try {
+          if (activity.isFinishing || activity.isDestroyed) {
+            invoke.reject("Activity unavailable")
+            return@runOnUiThread
+          }
+          val main = mainActivity()
+          if (main != null) {
+            main.launchSafOpenDocument(intent) { result ->
+              onPickBackupResult(invoke, result)
+            }
+          } else {
+            startActivityForResult(invoke, intent, "onPickBackupResult")
+          }
+        } catch (uiEx: Exception) {
+          invoke.reject(uiEx.message ?: uiEx.toString())
+        }
+      }
     } catch (ex: Exception) {
       invoke.reject(ex.message ?: ex.toString())
     }
@@ -453,13 +528,16 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
 
   @ActivityCallback
   fun onPickBackupResult(invoke: Invoke, result: ActivityResult) {
-    val uri = result.data?.data
-    if (result.resultCode != Activity.RESULT_OK || uri == null) {
-      val res = JSObject()
-      res.put("cancelled", true)
-      invoke.resolve(res)
-      return
-    }
+    try {
+      val dataIntent = result.data
+      val uri = dataIntent?.data
+        ?: dataIntent?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+      if (result.resultCode != Activity.RESULT_OK || uri == null) {
+        val res = JSObject()
+        res.put("cancelled", true)
+        invoke.resolve(res)
+        return
+      }
 
     ioExecutor.execute {
       var outFile: File? = null
@@ -574,22 +652,29 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
         buffer = null
       }
     }
+    } catch (ex: Throwable) {
+      runCatching { invoke.reject(ex.message ?: ex.toString()) }
+    }
   }
 
   @Command
   fun saveImageToGallery(invoke: Invoke) {
-    try {
-      val args = invoke.parseArgs(SaveImageToGalleryArgs::class.java)
-      val srcFile = File(args.tempPath)
-      if (!srcFile.exists() || !isInsideCacheDir(srcFile)) {
-        invoke.reject("Source image temp file is missing or outside app cache directory")
-        return
-      }
-      val safeName = args.fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "rtmaga_page.jpg" }
-      val mime = args.mimeType.ifBlank { "image/jpeg" }
+    val args = try {
+      invoke.parseArgs(SaveImageToGalleryArgs::class.java)
+    } catch (ex: Exception) {
+      invoke.reject(ex.message ?: "Invalid saveImageToGallery arguments")
+      return
+    }
+    val safeName = args.fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "rtmaga_page.jpg" }
+    val mime = args.mimeType.ifBlank { "image/jpeg" }
 
-      ioExecutor.execute {
-        try {
+    ioExecutor.execute {
+      try {
+        val srcFile = File(args.tempPath)
+        if (!srcFile.exists() || !isInsideCacheDir(srcFile)) {
+          invoke.reject("Source image temp file is missing or outside app cache directory")
+          return@execute
+        }
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
               put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
@@ -657,9 +742,6 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
           invoke.reject(ex.message ?: ex.toString())
         }
       }
-    } catch (ex: Exception) {
-      invoke.reject(ex.message ?: ex.toString())
-    }
   }
 
   @Command

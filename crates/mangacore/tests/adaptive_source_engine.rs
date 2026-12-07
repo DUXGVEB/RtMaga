@@ -131,6 +131,10 @@ impl Tier3BrowserBackend for MockXhrTier3Backend {
             canvas_pages_streamed: 0,
             partial: false,
             canvas_selector_detected: None,
+            captured_image_urls: Vec::new(),
+            layout_dom_images: Vec::new(),
+            harvested_user_agent: None,
+            access_gate_detected: None,
         })
     }
 
@@ -175,6 +179,7 @@ impl Tier3BrowserBackend for MockCanvasTier3Backend {
                 total_hint: Some(self.page_count),
                 webp_bytes: Bytes::from_static(b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00fake"),
                 mime_type: "image/webp".to_owned(),
+                capture_kind: mangacore::PageCaptureKind::CanvasWebp,
             })
             .await?;
         }
@@ -185,6 +190,10 @@ impl Tier3BrowserBackend for MockCanvasTier3Backend {
             canvas_pages_streamed: self.page_count,
             partial: false,
             canvas_selector_detected: Some("canvas.reader-page".to_owned()),
+            captured_image_urls: Vec::new(),
+            layout_dom_images: Vec::new(),
+            harvested_user_agent: None,
+            access_gate_detected: None,
         })
     }
 
@@ -698,6 +707,7 @@ impl Tier3BrowserBackend for RedirectingCanvasTier3Backend {
                 total_hint: Some(self.page_count),
                 webp_bytes: Bytes::from_static(b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00fake"),
                 mime_type: "image/webp".to_owned(),
+                capture_kind: mangacore::PageCaptureKind::CanvasWebp,
             })
             .await?;
         }
@@ -708,6 +718,10 @@ impl Tier3BrowserBackend for RedirectingCanvasTier3Backend {
             canvas_pages_streamed: self.page_count,
             partial: false,
             canvas_selector_detected: Some("canvas.reader-page".to_owned()),
+            captured_image_urls: Vec::new(),
+            layout_dom_images: Vec::new(),
+            harvested_user_agent: None,
+            access_gate_detected: None,
         })
     }
 
@@ -753,6 +767,10 @@ impl Tier3BrowserBackend for MockPostXhrTier3Backend {
             canvas_pages_streamed: 0,
             partial: false,
             canvas_selector_detected: None,
+            captured_image_urls: Vec::new(),
+            layout_dom_images: Vec::new(),
+            harvested_user_agent: None,
+            access_gate_detected: None,
         })
     }
 

@@ -455,13 +455,17 @@ fn detect_js_shell(doc: &Html, lower_html: &str, img_count: usize, chapter_count
     let body_text_len: usize = doc
         .select(&TEXT_COUNT_SEL)
         .filter(|el| !is_hidden_or_chrome_subtree(*el))
-        .map(|el| clean_text(&el.text().collect::<String>()).len())
+        .map(|el| clean_text(&el.text().collect::<String>()).chars().count())
         .sum();
 
     if has_reader_box && img_count == 0 && script_count >= 1 {
         return true;
     }
-    if (has_root || lower_html.contains("__next_data__") || lower_html.contains("data-reactroot"))
+    if (has_root
+        || lower_html.contains("__next_data__")
+        || lower_html.contains("__nuxt_data__")
+        || lower_html.contains("data-reactroot")
+        || lower_html.contains("episode-json"))
         && visible_img_tags < 3
         && body_text_len < 600
         && script_count >= 1
@@ -582,6 +586,13 @@ fn looks_like_paywall(
         "dành riêng cho thành viên vip",
         "vip only chapter",
         "subscribe to read",
+        "定期購読",
+        "ポイントで購入",
+        "コインで購入",
+        "有料エピソード",
+        "チケットで読む",
+        "待てば無料",
+        "購入して読む",
     ];
     markers.iter().any(|m| visible_main_lower.contains(m))
 }
@@ -597,6 +608,9 @@ fn looks_like_geo_block(visible_main_lower: &str, img_count: usize, chapter_coun
         "content is geo-blocked",
         "giới hạn tại quốc gia của bạn",
         "không khả dụng tại khu vực",
+        "お住まいの地域では",
+        "この地域では視聴できません",
+        "日本国内からのみ",
     ]
     .iter()
     .any(|m| visible_main_lower.contains(m))
@@ -625,9 +639,12 @@ fn looks_like_login_gate(
         || visible_main_lower.contains("sign in to continue")
         || visible_main_lower.contains("login to read")
         || visible_main_lower.contains("đăng nhập để đọc")
-        || visible_main_lower.contains("vui lòng đăng nhập");
+        || visible_main_lower.contains("vui lòng đăng nhập")
+        || visible_main_lower.contains("ログインしてください")
+        || visible_main_lower.contains("ログインして読む")
+        || visible_main_lower.contains("会員登録が必要");
     (mentions_login_gate || is_login_path(&final_lower)) && has_visible_pw_input
-        || (mentions_login_gate && visible_main_lower.len() < 4_000)
+        || (mentions_login_gate && visible_main_lower.chars().count() < 4_000)
 }
 
 fn is_login_path(path_lower: &str) -> bool {
@@ -636,6 +653,7 @@ fn is_login_path(path_lower: &str) -> bool {
         || path_lower.contains("/sign-in")
         || path_lower.contains("/dang-nhap")
         || path_lower.contains("/account/login")
+        || path_lower.contains("/auth/login")
 }
 
 fn classify_non_reader_card_grid(
@@ -727,14 +745,29 @@ fn classify_comic_page_kind(
         || s.lower_html.contains("manhwa")
         || s.lower_html.contains("manhua")
         || s.lower_html.contains("webtoon")
+        || s.lower_html.contains("comic")
+        || s.lower_html.contains("episode")
         || s.lower_html.contains("truyện tranh")
-        || s.lower_html.contains("chap ");
+        || s.lower_html.contains("chap ")
+        || s.lower_html.contains("漫画")
+        || s.lower_html.contains("マンガ")
+        || s.lower_html.contains("コミック")
+        || s.lower_html.contains("連載")
+        || s.lower_html.contains("単行本")
+        || s.lower_html.contains("만화")
+        || s.lower_html.contains("웹툰");
+
+    let has_spa_markers = s.js_shell
+        || s.lower_html.contains("__next_data__")
+        || s.lower_html.contains("__nuxt_data__")
+        || s.lower_html.contains("episode-json")
+        || s.doc.select(&ROOT_SHELL_SEL).next().is_some();
 
     let prose_len: usize = s
         .doc
         .select(&TEXT_COUNT_SEL)
         .filter(|el| !is_inside_chrome(*el))
-        .map(|el| clean_text(&el.text().collect::<String>()).len())
+        .map(|el| clean_text(&el.text().collect::<String>()).chars().count())
         .sum();
     let path_lower = s.final_url.path().to_ascii_lowercase();
     let non_comic_path = [
@@ -752,6 +785,7 @@ fn classify_comic_page_kind(
     if !has_comic_terms
         && !s.has_state_script
         && !s.has_reader_box
+        && !has_spa_markers
         && (non_comic_path || prose_len >= 120)
     {
         signals.push(format!("unrelated_prose_len={prose_len}"));

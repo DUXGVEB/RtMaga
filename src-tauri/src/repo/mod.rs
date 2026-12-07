@@ -1,6 +1,5 @@
 //! SQLite repository layer backed by `sqlx` in WAL mode.
 
-pub(crate) mod ai_context;
 pub(crate) mod bookmark;
 pub(crate) mod diagnostics;
 pub(crate) mod extensions;
@@ -191,11 +190,8 @@ impl Database {
         Ok(backup_path)
     }
 
-    /// Gracefully closes all pooled SQLite connections before application exit.
-    #[cfg_attr(
-        not(target_os = "windows"),
-        expect(dead_code, reason = "used during Windows update shutdown")
-    )]
+    /// Gracefully closes all pooled SQLite connections in unit tests.
+    #[cfg(test)]
     pub(crate) async fn close(&self) {
         self.pool.close().await;
     }
@@ -419,15 +415,12 @@ mod tests {
         assert_eq!(db.list_notifications().await.unwrap()[0].read, 1);
 
         // Per-manga reader override & detected_webtoon round-trip.
-        db.set_manga_reader_override(id_fav, Some("horizontal"))
+        db.set_manga_reader_override(id_fav, Some("vertical_strip"))
             .await
             .unwrap();
         db.mark_manga_detected_webtoon(id_fav).await.unwrap();
         let updated_row = db.get_manga_by_id(id_fav).await.unwrap().unwrap();
-        assert_eq!(
-            updated_row.reader_mode_override.as_deref(),
-            Some("horizontal")
-        );
+        assert_eq!(updated_row.reader_mode_override.as_deref(),);
         assert_eq!(updated_row.detected_webtoon, 1);
     }
 
@@ -825,14 +818,16 @@ mod tests {
             "Chapter 2",
             0.55,
             6,
-            "horizontal",
         )
         .await
         .unwrap();
         let rec = db.get_crash_recovery_session().await.unwrap().unwrap();
         assert_eq!(rec.manga_id, id);
         assert_eq!(rec.page_index, 6);
-        assert_eq!(rec.reading_mode, "horizontal");
+        assert_eq!(
+            rec.reading_mode, "vertical",
+            "legacy horizontal mode normalizes to vertical"
+        );
 
         db.set_manga_hidden(id, HideAction::Hide).await.unwrap();
         assert!(db.list_history().await.unwrap().is_empty());

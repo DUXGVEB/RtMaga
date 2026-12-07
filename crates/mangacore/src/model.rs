@@ -293,6 +293,20 @@ pub enum DescrambleSpec {
     },
 }
 
+/// Capture mechanism used to obtain a [`PageImage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PageCaptureKind {
+    /// Direct image URL fetched over HTTP(S).
+    #[default]
+    DirectUrl,
+    /// Rendered `<canvas>` extracted via WebP `toBlob` in Tier 3 `WebView`.
+    CanvasWebp,
+    /// Fallback element bitmap screenshot cropped in L9 `WebView` (lower fidelity).
+    ElementScreenshot,
+}
+
 /// A single image page within a chapter, including fallback mirrors, required `Referer`, optional
 /// metadata-driven descrambling instructions, and optional extra HTTP headers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +323,15 @@ pub struct PageImage {
     /// Optional extra HTTP request headers required by the image host.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Optional verified pixel width from Range header probe or DOM metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Optional verified pixel height from Range header probe or DOM metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// How this page was captured (`direct_url`, `canvas_webp`, or `element_screenshot`).
+    #[serde(default)]
+    pub capture_kind: PageCaptureKind,
 }
 
 impl PageImage {
@@ -321,6 +344,9 @@ impl PageImage {
             referer,
             descramble: None,
             headers: BTreeMap::new(),
+            width: None,
+            height: None,
+            capture_kind: PageCaptureKind::DirectUrl,
         }
     }
 }
@@ -340,6 +366,12 @@ pub struct Chapter {
     pub next: Option<Url>,
     /// URL of the parent manga detail page, if discovered.
     pub manga_url: Option<Url>,
+    /// `true` when extraction fell back to the best partial candidate set because no layer met full pass criteria.
+    #[serde(default)]
+    pub is_partial: bool,
+    /// `true` when page image URLs carry expiring signatures/tokens (disables URL template learning).
+    #[serde(default)]
+    pub has_signed_urls: bool,
 }
 
 /// A single manga entry extracted from a website homepage, catalog, category, or search page.

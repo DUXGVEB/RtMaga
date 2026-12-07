@@ -107,7 +107,9 @@
     return (
       report?.recoveryActions.includes("configure_network_or_proxy") === true ||
       error.code === "GEO_RESTRICTION" ||
-      error.code === "NETWORK_TIMEOUT"
+      error.code === "NETWORK_TIMEOUT" ||
+      error.code === "TLS_CONNECTION_FAILED" ||
+      error.code === "DNS_RESOLUTION_FAILED"
     );
   }
 

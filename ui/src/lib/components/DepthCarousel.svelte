@@ -714,33 +714,10 @@
       }
     };
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!keyboardEnabled || isSpinning || items.length === 0) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "SELECT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        step(-1);
-      } else if (e.key === "ArrowRight") {
-        e.preventDefault();
-        step(1);
-      }
-    };
-
     stageEl?.addEventListener("wheel", onWheel, { passive: false });
-    window.addEventListener("keydown", onKeyDown);
 
     return () => {
       stageEl?.removeEventListener("wheel", onWheel);
-      window.removeEventListener("keydown", onKeyDown);
     };
   });
 

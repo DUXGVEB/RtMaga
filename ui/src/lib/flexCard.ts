@@ -3,7 +3,9 @@ import type { Language } from "./types";
 export type FlexCardAspectRatio = "4:3" | "3:4" | "1:1" | "16:9" | "9:16" | "2:3" | "3:2";
 export type FlexCardVariantGroup = "4:3" | "1:1" | "16:9" | "2:3";
 export type FlexCardLayoutDirection = "row" | "column";
+export type FlexCardCoverPlacement = "start" | "end";
 export type FlexCardStaticPreset = "720p" | "1080p" | "2K" | "4K";
+export type FlexCardInfoBgMode = "blur" | "color";
 
 export const FLEX_CARD_ASPECT_RATIOS: readonly FlexCardAspectRatio[] = [
   "4:3",
@@ -22,7 +24,27 @@ export const FLEX_STATIC_PRESETS: readonly FlexCardStaticPreset[] = [
   "4K",
 ];
 
-export const FLEX_COMMENT_MAX_CHARS = 220;
+/** 90% blur intensity ratio applied to the share card / cover-derived text backdrop. */
+export const FLEX_CARD_BLUR_PERCENT = 90;
+export const FLEX_CARD_BLUR_RATIO = 0.09;
+
+/** Curated color palette for custom text-area background styling. */
+export const FLEX_CARD_COLOR_PALETTE: readonly string[] = [
+  "#0f1119",
+  "#181825",
+  "#1e1b2e",
+  "#241527",
+  "#2a141c",
+  "#132229",
+  "#12241d",
+  "#261d14",
+  "#1f2937",
+  "#f1f5f9",
+];
+
+export const FLEX_COMMENT_MAX_CHARS = 80;
+export const FLEX_REVIEWER_NAME_MAX_CHARS = 15;
+export const FLEX_TAGS_MAX_LINES = 3;
 
 export interface FlexCardRatioConfig {
   aspectRatio: FlexCardAspectRatio;
@@ -30,13 +52,13 @@ export interface FlexCardRatioConfig {
   direction: FlexCardLayoutDirection;
   ratioW: number;
   ratioH: number;
-  /** Fraction of card primary axis occupied by full-bleed cover layer (including soft feather). */
+  /** Fraction of card primary axis occupied by the sharp cover layer (including soft feather). */
   coverBleedPct: number;
   /** Fraction of card primary axis where the info content zone begins. */
   infoStartPct: number;
   /** Four normalized scrim gradient stops (transparent -> soft -> dense -> solid surface). */
   scrimStops: readonly [number, number, number, number];
-  maxVisibleTags: number;
+  maxTagLines: number;
   maxCommentLines: number;
   titleScale: number;
   progressFontScale: number;
@@ -48,11 +70,9 @@ export interface FlexCardRatioConfig {
 }
 
 /**
- * Unified configuration map for all 4 aspect-ratio variant groups (7 concrete ratios):
- * - 4:3 | 3:4 -> flex-row (Cover LEFT, info RIGHT)
- * - 1:1       -> flex-col (Cover TOP, info BOTTOM)
- * - 16:9 | 9:16 -> vertical stack (Cover TOP priority, info tiered sequentially BELOW)
- * - 2:3 | 3:2 -> flex-row (Cover LEFT, info RIGHT)
+ * Unified configuration map across all 7 aspect ratios:
+ * - Landscape (`4:3`, `3:2`, `16:9`) -> horizontal (`row`): Cover LEFT, info RIGHT
+ * - Portrait & square (`3:4`, `2:3`, `1:1`, `9:16`) -> vertical (`column`): Cover TOP, info BELOW
  */
 export const FLEX_CARD_RATIO_CONFIGS: Readonly<Record<FlexCardAspectRatio, FlexCardRatioConfig>> =
   Object.freeze({
@@ -62,35 +82,35 @@ export const FLEX_CARD_RATIO_CONFIGS: Readonly<Record<FlexCardAspectRatio, FlexC
       direction: "row",
       ratioW: 4,
       ratioH: 3,
-      coverBleedPct: 0.62,
-      infoStartPct: 0.50,
-      scrimStops: [0.36, 0.45, 0.54, 0.62],
-      maxVisibleTags: 3,
+      coverBleedPct: 0.58,
+      infoStartPct: 0.48,
+      scrimStops: [0.34, 0.42, 0.50, 0.58],
+      maxTagLines: FLEX_TAGS_MAX_LINES,
       maxCommentLines: 2,
-      titleScale: 0.056,
-      progressFontScale: 0.032,
-      tagFontScale: 0.028,
-      commentFontScale: 0.029,
-      padScale: 0.044,
+      titleScale: 0.054,
+      progressFontScale: 0.031,
+      tagFontScale: 0.026,
+      commentFontScale: 0.028,
+      padScale: 0.042,
       previewMaxWidth: 400,
       previewMaxHeight: 300,
     },
     "3:4": {
       aspectRatio: "3:4",
       group: "4:3",
-      direction: "row",
+      direction: "column",
       ratioW: 3,
       ratioH: 4,
-      coverBleedPct: 0.60,
-      infoStartPct: 0.44,
-      scrimStops: [0.28, 0.37, 0.46, 0.57],
-      maxVisibleTags: 2,
-      maxCommentLines: 3,
-      titleScale: 0.049,
-      progressFontScale: 0.030,
+      coverBleedPct: 0.58,
+      infoStartPct: 0.46,
+      scrimStops: [0.30, 0.39, 0.48, 0.57],
+      maxTagLines: FLEX_TAGS_MAX_LINES,
+      maxCommentLines: 2,
+      titleScale: 0.054,
+      progressFontScale: 0.031,
       tagFontScale: 0.026,
       commentFontScale: 0.028,
-      padScale: 0.040,
+      padScale: 0.044,
       previewMaxWidth: 300,
       previewMaxHeight: 400,
     },
@@ -100,35 +120,35 @@ export const FLEX_CARD_RATIO_CONFIGS: Readonly<Record<FlexCardAspectRatio, FlexC
       direction: "column",
       ratioW: 1,
       ratioH: 1,
-      coverBleedPct: 0.64,
-      infoStartPct: 0.50,
-      scrimStops: [0.34, 0.44, 0.54, 0.63],
-      maxVisibleTags: 3,
+      coverBleedPct: 0.56,
+      infoStartPct: 0.43,
+      scrimStops: [0.26, 0.35, 0.44, 0.55],
+      maxTagLines: FLEX_TAGS_MAX_LINES,
       maxCommentLines: 2,
-      titleScale: 0.054,
-      progressFontScale: 0.031,
-      tagFontScale: 0.028,
-      commentFontScale: 0.029,
-      padScale: 0.044,
+      titleScale: 0.050,
+      progressFontScale: 0.029,
+      tagFontScale: 0.024,
+      commentFontScale: 0.026,
+      padScale: 0.040,
       previewMaxWidth: 340,
       previewMaxHeight: 340,
     },
     "16:9": {
       aspectRatio: "16:9",
       group: "16:9",
-      direction: "column",
+      direction: "row",
       ratioW: 16,
       ratioH: 9,
-      coverBleedPct: 0.66,
-      infoStartPct: 0.45,
-      scrimStops: [0.24, 0.34, 0.46, 0.59],
-      maxVisibleTags: 5,
+      coverBleedPct: 0.56,
+      infoStartPct: 0.46,
+      scrimStops: [0.32, 0.40, 0.48, 0.56],
+      maxTagLines: FLEX_TAGS_MAX_LINES,
       maxCommentLines: 2,
-      titleScale: 0.052,
-      progressFontScale: 0.030,
-      tagFontScale: 0.027,
+      titleScale: 0.056,
+      progressFontScale: 0.031,
+      tagFontScale: 0.026,
       commentFontScale: 0.028,
-      padScale: 0.038,
+      padScale: 0.044,
       previewMaxWidth: 420,
       previewMaxHeight: 236,
     },
@@ -138,15 +158,15 @@ export const FLEX_CARD_RATIO_CONFIGS: Readonly<Record<FlexCardAspectRatio, FlexC
       direction: "column",
       ratioW: 9,
       ratioH: 16,
-      coverBleedPct: 0.64,
-      infoStartPct: 0.54,
-      scrimStops: [0.38, 0.47, 0.56, 0.63],
-      maxVisibleTags: 4,
+      coverBleedPct: 0.60,
+      infoStartPct: 0.50,
+      scrimStops: [0.34, 0.43, 0.52, 0.60],
+      maxTagLines: FLEX_TAGS_MAX_LINES,
       maxCommentLines: 3,
-      titleScale: 0.060,
+      titleScale: 0.058,
       progressFontScale: 0.032,
-      tagFontScale: 0.029,
-      commentFontScale: 0.030,
+      tagFontScale: 0.027,
+      commentFontScale: 0.029,
       padScale: 0.046,
       previewMaxWidth: 248,
       previewMaxHeight: 440,
@@ -154,19 +174,19 @@ export const FLEX_CARD_RATIO_CONFIGS: Readonly<Record<FlexCardAspectRatio, FlexC
     "2:3": {
       aspectRatio: "2:3",
       group: "2:3",
-      direction: "row",
+      direction: "column",
       ratioW: 2,
       ratioH: 3,
       coverBleedPct: 0.58,
-      infoStartPct: 0.43,
-      scrimStops: [0.28, 0.38, 0.48, 0.58],
-      maxVisibleTags: 2,
+      infoStartPct: 0.47,
+      scrimStops: [0.32, 0.40, 0.49, 0.58],
+      maxTagLines: FLEX_TAGS_MAX_LINES,
       maxCommentLines: 3,
-      titleScale: 0.047,
-      progressFontScale: 0.029,
-      tagFontScale: 0.025,
-      commentFontScale: 0.027,
-      padScale: 0.038,
+      titleScale: 0.056,
+      progressFontScale: 0.031,
+      tagFontScale: 0.026,
+      commentFontScale: 0.028,
+      padScale: 0.044,
       previewMaxWidth: 272,
       previewMaxHeight: 408,
     },
@@ -176,16 +196,16 @@ export const FLEX_CARD_RATIO_CONFIGS: Readonly<Record<FlexCardAspectRatio, FlexC
       direction: "row",
       ratioW: 3,
       ratioH: 2,
-      coverBleedPct: 0.63,
-      infoStartPct: 0.51,
-      scrimStops: [0.38, 0.47, 0.55, 0.63],
-      maxVisibleTags: 3,
+      coverBleedPct: 0.57,
+      infoStartPct: 0.47,
+      scrimStops: [0.33, 0.41, 0.49, 0.57],
+      maxTagLines: FLEX_TAGS_MAX_LINES,
       maxCommentLines: 2,
-      titleScale: 0.056,
-      progressFontScale: 0.032,
-      tagFontScale: 0.028,
-      commentFontScale: 0.029,
-      padScale: 0.044,
+      titleScale: 0.055,
+      progressFontScale: 0.031,
+      tagFontScale: 0.026,
+      commentFontScale: 0.028,
+      padScale: 0.042,
       previewMaxWidth: 408,
       previewMaxHeight: 272,
     },
@@ -200,16 +220,37 @@ export interface FlexCardCoverTransform {
 }
 
 export interface FlexCardSurfacePalette {
-  /** Deep obsidian card surface hex (always dark, WCAG AAA contrast with white text). */
+  /** Base card surface hex (dark obsidian for blur mode; chosen custom hex for color mode). */
   surfaceHex: string;
   /** Comma-separated RGB triplet for `rgba(r, g, b, a)` scrim stops. */
   surfaceRgb: string;
-  /** Subtle ambient glow RGB triplet derived from cover artwork for Shadow ON depth. */
+  /** Subtle ambient glow RGB triplet derived from cover artwork or chosen color for Shadow ON. */
   glowRgb: string;
   /** Progress bar gradient start color. */
   accentStart: string;
   /** Progress bar gradient end color. */
   accentEnd: string;
+}
+
+export interface FlexCardInkTheme {
+  isLightSurface: boolean;
+  textPrimary: string;
+  textSecondary: string;
+  trackBg: string;
+  tagBg: string;
+  tagBorder: string;
+  tagText: string;
+  tagOverflowBg: string;
+  tagOverflowBorder: string;
+  tagOverflowText: string;
+  reviewBg: string;
+  reviewBorder: string;
+  avatarRing: string;
+  avatarFallbackBgStart: string;
+  avatarFallbackBgEnd: string;
+  avatarFallbackFg: string;
+  cardBorderShadowOn: string;
+  cardBorderShadowOff: string;
 }
 
 export const DEFAULT_FLEX_ACCENT = "#f43f5e";
@@ -226,11 +267,16 @@ export interface FlexCardComposerState {
   title: string;
   aspectRatio: FlexCardAspectRatio;
   shadowEnabled: boolean;
+  infoBgMode?: FlexCardInfoBgMode;
+  infoBgColor?: string;
   selectedTags: string[];
   totalChapters: number;
   chaptersRead: number;
   personalNote: string;
+  reviewerName?: string;
+  showReviewerName?: boolean;
   coverTransform: FlexCardCoverTransform;
+  coverPlacement?: FlexCardCoverPlacement;
   surfacePalette?: FlexCardSurfacePalette;
   accentHex?: string;
 }
@@ -240,13 +286,18 @@ export interface FlexCardResolvedRenderState {
   group: FlexCardVariantGroup;
   direction: FlexCardLayoutDirection;
   shadowEnabled: boolean;
+  infoBgMode: FlexCardInfoBgMode;
+  infoBgColor: string;
+  ink: FlexCardInkTheme;
   title: string;
   selectedTags: string[];
   totalChapters: number;
   chaptersRead: number;
   readingPercent: number;
   personalNote: string;
+  reviewerNameDisplayed: string;
   coverTransform: FlexCardCoverTransform;
+  coverPlacement: FlexCardCoverPlacement;
   surfacePalette: FlexCardSurfacePalette;
 }
 
@@ -278,6 +329,7 @@ export interface FlexCardLayoutMetrics {
   aspectRatio: FlexCardAspectRatio;
   group: FlexCardVariantGroup;
   direction: FlexCardLayoutDirection;
+  coverPlacement: FlexCardCoverPlacement;
   outerWidth: number;
   outerHeight: number;
   cardRect: FlexCardRect;
@@ -285,10 +337,12 @@ export interface FlexCardLayoutMetrics {
   shortEdge: number;
   padX: number;
   padY: number;
-  /** Full-bleed cover rect relative to `cardRect` origin `(0, 0)`. */
+  /** Full-bleed sharp cover rect relative to `cardRect` origin `(0, 0)`. */
   coverRect: FlexCardRect;
   /** Info panel rect relative to `cardRect` origin `(0, 0)`. */
   infoRect: FlexCardRect;
+  /** 90% cover-blur radius in px proportional to card shortEdge. */
+  infoBgBlurPx: number;
   /** Top-right pinned RtMaga logo pill metrics relative to `cardRect` origin. */
   brandInsetTop: number;
   brandInsetRight: number;
@@ -313,8 +367,12 @@ export interface FlexCardLayoutMetrics {
   tagFontSize: number;
   tagHeight: number;
   tagPadX: number;
-  tagGap: number;
-  maxVisibleTags: number;
+  tagGapX: number;
+  tagGapY: number;
+  maxTagLines: number;
+  reviewerNameFontSize: number;
+  reviewerNameLineHeight: number;
+  reviewerNameGap: number;
   commentFontSize: number;
   commentLineHeight: number;
   maxCommentLines: number;
@@ -324,6 +382,7 @@ export interface FlexCardLayoutMetrics {
   reviewGap: number;
   reviewRadius: number;
   sectionGap: number;
+  tagTopGap: number;
   scrimStops: readonly [number, number, number, number];
 }
 
@@ -333,7 +392,8 @@ export interface FlexCardTagChipLayout {
   isOverflow: boolean;
 }
 
-export interface FlexCardTagRowLayout {
+export interface FlexCardTagLinesLayout {
+  rows: FlexCardTagChipLayout[][];
   chips: FlexCardTagChipLayout[];
   visibleTags: string[];
   overflowCount: number;
@@ -373,6 +433,10 @@ export interface FlexCardDictionary {
   flexCardModalTitle: string;
   flexCardClose: string;
   flexCardAspectRatioLabel: string;
+  flexCardInfoBgLabel: string;
+  flexCardInfoBgBlur: string;
+  flexCardInfoBgColor: string;
+  flexCardCustomColorLabel: string;
   flexCardCoverSectionLabel: string;
   flexCardUseCustomCover: string;
   flexCardUploadCover: string;
@@ -385,12 +449,18 @@ export interface FlexCardDictionary {
   flexCardDropShadowToggle: string;
   flexCardPersonalNoteLabel: string;
   flexCardPersonalNotePlaceholder: string;
+  flexCardReviewerNameToggle: string;
+  flexCardReviewerNamePlaceholder: string;
   flexCardAvatarLabel: string;
   flexCardAvatarUploadBtn: string;
   flexCardAvatarClearBtn: string;
   flexCardResolutionLabel: string;
   flexCardSaveBtn: string;
+  flexCardSaveImageBtn: string;
   flexCardCopyBtn: string;
+  flexCardAddCommentHint: string;
+  flexCardAddTagsHint: string;
+  flexCardSwapCoverHint: string;
   flexCardRetryCover: string;
   flexCardExportingStatic: string;
   flexCardSavedToast: (name: string) => string;
@@ -404,6 +474,10 @@ const FLEX_DICT_EN: FlexCardDictionary = {
   flexCardModalTitle: "Share Card",
   flexCardClose: "Close",
   flexCardAspectRatioLabel: "Aspect Ratio",
+  flexCardInfoBgLabel: "Text Background",
+  flexCardInfoBgBlur: "Blur",
+  flexCardInfoBgColor: "Solid",
+  flexCardCustomColorLabel: "Custom Color",
   flexCardCoverSectionLabel: "Cover Framing",
   flexCardUseCustomCover: "Custom Cover",
   flexCardUploadCover: "Choose Image",
@@ -416,12 +490,18 @@ const FLEX_DICT_EN: FlexCardDictionary = {
   flexCardDropShadowToggle: "Shadow",
   flexCardPersonalNoteLabel: "Personal Review",
   flexCardPersonalNotePlaceholder: "Add a short impression or recommendation…",
+  flexCardReviewerNameToggle: "Display Name",
+  flexCardReviewerNamePlaceholder: "Your name (max 15 chars)",
   flexCardAvatarLabel: "Reviewer Photo",
   flexCardAvatarUploadBtn: "Choose Photo",
   flexCardAvatarClearBtn: "Remove",
   flexCardResolutionLabel: "Quality",
   flexCardSaveBtn: "Save",
+  flexCardSaveImageBtn: "Save Image",
   flexCardCopyBtn: "Copy to Clipboard",
+  flexCardAddCommentHint: "Tap to add comment…",
+  flexCardAddTagsHint: "Tap to edit tags",
+  flexCardSwapCoverHint: "Release to swap side",
   flexCardRetryCover: "Retry Cover",
   flexCardExportingStatic: "Creating image…",
   flexCardSavedToast: (name) => `Saved ${name}`,
@@ -435,6 +515,10 @@ const FLEX_DICT_VI: FlexCardDictionary = {
   flexCardModalTitle: "Thẻ chia sẻ",
   flexCardClose: "Đóng",
   flexCardAspectRatioLabel: "Tỷ lệ khung hình",
+  flexCardInfoBgLabel: "Nền thông tin",
+  flexCardInfoBgBlur: "Làm mờ",
+  flexCardInfoBgColor: "Đơn sắc",
+  flexCardCustomColorLabel: "Màu tùy chọn",
   flexCardCoverSectionLabel: "Khung ảnh bìa",
   flexCardUseCustomCover: "Ảnh bìa tùy chỉnh",
   flexCardUploadCover: "Chọn ảnh",
@@ -447,12 +531,18 @@ const FLEX_DICT_VI: FlexCardDictionary = {
   flexCardDropShadowToggle: "Đổ bóng",
   flexCardPersonalNoteLabel: "Nhận xét cá nhân",
   flexCardPersonalNotePlaceholder: "Viết cảm nhận ngắn hoặc lời giới thiệu…",
+  flexCardReviewerNameToggle: "Hiển thị tên",
+  flexCardReviewerNamePlaceholder: "Tên của bạn (tối đa 15 ký tự)",
   flexCardAvatarLabel: "Ảnh đại diện",
   flexCardAvatarUploadBtn: "Chọn ảnh",
   flexCardAvatarClearBtn: "Xóa ảnh",
   flexCardResolutionLabel: "Độ phân giải",
   flexCardSaveBtn: "Lưu",
+  flexCardSaveImageBtn: "Lưu ảnh",
   flexCardCopyBtn: "Sao chép vào bộ nhớ tạm",
+  flexCardAddCommentHint: "Chạm để thêm nhận xét…",
+  flexCardAddTagsHint: "Chạm để chọn thẻ",
+  flexCardSwapCoverHint: "Thả để đổi vị trí bìa",
   flexCardRetryCover: "Tải lại ảnh bìa",
   flexCardExportingStatic: "Đang tạo ảnh…",
   flexCardSavedToast: (name) => `Đã lưu ${name}`,
@@ -466,6 +556,10 @@ const FLEX_DICT_ZH: FlexCardDictionary = {
   flexCardModalTitle: "漫画分享卡片",
   flexCardClose: "关闭",
   flexCardAspectRatioLabel: "画面比例",
+  flexCardInfoBgLabel: "文字区背景",
+  flexCardInfoBgBlur: "模糊",
+  flexCardInfoBgColor: "纯色",
+  flexCardCustomColorLabel: "自定义颜色",
   flexCardCoverSectionLabel: "封面构图",
   flexCardUseCustomCover: "自定义封面",
   flexCardUploadCover: "选择图片",
@@ -478,12 +572,18 @@ const FLEX_DICT_ZH: FlexCardDictionary = {
   flexCardDropShadowToggle: "卡片阴影",
   flexCardPersonalNoteLabel: "个人短评",
   flexCardPersonalNotePlaceholder: "写一句简短评价或推荐语…",
+  flexCardReviewerNameToggle: "显示署名",
+  flexCardReviewerNamePlaceholder: "输入名称（最多 15 字）",
   flexCardAvatarLabel: "评论头像",
   flexCardAvatarUploadBtn: "选择头像",
   flexCardAvatarClearBtn: "移除",
   flexCardResolutionLabel: "清晰度",
   flexCardSaveBtn: "保存",
+  flexCardSaveImageBtn: "保存图片",
   flexCardCopyBtn: "复制",
+  flexCardAddCommentHint: "点击添加短评…",
+  flexCardAddTagsHint: "点击编辑标签",
+  flexCardSwapCoverHint: "松开以交换封面位置",
   flexCardRetryCover: "重试封面",
   flexCardExportingStatic: "正在渲染图片…",
   flexCardSavedToast: (name) => `已保存 ${name}`,
@@ -497,6 +597,10 @@ const FLEX_DICT_JA: FlexCardDictionary = {
   flexCardModalTitle: "共有カード",
   flexCardClose: "閉じる",
   flexCardAspectRatioLabel: "比率",
+  flexCardInfoBgLabel: "テキスト背景",
+  flexCardInfoBgBlur: "ぼかし",
+  flexCardInfoBgColor: "単色",
+  flexCardCustomColorLabel: "カスタム色",
   flexCardCoverSectionLabel: "表紙トリミング",
   flexCardUseCustomCover: "カスタム表紙",
   flexCardUploadCover: "画像を選択",
@@ -509,12 +613,18 @@ const FLEX_DICT_JA: FlexCardDictionary = {
   flexCardDropShadowToggle: "シャドウ",
   flexCardPersonalNoteLabel: "ひとこと感想",
   flexCardPersonalNotePlaceholder: "短い感想やおすすめコメントを入力…",
+  flexCardReviewerNameToggle: "名前を表示",
+  flexCardReviewerNamePlaceholder: "名前を入力（最大15文字）",
   flexCardAvatarLabel: "アイコン画像",
   flexCardAvatarUploadBtn: "画像を選択",
   flexCardAvatarClearBtn: "削除",
   flexCardResolutionLabel: "解像度",
   flexCardSaveBtn: "保存",
+  flexCardSaveImageBtn: "画像を保存",
   flexCardCopyBtn: "コピー",
+  flexCardAddCommentHint: "タップして感想を追加…",
+  flexCardAddTagsHint: "タップしてタグを編集",
+  flexCardSwapCoverHint: "離して表紙の位置を入替",
   flexCardRetryCover: "表紙を再読込",
   flexCardExportingStatic: "画像を生成中…",
   flexCardSavedToast: (name) => `${name} を保存しました`,
@@ -528,6 +638,10 @@ const FLEX_DICT_RU: FlexCardDictionary = {
   flexCardModalTitle: "Карточка манги",
   flexCardClose: "Закрыть",
   flexCardAspectRatioLabel: "Формат",
+  flexCardInfoBgLabel: "Фон текста",
+  flexCardInfoBgBlur: "Размытие",
+  flexCardInfoBgColor: "Сплошной",
+  flexCardCustomColorLabel: "Свой цвет",
   flexCardCoverSectionLabel: "Обложка",
   flexCardUseCustomCover: "Своя обложка",
   flexCardUploadCover: "Выбрать файл",
@@ -540,12 +654,18 @@ const FLEX_DICT_RU: FlexCardDictionary = {
   flexCardDropShadowToggle: "Тень карточки",
   flexCardPersonalNoteLabel: "Личная заметка",
   flexCardPersonalNotePlaceholder: "Короткий отзыв или рекомендация…",
+  flexCardReviewerNameToggle: "Показать имя",
+  flexCardReviewerNamePlaceholder: "Ваше имя (до 15 симв.)",
   flexCardAvatarLabel: "Аватар",
   flexCardAvatarUploadBtn: "Выбрать фото",
   flexCardAvatarClearBtn: "Удалить",
   flexCardResolutionLabel: "Качество",
   flexCardSaveBtn: "Сохранить",
+  flexCardSaveImageBtn: "Сохранить",
   flexCardCopyBtn: "Копировать",
+  flexCardAddCommentHint: "Нажмите, чтобы добавить заметку…",
+  flexCardAddTagsHint: "Нажмите для выбора тегов",
+  flexCardSwapCoverHint: "Отпустите, чтобы поменять сторону",
   flexCardRetryCover: "Повторить",
   flexCardExportingStatic: "Рендеринг PNG…",
   flexCardSavedToast: (name) => `Сохранено: ${name}`,
@@ -559,6 +679,10 @@ const FLEX_DICT_KO: FlexCardDictionary = {
   flexCardModalTitle: "공유 카드",
   flexCardClose: "닫기",
   flexCardAspectRatioLabel: "화면 비율",
+  flexCardInfoBgLabel: "텍스트 배경",
+  flexCardInfoBgBlur: "흐림",
+  flexCardInfoBgColor: "단색",
+  flexCardCustomColorLabel: "사용자 지정 색상",
   flexCardCoverSectionLabel: "표지 프레이밍",
   flexCardUseCustomCover: "사용자 지정 표지",
   flexCardUploadCover: "이미지 선택",
@@ -571,12 +695,18 @@ const FLEX_DICT_KO: FlexCardDictionary = {
   flexCardDropShadowToggle: "카드 그림자",
   flexCardPersonalNoteLabel: "개인 메모",
   flexCardPersonalNotePlaceholder: "짧은 감상이나 추천 문구를 입력하세요…",
+  flexCardReviewerNameToggle: "이름 표시",
+  flexCardReviewerNamePlaceholder: "이름 입력 (최대 15자)",
   flexCardAvatarLabel: "프로필 사진",
   flexCardAvatarUploadBtn: "사진 선택",
   flexCardAvatarClearBtn: "삭제",
   flexCardResolutionLabel: "해상도",
   flexCardSaveBtn: "저장",
+  flexCardSaveImageBtn: "이미지 저장",
   flexCardCopyBtn: "복사",
+  flexCardAddCommentHint: "탭하여 메모 추가…",
+  flexCardAddTagsHint: "탭하여 태그 편집",
+  flexCardSwapCoverHint: "놓아서 표지 위치 바꾸기",
   flexCardRetryCover: "표지 다시 불러오기",
   flexCardExportingStatic: "이미지 렌더링 중…",
   flexCardSavedToast: (name) => `${name} 저장됨`,
@@ -590,6 +720,10 @@ const FLEX_DICT_TH: FlexCardDictionary = {
   flexCardModalTitle: "การ์ดแชร์มังงะ",
   flexCardClose: "ปิด",
   flexCardAspectRatioLabel: "อัตราส่วน",
+  flexCardInfoBgLabel: "พื้นหลังข้อความ",
+  flexCardInfoBgBlur: "เบลอ",
+  flexCardInfoBgColor: "สีทึบ",
+  flexCardCustomColorLabel: "สีที่กำหนดเอง",
   flexCardCoverSectionLabel: "จัดกรอบปก",
   flexCardUseCustomCover: "ใช้ปกที่กำหนดเอง",
   flexCardUploadCover: "เลือกรูปภาพ",
@@ -602,12 +736,18 @@ const FLEX_DICT_TH: FlexCardDictionary = {
   flexCardDropShadowToggle: "เงาการ์ด",
   flexCardPersonalNoteLabel: "โน้ตส่วนตัว",
   flexCardPersonalNotePlaceholder: "เขียนความประทับใจสั้นๆ หรือคำแนะนำ…",
+  flexCardReviewerNameToggle: "แสดงชื่อ",
+  flexCardReviewerNamePlaceholder: "ชื่อของคุณ (สูงสุด 15 ตัวอักษร)",
   flexCardAvatarLabel: "รูปโปรไฟล์",
   flexCardAvatarUploadBtn: "เลือกรูป",
   flexCardAvatarClearBtn: "ลบ",
   flexCardResolutionLabel: "ความละเอียด",
   flexCardSaveBtn: "บันทึก",
+  flexCardSaveImageBtn: "บันทึกรูปภาพ",
   flexCardCopyBtn: "คัดลอก",
+  flexCardAddCommentHint: "แตะเพื่อเพิ่มโน้ต…",
+  flexCardAddTagsHint: "แตะเพื่อแก้ไขแท็ก",
+  flexCardSwapCoverHint: "ปล่อยเพื่อสลับตำแหน่งปก",
   flexCardRetryCover: "โหลดปกใหม่",
   flexCardExportingStatic: "กำลังเรนเดอร์ภาพ…",
   flexCardSavedToast: (name) => `บันทึก ${name} แล้ว`,
@@ -651,7 +791,7 @@ export function clampNumber(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-function normalizeAccentHex(raw?: string | null): string {
+export function normalizeHexColor(raw?: string | null, fallback = "#0f1119"): string {
   const cleaned = (raw ?? "").trim().replace(/^#/, "");
   if (/^[0-9a-fA-F]{3}$/.test(cleaned)) {
     return `#${cleaned
@@ -663,11 +803,11 @@ function normalizeAccentHex(raw?: string | null): string {
   if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
     return `#${cleaned.toLowerCase()}`;
   }
-  return DEFAULT_FLEX_ACCENT;
+  return fallback;
 }
 
-function parseHexChannels(hex: string): [number, number, number] {
-  const norm = normalizeAccentHex(hex);
+function parseHexChannels(hex: string, fallback = DEFAULT_FLEX_ACCENT): [number, number, number] {
+  const norm = normalizeHexColor(hex, fallback);
   return [
     Number.parseInt(norm.slice(1, 3), 16),
     Number.parseInt(norm.slice(3, 5), 16),
@@ -683,17 +823,87 @@ function channelsToHex(r: number, g: number, b: number): string {
   return `#${toByte(r)}${toByte(g)}${toByte(b)}`;
 }
 
+function channelRelativeLuminance(c: number): number {
+  const s = clampNumber(c, 0, 255) / 255;
+  return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+}
+
+/**
+ * Computes WCAG-safe typography & pill tokens for the text area surface.
+ * Blur mode always runs over a dark readability veil; custom Color mode adapts cleanly to
+ * light or dark palette selections.
+ */
+export function computeFlexInfoInkTheme(
+  mode: FlexCardInfoBgMode,
+  surfaceHex: string
+): FlexCardInkTheme {
+  let isLightSurface = false;
+  if (mode === "color") {
+    const [r, g, b] = parseHexChannels(surfaceHex, "#0f1119");
+    const lum =
+      0.2126 * channelRelativeLuminance(r) +
+      0.7152 * channelRelativeLuminance(g) +
+      0.0722 * channelRelativeLuminance(b);
+    const contrastDark = (lum + 0.05) / (0.008 + 0.05);
+    const contrastLight = (0.955 + 0.05) / (lum + 0.05);
+    isLightSurface = contrastDark > contrastLight;
+  }
+
+  if (isLightSurface) {
+    return {
+      isLightSurface: true,
+      textPrimary: "#0f172a",
+      textSecondary: "rgba(15, 23, 42, 0.82)",
+      trackBg: "rgba(15, 23, 42, 0.16)",
+      tagBg: "rgba(15, 23, 42, 0.085)",
+      tagBorder: "rgba(15, 23, 42, 0.16)",
+      tagText: "rgba(15, 23, 42, 0.88)",
+      tagOverflowBg: "rgba(15, 23, 42, 0.15)",
+      tagOverflowBorder: "rgba(15, 23, 42, 0.26)",
+      tagOverflowText: "#0f172a",
+      reviewBg: "rgba(15, 23, 42, 0.08)",
+      reviewBorder: "rgba(15, 23, 42, 0.14)",
+      avatarRing: "rgba(15, 23, 42, 0.22)",
+      avatarFallbackBgStart: "rgba(15, 23, 42, 0.16)",
+      avatarFallbackBgEnd: "rgba(15, 23, 42, 0.06)",
+      avatarFallbackFg: "rgba(15, 23, 42, 0.72)",
+      cardBorderShadowOn: "rgba(15, 23, 42, 0.16)",
+      cardBorderShadowOff: "rgba(15, 23, 42, 0.12)",
+    };
+  }
+
+  return {
+    isLightSurface: false,
+    textPrimary: "#f8fafc",
+    textSecondary: "rgba(248, 250, 252, 0.88)",
+    trackBg: "rgba(255, 255, 255, 0.15)",
+    tagBg: "rgba(255, 255, 255, 0.095)",
+    tagBorder: "rgba(255, 255, 255, 0.16)",
+    tagText: "rgba(248, 250, 252, 0.9)",
+    tagOverflowBg: "rgba(255, 255, 255, 0.17)",
+    tagOverflowBorder: "rgba(255, 255, 255, 0.26)",
+    tagOverflowText: "#f8fafc",
+    reviewBg: "rgba(7, 9, 15, 0.56)",
+    reviewBorder: "rgba(255, 255, 255, 0.13)",
+    avatarRing: "rgba(255, 255, 255, 0.22)",
+    avatarFallbackBgStart: "rgba(255, 255, 255, 0.15)",
+    avatarFallbackBgEnd: "rgba(255, 255, 255, 0.05)",
+    avatarFallbackFg: "rgba(248, 250, 252, 0.78)",
+    cardBorderShadowOn: "rgba(255, 255, 255, 0.14)",
+    cardBorderShadowOff: "rgba(255, 255, 255, 0.11)",
+  };
+}
+
 /**
  * Derives a cohesive progress-bar accent gradient (`accentStart -> accentEnd`) from the active
- * app accent color without exposing any card background color controls.
+ * app accent color.
  */
 export function buildAccentGradient(accentHex?: string | null): {
   accentStart: string;
   accentEnd: string;
 } {
-  const accentStart = normalizeAccentHex(accentHex);
+  const accentStart = normalizeHexColor(accentHex, DEFAULT_FLEX_ACCENT);
   const [r, g, b] = parseHexChannels(accentStart);
-  // Subtle luminous warm lift at the trailing edge of the pill fill.
   const accentEnd = channelsToHex(
     r + (255 - r) * 0.36,
     g + (255 - g) * 0.44,
@@ -703,8 +913,7 @@ export function buildAccentGradient(accentHex?: string | null): {
 }
 
 /**
- * Extracts a single cohesive dark obsidian card surface & subtle ambient glow RGB from cover
- * RGBA pixels. Surface luminance is strictly capped dark so light typography keeps >13:1 contrast.
+ * Extracts a cohesive dark obsidian card surface & subtle ambient glow RGB from cover RGBA pixels.
  */
 export function extractDarkSurfacePaletteFromRgba(
   rgba: Uint8ClampedArray | Uint8Array | null | undefined,
@@ -739,7 +948,6 @@ export function extractDarkSurfacePaletteFromRgba(
     const minC = Math.min(r, g, b);
     const chroma = (maxC - minC) / 255;
     const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-    // Favor chromatic midtones so pure white/black page margins don't dominate the subtle tint.
     const midWeight = 1 - Math.abs(lum - 0.5) * 1.1;
     const weight = 0.25 + chroma * 1.6 + Math.max(0, midWeight) * 0.45;
     sumR += r * weight;
@@ -760,12 +968,10 @@ export function extractDarkSurfacePaletteFromRgba(
   const domG = sumG / totalWeight;
   const domB = sumB / totalWeight;
 
-  // Blend 87% deep obsidian (#0e1017 = 14,16,23) + 13% cover dominant color -> dark cohesive surface.
   const sr = Math.round(clampNumber(14 * 0.87 + domR * 0.13, 10, 34));
   const sg = Math.round(clampNumber(16 * 0.87 + domG * 0.13, 11, 36));
   const sb = Math.round(clampNumber(23 * 0.87 + domB * 0.13, 15, 44));
 
-  // Subtle ambient edge glow when Shadow ON (muted lift of cover tone, never neon).
   const gr = Math.round(clampNumber(domR * 0.62 + 72 * 0.38, 48, 220));
   const gg = Math.round(clampNumber(domG * 0.62 + 82 * 0.38, 48, 220));
   const gb = Math.round(clampNumber(domB * 0.62 + 108 * 0.38, 56, 232));
@@ -783,6 +989,24 @@ export function computeReadingPercent(chaptersRead: number, totalChapters: numbe
   if (!Number.isFinite(totalChapters) || totalChapters <= 0) return 0;
   if (!Number.isFinite(chaptersRead) || chaptersRead <= 0) return 0;
   return Math.round(clampNumber((chaptersRead / totalChapters) * 100, 0, 100));
+}
+
+/**
+ * Sanitizes and strictly clamps the optional reviewer display name to 15 graphemes.
+ */
+export function sanitizeReviewerName(raw?: string | null): string {
+  const collapsed = (raw ?? "").normalize("NFC").replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+  return splitGraphemes(collapsed).slice(0, FLEX_REVIEWER_NAME_MAX_CHARS).join("").trimEnd();
+}
+
+/**
+ * Sanitizes and strictly clamps the personal review note to 80 graphemes.
+ */
+export function sanitizePersonalNote(raw?: string | null): string {
+  const trimmed = (raw ?? "").normalize("NFC").trim();
+  if (!trimmed) return "";
+  return splitGraphemes(trimmed).slice(0, FLEX_COMMENT_MAX_CHARS).join("").trimEnd();
 }
 
 export function resolveStaticDimensions(
@@ -810,11 +1034,11 @@ export function resolveStaticDimensions(
 export function resolvePreviewDimensions(
   aspectRatio: FlexCardAspectRatio,
   maxContainerWidth: number,
-  maxContainerHeight = 440
+  maxContainerHeight = 420
 ): { width: number; height: number } {
   const cfg = FLEX_CARD_RATIO_CONFIGS[aspectRatio];
-  const capW = Math.min(cfg.previewMaxWidth, Math.max(200, maxContainerWidth));
-  const capH = Math.min(cfg.previewMaxHeight, Math.max(180, maxContainerHeight));
+  const capW = Math.min(cfg.previewMaxWidth, Math.max(180, maxContainerWidth));
+  const capH = Math.min(cfg.previewMaxHeight, Math.max(150, maxContainerHeight));
   const ratio = cfg.ratioW / cfg.ratioH;
   let width = capW;
   let height = width / ratio;
@@ -848,27 +1072,61 @@ export function resolveFlexCardRenderState(
     panX: clampNumber(state.coverTransform.panX, -1, 1),
     panY: clampNumber(state.coverTransform.panY, -1, 1),
   };
+
+  const infoBgMode: FlexCardInfoBgMode = state.infoBgMode === "color" ? "color" : "blur";
   const basePalette = state.surfacePalette ?? DEFAULT_FLEX_SURFACE_PALETTE;
+  const infoBgColor = normalizeHexColor(state.infoBgColor, basePalette.surfaceHex);
   const { accentStart, accentEnd } = buildAccentGradient(
     state.accentHex ?? basePalette.accentStart
   );
+
+  let surfaceHex = basePalette.surfaceHex;
+  let surfaceRgb = basePalette.surfaceRgb;
+  let glowRgb = basePalette.glowRgb;
+  if (infoBgMode === "color") {
+    const [r, g, b] = parseHexChannels(infoBgColor, "#0f1119");
+    surfaceHex = infoBgColor;
+    surfaceRgb = `${r}, ${g}, ${b}`;
+    glowRgb = `${Math.round(clampNumber(r * 0.65 + 70 * 0.35, 42, 224))}, ${Math.round(clampNumber(g * 0.65 + 78 * 0.35, 42, 224))}, ${Math.round(clampNumber(b * 0.65 + 98 * 0.35, 48, 232))}`;
+  }
+
+  const ink = computeFlexInfoInkTheme(infoBgMode, surfaceHex);
+  const personalNote = sanitizePersonalNote(state.personalNote);
+  const cleanName = sanitizeReviewerName(state.reviewerName);
+  const reviewerNameDisplayed =
+    personalNote.length > 0 && state.showReviewerName !== false && cleanName.length > 0
+      ? cleanName
+      : "";
+
+  const coverPlacement: FlexCardCoverPlacement = state.coverPlacement === "end" ? "end" : "start";
 
   return {
     aspectRatio: state.aspectRatio,
     group: cfg.group,
     direction: cfg.direction,
     shadowEnabled: Boolean(state.shadowEnabled),
+    infoBgMode,
+    infoBgColor,
+    ink,
     title,
     selectedTags: cleanTags,
-    totalChapters: Math.max(0, Math.floor(Number.isFinite(state.totalChapters) ? state.totalChapters : 0)),
-    chaptersRead: Math.max(0, Math.floor(Number.isFinite(state.chaptersRead) ? state.chaptersRead : 0)),
+    totalChapters: Math.max(
+      0,
+      Math.floor(Number.isFinite(state.totalChapters) ? state.totalChapters : 0)
+    ),
+    chaptersRead: Math.max(
+      0,
+      Math.floor(Number.isFinite(state.chaptersRead) ? state.chaptersRead : 0)
+    ),
     readingPercent: computeReadingPercent(state.chaptersRead, state.totalChapters),
-    personalNote: state.personalNote.trim(),
+    personalNote,
+    reviewerNameDisplayed,
     coverTransform,
+    coverPlacement,
     surfacePalette: {
-      surfaceHex: basePalette.surfaceHex,
-      surfaceRgb: basePalette.surfaceRgb,
-      glowRgb: basePalette.glowRgb,
+      surfaceHex,
+      surfaceRgb,
+      glowRgb,
       accentStart,
       accentEnd,
     },
@@ -878,16 +1136,13 @@ export function resolveFlexCardRenderState(
 /**
  * Single source of truth layout engine shared verbatim by `FlexCard.svelte` (DOM) and
  * `renderFlexCardToContext()` (Canvas2D / OffscreenCanvas export).
- *
- * When `shadowEnabled` is true, outer safe padding is reserved inside `(outerWidth, outerHeight)`
- * so the multi-layer outer drop shadow & ambient glow are never clipped in PNG exports while
- * keeping the exact target aspect ratio. When `shadowEnabled` is false, padding is strictly 0.
  */
 export function computeFlexCardLayout(
   outerWidth: number,
   outerHeight: number,
   aspectRatio: FlexCardAspectRatio,
-  shadowEnabled: boolean
+  shadowEnabled: boolean,
+  coverPlacement: FlexCardCoverPlacement = "start"
 ): FlexCardLayoutMetrics {
   const cfg = FLEX_CARD_RATIO_CONFIGS[aspectRatio];
   const safeOuterW = Math.max(120, Math.round(outerWidth));
@@ -924,6 +1179,7 @@ export function computeFlexCardLayout(
   const cardRadius = Math.round(shortEdge * 0.044);
   const padX = Math.round(shortEdge * cfg.padScale);
   const padY = Math.round(shortEdge * cfg.padScale);
+  const infoBgBlurPx = Math.max(14, Math.round(shortEdge * FLEX_CARD_BLUR_RATIO));
 
   const shadow: FlexCardShadowMetrics = {
     enabled: shadowEnabled,
@@ -951,7 +1207,6 @@ export function computeFlexCardLayout(
   const brandGap = shortEdge * 0.014;
   const brandPillHeight = brandIconSize + brandPadY * 2;
 
-  // Cover & Info zone split rects (relative to cardRect origin).
   let coverRect: FlexCardRect;
   let infoRect: FlexCardRect;
   let infoContentTopPad: number;
@@ -960,26 +1215,39 @@ export function computeFlexCardLayout(
 
   if (cfg.direction === "row") {
     const coverW = Math.round(cardW * cfg.coverBleedPct);
-    const infoX = Math.round(cardW * cfg.infoStartPct);
-    coverRect = { x: 0, y: 0, width: coverW, height: cardH, radius: 0 };
-    infoRect = { x: infoX, y: 0, width: cardW - infoX, height: cardH, radius: 0 };
+    const infoStart = Math.round(cardW * cfg.infoStartPct);
     infoContentPadX = Math.round(padX * 0.92);
-    // Reserve strict top clearance so right-column title never touches top-right RtMaga pill.
-    infoContentTopPad = Math.round(brandInsetTop + brandPillHeight + shortEdge * 0.034);
-    infoContentBottomPad = padY;
+    if (coverPlacement === "end") {
+      coverRect = { x: cardW - coverW, y: 0, width: coverW, height: cardH, radius: 0 };
+      infoRect = { x: 0, y: 0, width: cardW - infoStart, height: cardH, radius: 0 };
+      infoContentTopPad = padY;
+      infoContentBottomPad = padY;
+    } else {
+      coverRect = { x: 0, y: 0, width: coverW, height: cardH, radius: 0 };
+      infoRect = { x: infoStart, y: 0, width: cardW - infoStart, height: cardH, radius: 0 };
+      infoContentTopPad = Math.round(brandInsetTop + brandPillHeight + shortEdge * 0.028);
+      infoContentBottomPad = padY;
+    }
   } else {
     const coverH = Math.round(cardH * cfg.coverBleedPct);
-    const infoY = Math.round(cardH * cfg.infoStartPct);
-    coverRect = { x: 0, y: 0, width: cardW, height: coverH, radius: 0 };
-    infoRect = { x: 0, y: infoY, width: cardW, height: cardH - infoY, radius: 0 };
+    const infoStart = Math.round(cardH * cfg.infoStartPct);
     infoContentPadX = padX;
-    infoContentTopPad = Math.round(shortEdge * (aspectRatio === "16:9" ? 0.018 : 0.024));
-    infoContentBottomPad = padY;
+    if (coverPlacement === "end") {
+      coverRect = { x: 0, y: cardH - coverH, width: cardW, height: coverH, radius: 0 };
+      infoRect = { x: 0, y: 0, width: cardW, height: cardH - infoStart, radius: 0 };
+      infoContentTopPad = Math.round(brandInsetTop + brandPillHeight + shortEdge * 0.024);
+      infoContentBottomPad = Math.round(padY * (aspectRatio === "1:1" ? 0.85 : 1));
+    } else {
+      coverRect = { x: 0, y: 0, width: cardW, height: coverH, radius: 0 };
+      infoRect = { x: 0, y: infoStart, width: cardW, height: cardH - infoStart, radius: 0 };
+      infoContentTopPad = Math.round(shortEdge * (aspectRatio === "1:1" ? 0.018 : 0.024));
+      infoContentBottomPad = Math.round(padY * (aspectRatio === "1:1" ? 0.85 : 1));
+    }
   }
 
   const infoContentWidth = Math.max(48, infoRect.width - infoContentPadX * 2);
 
-  // Typography & control metrics (Vietnamese diacritic-safe line-heights >= 1.28 / 1.34).
+  // Vietnamese diacritic-safe typography metrics
   const titleFontSize = shortEdge * cfg.titleScale;
   const titleLineHeight = titleFontSize * 1.28;
   const titlePadBlock = titleFontSize * 0.08;
@@ -990,23 +1258,29 @@ export function computeFlexCardLayout(
   const progressRowGap = shortEdge * 0.020;
 
   const tagFontSize = shortEdge * cfg.tagFontScale;
-  const tagPadX = tagFontSize * 0.72;
-  const tagHeight = tagFontSize * 1.85;
-  const tagGap = tagFontSize * 0.42;
+  const tagPadX = tagFontSize * 0.68;
+  const tagHeight = tagFontSize * 1.78;
+  const tagGapX = tagFontSize * 0.38;
+  const tagGapY = tagFontSize * 0.36;
 
   const commentFontSize = shortEdge * cfg.commentFontScale;
-  const commentLineHeight = commentFontSize * 1.34;
-  const avatarSize = Math.round(shortEdge * 0.068);
-  const reviewPadX = Math.round(shortEdge * 0.028);
-  const reviewPadY = Math.round(shortEdge * 0.022);
-  const reviewGap = Math.round(shortEdge * 0.024);
-  const reviewRadius = Math.round(shortEdge * 0.028);
-  const sectionGap = Math.round(shortEdge * (aspectRatio === "16:9" ? 0.020 : 0.024));
+  const commentLineHeight = commentFontSize * 1.32;
+  const reviewerNameFontSize = commentFontSize * 1.04;
+  const reviewerNameLineHeight = reviewerNameFontSize * 1.24;
+  const reviewerNameGap = Math.max(1, commentFontSize * 0.16);
+  const avatarSize = Math.round(shortEdge * 0.066);
+  const reviewPadX = Math.round(shortEdge * 0.026);
+  const reviewPadY = Math.round(shortEdge * 0.020);
+  const reviewGap = Math.round(shortEdge * 0.022);
+  const reviewRadius = Math.round(shortEdge * 0.026);
+  const sectionGap = Math.round(shortEdge * (aspectRatio === "1:1" ? 0.016 : 0.020));
+  const tagTopGap = Math.round(sectionGap + shortEdge * 0.012);
 
   return {
     aspectRatio,
     group: cfg.group,
     direction: cfg.direction,
+    coverPlacement,
     outerWidth: safeOuterW,
     outerHeight: safeOuterH,
     cardRect: {
@@ -1022,6 +1296,7 @@ export function computeFlexCardLayout(
     padY,
     coverRect,
     infoRect,
+    infoBgBlurPx,
     brandInsetTop,
     brandInsetRight,
     brandIconSize,
@@ -1044,8 +1319,12 @@ export function computeFlexCardLayout(
     tagFontSize,
     tagHeight,
     tagPadX,
-    tagGap,
-    maxVisibleTags: cfg.maxVisibleTags,
+    tagGapX,
+    tagGapY,
+    maxTagLines: cfg.maxTagLines,
+    reviewerNameFontSize,
+    reviewerNameLineHeight,
+    reviewerNameGap,
     commentFontSize,
     commentLineHeight,
     maxCommentLines: cfg.maxCommentLines,
@@ -1055,23 +1334,55 @@ export function computeFlexCardLayout(
     reviewGap,
     reviewRadius,
     sectionGap,
+    tagTopGap,
     scrimStops: cfg.scrimStops,
   };
 }
 
 /**
- * Builds the exact CSS `linear-gradient(...)` string for the cover-to-info scrim matching
- * `renderFlexCardToContext()` stop-for-stop. Active regardless of Shadow ON/OFF.
+ * Builds the exact CSS `linear-gradient(...)` string for the cover-to-info scrim.
+ * - `color` mode: blends smoothly from transparent into the solid chosen palette color.
+ * - `blur` mode: adds a soft dark readability veil over the 90%-blurred cover zone.
  */
 export function buildFlexCardScrimCss(
   layout: FlexCardLayoutMetrics,
-  palette: FlexCardSurfacePalette
+  palette: FlexCardSurfacePalette,
+  infoBgMode: FlexCardInfoBgMode = "blur"
 ): string {
   const [s0, s1, s2, s3] = layout.scrimStops;
-  const dir = layout.direction === "row" ? "90deg" : "180deg";
-  const rgb = palette.surfaceRgb;
+  const dir =
+    layout.direction === "row"
+      ? layout.coverPlacement === "end"
+        ? "270deg"
+        : "90deg"
+      : layout.coverPlacement === "end"
+        ? "0deg"
+        : "180deg";
   const p = (v: number) => `${(v * 100).toFixed(1)}%`;
+
+  if (infoBgMode === "blur") {
+    const rgb = palette.surfaceRgb;
+    return `linear-gradient(${dir}, rgba(${rgb}, 0) 0%, rgba(${rgb}, 0) ${p(s0)}, rgba(${rgb}, 0.24) ${p(s1)}, rgba(${rgb}, 0.56) ${p(s2)}, rgba(${rgb}, 0.68) ${p(s3)}, rgba(${rgb}, 0.74) 100%)`;
+  }
+
+  const rgb = palette.surfaceRgb;
   return `linear-gradient(${dir}, rgba(${rgb}, 0) 0%, rgba(${rgb}, 0) ${p(s0)}, rgba(${rgb}, 0.28) ${p(s1)}, rgba(${rgb}, 0.74) ${p(s2)}, rgba(${rgb}, 0.96) ${p(s3)}, rgb(${rgb}) 100%)`;
+}
+
+/**
+ * Builds the CSS mask gradient that softly feathers the sharp cover art into the 90%-blurred
+ * cover backdrop in `blur` mode (matching the Canvas2D feathered cover mask 1:1).
+ */
+export function buildFlexCoverFeatherMaskCss(layout: FlexCardLayoutMetrics): string {
+  const dir =
+    layout.direction === "row"
+      ? layout.coverPlacement === "end"
+        ? "270deg"
+        : "90deg"
+      : layout.coverPlacement === "end"
+        ? "0deg"
+        : "180deg";
+  return `linear-gradient(${dir}, #000 0%, #000 66%, rgba(0, 0, 0, 0.58) 84%, transparent 100%)`;
 }
 
 /**
@@ -1134,7 +1445,7 @@ export function computeCoverCropRect(
 }
 
 // ---------------------------------------------------------------------------
-// Grapheme-Safe Text Measurement, Wrapping & Deterministic Tag-Row Packing
+// Grapheme-Safe Text Measurement, Wrapping & 3-Line Tag Packer
 // ---------------------------------------------------------------------------
 
 export const FLEX_CARD_FONT_STACK =
@@ -1187,7 +1498,10 @@ export function truncateTextToWidth(
   if (measureWidth(clean) <= maxWidth) return clean;
   const ellipsis = "…";
   const graphemes = splitGraphemes(clean);
-  while (graphemes.length > 0 && measureWidth(`${graphemes.join("").trimEnd()}${ellipsis}`) > maxWidth) {
+  while (
+    graphemes.length > 0 &&
+    measureWidth(`${graphemes.join("").trimEnd()}${ellipsis}`) > maxWidth
+  ) {
     graphemes.pop();
   }
   const prefix = graphemes.join("").trimEnd();
@@ -1216,7 +1530,6 @@ export function wrapTextLines(
     }
 
     if (!current) {
-      // Single unbroken token (CJK or ultra-long word): break on grapheme boundaries.
       const graphemes = splitGraphemes(word);
       let chunk = "";
       for (const g of graphemes) {
@@ -1268,91 +1581,100 @@ export function wrapTextLines(
 }
 
 /**
- * Deterministic single-row tag packer shared by DOM (`FlexCard.svelte`) and Canvas2D export.
- * Caps visible tags by both variant cap and measured pixel width, collapsing all overflow into
- * a single `+{N}` chip with zero wrapping and zero mid-chip clipping.
+ * Deterministic multi-line tag packer shared by `FlexCard.svelte` (DOM) and Canvas2D export.
+ * Wraps overflowing tags cleanly across up to `maxLines` (max 3 lines), collapsing excess tags
+ * into a single `+{N}` chip on the final visible line with zero mid-chip clipping.
  */
-export function computeTagRowLayout(
+export function computeTagLinesLayout(
   tags: readonly string[],
   maxRowWidth: number,
   pillPadX: number,
   gapX: number,
-  maxVisibleCap: number,
+  maxLines: number,
   measureWidth: (s: string) => number
-): FlexCardTagRowLayout {
+): FlexCardTagLinesLayout {
   const cleanTags = tags.map((t) => t.trim()).filter((t) => t.length > 0);
-  if (cleanTags.length === 0 || maxRowWidth <= 0 || maxVisibleCap <= 0) {
-    return { chips: [], visibleTags: [], overflowCount: 0 };
+  const clampedLines = Math.max(0, Math.min(FLEX_TAGS_MAX_LINES, Math.floor(maxLines)));
+  if (cleanTags.length === 0 || maxRowWidth <= 0 || clampedLines <= 0) {
+    return { rows: [], chips: [], visibleTags: [], overflowCount: 0 };
   }
 
   const total = cleanTags.length;
-  const maxTry = Math.min(total, maxVisibleCap);
   const measureChip = (label: string) => Math.ceil(measureWidth(label) + pillPadX * 2);
   const measureOverflow = (remaining: number) => measureChip(`+${remaining}`);
 
-  const chips: FlexCardTagChipLayout[] = [];
+  const rows: FlexCardTagChipLayout[][] = [];
   const visibleTags: string[] = [];
+  let currentRow: FlexCardTagChipLayout[] = [];
   let usedW = 0;
 
-  for (let i = 0; i < maxTry; i += 1) {
+  for (let i = 0; i < total; i += 1) {
     const tag = cleanTags[i];
+    const isLastLine = rows.length === clampedLines - 1;
     const remainingAfter = total - (i + 1);
-    const trailingReserve = remainingAfter > 0 ? gapX + measureOverflow(remainingAfter) : 0;
+    const trailingReserve = isLastLine && remainingAfter > 0 ? gapX + measureOverflow(remainingAfter) : 0;
     const rawW = measureChip(tag);
 
-    if (i === 0) {
-      const availForFirst = Math.max(pillPadX * 2 + 12, maxRowWidth - trailingReserve);
-      if (rawW <= availForFirst) {
-        chips.push({ label: tag, width: rawW, isOverflow: false });
+    if (currentRow.length === 0) {
+      const availFirst = Math.max(pillPadX * 2 + 12, maxRowWidth - trailingReserve);
+      if (rawW <= availFirst) {
+        currentRow.push({ label: tag, width: rawW, isOverflow: false });
         visibleTags.push(tag);
         usedW = rawW;
       } else {
-        const innerMax = Math.max(8, availForFirst - pillPadX * 2);
+        const innerMax = Math.max(8, availFirst - pillPadX * 2);
         const truncated = truncateTextToWidth(tag, innerMax, measureWidth);
-        const truncW = Math.min(availForFirst, measureChip(truncated));
-        chips.push({ label: truncated, width: truncW, isOverflow: false });
+        const truncW = Math.min(availFirst, measureChip(truncated));
+        currentRow.push({ label: truncated, width: truncW, isOverflow: false });
         visibleTags.push(truncated);
         usedW = truncW;
-        // First tag consumed the full budget; collapse remaining tags into +N.
-        break;
+        if (isLastLine && remainingAfter > 0) {
+          break;
+        }
       }
       continue;
     }
 
-    const perTagCap = maxRowWidth * 0.54;
-    let label = tag;
-    let chipW = rawW;
-    if (chipW > perTagCap) {
-      const innerMax = Math.max(8, perTagCap - pillPadX * 2);
-      label = truncateTextToWidth(tag, innerMax, measureWidth);
-      chipW = Math.min(perTagCap, measureChip(label));
+    if (usedW + gapX + rawW + trailingReserve <= maxRowWidth) {
+      currentRow.push({ label: tag, width: rawW, isOverflow: false });
+      visibleTags.push(tag);
+      usedW += gapX + rawW;
+      continue;
     }
 
-    if (usedW + gapX + chipW + trailingReserve <= maxRowWidth) {
-      chips.push({ label, width: chipW, isOverflow: false });
-      visibleTags.push(label);
-      usedW += gapX + chipW;
-    } else {
-      break;
+    if (!isLastLine) {
+      rows.push(currentRow);
+      currentRow = [];
+      usedW = 0;
+      i -= 1;
+      continue;
     }
+
+    // Final line full -> stop packing and append +N chip below.
+    break;
+  }
+
+  if (currentRow.length > 0) {
+    rows.push(currentRow);
   }
 
   const overflowCount = Math.max(0, total - visibleTags.length);
-  if (overflowCount > 0) {
+  if (overflowCount > 0 && rows.length > 0) {
     const overflowLabel = `+${overflowCount}`;
-    chips.push({
+    const lastRow = rows[rows.length - 1];
+    lastRow.push({
       label: overflowLabel,
       width: measureChip(overflowLabel),
       isOverflow: true,
     });
   }
 
-  return { chips, visibleTags, overflowCount };
+  const chips = rows.flat();
+  return { rows, chips, visibleTags, overflowCount };
 }
 
 /**
- * Creates a cached offscreen Canvas2D text measurer for DOM components so `FlexCard.svelte`
- * uses the exact same pixel metrics as `renderFlexCardToContext()`.
+ * Cached offscreen Canvas2D text measurer so DOM (`FlexCard.svelte`) matches Canvas2D export 1:1.
  */
 let sharedMeasureCtx: CanvasRenderingContext2D | null | undefined;
 export function measureFlexTextWidth(text: string, fontSpec: string): number {
@@ -1434,6 +1756,251 @@ function traceRoundedRect(
   ctx.closePath();
 }
 
+function createScratchCanvas(
+  w: number,
+  h: number
+): { canvas: OffscreenCanvas | HTMLCanvasElement; ctx: FlexCanvasContext } | null {
+  try {
+    if (typeof OffscreenCanvas !== "undefined") {
+      const canvas = new OffscreenCanvas(w, h);
+      const ctx = canvas.getContext("2d");
+      if (ctx) return { canvas, ctx };
+    }
+    if (typeof document !== "undefined") {
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (ctx) return { canvas, ctx };
+    }
+  } catch {
+    // Fall back gracefully when running in headless Node tests.
+  }
+  return null;
+}
+
+function disposeScratchCanvas(canvas: OffscreenCanvas | HTMLCanvasElement | null): void {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+/**
+ * Renders a fast, artifact-free 90% Gaussian-like blur of the cover art across the full card
+ * surface by downscaling to 48x48, applying a 3-pass separable box blur, and upscaling with high
+ * smoothing quality. Works identically across WebView2, Android WebView, and OffscreenCanvas 4K.
+ */
+function drawBlurredCoverBackdrop(
+  ctx: FlexCanvasContext,
+  coverImage: FlexImageDrawable,
+  cardW: number,
+  cardH: number,
+  coverTransform: FlexCardCoverTransform
+): void {
+  if (!coverImage) return;
+  const srcW = "naturalWidth" in coverImage ? coverImage.naturalWidth : coverImage.width;
+  const srcH = "naturalHeight" in coverImage ? coverImage.naturalHeight : coverImage.height;
+  const crop = computeCoverCropRect(srcW, srcH, cardW, cardH, {
+    zoom: clampNumber(coverTransform.zoom * 1.12, 1, 2.5),
+    panX: coverTransform.panX,
+    panY: coverTransform.panY,
+  });
+
+  const tinySize = 48;
+  const scratch = createScratchCanvas(tinySize, tinySize);
+  if (scratch) {
+    try {
+      const sctx = scratch.ctx;
+      sctx.imageSmoothingEnabled = true;
+      sctx.imageSmoothingQuality = "high";
+      sctx.drawImage(coverImage, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, tinySize, tinySize);
+
+      // 3-pass separable 5-tap box blur approximates a heavy 90% Gaussian wash cleanly.
+      const imgData = sctx.getImageData(0, 0, tinySize, tinySize);
+      const src = imgData.data;
+      const tmp = new Uint8ClampedArray(src.length);
+      const radius = 3;
+      const kernelLen = radius * 2 + 1;
+
+      for (let pass = 0; pass < 3; pass += 1) {
+        // Horizontal pass
+        for (let y = 0; y < tinySize; y += 1) {
+          for (let x = 0; x < tinySize; x += 1) {
+            let r = 0;
+            let g = 0;
+            let b = 0;
+            for (let k = -radius; k <= radius; k += 1) {
+              const sx = Math.max(0, Math.min(tinySize - 1, x + k));
+              const off = (y * tinySize + sx) * 4;
+              r += src[off];
+              g += src[off + 1];
+              b += src[off + 2];
+            }
+            const dstOff = (y * tinySize + x) * 4;
+            tmp[dstOff] = Math.round(r / kernelLen);
+            tmp[dstOff + 1] = Math.round(g / kernelLen);
+            tmp[dstOff + 2] = Math.round(b / kernelLen);
+            tmp[dstOff + 3] = 255;
+          }
+        }
+        // Vertical pass
+        for (let y = 0; y < tinySize; y += 1) {
+          for (let x = 0; x < tinySize; x += 1) {
+            let r = 0;
+            let g = 0;
+            let b = 0;
+            for (let k = -radius; k <= radius; k += 1) {
+              const sy = Math.max(0, Math.min(tinySize - 1, y + k));
+              const off = (sy * tinySize + x) * 4;
+              r += tmp[off];
+              g += tmp[off + 1];
+              b += tmp[off + 2];
+            }
+            const dstOff = (y * tinySize + x) * 4;
+            src[dstOff] = Math.round(r / kernelLen);
+            src[dstOff + 1] = Math.round(g / kernelLen);
+            src[dstOff + 2] = Math.round(b / kernelLen);
+            src[dstOff + 3] = 255;
+          }
+        }
+      }
+      sctx.putImageData(imgData, 0, 0);
+
+      ctx.save();
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(scratch.canvas, 0, 0, tinySize, tinySize, 0, 0, cardW, cardH);
+      ctx.restore();
+      return;
+    } finally {
+      disposeScratchCanvas(scratch.canvas);
+    }
+  }
+
+  // Fallback path (headless mock Canvas in Node tests)
+  ctx.save();
+  ctx.drawImage(coverImage, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, cardW, cardH);
+  ctx.restore();
+}
+
+/**
+ * Draws the high-resolution cover inside `coverRect`, softly feathering its trailing edge into
+ * the 90%-blurred backdrop when `infoBgMode === "blur"`.
+ */
+function drawSharpCoverLayer(
+  ctx: FlexCanvasContext,
+  coverImage: FlexImageDrawable,
+  layout: FlexCardLayoutMetrics,
+  resolved: FlexCardResolvedRenderState
+): void {
+  const { coverRect } = layout;
+  const palette = resolved.surfacePalette;
+
+  if (!coverImage) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(coverRect.x, coverRect.y, coverRect.width, coverRect.height);
+    ctx.clip();
+    const fallbackGrad = ctx.createRadialGradient(
+      coverRect.x + coverRect.width * 0.45,
+      coverRect.y + coverRect.height * 0.42,
+      0,
+      coverRect.x + coverRect.width * 0.5,
+      coverRect.y + coverRect.height * 0.5,
+      Math.max(coverRect.width, coverRect.height) * 0.8
+    );
+    fallbackGrad.addColorStop(0, "rgba(148, 163, 184, 0.16)");
+    fallbackGrad.addColorStop(1, "rgba(15, 17, 25, 0.92)");
+    ctx.fillStyle = fallbackGrad;
+    ctx.fillRect(coverRect.x, coverRect.y, coverRect.width, coverRect.height);
+
+    const wmSize = Math.min(coverRect.width, coverRect.height) * 0.24;
+    ctx.globalAlpha = 0.22;
+    drawRtMagaBrandMark(
+      ctx,
+      coverRect.x + (coverRect.width - wmSize) / 2,
+      coverRect.y + (coverRect.height - wmSize) / 2,
+      wmSize,
+      palette.accentStart
+    );
+    ctx.restore();
+    return;
+  }
+
+  const srcW = "naturalWidth" in coverImage ? coverImage.naturalWidth : coverImage.width;
+  const srcH = "naturalHeight" in coverImage ? coverImage.naturalHeight : coverImage.height;
+  const crop = computeCoverCropRect(
+    srcW,
+    srcH,
+    coverRect.width,
+    coverRect.height,
+    resolved.coverTransform
+  );
+
+  // In blur mode, feather the sharp cover edge via an offscreen destination-in alpha mask so it
+  // melts seamlessly into the 90%-blurred cover art behind the text.
+  if (resolved.infoBgMode === "blur") {
+    const scratch = createScratchCanvas(
+      Math.max(1, Math.round(coverRect.width)),
+      Math.max(1, Math.round(coverRect.height))
+    );
+    if (scratch) {
+      try {
+        const sctx = scratch.ctx;
+        const sw = scratch.canvas.width;
+        const sh = scratch.canvas.height;
+        sctx.imageSmoothingEnabled = true;
+        sctx.imageSmoothingQuality = "high";
+        sctx.drawImage(coverImage, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, sw, sh);
+
+        sctx.globalCompositeOperation = "destination-in";
+        const maskGrad =
+          layout.direction === "row"
+            ? layout.coverPlacement === "end"
+              ? sctx.createLinearGradient(sw, 0, 0, 0)
+              : sctx.createLinearGradient(0, 0, sw, 0)
+            : layout.coverPlacement === "end"
+              ? sctx.createLinearGradient(0, sh, 0, 0)
+              : sctx.createLinearGradient(0, 0, 0, sh);
+        maskGrad.addColorStop(0, "rgba(0, 0, 0, 1)");
+        maskGrad.addColorStop(0.66, "rgba(0, 0, 0, 1)");
+        maskGrad.addColorStop(0.84, "rgba(0, 0, 0, 0.58)");
+        maskGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+        sctx.fillStyle = maskGrad;
+        sctx.fillRect(0, 0, sw, sh);
+
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(scratch.canvas, coverRect.x, coverRect.y, coverRect.width, coverRect.height);
+        ctx.restore();
+        return;
+      } finally {
+        disposeScratchCanvas(scratch.canvas);
+      }
+    }
+  }
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(coverRect.x, coverRect.y, coverRect.width, coverRect.height);
+  ctx.clip();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(
+    coverImage,
+    crop.sx,
+    crop.sy,
+    crop.sw,
+    crop.sh,
+    coverRect.x,
+    coverRect.y,
+    coverRect.width,
+    coverRect.height
+  );
+  ctx.restore();
+}
+
 function drawRtMagaBrandMark(
   ctx: FlexCanvasContext,
   x: number,
@@ -1445,7 +2012,6 @@ function drawRtMagaBrandMark(
   ctx.translate(x, y);
   ctx.scale(size / 100, size / 100);
 
-  // Dark squircle container
   traceRoundedRect(ctx, 3, 3, 94, 94, 24);
   ctx.fillStyle = "#181a24";
   ctx.fill();
@@ -1455,7 +2021,6 @@ function drawRtMagaBrandMark(
   ctx.lineWidth = 2;
   ctx.stroke();
 
-  // Open-book paper shell (exact RtMagaLogo.svelte geometry)
   ctx.beginPath();
   ctx.moveTo(21, 31.8);
   ctx.bezierCurveTo(21, 28.4, 24.7, 26.4, 27.6, 28.2);
@@ -1475,7 +2040,6 @@ function drawRtMagaBrandMark(
   ctx.fillStyle = "#f8fafc";
   ctx.fill();
 
-  // Central spine ink cut
   ctx.beginPath();
   ctx.moveTo(49.5, 52.7);
   ctx.lineTo(75.6, 37.6);
@@ -1487,7 +2051,6 @@ function drawRtMagaBrandMark(
   ctx.fillStyle = "#0b0d14";
   ctx.fill();
 
-  // Dynamic accent right page panel
   ctx.beginPath();
   ctx.moveTo(53.4, 54.4);
   ctx.lineTo(75.6, 41.5);
@@ -1500,9 +2063,6 @@ function drawRtMagaBrandMark(
   ctx.restore();
 }
 
-/**
- * Draws a crisp open-book stroke icon (matching Lucide `BookOpen`) for Rule 4.
- */
 function drawBookOpenIcon(
   ctx: FlexCanvasContext,
   x: number,
@@ -1518,13 +2078,11 @@ function drawBookOpenIcon(
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
 
-  // Center spine
   ctx.beginPath();
   ctx.moveTo(12, 7);
   ctx.lineTo(12, 21);
   ctx.stroke();
 
-  // Left + right pages
   ctx.beginPath();
   ctx.moveTo(3, 18);
   ctx.bezierCurveTo(2.45, 18, 2, 17.55, 2, 17);
@@ -1546,15 +2104,13 @@ function drawBookOpenIcon(
   ctx.restore();
 }
 
-/**
- * Draws a circular user avatar (image crop or clean minimalist silhouette fallback) for Rule 6.
- */
 function drawCircularAvatar(
   ctx: FlexCanvasContext,
   cx: number,
   cy: number,
   diameter: number,
   avatarImage: FlexImageDrawable,
+  ink: FlexCardInkTheme,
   accentStart: string
 ): void {
   const radius = diameter / 2;
@@ -1572,6 +2128,8 @@ function drawCircularAvatar(
       panX: 0,
       panY: 0,
     });
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
     ctx.drawImage(
       avatarImage,
       crop.sx,
@@ -1585,13 +2143,12 @@ function drawCircularAvatar(
     );
   } else {
     const bgGrad = ctx.createLinearGradient(cx - radius, cy - radius, cx + radius, cy + radius);
-    bgGrad.addColorStop(0, "rgba(255, 255, 255, 0.15)");
-    bgGrad.addColorStop(1, "rgba(255, 255, 255, 0.05)");
+    bgGrad.addColorStop(0, ink.avatarFallbackBgStart);
+    bgGrad.addColorStop(1, ink.avatarFallbackBgEnd);
     ctx.fillStyle = bgGrad;
     ctx.fillRect(cx - radius, cy - radius, diameter, diameter);
 
-    // Minimalist user silhouette (head + shoulders)
-    ctx.fillStyle = "rgba(248, 250, 252, 0.78)";
+    ctx.fillStyle = ink.avatarFallbackFg;
     ctx.beginPath();
     ctx.arc(cx, cy - radius * 0.18, radius * 0.30, 0, Math.PI * 2);
     ctx.fill();
@@ -1601,7 +2158,6 @@ function drawCircularAvatar(
     ctx.closePath();
     ctx.fill();
 
-    // Subtle accent top dot highlight
     ctx.fillStyle = accentStart;
     ctx.globalAlpha = 0.22;
     ctx.fillRect(cx - radius, cy - radius, diameter, radius * 0.25);
@@ -1609,11 +2165,10 @@ function drawCircularAvatar(
   }
   ctx.restore();
 
-  // Crisp circular ring border
   ctx.save();
   ctx.beginPath();
   ctx.arc(cx, cy, radius - 0.5, 0, Math.PI * 2);
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+  ctx.strokeStyle = ink.avatarRing;
   ctx.lineWidth = Math.max(1, diameter * 0.032);
   ctx.stroke();
   ctx.restore();
@@ -1631,18 +2186,12 @@ function drawBaselineLine(
     typeof metrics.actualBoundingBoxAscent === "number" && metrics.actualBoundingBoxAscent > 0
       ? metrics.actualBoundingBoxAscent
       : fontSize * 0.84;
-  // Diacritic headroom prevents Vietnamese stacked accents (Ệ, Ẫ, Ở) from colliding with clip bounds.
   const baselineY = topY + Math.max(measuredAscent, fontSize * 0.86) + fontSize * 0.10;
   ctx.fillText(text, x, baselineY);
 }
 
 /**
  * Renders the unified Flex Card to a 2D canvas context with 1:1 parity against `FlexCard.svelte`.
- *
- * - Shadow ON: renders multi-layer outer elevation drop shadow & subtle ambient edge glow BEFORE
- *   clipping the card inside its safe-padded canvas bounds (zero shadow clipping).
- * - Shadow OFF: renders crisp flat card flush to canvas bounds while keeping the inner cover-to-info
- *   gradient scrim active for legibility.
  */
 export function renderFlexCardToContext(
   ctx: FlexCanvasContext,
@@ -1651,15 +2200,21 @@ export function renderFlexCardToContext(
   avatarImage: FlexImageDrawable = null
 ): void {
   const { resolved, width, height } = payload;
-  const layout = computeFlexCardLayout(width, height, resolved.aspectRatio, resolved.shadowEnabled);
-  const { cardRect, shadow, coverRect, infoRect } = layout;
+  const layout = computeFlexCardLayout(
+    width,
+    height,
+    resolved.aspectRatio,
+    resolved.shadowEnabled,
+    resolved.coverPlacement
+  );
+  const { cardRect, shadow, infoRect } = layout;
   const palette = resolved.surfacePalette;
+  const { ink } = resolved;
 
   ctx.clearRect(0, 0, width, height);
 
   // 1. Pre-clip outer elevation drop shadow + subtle ambient edge glow (strictly Shadow ON only).
   if (shadow.enabled) {
-    // Pass A: Subtle ambient cover-echo edge glow
     ctx.save();
     ctx.shadowColor = `rgba(${palette.glowRgb}, ${shadow.glowAlpha})`;
     ctx.shadowBlur = shadow.glowBlur;
@@ -1670,7 +2225,6 @@ export function renderFlexCardToContext(
     ctx.fill();
     ctx.restore();
 
-    // Pass B: Soft wide elevation key drop shadow
     ctx.save();
     ctx.shadowColor = shadow.keyColor;
     ctx.shadowBlur = shadow.keyBlur;
@@ -1681,7 +2235,6 @@ export function renderFlexCardToContext(
     ctx.fill();
     ctx.restore();
 
-    // Pass C: Tight contact shadow for crisp corner lift
     ctx.save();
     ctx.shadowColor = shadow.contactColor;
     ctx.shadowBlur = shadow.contactBlur;
@@ -1693,85 +2246,48 @@ export function renderFlexCardToContext(
     ctx.restore();
   }
 
-  // 2. Clipped card surface (translated to cardRect origin for clean local coordinates).
+  // 2. Clipped card surface
   ctx.save();
   traceRoundedRect(ctx, cardRect.x, cardRect.y, cardRect.width, cardRect.height, cardRect.radius);
   ctx.clip();
   ctx.translate(cardRect.x, cardRect.y);
 
-  // 2a. Cohesive dark base surface
+  // 2a. Base surface + optional 90%-blurred cover art backdrop behind text zone
   ctx.fillStyle = palette.surfaceHex;
   ctx.fillRect(0, 0, cardRect.width, cardRect.height);
-
-  // 2b. Rule 1: Dominant cover art (`object-cover`, zero stretch)
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(coverRect.x, coverRect.y, coverRect.width, coverRect.height);
-  ctx.clip();
-
-  if (coverImage) {
-    const srcW = "naturalWidth" in coverImage ? coverImage.naturalWidth : coverImage.width;
-    const srcH = "naturalHeight" in coverImage ? coverImage.naturalHeight : coverImage.height;
-    const crop = computeCoverCropRect(
-      srcW,
-      srcH,
-      coverRect.width,
-      coverRect.height,
-      resolved.coverTransform
-    );
-    ctx.drawImage(
-      coverImage,
-      crop.sx,
-      crop.sy,
-      crop.sw,
-      crop.sh,
-      coverRect.x,
-      coverRect.y,
-      coverRect.width,
-      coverRect.height
-    );
-  } else {
-    // Graceful atmospheric dark fallback when cover art is missing
-    const fallbackGrad = ctx.createRadialGradient(
-      coverRect.x + coverRect.width * 0.45,
-      coverRect.y + coverRect.height * 0.42,
-      0,
-      coverRect.x + coverRect.width * 0.5,
-      coverRect.y + coverRect.height * 0.5,
-      Math.max(coverRect.width, coverRect.height) * 0.8
-    );
-    fallbackGrad.addColorStop(0, "rgba(148, 163, 184, 0.16)");
-    fallbackGrad.addColorStop(1, "rgba(15, 17, 25, 0.92)");
-    ctx.fillStyle = fallbackGrad;
-    ctx.fillRect(coverRect.x, coverRect.y, coverRect.width, coverRect.height);
-
-    // Low-opacity centered RtMaga watermark inside fallback cover zone
-    const wmSize = Math.min(coverRect.width, coverRect.height) * 0.24;
-    ctx.save();
-    ctx.globalAlpha = 0.22;
-    drawRtMagaBrandMark(
-      ctx,
-      coverRect.x + (coverRect.width - wmSize) / 2,
-      coverRect.y + (coverRect.height - wmSize) / 2,
-      wmSize,
-      palette.accentStart
-    );
-    ctx.restore();
+  if (resolved.infoBgMode === "blur" && coverImage) {
+    drawBlurredCoverBackdrop(ctx, coverImage, cardRect.width, cardRect.height, resolved.coverTransform);
   }
-  ctx.restore();
 
-  // 2c. Soft dark gradient scrim blending cover seamlessly into info surface (ALWAYS ON, even Shadow OFF)
+  // 2b. Rule 1: Dominant original high-quality cover art (`object-cover`, zero stretch)
+  drawSharpCoverLayer(ctx, coverImage, layout, resolved);
+
+  // 2c. Soft gradient scrim blending cover into info surface (ALWAYS ON, even Shadow OFF)
   const [s0, s1, s2, s3] = layout.scrimStops;
   const scrim =
     layout.direction === "row"
-      ? ctx.createLinearGradient(0, 0, cardRect.width, 0)
-      : ctx.createLinearGradient(0, 0, 0, cardRect.height);
-  scrim.addColorStop(0, `rgba(${palette.surfaceRgb}, 0)`);
-  scrim.addColorStop(s0, `rgba(${palette.surfaceRgb}, 0)`);
-  scrim.addColorStop(s1, `rgba(${palette.surfaceRgb}, 0.28)`);
-  scrim.addColorStop(s2, `rgba(${palette.surfaceRgb}, 0.74)`);
-  scrim.addColorStop(s3, `rgba(${palette.surfaceRgb}, 0.96)`);
-  scrim.addColorStop(1, `rgb(${palette.surfaceRgb})`);
+      ? layout.coverPlacement === "end"
+        ? ctx.createLinearGradient(cardRect.width, 0, 0, 0)
+        : ctx.createLinearGradient(0, 0, cardRect.width, 0)
+      : layout.coverPlacement === "end"
+        ? ctx.createLinearGradient(0, cardRect.height, 0, 0)
+        : ctx.createLinearGradient(0, 0, 0, cardRect.height);
+
+  if (resolved.infoBgMode === "blur") {
+    scrim.addColorStop(0, `rgba(${palette.surfaceRgb}, 0)`);
+    scrim.addColorStop(s0, `rgba(${palette.surfaceRgb}, 0)`);
+    scrim.addColorStop(s1, `rgba(${palette.surfaceRgb}, 0.24)`);
+    scrim.addColorStop(s2, `rgba(${palette.surfaceRgb}, 0.56)`);
+    scrim.addColorStop(s3, `rgba(${palette.surfaceRgb}, 0.68)`);
+    scrim.addColorStop(1, `rgba(${palette.surfaceRgb}, 0.74)`);
+  } else {
+    scrim.addColorStop(0, `rgba(${palette.surfaceRgb}, 0)`);
+    scrim.addColorStop(s0, `rgba(${palette.surfaceRgb}, 0)`);
+    scrim.addColorStop(s1, `rgba(${palette.surfaceRgb}, 0.28)`);
+    scrim.addColorStop(s2, `rgba(${palette.surfaceRgb}, 0.74)`);
+    scrim.addColorStop(s3, `rgba(${palette.surfaceRgb}, 0.96)`);
+    scrim.addColorStop(1, `rgb(${palette.surfaceRgb})`);
+  }
   ctx.fillStyle = scrim;
   ctx.fillRect(0, 0, cardRect.width, cardRect.height);
 
@@ -1796,11 +2312,13 @@ export function renderFlexCardToContext(
   const contentW = layout.infoContentWidth;
   const infoBottomY = infoRect.y + infoRect.height - layout.infoContentBottomPad;
 
-  // 3a. Pre-compute Bottom Review Block height so upper stack never overlaps it (Rule 6)
+  // 3a. Pre-compute Bottom Review Block height (avatar + optional fixed bold name + italic comment)
   const hasReview = resolved.personalNote.length > 0;
+  const hasReviewerName = hasReview && resolved.reviewerNameDisplayed.length > 0;
   let reviewLines: string[] = [];
   let reviewBoxH = 0;
   let reviewBoxY = infoBottomY;
+  const nameFontSpec = `700 ${layout.reviewerNameFontSize.toFixed(2)}px ${FLEX_CARD_FONT_STACK}`;
   const reviewFontSpec = `italic 500 ${layout.commentFontSize.toFixed(2)}px ${FLEX_CARD_FONT_STACK}`;
 
   if (hasReview) {
@@ -1816,9 +2334,12 @@ export function renderFlexCardToContext(
       layout.maxCommentLines,
       (s) => ctx.measureText(s).width
     );
+    const nameBlockH = hasReviewerName
+      ? layout.reviewerNameLineHeight + layout.reviewerNameGap
+      : 0;
     const textBlockH = Math.max(
       layout.avatarSize,
-      reviewLines.length * layout.commentLineHeight
+      nameBlockH + reviewLines.length * layout.commentLineHeight
     );
     reviewBoxH = textBlockH + layout.reviewPadY * 2;
     reviewBoxY = infoBottomY - reviewBoxH;
@@ -1830,7 +2351,7 @@ export function renderFlexCardToContext(
   // 3b. Rule 3: Title Legibility (max 2 lines, ellipsis, Vietnamese diacritic-safe line-height)
   ctx.save();
   ctx.font = `800 ${layout.titleFontSize.toFixed(2)}px ${FLEX_CARD_FONT_STACK}`;
-  ctx.fillStyle = "#f8fafc";
+  ctx.fillStyle = ink.textPrimary;
   ctx.textAlign = "left";
   ctx.textBaseline = "alphabetic";
   const titleLines = wrapTextLines(resolved.title, contentW, 2, (s) => ctx.measureText(s).width);
@@ -1842,7 +2363,7 @@ export function renderFlexCardToContext(
   cursorY += layout.titlePadBlock + layout.sectionGap;
   ctx.restore();
 
-  // 3c. Rule 4: Reading Progress Row (book icon + "{pct}%" + pill bar with dark track & accent gradient)
+  // 3c. Rule 4: Reading Progress Row (book icon + "{pct}%" + pill progress bar)
   ctx.save();
   const rowCenterY = cursorY + Math.max(layout.progressIconSize, layout.progressFontSize) / 2;
   drawBookOpenIcon(
@@ -1858,7 +2379,7 @@ export function renderFlexCardToContext(
   ctx.font = pctFont;
   const pctWidth = ctx.measureText(pctText).width;
   const pctX = contentX + layout.progressIconSize + layout.progressRowGap * 0.65;
-  ctx.fillStyle = "#f8fafc";
+  ctx.fillStyle = ink.textPrimary;
   ctx.textAlign = "left";
   ctx.textBaseline = "middle";
   ctx.fillText(pctText, pctX, rowCenterY + layout.progressFontSize * 0.04);
@@ -1868,12 +2389,10 @@ export function renderFlexCardToContext(
   const barH = layout.progressBarHeight;
   const barY = rowCenterY - barH / 2;
 
-  // Dark pill track
   traceRoundedRect(ctx, barX, barY, barW, barH, barH / 2);
-  ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+  ctx.fillStyle = ink.trackBg;
   ctx.fill();
 
-  // Accent gradient fill (0% -> empty, 1..4% -> min visible dot, 100% -> full pill)
   if (resolved.readingPercent > 0) {
     const rawFillW = (barW * resolved.readingPercent) / 100;
     const fillW = Math.min(barW, Math.max(barH, rawFillW));
@@ -1890,88 +2409,128 @@ export function renderFlexCardToContext(
   }
   ctx.restore();
 
-  cursorY += Math.max(layout.progressIconSize, layout.progressFontSize) + layout.sectionGap;
+  cursorY += Math.max(layout.progressIconSize, layout.progressFontSize) + layout.tagTopGap;
 
-  // 3d. Rule 5: Bounded Tags Row + "+{N}" Overflow Pill (single non-wrapping row)
-  const tagMaxY = hasReview ? reviewBoxY - layout.sectionGap * 0.6 : infoBottomY;
-  if (resolved.selectedTags.length > 0 && cursorY + layout.tagHeight <= tagMaxY + 2) {
+  // 3d. Rule 5: Multi-line Wrapping Tags (max 3 lines) + "+{N}" Overflow Pill
+  const tagAvailBottomY = hasReview ? reviewBoxY - layout.sectionGap * 0.6 : infoBottomY;
+  const availTagH = tagAvailBottomY - cursorY;
+  const maxLinesBySpace =
+    availTagH >= layout.tagHeight
+      ? Math.min(
+          layout.maxTagLines,
+          Math.max(
+            1,
+            Math.floor((availTagH + layout.tagGapY) / (layout.tagHeight + layout.tagGapY))
+          )
+        )
+      : 0;
+
+  if (resolved.selectedTags.length > 0 && maxLinesBySpace > 0) {
     ctx.save();
     const tagFont = `600 ${layout.tagFontSize.toFixed(2)}px ${FLEX_CARD_FONT_STACK}`;
     ctx.font = tagFont;
-    const rowLayout = computeTagRowLayout(
+    const tagLayout = computeTagLinesLayout(
       resolved.selectedTags,
       contentW,
       layout.tagPadX,
-      layout.tagGap,
-      layout.maxVisibleTags,
+      layout.tagGapX,
+      maxLinesBySpace,
       (s) => ctx.measureText(s).width
     );
 
-    let tx = contentX;
-    for (const chip of rowLayout.chips) {
-      traceRoundedRect(ctx, tx, cursorY, chip.width, layout.tagHeight, layout.tagHeight / 2);
-      ctx.fillStyle = chip.isOverflow
-        ? "rgba(255, 255, 255, 0.15)"
-        : "rgba(255, 255, 255, 0.085)";
-      ctx.fill();
-      ctx.strokeStyle = chip.isOverflow
-        ? "rgba(255, 255, 255, 0.24)"
-        : "rgba(255, 255, 255, 0.14)";
-      ctx.lineWidth = Math.max(1, layout.shortEdge * 0.0014);
-      ctx.stroke();
+    let ty = cursorY;
+    for (const row of tagLayout.rows) {
+      let tx = contentX;
+      for (const chip of row) {
+        traceRoundedRect(ctx, tx, ty, chip.width, layout.tagHeight, layout.tagHeight / 2);
+        ctx.fillStyle = chip.isOverflow ? ink.tagOverflowBg : ink.tagBg;
+        ctx.fill();
+        ctx.strokeStyle = chip.isOverflow ? ink.tagOverflowBorder : ink.tagBorder;
+        ctx.lineWidth = Math.max(1, layout.shortEdge * 0.0014);
+        ctx.stroke();
 
-      ctx.font = chip.isOverflow
-        ? `700 ${layout.tagFontSize.toFixed(2)}px ${FLEX_CARD_FONT_STACK}`
-        : tagFont;
-      ctx.fillStyle = chip.isOverflow ? "#f8fafc" : "rgba(248, 250, 252, 0.88)";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(
-        chip.label,
-        tx + chip.width / 2,
-        cursorY + layout.tagHeight / 2 + layout.tagFontSize * 0.03
-      );
-      tx += chip.width + layout.tagGap;
+        ctx.font = chip.isOverflow
+          ? `700 ${layout.tagFontSize.toFixed(2)}px ${FLEX_CARD_FONT_STACK}`
+          : tagFont;
+        ctx.fillStyle = chip.isOverflow ? ink.tagOverflowText : ink.tagText;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(
+          chip.label,
+          tx + chip.width / 2,
+          ty + layout.tagHeight / 2 + layout.tagFontSize * 0.03
+        );
+        tx += chip.width + layout.tagGapX;
+      }
+      ty += layout.tagHeight + layout.tagGapY;
     }
     ctx.restore();
   }
 
-  // 3e. Rule 6: Bottom Review Block (anchored bottom of info section; omitted cleanly if empty)
+  // 3e. Rule 6: Bottom Review Block (avatar + optional fixed bold reviewer name + italic comment)
   if (hasReview && reviewLines.length > 0) {
     ctx.save();
     traceRoundedRect(ctx, contentX, reviewBoxY, contentW, reviewBoxH, layout.reviewRadius);
-    ctx.fillStyle = "rgba(7, 9, 15, 0.58)";
+    ctx.fillStyle = ink.reviewBg;
     ctx.fill();
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.12)";
+    ctx.strokeStyle = ink.reviewBorder;
     ctx.lineWidth = Math.max(1, layout.shortEdge * 0.0015);
     ctx.stroke();
 
     const avatarCx = contentX + layout.reviewPadX + layout.avatarSize / 2;
     const avatarCy = reviewBoxY + reviewBoxH / 2;
-    drawCircularAvatar(ctx, avatarCx, avatarCy, layout.avatarSize, avatarImage, palette.accentStart);
+    drawCircularAvatar(
+      ctx,
+      avatarCx,
+      avatarCy,
+      layout.avatarSize,
+      avatarImage,
+      ink,
+      palette.accentStart
+    );
 
-    const commentX = contentX + layout.reviewPadX + layout.avatarSize + layout.reviewGap;
-    const commentBlockH = reviewLines.length * layout.commentLineHeight;
-    let commentY = reviewBoxY + (reviewBoxH - commentBlockH) / 2;
+    const textX = contentX + layout.reviewPadX + layout.avatarSize + layout.reviewGap;
+    const textMaxW = Math.max(
+      32,
+      contentW - layout.reviewPadX * 2 - layout.avatarSize - layout.reviewGap
+    );
+    const nameBlockH = hasReviewerName
+      ? layout.reviewerNameLineHeight + layout.reviewerNameGap
+      : 0;
+    const combinedH = nameBlockH + reviewLines.length * layout.commentLineHeight;
+    let textY = reviewBoxY + (reviewBoxH - combinedH) / 2;
+
+    if (hasReviewerName) {
+      ctx.font = nameFontSpec;
+      ctx.fillStyle = ink.textPrimary;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+      const fittedName = truncateTextToWidth(
+        resolved.reviewerNameDisplayed,
+        textMaxW,
+        (s) => ctx.measureText(s).width
+      );
+      drawBaselineLine(ctx, fittedName, textX, textY, layout.reviewerNameFontSize);
+      textY += nameBlockH;
+    }
 
     ctx.font = reviewFontSpec;
-    ctx.fillStyle = "rgba(248, 250, 252, 0.88)";
+    ctx.fillStyle = ink.textSecondary;
     ctx.textAlign = "left";
     ctx.textBaseline = "alphabetic";
     for (const line of reviewLines) {
-      drawBaselineLine(ctx, line, commentX, commentY, layout.commentFontSize);
-      commentY += layout.commentLineHeight;
+      drawBaselineLine(ctx, line, textX, textY, layout.commentFontSize);
+      textY += layout.commentLineHeight;
     }
     ctx.restore();
   }
 
-  // 4. Rule 2: Fixed Top-Right RtMaga Brand Pill (pinned every aspect ratio, contrast-safe on bright art)
+  // 4. Rule 2: Fixed Top-Right RtMaga Brand Pill (pinned every aspect ratio, contrast-safe)
   ctx.save();
   const brandWordmark = "RtMaga";
   ctx.font = `700 ${layout.brandFontSize.toFixed(2)}px ${FLEX_CARD_FONT_STACK}`;
   const brandTextW = ctx.measureText(brandWordmark).width;
-  const brandPillW =
-    layout.brandPadX * 2 + layout.brandIconSize + layout.brandGap + brandTextW;
+  const brandPillW = layout.brandPadX * 2 + layout.brandIconSize + layout.brandGap + brandTextW;
   const brandPillX = cardRect.width - layout.brandInsetRight - brandPillW;
   const brandPillY = layout.brandInsetTop;
 
@@ -1983,7 +2542,7 @@ export function renderFlexCardToContext(
     layout.brandPillHeight,
     layout.brandPillHeight / 2
   );
-  ctx.fillStyle = "rgba(9, 11, 16, 0.72)";
+  ctx.fillStyle = "rgba(9, 11, 16, 0.74)";
   ctx.fill();
   ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
   ctx.lineWidth = Math.max(1, layout.shortEdge * 0.0014);
@@ -2018,9 +2577,7 @@ export function renderFlexCardToContext(
     cardRect.height - rimInset * 2,
     Math.max(0, cardRect.radius - rimInset)
   );
-  ctx.strokeStyle = shadow.enabled
-    ? "rgba(255, 255, 255, 0.14)"
-    : "rgba(255, 255, 255, 0.11)";
+  ctx.strokeStyle = shadow.enabled ? ink.cardBorderShadowOn : ink.cardBorderShadowOff;
   ctx.lineWidth = Math.max(1, layout.shortEdge * 0.0018);
   ctx.stroke();
   ctx.restore();

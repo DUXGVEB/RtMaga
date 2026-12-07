@@ -161,16 +161,70 @@ pub(crate) async fn list_saved_sources(
 /// # Errors
 ///
 /// Returns [`AppError`] on invalid/disallowed URL or SQLite failure.
+fn looks_like_extension_artifact_url(raw_url: &str) -> bool {
+    let Ok(parsed) = normalize_url(raw_url) else {
+        return false;
+    };
+    let lower_path = parsed.path().to_ascii_lowercase();
+    let lower_host = parsed
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if [
+        ".wasm", ".apk", ".zip", ".js", ".mjs", ".ts", ".lua", ".json",
+    ]
+    .iter()
+    .any(|ext| lower_path.ends_with(ext))
+    {
+        return true;
+    }
+    lower_host == "raw.githubusercontent.com"
+        && (lower_path.contains("index") || lower_path.contains("repo"))
+}
+
 pub(crate) async fn add_saved_source(
     state: &AppState,
     raw_url: &str,
     custom_name: Option<&str>,
     placement: SourcePlacement,
 ) -> Result<SavedSourceView, AppError> {
+    if looks_like_extension_artifact_url(raw_url) {
+        return Err(AppError::InvalidUrl {
+            message: "This URL points to an extension repository or package file. Add it from Extensions & Repositories instead of Add Source.".to_owned(),
+        });
+    }
     let http = state.registry.http();
-    let outcome = detect_site_structure(http, raw_url)
+    let mut outcome = detect_site_structure(http, raw_url)
         .await
         .map_err(AppError::from)?;
+
+    // Automatic TruyenQQ mirror discovery: if the entered TruyenQQ mirror is unreachable or
+    // blocked (e.g. `truyenqq.com.vn`), probe active TruyenQQ mirrors before saving.
+    if outcome.reachability != mangacore::SiteReachability::Reachable
+        && outcome
+            .base_url
+            .host_str()
+            .is_some_and(mangacore::is_truyenqq_host)
+    {
+        let entered_host = outcome
+            .base_url
+            .host_str()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        for &mirror in mangacore::TRUYENQQ_MIRROR_URLS {
+            if let Ok(parsed_m) = Url::parse(mirror)
+                && parsed_m
+                    .host_str()
+                    .is_some_and(|mh| !mh.eq_ignore_ascii_case(&entered_host))
+                && let Ok(candidate) = detect_site_structure(http, mirror).await
+                && candidate.reachability == mangacore::SiteReachability::Reachable
+            {
+                outcome = candidate;
+                break;
+            }
+        }
+    }
+
     let max_mb = state.current_settings().await.cache.max_mb;
 
     let chosen_icon = resolve_and_cache_icon(
@@ -449,7 +503,7 @@ pub(crate) async fn browse_saved_source(
         .await
         .map_err(AppError::from)?
     } else {
-        browse_or_filter_cms(
+        match browse_or_filter_cms(
             state.registry.http(),
             kind,
             &base_url,
@@ -461,7 +515,29 @@ pub(crate) async fn browse_saved_source(
             target_page,
         )
         .await
-        .map_err(AppError::from)?
+        {
+            Ok(c) => c,
+            Err(err)
+                if !has_extra_filters
+                    && (matches!(
+                        err,
+                        mangacore::ScrapeError::NotRecognized { .. }
+                            | mangacore::ScrapeError::TlsFailure { .. }
+                            | mangacore::ScrapeError::Blocked { .. }
+                    ) || kind == CmsKind::BrowserOnly) =>
+            {
+                try_tier3_catalog_fallback(
+                    state,
+                    &base_url,
+                    effective_search_tmpl,
+                    &effective_filters,
+                    target_page,
+                )
+                .await
+                .ok_or_else(|| AppError::from(err))?
+            }
+            Err(err) => return Err(AppError::from(err)),
+        }
     };
 
     if cat.site_name.trim().is_empty() || cat.site_name == cat.site.as_storage_key() {
@@ -469,6 +545,49 @@ pub(crate) async fn browse_saved_source(
     }
 
     Ok(enrich_and_cache_catalog_view(state, cat, Some(source_id), Some(cache_key)).await)
+}
+
+async fn try_tier3_catalog_fallback(
+    state: &Arc<AppState>,
+    base_url: &Url,
+    search_tmpl: Option<&str>,
+    filters: &mangacore::CatalogFilterQuery,
+    target_page: u32,
+) -> Option<CatalogPage> {
+    let policy = state.current_settings().await.headless_policy();
+    if policy != mangacore::HeadlessPolicy::Enabled {
+        return None;
+    }
+    let clean_query = filters
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty());
+    let target_for_tier3 = if let Some(q) = clean_query {
+        let tmpl = search_tmpl?;
+        let encoded_q = Url::parse("https://encode.invalid/").ok().map_or_else(
+            || q.to_owned(),
+            |mut u| {
+                u.query_pairs_mut().append_pair("q", q);
+                u.query()
+                    .and_then(|qs| qs.strip_prefix("q="))
+                    .unwrap_or(q)
+                    .to_owned()
+            },
+        );
+        tmpl.replace("{query}", &encoded_q)
+            .replace("{page}", &target_page.to_string())
+    } else {
+        base_url.as_str().to_owned()
+    };
+    match state
+        .registry
+        .resolve_with_diagnostics(&target_for_tier3, policy)
+        .await
+    {
+        Ok((mangacore::Resolved::Catalog(cat_box), _)) => Some(*cat_box),
+        Ok(_) | Err(_) => None,
+    }
 }
 
 async fn wait_until_gen_superseded(rx: &mut watch::Receiver<u64>, expected: u64) {
@@ -1057,6 +1176,9 @@ fn build_source_key(_kind: CmsKind, _parser_ref: Option<&str>, base_url: &Url) -
         .unwrap_or("unknown")
         .trim_start_matches("www.")
         .to_ascii_lowercase();
+    if let Some(family) = mangacore::source::mirror_family_key(&bare) {
+        return family.to_owned();
+    }
     format!("host:{bare}")
 }
 

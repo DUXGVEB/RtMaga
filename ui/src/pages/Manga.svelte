@@ -43,7 +43,6 @@
     type FlexCardDictionary,
   } from "../lib/flexCard";
   import {
-    computeUnderlyingDetailsState,
     type RectLike,
   } from "../lib/flexCardMotion";
   import {
@@ -56,6 +55,7 @@
     pressable,
     viewReveal,
   } from "../lib/motion";
+  import { bodyPortal } from "../lib/portal";
   import { deviceEnv } from "../lib/stores/deviceEnv.svelte";
   import { heroTransitionStore } from "../lib/stores/heroTransition.svelte";
   import { libraryCache } from "../lib/stores/libraryCache.svelte";
@@ -178,10 +178,10 @@
   let flexShareOpen = $state(false);
   let flexShareAnchorRect = $state<RectLike | null>(null);
   let flexShareAnchorRadius = $state(12);
-  let detailsShellEl = $state<HTMLDivElement | null>(null);
-  let detailsScrimEl = $state<HTMLDivElement | null>(null);
   let mangaCoverEl = $state<HTMLDivElement | null>(null);
+  let shareBtnEl = $state<HTMLButtonElement | null>(null);
   let errorState = $state<FormattedAppError | null>(null);
+  let errorFallbackUrl = $state<string | undefined>(undefined);
   let refreshErrorState = $state<FormattedAppError | null>(null);
   let coverError = $state(false);
   let query = $state("");
@@ -255,10 +255,6 @@
 
   onMount(() => {
     const unregisterBack = router.registerBackInterceptor(() => {
-      if (flexShareOpen) {
-        closeFlexShare();
-        return true;
-      }
       if (lockedModalChapter) {
         lockedModalChapter = null;
         return true;
@@ -280,32 +276,10 @@
       }
       titleMenuOpen = false;
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (flexShareOpen) {
-          closeFlexShare();
-          return;
-        }
-        if (lockedModalChapter) {
-          lockedModalChapter = null;
-          return;
-        }
-        if (showDeleteModal && !deleting) {
-          showDeleteModal = false;
-          return;
-        }
-        if (titleMenuOpen) {
-          titleMenuOpen = false;
-        }
-      }
-    };
     document.addEventListener("pointerdown", onDocPointerDown);
-    window.addEventListener("keydown", onKeyDown);
     return () => {
       unregisterBack();
       document.removeEventListener("pointerdown", onDocPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-      handleFlexMorphProgress(0);
     };
   });
 
@@ -349,7 +323,7 @@
   }
 
   function closeCoverLightbox() {
-    coverLightboxGuard.reset();
+    coverLightboxGuard.lock(180);
     coverLightboxOpen = false;
   }
 
@@ -377,52 +351,23 @@
       };
     };
 
-    // Prefer visible cover artwork as the shared-element FLIP origin; fall back to Share button.
-    const coverHit = pickRect(mangaCoverEl);
-    if (
-      coverHit &&
-      typeof window !== "undefined" &&
-      coverHit.rect.top + coverHit.rect.height > 0 &&
-      coverHit.rect.top < window.innerHeight
-    ) {
-      return coverHit;
-    }
-
-    const triggerHit = pickRect(e?.currentTarget instanceof HTMLElement ? e.currentTarget : null);
+    // Extract Flex Card directly from the Share button anchor; fall back to cover only if unavailable.
+    const triggerHit = pickRect(
+      e?.currentTarget instanceof HTMLElement ? e.currentTarget : shareBtnEl
+    );
     if (triggerHit) return triggerHit;
 
-    return { rect: coverHit?.rect ?? null, radius: coverHit?.radius ?? 12 };
-  }
+    const shareHit = pickRect(shareBtnEl);
+    if (shareHit) return shareHit;
 
-  function handleFlexMorphProgress(progress: number) {
-    const state = computeUnderlyingDetailsState(progress);
-    if (detailsShellEl) {
-      if (state.active) {
-        detailsShellEl.style.willChange = "transform";
-        detailsShellEl.style.transform = state.transformCss;
-        detailsShellEl.style.borderRadius = `${state.borderRadiusPx.toFixed(2)}px`;
-      } else {
-        detailsShellEl.style.transform = "";
-        detailsShellEl.style.borderRadius = "";
-        detailsShellEl.style.willChange = "";
-      }
-    }
-    if (detailsScrimEl) {
-      if (state.active) {
-        detailsScrimEl.style.willChange = "opacity";
-        detailsScrimEl.style.opacity = state.scrimOpacity.toFixed(4);
-      } else {
-        detailsScrimEl.style.opacity = "0";
-        detailsScrimEl.style.willChange = "";
-      }
-    }
+    const coverHit = pickRect(mangaCoverEl);
+    return { rect: coverHit?.rect ?? null, radius: coverHit?.radius ?? 12 };
   }
 
   function openFlexShare(e?: MouseEvent) {
     if (!manga) return;
     titleMenuOpen = false;
     if (flexShareMounted) {
-      // Mid-flight interruption: reverse closing spring seamlessly back to open (1)
       flexShareOpen = true;
       return;
     }
@@ -442,7 +387,6 @@
     if (flexShareOpen) return;
     flexShareMounted = false;
     flexShareAnchorRect = null;
-    handleFlexMorphProgress(0);
   }
 
   const t = $derived(settingsStore.t);
@@ -523,7 +467,9 @@
       }
     } catch (err) {
       if (seq !== loadSeq) return;
-      if (!manga) {
+      if (!manga || !cachedDetail) {
+        // Clear unhydrated synthetic 0-chapter preview so error state never sits above a broken card.
+        manga = null;
         errorState = formatAppError(err, settingsStore.value.language);
       } else {
         refreshErrorState = formatAppError(err, settingsStore.value.language);
@@ -538,7 +484,11 @@
 
   async function load(targetId: number) {
     const seq = ++loadSeq;
+    refreshing = false;
+    verifying = false;
+    loggingIn = false;
     errorState = null;
+    errorFallbackUrl = undefined;
     refreshErrorState = null;
     coverError = false;
     showDeleteModal = false;
@@ -548,7 +498,6 @@
     flexShareOpen = false;
     flexShareMounted = false;
     flexShareAnchorRect = null;
-    handleFlexMorphProgress(0);
     descExpanded = false;
     tagsExpanded = false;
 
@@ -593,7 +542,10 @@
           manga = res.manga;
           coverError = false;
         } else {
-          refreshErrorState = formatAppError(
+          // Never leave a contradictory synthetic 0-chapter preview card below an error banner.
+          manga = null;
+          errorFallbackUrl = pending.url;
+          errorState = formatAppError(
             new Error(t.errMangaDetailsLoadFailed),
             settingsStore.value.language
           );
@@ -601,11 +553,9 @@
       } catch (err) {
         if (seq !== loadSeq) return;
         const formatted = formatAppError(err, settingsStore.value.language);
-        if (manga) {
-          refreshErrorState = formatted;
-        } else {
-          errorState = formatted;
-        }
+        manga = null;
+        errorFallbackUrl = pending.url;
+        errorState = formatted;
       } finally {
         if (seq === loadSeq) {
           loading = false;
@@ -638,16 +588,20 @@
         toasts.push(f.detail || f.title, "error");
       }
     } finally {
-      refreshing = false;
+      if (seq === loadSeq) {
+        refreshing = false;
+      }
     }
   }
 
   async function handleManualVerify(targetUrl: string) {
     if (!targetUrl || verifying) return;
+    const seq = loadSeq;
     verifying = true;
     try {
       toasts.push(t.toastOpeningVerify, "info", 4500);
       await api.openManualVerification(targetUrl);
+      if (seq !== loadSeq) return;
       toasts.push(t.toastVerifyDone, "success");
       refreshErrorState = null;
       if (manga && !isPendingManga) {
@@ -656,21 +610,26 @@
         await load(id);
       }
     } catch (err) {
+      if (seq !== loadSeq) return;
       const f = formatAppError(err, settingsStore.value.language);
       if (manga) refreshErrorState = f;
       else errorState = f;
       toasts.push(f.detail || f.title, "error");
     } finally {
-      verifying = false;
+      if (seq === loadSeq) {
+        verifying = false;
+      }
     }
   }
 
   async function handleBrowserLogin(targetUrl: string) {
     if (!targetUrl || loggingIn) return;
+    const seq = loadSeq;
     loggingIn = true;
     try {
       toasts.push(t.errActionOpeningLogin, "info", 4500);
       const outcome = await api.openBrowserLoginSession(targetUrl);
+      if (seq !== loadSeq) return;
       if (outcome.cookiesSynced) {
         toasts.push(t.toastLoginSynced, "success");
         refreshErrorState = null;
@@ -683,12 +642,15 @@
         toasts.push(t.toastLoginExternalOpened, "info", 4500);
       }
     } catch (err) {
+      if (seq !== loadSeq) return;
       const f = formatAppError(err, settingsStore.value.language);
       if (manga) refreshErrorState = f;
       else errorState = f;
       toasts.push(f.detail || f.title, "error");
     } finally {
-      loggingIn = false;
+      if (seq === loadSeq) {
+        loggingIn = false;
+      }
     }
   }
 
@@ -706,6 +668,9 @@
     untrack(() => {
       void load(targetId);
     });
+    return () => {
+      loadSeq += 1;
+    };
   });
 
   const chapterLanguages = $derived(() => {
@@ -772,9 +737,9 @@
       ? accessFiltered.filter(
           (c) =>
             c.name.toLowerCase().includes(q) ||
-            (c.number !== null && String(c.number).includes(q)) ||
-            (c.volume !== null && c.volume.toLowerCase().includes(q)) ||
-            (c.scanlationGroup !== null && c.scanlationGroup.toLowerCase().includes(q))
+            (c.number != null && String(c.number).includes(q)) ||
+            (typeof c.volume === "string" && c.volume.toLowerCase().includes(q)) ||
+            (typeof c.scanlationGroup === "string" && c.scanlationGroup.toLowerCase().includes(q))
         )
       : accessFiltered;
     return newestFirst ? [...list].reverse() : list;
@@ -984,10 +949,8 @@
 </script>
 
 <div
-  bind:this={detailsShellEl}
   data-manga-details-shell
   class="mx-auto flex w-full max-w-5xl flex-col gap-6 px-5 py-6 sm:px-8 sm:py-8"
-  style="transform-origin: center top;"
 >
   <!-- Single-row fixed-height top bar: prevents 1-row->2-row vertical shift during Hero cover flight
        and aligns the Back button with the active One-Handed thumb side (left or right). -->
@@ -1098,7 +1061,7 @@
   {:else if errorState}
     <SourceDiagnosticCard
       error={errorState}
-      fallbackUrl={manga?.url}
+      fallbackUrl={manga?.url ?? errorFallbackUrl}
       {verifying}
       {loggingIn}
       onRetry={() => void load(id)}
@@ -1127,18 +1090,21 @@
       {/if}
     <!-- Editorial Mobile-First & Desktop Series Hero -->
     <section
-      class="surface-card relative flex flex-col gap-5 overflow-hidden rounded-2xl p-4 sm:flex-row sm:gap-6 sm:p-6"
-      style="contain: layout style;"
+      class="surface-card relative flex flex-col gap-5 rounded-2xl p-4 sm:flex-row sm:gap-6 sm:p-6"
     >
-      <!-- Zero-cost GPU ambient tint (replaces full-bleed blur-2xl image shader that caused open stutter) -->
+      <!-- Zero-cost GPU ambient tint clipped strictly to card radius without clipping title dropdown -->
       <div
-        class="pointer-events-none absolute inset-0"
+        class="pointer-events-none absolute inset-0 overflow-hidden rounded-2xl"
         aria-hidden="true"
-        style="background: radial-gradient(56% 90% at 12% 20%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 72%);"
-      ></div>
+      >
+        <div
+          class="absolute inset-0"
+          style="background: radial-gradient(56% 90% at 12% 20%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 72%);"
+        ></div>
+      </div>
 
       <!-- Mobile compact top strip (cover + primary headline side-by-side); stacks as left column on sm+ -->
-      <div class="relative z-10 flex items-start gap-4 sm:block sm:shrink-0">
+      <div class="relative {titleMenuOpen ? 'z-30' : 'z-10'} flex items-start gap-4 sm:block sm:shrink-0">
         <div
           bind:this={mangaCoverEl}
           data-hero-cover-target="manga-{id}"
@@ -1241,8 +1207,8 @@
               <div
                 transition:popoverPop|local={{ duration: 140, y: -4 }}
                 role="menu"
-                class="absolute top-full left-0 z-30 mt-1.5 flex w-56 flex-col gap-1 rounded-xl border p-1.5 shadow-lg"
-                style="background-color: var(--surface-elevated); border-color: var(--border); will-change: transform, opacity;"
+                class="absolute top-full right-0 z-30 mt-1.5 flex w-56 max-w-[calc(100dvw-2rem)] flex-col gap-1 rounded-xl border p-1.5 shadow-lg"
+                style="background-color: var(--surface-elevated); border-color: var(--border);"
               >
                 <button
                   type="button"
@@ -1346,7 +1312,7 @@
                   transition:popoverPop|local={{ duration: 140, y: -4 }}
                   role="menu"
                   class="absolute top-full left-0 z-30 mt-1.5 flex w-60 flex-col gap-1 rounded-xl border p-1.5 shadow-lg"
-                  style="background-color: var(--surface-elevated); border-color: var(--border); will-change: transform, opacity;"
+                  style="background-color: var(--surface-elevated); border-color: var(--border);"
                 >
                   <button
                     type="button"
@@ -1567,6 +1533,7 @@
             </button>
 
             <button
+              bind:this={shareBtnEl}
               type="button"
               use:pressable
               onclick={openFlexShare}
@@ -1916,7 +1883,8 @@
 {#if lockedModalChapter && manga}
   {@const neighbors = findFreeNeighbors(lockedModalChapter)}
   <div
-    class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
+    use:bodyPortal={{ zIndex: 65 }}
+    class="fixed inset-0 z-[65] isolate flex items-end justify-center p-0 sm:items-center sm:p-4"
     style="padding-top: max(1rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
     role="dialog"
     aria-modal="true"
@@ -1925,14 +1893,14 @@
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      transition:backdropFade|local
+      transition:backdropFade|local={{ duration: 180 }}
       onclick={closeLockModal}
       class="modal-backdrop fixed inset-0"
     ></div>
     <div
-      transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact" }}
+      transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact", duration: 180 }}
       class="modal-cq relative z-10 flex max-h-[calc(100dvh-1.5rem-var(--safe-top))] w-full max-w-lg flex-col overflow-y-auto overscroll-contain rounded-t-3xl p-4 sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-2xl sm:p-0"
-      style="padding-bottom: max(1rem, var(--safe-bottom));"
+      style="padding-bottom: max(1rem, var(--safe-bottom)); transform-origin: center center;"
     >
       <div class="relative">
         <button
@@ -1966,7 +1934,8 @@
 <!-- Permanent Delete Confirmation Modal (Bottom Sheet on Compact Mobile, Centered Dialog on sm+) -->
 {#if showDeleteModal && manga}
   <div
-    class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
+    use:bodyPortal={{ zIndex: 65 }}
+    class="fixed inset-0 z-[65] isolate flex items-end justify-center p-0 sm:items-center sm:p-4"
     style="padding-top: max(1rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
     role="dialog"
     aria-modal="true"
@@ -1974,14 +1943,14 @@
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      transition:backdropFade|local
+      transition:backdropFade|local={{ duration: 180 }}
       onclick={closeDeleteModal}
       class="modal-backdrop fixed inset-0"
     ></div>
     <div
-      transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact" }}
+      transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact", duration: 180 }}
       class="modal-cq relative z-10 flex max-h-[calc(100dvh-1.5rem-var(--safe-top))] w-full max-w-md flex-col gap-4 overflow-y-auto overscroll-contain rounded-t-3xl border-t p-5 shadow-2xl sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-2xl sm:border"
-      style="background-color: var(--surface); border-color: var(--border); box-shadow: var(--shadow-lg); padding-bottom: max(1.25rem, var(--safe-bottom));"
+      style="background-color: var(--surface); border-color: var(--border); box-shadow: var(--shadow-lg); padding-bottom: max(1.25rem, var(--safe-bottom)); transform-origin: center center;"
     >
       <div class="sheet-handle -mt-2 sm:hidden" aria-hidden="true"></div>
       <div class="flex items-start gap-3">
@@ -2035,18 +2004,7 @@
   onClose={closeCoverLightbox}
 />
 
-<!-- Synchronized Underlying View Dim Scrim (driven by Flex Share spring progress 0 -> 0.48) -->
-{#if flexShareMounted}
-  <div
-    bind:this={detailsScrimEl}
-    aria-hidden="true"
-    data-flex-details-scrim
-    class="pointer-events-none fixed inset-0 z-40 bg-black"
-    style="opacity: 0;"
-  ></div>
-{/if}
-
-<!-- Manga Flex Share Card Composer Modal (iOS-style spring FLIP morph + mid-flight interruption) -->
+<!-- Manga Flex Share Card Composer Modal (body-portaled, center-origin GPU slide + scale) -->
 {#if flexShareMounted && manga}
   <FlexShareModal
     open={flexShareOpen}
@@ -2057,7 +2015,6 @@
     chaptersRead={chaptersReadCount}
     anchorRect={flexShareAnchorRect}
     anchorRadius={flexShareAnchorRadius}
-    onMorphProgress={handleFlexMorphProgress}
     onClose={closeFlexShare}
     onClosed={finishCloseFlexShare}
   />

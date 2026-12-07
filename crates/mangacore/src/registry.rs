@@ -12,11 +12,9 @@ use crate::http::{CancellationToken, HttpClient, RequestPriority};
 use crate::model::{Chapter, Resolved};
 use crate::profile::{InMemoryProfileStore, ProfileStore};
 use crate::recognize::RecognitionDiagnostic;
-#[cfg(feature = "headless")]
-use crate::source::headless::HeadlessBrowser;
-#[cfg(not(feature = "headless"))]
-use crate::tier3::NoopTier3Backend;
-use crate::tier3::{InteractiveSessionMode, NullPageSink, Tier3BrowserBackend, Tier3PageSink};
+use crate::tier3::{
+    InteractiveSessionMode, NoopTier3Backend, NullPageSink, Tier3BrowserBackend, Tier3PageSink,
+};
 
 /// Complete output from [`Registry::resolve_with_diagnostics_full`], optionally carrying an
 /// already-parsed [`Chapter`] when a direct chapter URL was resolved to avoid double fetching.
@@ -34,7 +32,7 @@ pub struct ResolveFullOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum HeadlessPolicy {
-    /// Fall back to Tier 3 ephemeral browser (PC CDP / Android `WebView`) on JS/Canvas pages.
+    /// Fall back to Tier 3 ephemeral Android `WebView` on JS/Canvas pages.
     #[default]
     Enabled,
     /// Pure Rust HTTP only (Tiers 0–2); used for background update checks.
@@ -280,15 +278,8 @@ impl Registry {
     }
 }
 
-/// Returns the default compiled Tier 3 browser backend for the current target platform.
+/// Returns the default Tier 3 browser backend (no-op; Android injects `AndroidWebViewBackend`).
 #[must_use]
 pub fn default_tier3_backend() -> Arc<dyn Tier3BrowserBackend> {
-    #[cfg(feature = "headless")]
-    {
-        Arc::new(HeadlessBrowser::new())
-    }
-    #[cfg(not(feature = "headless"))]
-    {
-        Arc::new(NoopTier3Backend)
-    }
+    Arc::new(NoopTier3Backend)
 }

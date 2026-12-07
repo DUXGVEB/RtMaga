@@ -783,6 +783,18 @@ fn decode_raw_zip_payload(entry: &ZipPageEntry, compressed: &[u8]) -> Result<Vec
         }
     };
 
+    if entry.uncompressed_size > 0
+        && u64::try_from(decoded.len()).unwrap_or(u64::MAX) != entry.uncompressed_size
+    {
+        return Err(AppError::CorruptedData {
+            message: format!(
+                "ZIP entry size mismatch (expected {} bytes, decoded {})",
+                entry.uncompressed_size,
+                decoded.len()
+            ),
+        });
+    }
+
     let mut crc = Crc32Hasher::new();
     crc.update(&decoded);
     if entry.crc32 != 0 && crc.finalize() != entry.crc32 {

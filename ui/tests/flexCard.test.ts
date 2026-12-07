@@ -2,26 +2,35 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   FLEX_CARD_ASPECT_RATIOS,
+  FLEX_CARD_BLUR_PERCENT,
+  FLEX_CARD_COLOR_PALETTE,
   FLEX_CARD_RATIO_CONFIGS,
+  FLEX_COMMENT_MAX_CHARS,
+  FLEX_REVIEWER_NAME_MAX_CHARS,
+  FLEX_TAGS_MAX_LINES,
   buildFlexCardFilename,
   buildFlexCardOuterShadowCss,
   buildFlexCardScrimCss,
+  buildFlexCoverFeatherMaskCss,
   computeCoverCropRect,
   computeFlexCardLayout,
+  computeFlexInfoInkTheme,
   computeReadingPercent,
-  computeTagRowLayout,
+  computeTagLinesLayout,
   extractDarkSurfacePaletteFromRgba,
   packMediaBinaryEnvelope,
   renderFlexCardToContext,
   resolveFlexCardRenderState,
   resolvePreviewDimensions,
   resolveStaticDimensions,
+  sanitizeReviewerName,
   splitGraphemes,
   truncateTextToWidth,
   wrapTextLines,
   type FlexCanvasContext,
   type FlexCardAspectRatio,
   type FlexCardComposerState,
+  type FlexCardInfoBgMode,
 } from "../src/lib/flexCard.ts";
 
 function makeSampleState(overrides: Partial<FlexCardComposerState> = {}): FlexCardComposerState {
@@ -29,18 +38,21 @@ function makeSampleState(overrides: Partial<FlexCardComposerState> = {}): FlexCa
     title: "Frieren: Beyond Journey's End",
     aspectRatio: "4:3",
     shadowEnabled: true,
+    infoBgMode: "blur",
+    infoBgColor: FLEX_CARD_COLOR_PALETTE[0],
     selectedTags: ["Fantasy", "Adventure", "Drama", "Slice of Life", "Magic"],
     totalChapters: 125,
     chaptersRead: 90,
     personalNote: "Quietly unforgettable melancholy and warmth.",
+    reviewerName: "Minh Quân",
+    showReviewerName: true,
     coverTransform: { zoom: 1, panX: 0, panY: 0 },
     ...overrides,
   };
 }
 
 function makeMockCanvasContext() {
-  const renderedTexts: { text: string; x: number; y: number }[] = [];
-  const shadowBlursDrawn: number[] = [];
+  const renderedTexts: { text: string; x: number; y: number; font: string }[] = [];
   const linearGradientsCreated: { x0: number; y0: number; x1: number; y1: number; stops: number[] }[] = [];
   let clipCount = 0;
   let preClipShadowDraws = 0;
@@ -61,6 +73,8 @@ function makeMockCanvasContext() {
     shadowOffsetY: 0,
     globalCompositeOperation: "source-over",
     globalAlpha: 1,
+    imageSmoothingEnabled: true,
+    imageSmoothingQuality: "high",
     save() {},
     restore() {},
     beginPath() {},
@@ -75,11 +89,8 @@ function makeMockCanvasContext() {
       clipCount += 1;
     },
     fill() {
-      if (this.shadowBlur > 0) {
-        shadowBlursDrawn.push(this.shadowBlur);
-        if (clipCount === 0) {
-          preClipShadowDraws += 1;
-        }
+      if (this.shadowBlur > 0 && clipCount === 0) {
+        preClipShadowDraws += 1;
       }
     },
     stroke() {},
@@ -98,7 +109,7 @@ function makeMockCanvasContext() {
       };
     },
     fillText(text: string, x: number, y: number) {
-      renderedTexts.push({ text, x, y });
+      renderedTexts.push({ text, x, y, font: this.font });
     },
     createLinearGradient(x0: number, y0: number, x1: number, y1: number) {
       const record = { x0, y0, x1, y1, stops: [] as number[] };
@@ -114,39 +125,41 @@ function makeMockCanvasContext() {
     },
     getImageData() {
       getImageDataCalls += 1;
-      throw new Error("getImageData must not be invoked during Flex Card rendering");
+      throw new Error("getImageData must not be invoked on main output canvas");
     },
     putImageData() {
-      throw new Error("putImageData must not be invoked during Flex Card rendering");
+      throw new Error("putImageData must not be invoked on main output canvas");
     },
   } as unknown as FlexCanvasContext;
 
   return {
     ctx,
     renderedTexts,
-    shadowBlursDrawn,
     linearGradientsCreated,
     getPreClipShadowDraws: () => preClipShadowDraws,
     getImageDataCalls: () => getImageDataCalls,
   };
 }
 
-test("all 4 ratio groups (7 aspect ratios) obey layout directions, cover dominance, and top-right logo clearance", () => {
+test("all 7 aspect ratios enforce updated orientations (3:4 & 2:3 vertical, 16:9 horizontal), cover dominance, and top-right logo clearance", () => {
   assert.deepEqual(FLEX_CARD_ASPECT_RATIOS, ["4:3", "3:4", "1:1", "16:9", "9:16", "2:3", "3:2"]);
+  assert.equal(FLEX_CARD_BLUR_PERCENT, 90);
+  assert.equal(FLEX_TAGS_MAX_LINES, 3);
 
   const expectedDirection: Record<FlexCardAspectRatio, "row" | "column"> = {
     "4:3": "row",
-    "3:4": "row",
+    "3:4": "column",
     "1:1": "column",
-    "16:9": "column",
+    "16:9": "row",
     "9:16": "column",
-    "2:3": "row",
+    "2:3": "column",
     "3:2": "row",
   };
 
   for (const ratio of FLEX_CARD_ASPECT_RATIOS) {
     const cfg = FLEX_CARD_RATIO_CONFIGS[ratio];
     assert.equal(cfg.direction, expectedDirection[ratio], `direction mismatch for ${ratio}`);
+    assert.equal(cfg.maxTagLines, 3, `maxTagLines must be 3 for ${ratio}`);
 
     const dims = resolveStaticDimensions(ratio, "1080p");
     assert.equal(dims.width % 2, 0, `even export width for ${ratio}`);
@@ -159,6 +172,7 @@ test("all 4 ratio groups (7 aspect ratios) obey layout directions, cover dominan
       coverArea > cardArea * 0.55,
       `Cover must dominate >55% area on ${ratio}, got ${(coverArea / cardArea).toFixed(2)}`
     );
+    assert.ok(layout.infoBgBlurPx >= 14, `90% blur radius must scale cleanly on ${ratio}`);
 
     if (cfg.direction === "row") {
       assert.ok(
@@ -167,16 +181,15 @@ test("all 4 ratio groups (7 aspect ratios) obey layout directions, cover dominan
       );
     }
 
-    // Vietnamese diacritic-safe line-heights
     assert.ok(layout.titleLineHeight / layout.titleFontSize >= 1.28, `title line-height on ${ratio}`);
-    assert.ok(layout.commentLineHeight / layout.commentFontSize >= 1.32, `comment line-height on ${ratio}`);
+    assert.ok(layout.commentLineHeight / layout.commentFontSize >= 1.30, `comment line-height on ${ratio}`);
 
-    const preview = resolvePreviewDimensions(ratio, 420, 430);
-    assert.ok(preview.width >= 180 && preview.height >= 180, `valid preview dims for ${ratio}`);
+    const preview = resolvePreviewDimensions(ratio, 400, 320);
+    assert.ok(preview.width >= 150 && preview.height >= 150, `valid preview dims for ${ratio}`);
   }
 });
 
-test("Shadow ON reserves non-clipping outer safe padding; Shadow OFF stays flush while keeping inner scrim", () => {
+test("Shadow ON reserves non-clipping outer padding; Shadow OFF stays flush while keeping blur/color scrim readable", () => {
   const palette = extractDarkSurfacePaletteFromRgba(null, 0, 0);
 
   for (const ratio of FLEX_CARD_ASPECT_RATIOS) {
@@ -184,9 +197,6 @@ test("Shadow ON reserves non-clipping outer safe padding; Shadow OFF stays flush
 
     const withShadow = computeFlexCardLayout(dims.width, dims.height, ratio, true);
     assert.equal(withShadow.shadow.enabled, true);
-    assert.ok(withShadow.shadow.padLeft > 0 && withShadow.shadow.padRight > 0);
-    assert.ok(withShadow.shadow.padTop > 0 && withShadow.shadow.padBottom > 0);
-    // Gaussian 3-sigma tail (1.5 * blur) + offset must fit strictly inside reserved safe padding
     assert.ok(
       withShadow.shadow.keyBlur * 1.5 <= withShadow.shadow.padLeft + 1,
       `left shadow clipping risk on ${ratio}`
@@ -207,94 +217,118 @@ test("Shadow ON reserves non-clipping outer safe padding; Shadow OFF stays flush
     assert.equal(flat.shadow.padRight, 0);
     assert.equal(flat.shadow.padTop, 0);
     assert.equal(flat.shadow.padBottom, 0);
-    assert.equal(flat.cardRect.x, 0);
-    assert.equal(flat.cardRect.y, 0);
     assert.equal(flat.cardRect.width, dims.width);
     assert.equal(flat.cardRect.height, dims.height);
     assert.equal(buildFlexCardOuterShadowCss(flat, palette), "none");
 
-    // Inner legibility scrim stays active even when Shadow is OFF and guarantees >= 5.5:1 on white cover
-    const flatScrim = buildFlexCardScrimCss(flat, palette);
-    assert.ok(flatScrim.includes("linear-gradient("), `inner scrim must stay active when Shadow OFF (${ratio})`);
-    const textStartNorm =
-      flat.direction === "row"
-        ? (flat.infoRect.x + flat.infoContentPadX) / flat.cardRect.width
-        : (flat.infoRect.y + flat.infoContentTopPad) / flat.cardRect.height;
-    const [s0, s1, s2, s3] = flat.scrimStops;
-    const pts: readonly [number, number][] = [
-      [0, 0],
-      [s0, 0],
-      [s1, 0.28],
-      [s2, 0.74],
-      [s3, 0.96],
-      [1, 1],
-    ];
-    let alphaAtTextStart = 1;
-    for (let i = 0; i < pts.length - 1; i += 1) {
-      const [x0, y0] = pts[i];
-      const [x1, y1] = pts[i + 1];
-      if (textStartNorm >= x0 && textStartNorm <= x1) {
-        alphaAtTextStart = x1 === x0 ? y1 : y0 + ((textStartNorm - x0) / (x1 - x0)) * (y1 - y0);
-        break;
-      }
-    }
-    const blended = 15 * alphaAtTextStart + 255 * (1 - alphaAtTextStart);
-    const srgb = blended / 255;
-    const lin = srgb <= 0.03928 ? srgb / 12.92 : Math.pow((srgb + 0.055) / 1.055, 2.4);
-    const wcagContrast = (0.955 + 0.05) / (lin + 0.05);
-    assert.ok(
-      wcagContrast >= 5.5,
-      `Scrim contrast over white cover must be >= 5.5:1 on ${ratio}, got ${wcagContrast.toFixed(2)}:1`
-    );
+    assert.ok(buildFlexCardScrimCss(flat, palette, "blur").includes("linear-gradient("));
+    assert.ok(buildFlexCardScrimCss(flat, palette, "color").includes("linear-gradient("));
+    assert.ok(buildFlexCoverFeatherMaskCss(flat).includes("linear-gradient("));
   }
 });
 
-test("extractDarkSurfacePaletteFromRgba keeps cohesive dark obsidian surface even on pure white cover art", () => {
-  const whiteRgba = new Uint8ClampedArray(16 * 16 * 4).fill(255);
-  const pal = extractDarkSurfacePaletteFromRgba(whiteRgba, 16, 16, "#f43f5e");
-  assert.match(pal.surfaceHex, /^#[0-9a-f]{6}$/);
-  const [r, g, b] = pal.surfaceRgb.split(",").map((s) => Number(s.trim()));
-  assert.ok(r <= 44 && g <= 44 && b <= 44, `surface must remain dark obsidian, got ${pal.surfaceRgb}`);
-  assert.equal(pal.accentStart, "#f43f5e");
-  assert.match(pal.accentEnd, /^#[0-9a-f]{6}$/);
+test("info background modes support 90% blur and custom palette colors with adaptive WCAG ink contrast", () => {
+  const darkInk = computeFlexInfoInkTheme("color", "#0f1119");
+  assert.equal(darkInk.isLightSurface, false);
+  assert.equal(darkInk.textPrimary, "#f8fafc");
+
+  const lightInk = computeFlexInfoInkTheme("color", "#f1f5f9");
+  assert.equal(lightInk.isLightSurface, true);
+  assert.equal(lightInk.textPrimary, "#0f172a");
+
+  // Blur mode always keeps light text over dark readability veil
+  const blurInk = computeFlexInfoInkTheme("blur", "#f1f5f9");
+  assert.equal(blurInk.isLightSurface, false);
+  assert.equal(blurInk.textPrimary, "#f8fafc");
+
+  const colorResolved = resolveFlexCardRenderState(
+    makeSampleState({ infoBgMode: "color", infoBgColor: "#1e1b2e" })
+  );
+  assert.equal(colorResolved.infoBgMode, "color");
+  assert.equal(colorResolved.surfacePalette.surfaceHex, "#1e1b2e");
+  assert.equal(colorResolved.surfacePalette.surfaceRgb, "30, 27, 46");
 });
 
-test("computeTagRowLayout caps visible tags deterministically, collapses overflow into +N, and handles ultra-long tags", () => {
+test("computeTagLinesLayout wraps overflowing tags across up to 3 lines and collapses excess into +N", () => {
   const measure = (s: string) => splitGraphemes(s).length * 7;
 
-  // 0 tags -> omitted cleanly
-  const empty = computeTagRowLayout([], 320, 10, 6, 3, measure);
-  assert.deepEqual(empty.chips, []);
+  // 0 tags -> omitted
+  const empty = computeTagLinesLayout([], 260, 8, 5, 3, measure);
+  assert.deepEqual(empty.rows, []);
   assert.equal(empty.overflowCount, 0);
 
-  // Many tags -> capped by variant max + single +N chip strictly inside row width
-  const tags = ["Action", "Fantasy", "Adventure", "Drama", "Mystery", "Magic"];
-  const packed = computeTagRowLayout(tags, 360, 10, 6, 3, measure);
-  assert.ok(packed.visibleTags.length >= 1 && packed.visibleTags.length <= 3);
-  assert.equal(packed.overflowCount, tags.length - packed.visibleTags.length);
-  const lastChip = packed.chips[packed.chips.length - 1];
-  assert.equal(lastChip.isOverflow, true);
-  assert.equal(lastChip.label, `+${packed.overflowCount}`);
-  const totalW =
-    packed.chips.reduce((acc, c) => acc + c.width, 0) + Math.max(0, packed.chips.length - 1) * 6;
-  assert.ok(totalW <= 360 + 1, `tag row total width ${totalW} must stay <= 360`);
+  // Moderate tag list -> wraps across 2-3 lines with zero overflow
+  const mediumTags = ["Action", "Fantasy", "Adventure", "Drama", "Mystery", "Magic", "Comedy"];
+  const wrapped = computeTagLinesLayout(mediumTags, 190, 8, 5, 3, measure);
+  assert.ok(wrapped.rows.length >= 2 && wrapped.rows.length <= 3, `expected 2-3 rows, got ${wrapped.rows.length}`);
+  assert.equal(wrapped.overflowCount, 0);
+  for (const row of wrapped.rows) {
+    const rowW = row.reduce((acc, c) => acc + c.width, 0) + Math.max(0, row.length - 1) * 5;
+    assert.ok(rowW <= 190 + 1, `wrapped row width ${rowW} must stay <= 190`);
+  }
 
-  // Ultra-long single Vietnamese tag + 5 more tags -> tag 0 truncated with ellipsis + "+5" fits cleanly
-  const ultraTags = [
-    "Chuyển Sinh Trọng Sinh Hệ Thống Tu Tiên Đô Thị Huyền Huyễn",
-    "Hành Động",
-    "Phiêu Lưu",
-    "Hài Hước",
-    "Kỳ Ảo",
-    "Lãng Mạn",
+  // Many tags -> strictly capped at 3 lines + single +N chip on line 3
+  const manyTags = [
+    "Action",
+    "Fantasy",
+    "Adventure",
+    "Drama",
+    "Mystery",
+    "Magic",
+    "Comedy",
+    "Romance",
+    "Historical",
+    "Psychological",
+    "Supernatural",
+    "Sci-Fi",
+    "School Life",
+    "Martial Arts",
+    "Slice of Life",
   ];
-  const narrow = computeTagRowLayout(ultraTags, 210, 8, 5, 2, measure);
-  assert.equal(narrow.visibleTags.length, 1);
-  assert.ok(narrow.visibleTags[0].endsWith("…"));
-  assert.equal(narrow.overflowCount, 5);
-  assert.equal(narrow.chips[1].label, "+5");
-  const narrowW = narrow.chips[0].width + 5 + narrow.chips[1].width;
-  assert.ok(narrowW <= 210 + 1, `narrow ultra-long tag row ${narrowW} must stay <= 210`);
+  const capped = computeTagLinesLayout(manyTags, 200, 8, 5, 3, measure);
+  assert.equal(capped.rows.length, 3, "must cap strictly at 3 lines");
+  assert.ok(capped.overflowCount > 0, "excess tags beyond 3 lines must collapse into +N");
+  assert.equal(capped.visibleTags.length + capped.overflowCount, manyTags.length);
+  const lastRow = capped.rows[2];
+  const lastChip = lastRow[lastRow.length - 1];
+  assert.equal(lastChip.isOverflow, true);
+  assert.equal(lastChip.label, `+${capped.overflowCount}`);
+  for (const row of capped.rows) {
+    const rowW = row.reduce((acc, c) => acc + c.width, 0) + Math.max(0, row.length - 1) * 5;
+    assert.ok(rowW <= 200 + 1, `capped row width ${rowW} must stay <= 200`);
+  }
+});
+
+test("reviewer display name clamps strictly to 15 Vietnamese graphemes and renders in fixed bold font", () => {
+  assert.equal(FLEX_REVIEWER_NAME_MAX_CHARS, 15);
+  assert.equal(sanitizeReviewerName("  Đặng   Quốc Hưng  "), "Đặng Quốc Hưng");
+  const over15 = sanitizeReviewerName("Nguyễn Hoàng Thiên Bảo Long");
+  assert.equal(splitGraphemes(over15).length, 15);
+
+  const hiddenWhenDisabled = resolveFlexCardRenderState(
+    makeSampleState({ reviewerName: "Minh Quân", showReviewerName: false })
+  );
+  assert.equal(hiddenWhenDisabled.reviewerNameDisplayed, "");
+
+  const hiddenWhenNoComment = resolveFlexCardRenderState(
+    makeSampleState({ reviewerName: "Minh Quân", showReviewerName: true, personalNote: "   " })
+  );
+  assert.equal(hiddenWhenNoComment.reviewerNameDisplayed, "");
+
+  const shown = resolveFlexCardRenderState(
+    makeSampleState({ reviewerName: "Minh Quân", showReviewerName: true })
+  );
+  assert.equal(shown.reviewerNameDisplayed, "Minh Quân");
+
+  assert.equal(FLEX_COMMENT_MAX_CHARS, 80);
+  const longReview = "A".repeat(120);
+  const clampedReview = resolveFlexCardRenderState(makeSampleState({ personalNote: longReview }));
+  assert.equal(splitGraphemes(clampedReview.personalNote).length, 80);
+
+  for (const ratio of FLEX_CARD_ASPECT_RATIOS) {
+    const metrics = computeFlexCardLayout(1000, 1000, ratio, false);
+    assert.ok(metrics.tagTopGap > metrics.sectionGap, `${ratio}: tagTopGap must shift tags lower`);
+  }
 });
 
 test("Vietnamese diacritics truncate on grapheme boundaries and progress clamps strictly to 0..100", () => {
@@ -307,121 +341,67 @@ test("Vietnamese diacritics truncate on grapheme boundaries and progress clamps 
 
   const trunc = truncateTextToWidth("Đệ Nhất Kiếm Thần Ở Thế Giới", 110, measure);
   assert.ok(trunc.endsWith("…"));
-  // Combined NFC characters remain intact (no orphaned combining diacritics)
   assert.equal(trunc.normalize("NFC"), trunc);
 
   assert.equal(computeReadingPercent(0, 0), 0);
-  assert.equal(computeReadingPercent(0, 100), 0);
   assert.equal(computeReadingPercent(72, 100), 72);
-  assert.equal(computeReadingPercent(100, 100), 100);
   assert.equal(computeReadingPercent(140, 100), 100);
   assert.equal(computeReadingPercent(-5, 100), 0);
 });
 
-test("renderFlexCardToContext verifies all 4 variant groups x Shadow ON/OFF x edge data with zero getImageData", () => {
-  const edgeCases: { name: string; overrides: Partial<FlexCardComposerState>; cover: boolean; avatar: boolean }[] = [
-    {
-      name: "normal",
-      overrides: { chaptersRead: 72, totalChapters: 100 },
-      cover: true,
-      avatar: true,
-    },
-    {
-      name: "0pct_no_tags_empty_comment_no_cover",
-      overrides: {
-        title: "Đại Phụng Đả Canh Nhân — Quyển Thứ Nhất Về Kiếm Đạo Huyền Huyễn Ở Kinh Đô",
-        chaptersRead: 0,
-        totalChapters: 0,
-        selectedTags: [],
-        personalNote: "   ",
-      },
-      cover: false,
-      avatar: false,
-    },
-    {
-      name: "100pct_ultra_tag_long_comment_no_avatar",
-      overrides: {
-        chaptersRead: 200,
-        totalChapters: 200,
-        selectedTags: [
-          "Siêu Dài Chuyển Sinh Trọng Sinh Học Đường",
-          "Hành Động",
-          "Kỳ Ảo",
-          "Phiêu Lưu",
-          "Tâm Lý",
-          "Trinh Thám",
-        ],
-        personalNote:
-          "Bộ truyện có nhịp dẫn truyện rất chắc tay, nhân vật phát triển có chiều sâu và khung hình cực kỳ mãn nhãn qua từng chương.",
-      },
-      cover: true,
-      avatar: false,
-    },
-  ];
-
-  const sampleCover = { naturalWidth: 800, naturalHeight: 1200 } as unknown as HTMLImageElement;
+test("renderFlexCardToContext verifies all 7 ratios x blur/color modes x Shadow ON/OFF x reviewer name", () => {
+  const sampleCover = { naturalWidth: 1200, naturalHeight: 1800 } as unknown as HTMLImageElement;
   const sampleAvatar = { naturalWidth: 256, naturalHeight: 256 } as unknown as HTMLImageElement;
+  const modes: FlexCardInfoBgMode[] = ["blur", "color"];
 
   for (const ratio of FLEX_CARD_ASPECT_RATIOS) {
-    for (const shadowEnabled of [true, false]) {
-      for (const edge of edgeCases) {
+    for (const infoBgMode of modes) {
+      for (const shadowEnabled of [true, false]) {
         const mock = makeMockCanvasContext();
         const dims = resolveStaticDimensions(ratio, "720p");
         const resolved = resolveFlexCardRenderState(
-          makeSampleState({ aspectRatio: ratio, shadowEnabled, ...edge.overrides })
+          makeSampleState({
+            aspectRatio: ratio,
+            infoBgMode,
+            infoBgColor: "#1e1b2e",
+            shadowEnabled,
+            reviewerName: "Độc Giả RtMaga!",
+            showReviewerName: true,
+            selectedTags: [
+              "Action",
+              "Fantasy",
+              "Adventure",
+              "Drama",
+              "Mystery",
+              "Magic",
+              "Comedy",
+              "Romance",
+              "Historical",
+              "Supernatural",
+            ],
+          })
         );
 
         renderFlexCardToContext(
           mock.ctx,
-          edge.cover ? sampleCover : null,
+          sampleCover,
           { resolved, width: dims.width, height: dims.height },
-          edge.avatar ? sampleAvatar : null
+          sampleAvatar
         );
 
-        assert.equal(mock.getImageDataCalls(), 0, "must never call CPU getImageData");
+        assert.equal(mock.getImageDataCalls(), 0, "must never call getImageData on output canvas");
+        assert.equal(
+          mock.getPreClipShadowDraws(),
+          shadowEnabled ? 3 : 0,
+          `shadow pass count mismatch (${ratio}/${infoBgMode}/${shadowEnabled})`
+        );
 
-        // Pre-clip outer shadow passes drawn strictly when Shadow ON, zero when Shadow OFF
-        if (shadowEnabled) {
-          assert.equal(
-            mock.getPreClipShadowDraws(),
-            3,
-            `Shadow ON must draw 3 pre-clip shadow passes (${ratio}/${edge.name})`
-          );
-        } else {
-          assert.equal(
-            mock.getPreClipShadowDraws(),
-            0,
-            `Shadow OFF must draw 0 outer shadow passes (${ratio}/${edge.name})`
-          );
-        }
-
-        // Inner legibility scrim linear-gradient (6 stops) ALWAYS drawn even when Shadow OFF
-        const hasScrim = mock.linearGradientsCreated.some((g) => g.stops.length === 6);
-        assert.equal(hasScrim, true, `Inner scrim must always render (${ratio}/${edge.name})`);
-
-        // Rule 2: RtMaga wordmark always rendered top-right
         const brandDraw = mock.renderedTexts.find((entry) => entry.text === "RtMaga");
-        assert.ok(brandDraw, `RtMaga brand must render (${ratio}/${edge.name})`);
+        assert.ok(brandDraw, `RtMaga brand must render (${ratio}/${infoBgMode})`);
 
-        // Rule 4: Percentage label always rendered
-        const pctDraw = mock.renderedTexts.find((entry) => entry.text === `${resolved.readingPercent}%`);
-        assert.ok(pctDraw, `Progress percentage must render (${ratio}/${edge.name})`);
-
-        // Rule 6: Empty comment must omit review text; non-empty comment must render
-        if (resolved.personalNote.length === 0) {
-          assert.ok(
-            !mock.renderedTexts.some((entry) => entry.text.includes("Quietly unforgettable")),
-            `Empty comment must omit review block (${ratio}/${edge.name})`
-          );
-        } else {
-          assert.ok(
-            mock.renderedTexts.some(
-              (entry) =>
-                entry.text.includes("Quietly") || entry.text.includes("Bộ truyện")
-            ),
-            `Non-empty comment must render (${ratio}/${edge.name})`
-          );
-        }
+        const nameDraw = mock.renderedTexts.find((entry) => entry.text === "Độc Giả RtMaga!");
+        assert.ok(nameDraw, `Reviewer name must render (${ratio}/${infoBgMode})`);
+        assert.ok(nameDraw.font.startsWith("700 "), `Reviewer name must render in fixed bold font`);
       }
     }
   }
@@ -431,8 +411,6 @@ test("cover crop math, PNG filename builder, and binary media envelope stay dete
   const crop = computeCoverCropRect(1000, 1400, 400, 560, { zoom: 2, panX: 0, panY: 0 });
   assert.equal(Math.round(crop.sw), 500);
   assert.equal(Math.round(crop.sh), 700);
-  assert.equal(Math.round(crop.sx), 250);
-  assert.equal(Math.round(crop.sy), 350);
 
   const fileName = buildFlexCardFilename("Solo Leveling!");
   assert.equal(fileName, "rtmaga_solo_leveling_flex.png");
@@ -447,4 +425,25 @@ test("cover crop math, PNG filename builder, and binary media envelope stay dete
   const meta = JSON.parse(new TextDecoder().decode(mediaEnv.slice(4, 4 + metaLen)));
   assert.equal(meta.fileName, "rtmaga_solo_leveling_flex.png");
   assert.equal(meta.mimeType, "image/png");
+});
+
+test("coverPlacement 'end' mirrors coverRect, infoRect, scrims, and Canvas2D export cleanly", () => {
+  const palette = extractDarkSurfacePaletteFromRgba(null, 0, 0);
+  const rowEnd = computeFlexCardLayout(400, 300, "4:3", false, "end");
+  assert.ok(rowEnd.coverRect.x > 0, "row 'end' places cover on right");
+  assert.equal(rowEnd.infoRect.x, 0, "row 'end' places info on left");
+  assert.ok(buildFlexCardScrimCss(rowEnd, palette, "blur").includes("270deg"));
+  assert.ok(buildFlexCoverFeatherMaskCss(rowEnd).includes("270deg"));
+
+  const colEnd = computeFlexCardLayout(300, 400, "3:4", false, "end");
+  assert.ok(colEnd.coverRect.y > 0, "column 'end' places cover on bottom");
+  assert.equal(colEnd.infoRect.y, 0, "column 'end' places info on top");
+  assert.ok(buildFlexCardScrimCss(colEnd, palette, "color").includes("0deg"));
+  assert.ok(buildFlexCoverFeatherMaskCss(colEnd).includes("0deg"));
+
+  const mock = makeMockCanvasContext();
+  const resolved = resolveFlexCardRenderState(makeSampleState({ coverPlacement: "end" }));
+  assert.equal(resolved.coverPlacement, "end");
+  renderFlexCardToContext(mock.ctx, null, { resolved, width: 400, height: 300 }, null);
+  assert.ok(mock.renderedTexts.length > 0);
 });

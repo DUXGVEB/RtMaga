@@ -90,7 +90,7 @@ fn json_vec_opt(items: &[String]) -> Option<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if seen.insert(trimmed.to_ascii_lowercase()) {
+        if seen.insert(trimmed.to_lowercase()) {
             compact.push(trimmed);
         }
     }
@@ -615,7 +615,7 @@ impl Database {
     }
 
     /// Sets or clears the per-manga manual reader mode override
-    /// (`None`, `"vertical_strip"`, `"vertical_grouped"`, or `"horizontal"`).
+    /// (`None`, `"vertical_strip"`, or `"vertical_grouped"`; unknown or legacy values clear it).
     ///
     /// # Errors
     ///

@@ -158,7 +158,7 @@
 
   <!-- Hero Paste Box -->
   <section class="flex flex-col items-center gap-3.5 pt-1 text-center">
-    <h1 class="text-2xl font-bold tracking-tight sm:text-[1.75rem]">{t.homeTitle}</h1>
+    <h1 class="sr-only">RtMaga</h1>
     <div class="mt-1 flex w-full justify-center">
       <LinkInput />
     </div>

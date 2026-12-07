@@ -36,7 +36,7 @@
     tabSlide,
     viewReveal,
   } from "../lib/motion";
-  import { aiTranslateStore } from "../lib/stores/aiTranslate.svelte";
+  import { Settings as SettingsIcon } from "lucide-svelte";
   import { appReleaseStore } from "../lib/stores/appRelease.svelte";
   import { deviceEnv } from "../lib/stores/deviceEnv.svelte";
   import { heroTransitionStore } from "../lib/stores/heroTransition.svelte";
@@ -115,7 +115,6 @@
 
   const s = $derived(settingsStore.value);
   const t = $derived(settingsStore.t);
-  const isHorizontal = $derived(s.reader.orientation === "horizontal");
   const navOrder = $derived(normalizeNavOrder(s.ui.navOrder));
   const normalizedQuery = $derived(searchQuery.trim().toLowerCase());
   const isSearching = $derived(normalizedQuery.length > 0);
@@ -191,14 +190,7 @@
     s.theme === "dark" ? t.themeDark : s.theme === "light" ? t.themeLight : t.themeSystem
   );
 
-  const generalSummaryText = $derived(`${activeThemeLabel} · ${activeLanguageLabel}`);
-
   const readerSummaryText = $derived.by(() => {
-    if (isHorizontal) {
-      const dir = s.reader.horizontal.direction === "rtl" ? t.dirRtlShort : t.dirLtrShort;
-      const base = `${t.modeHorizontal} · ${dir} · ${s.reader.horizontal.pagesPerGroup}x`;
-      return s.reader.horizontal.noGapMode ? `${base} · ${t.horizontalNoGapLabel}` : base;
-    }
     const gapText = s.reader.vertical.noGapMode
       ? t.noGapModeLabel
       : `${s.reader.vertical.pageGapPx}px`;
@@ -225,22 +217,8 @@
         : t.a11yOneHandedDefault
   );
 
-  const activeAiEngineLabel = $derived.by(() => {
-    const engine = s.accessibility.translationEngine ?? aiTranslateStore.activeEngine;
-    if (engine === "ai_local") {
-      return aiTranslateStore.tier2Ready ? t.aiPillLocalBadge : t.aiPillGgFallbackBadge;
-    }
-    return t.aiPillGgBadge;
-  });
-
   const accessibilitySummaryText = $derived.by(() => {
-    const parts: string[] = [];
-    if (deviceEnv.isMobile) parts.push(oneHandedLabel);
-    parts.push(activeAiEngineLabel);
-    if (s.accessibility.aiTranslationOverlay) {
-      parts.push(t.a11yStatusReady);
-    }
-    return parts.join(" · ");
+    return deviceEnv.isMobile ? oneHandedLabel : t.settingsTabAccessibility;
   });
 
   const networkSummaryText = $derived.by(() => {
@@ -256,23 +234,15 @@
       : base;
   });
 
-  const systemSummaryText = $derived(
-    `v${appReleaseStore.currentVersion} · ${t.diagnosticsSection}`
-  );
-
   const categories = $derived<SettingsCategoryMeta[]>([
-    { id: "general", label: t.settingsTabGeneral, summary: generalSummaryText },
-    { id: "reader", label: t.settingsTabReader, summary: readerSummaryText },
-    { id: "floating", label: t.settingsTabFloating, summary: floatingSummaryText },
-    { id: "accessibility", label: t.settingsTabAccessibility, summary: accessibilitySummaryText },
-    { id: "network", label: t.settingsTabNetwork, summary: networkSummaryText },
-    { id: "storage", label: t.settingsTabStorage, summary: storageSummaryText },
-    { id: "system", label: t.settingsTabSystem, summary: systemSummaryText },
+    { id: "general", label: t.settingsTabGeneral },
+    { id: "reader", label: t.settingsTabReader },
+    { id: "floating", label: t.settingsTabFloating },
+    { id: "accessibility", label: t.settingsTabAccessibility },
+    { id: "network", label: t.settingsTabNetwork },
+    { id: "storage", label: t.settingsTabStorage },
+    { id: "system", label: t.settingsTabSystem },
   ]);
-
-  const activeCategorySummary = $derived(
-    categories.find((c) => c.id === activeTab)?.summary ?? ""
-  );
 
   function sectionToTab(section: SettingsRouteSection | string): SettingsTabKey {
     switch (section) {
@@ -460,7 +430,7 @@
       anchorId: "settings-reader",
       title: `${t.readerSection} · ${t.readerCatLayout}`,
       subtitle: readerSummaryText,
-      keywords: `${t.readerSection} ${t.readerCatLayout} ${t.readingModeLabel} ${t.readingModeDesc} ${t.noGapModeLabel} ${t.noGapModeDesc} ${t.gapDesc} ${t.verticalMarginDesc} ${t.horizontalDirLabel} ${t.pagesPerGroupLabel} ${t.horizontalNoGapLabel} ${t.centerGroupsLabel} ${t.autoAppendNext} reader trinh doc layout mode vertical horizontal gap no-gap seamless joined dinh lien margin group cuon doc ngang khoang cach le`,
+      keywords: `${t.readerSection} ${t.readerCatLayout} ${t.noGapModeLabel} ${t.noGapModeDesc} ${t.gapDesc} ${t.verticalMarginDesc} ${t.autoAppendNext} reader trinh doc layout mode vertical gap no-gap seamless joined dinh lien margin cuon doc khoang cach le`,
     },
     {
       id: "reader-display",
@@ -476,7 +446,7 @@
       anchorId: "settings-reader-controls",
       title: `${t.readerSection} · ${t.readerCatControls}`,
       subtitle: doubleTapLabel(s.reader.behavior.doubleTapAction),
-      keywords: `${t.readerCatControls} ${t.doubleTapActionLabel} ${t.doubleTapActionDesc} ${t.tapZonesLabel} ${t.tapZonesDesc} ${t.toolbarAutoHideLabel} controls gestures double tap zoom toolbar auto hide dieu khien cham dup thanh cong cu`,
+      keywords: `${t.readerCatControls} ${t.doubleTapActionLabel} ${t.doubleTapActionDesc} ${t.toolbarAutoHideLabel} controls gestures double tap zoom toolbar auto hide dieu khien cham dup thanh cong cu`,
     },
     {
       id: "reader-behavior",
@@ -510,7 +480,7 @@
       anchorId: "settings-accessibility",
       title: t.settingsTabAccessibility,
       subtitle: accessibilitySummaryText,
-      keywords: `${t.settingsTabAccessibility} ${t.a11yOneHandedTitle} ${t.a11yTranslationEngineTitle} ${t.a11yGgTranslateToggleTitle} ${t.a11yLocalAiTranslateToggleTitle} ${t.aiEngineGgLabel} ${t.aiEngineLocalLabel} ${t.a11yBubbleZoomTitle} ${t.a11yAiTranslateTitle} ${t.aiNewCharPromptToggle} ${t.a11yTargetLangTitle} ${t.a11yModelSectionTitle} ${t.a11yOcrEngineTitle} ${t.a11yModelTier2Title} accessibility one handed left right gg translate gg dich ai local bubble zoom ocr qwen tro nang mot tay phong to khung thoai dich dong co dich ngon ngu`,
+      keywords: `${t.settingsTabAccessibility} ${t.a11yOneHandedTitle} accessibility one handed left right tro nang mot tay`,
     },
     {
       id: "network",
@@ -632,7 +602,6 @@
   }
 
   onMount(() => {
-    void aiTranslateStore.init();
     void (async () => {
       try {
         notifPerm = await api.checkNotificationPermission();
@@ -692,9 +661,6 @@
     resettingSection = section;
     try {
       await settingsStore.resetSection(section);
-      if (section === "accessibility") {
-        await aiTranslateStore.refreshStatus();
-      }
     } finally {
       resettingSection = null;
     }
@@ -705,7 +671,6 @@
     resettingAll = true;
     try {
       await settingsStore.resetAll();
-      await aiTranslateStore.refreshStatus();
       showResetAllModal = false;
     } finally {
       resettingAll = false;
@@ -802,18 +767,7 @@
       deletingHidden = false;
     }
   }
-
-  function handleWindowKeydown(e: KeyboardEvent) {
-    if (e.key !== "Escape") return;
-    if (showResetAllModal && !resettingAll) {
-      showResetAllModal = false;
-    } else if (pendingDeleteHidden && !deletingHidden) {
-      pendingDeleteHidden = null;
-    }
-  }
 </script>
-
-<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="settings-shell mx-auto flex w-full min-w-0 max-w-5xl flex-col gap-5 px-4 py-4 sm:px-6 sm:py-6">
   <!-- Header Bar -->
@@ -863,7 +817,6 @@
         <input
           type="text"
           bind:value={searchQuery}
-          placeholder={t.settingsSearchPlaceholder}
           class="w-full bg-transparent text-xs outline-none sm:text-sm"
         />
         {#if searchQuery}
@@ -1025,11 +978,6 @@
               <h2 class="text-lg font-semibold tracking-tight" style="color: var(--text);">
                 {tabLabel(activeTab)}
               </h2>
-              {#if activeCategorySummary}
-                <span class="truncate text-xs" style="color: var(--text-muted);">
-                  {activeCategorySummary}
-                </span>
-              {/if}
             </div>
 
             {#if activeTab === "general"}
@@ -1067,7 +1015,6 @@
               <SettingsAccessibilityView
                 settings={s}
                 {t}
-                {activeLanguageLabel}
                 {resettingSection}
                 onPatch={patch}
                 onResetSection={handleResetSection}
@@ -1275,10 +1222,6 @@
     border-top: 1px solid var(--border);
   }
 
-  .search-hit-row:hover {
-    background-color: var(--surface-hover);
-  }
-
   .sidebar-reset-btn {
     display: inline-flex;
     width: 1.9rem;
@@ -1291,11 +1234,6 @@
     background-color: var(--surface-subtle);
     color: var(--text-muted);
     cursor: pointer;
-  }
-
-  .sidebar-reset-btn:hover {
-    color: var(--text);
-    background-color: var(--surface-hover);
   }
 
   @media (max-height: 540px) {

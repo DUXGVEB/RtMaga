@@ -49,3 +49,17 @@ coverage/
 *.bak
 .DS_Store
 Thumbs.db
+.agents/
+.claude/
+.gemini/
+.idea/
+.specify/
+graphify-out/
+docs/superpowers/
+AGENTS.md
+.cursorignore
+.ignore
+push-clean.ps1
+
+/apk/
+*.apk

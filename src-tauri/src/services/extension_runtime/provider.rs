@@ -333,6 +333,7 @@ fn build_sandboxed_http_client(
         .timeout(RUNTIME_HTTP_REQUEST_TIMEOUT)
         .redirect(redirect_policy);
 
+    let mut proxy_applied = false;
     if let Some((endpoint, allow_fallback)) = proxy_cfg.resolve_for_url(url) {
         match endpoint.sanitized_url() {
             Ok(proxy_url) => {
@@ -346,6 +347,7 @@ fn build_sandboxed_http_client(
                     proxy = proxy.basic_auth(user, endpoint.password.as_deref().unwrap_or(""));
                 }
                 builder = builder.proxy(proxy);
+                proxy_applied = true;
             }
             Err(err) if !allow_fallback => {
                 return Err(ExtensionError::Network {
@@ -354,6 +356,10 @@ fn build_sandboxed_http_client(
             }
             Err(_) => {}
         }
+    }
+
+    if !proxy_applied {
+        builder = builder.no_proxy();
     }
 
     builder.build().map_err(|e| ExtensionError::Internal {

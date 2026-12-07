@@ -44,45 +44,8 @@ struct PreparedChapter {
     payload: PreparedChapterPayload,
 }
 
-/// Opens the native Windows multi-format file picker when clicked directly via IPC fallback.
-/// Returns `Ok(None)` when the user cancels without picking any file.
-///
-/// # Errors
-///
-/// Returns [`AppError`] if a chosen file is invalid or storage fails.
-#[cfg(target_os = "windows")]
-pub(crate) async fn pick_and_import_comics_windows(
-    data_dir: PathBuf,
-    state: &AppState,
-    target_manga_id: Option<i64>,
-) -> Result<Option<MangaView>, AppError> {
-    let picked = tokio::task::spawn_blocking(open_win32_comic_file_dialog)
-        .await
-        .map_err(|e| AppError::Internal {
-            message: format!("file picker task failed: {e}"),
-        })?;
-    if picked.is_empty() {
-        return Ok(None);
-    }
-    let view = import_comic_paths(&data_dir, state, &picked, target_manga_id).await?;
-    Ok(Some(view))
-}
-
-#[cfg(not(target_os = "windows"))]
-#[expect(
-    clippy::unused_async,
-    reason = "matches Windows async IPC command signature; Android uses browser file input chunks"
-)]
-pub(crate) async fn pick_and_import_comics_windows(
-    _data_dir: PathBuf,
-    _state: &AppState,
-    _target_manga_id: Option<i64>,
-) -> Result<Option<MangaView>, AppError> {
-    Ok(None)
-}
-
 /// Initializes a temporary staging file in `<data_dir>/comics/.staging/` for chunked `WebView`
-/// `<input type="file">` uploads (primarily on Android).
+/// `<input type="file">` uploads on Android.
 ///
 /// Accepts all supported comic archives, documents, loose images, and optional folder-relative
 /// paths (e.g. `"MySeries/Chapter 1/001.jpg"` from `webkitRelativePath`).
@@ -995,6 +958,8 @@ pub(crate) async fn load_local_chapter(
             prev,
             next,
             manga_url,
+            is_partial: false,
+            has_signed_urls: false,
         },
         manga_id,
     ))
@@ -1210,127 +1175,5 @@ fn compare_parsed_chapters(a: &ParsedComicChapter, b: &ParsedComicChapter) -> Or
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => natural_cmp(&a.chapter_title, &b.chapter_title),
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn open_win32_comic_file_dialog() -> Vec<PathBuf> {
-    use std::ffi::c_void;
-
-    const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
-    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
-    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
-    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
-    const OFN_EXPLORER: u32 = 0x0008_0000;
-
-    #[repr(C)]
-    struct OpenFileNameW {
-        struct_size: u32,
-        hwnd_owner: *mut c_void,
-        instance: *mut c_void,
-        filter: *const u16,
-        custom_filter: *mut u16,
-        max_cust_filter: u32,
-        filter_index: u32,
-        file: *mut u16,
-        max_file: u32,
-        file_title: *mut u16,
-        max_file_title: u32,
-        initial_dir: *const u16,
-        title: *const u16,
-        flags: u32,
-        file_offset: u16,
-        file_extension: u16,
-        def_ext: *const u16,
-        cust_data: usize,
-        hook: *const c_void,
-        template_name: *const u16,
-        pv_reserved: *mut c_void,
-        dw_reserved: u32,
-        flags_ex: u32,
-    }
-
-    #[link(name = "comdlg32")]
-    unsafe extern "system" {
-        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
-    }
-
-    let filter: Vec<u16> = concat!(
-        "All Supported Comics & Images (*.cbz;*.cbr;*.cb7;*.cbt;*.zip;*.rar;*.7z;*.tar;*.epub;*.pdf;*.jpg;*.jpeg;*.png;*.webp;*.avif)\0",
-        "*.cbz;*.cbr;*.cb7;*.cbt;*.zip;*.rar;*.7z;*.tar;*.epub;*.pdf;*.jpg;*.jpeg;*.png;*.webp;*.avif;*.gif;*.bmp\0",
-        "Comic Archives (*.cbz;*.cbr;*.cb7;*.cbt;*.zip;*.rar;*.7z;*.tar)\0",
-        "*.cbz;*.cbr;*.cb7;*.cbt;*.zip;*.rar;*.7z;*.tar\0",
-        "Ebooks & PDF (*.epub;*.pdf)\0*.epub;*.pdf\0",
-        "Images (*.jpg;*.jpeg;*.png;*.webp;*.avif;*.gif;*.bmp)\0*.jpg;*.jpeg;*.png;*.webp;*.avif;*.gif;*.bmp\0\0"
-    )
-    .encode_utf16()
-    .collect();
-    let title: Vec<u16> = "Select Comic File(s) or Image(s)\0"
-        .encode_utf16()
-        .collect();
-    let def_ext: Vec<u16> = "cbz\0".encode_utf16().collect();
-    let mut file_buf = vec![0_u16; 32_768];
-
-    let struct_sz = u32::try_from(std::mem::size_of::<OpenFileNameW>()).unwrap_or(0);
-    let max_file_u32 = u32::try_from(file_buf.len()).unwrap_or(32_768);
-    let mut ofn = OpenFileNameW {
-        struct_size: struct_sz,
-        hwnd_owner: std::ptr::null_mut(),
-        instance: std::ptr::null_mut(),
-        filter: filter.as_ptr(),
-        custom_filter: std::ptr::null_mut(),
-        max_cust_filter: 0,
-        filter_index: 1,
-        file: file_buf.as_mut_ptr(),
-        max_file: max_file_u32,
-        file_title: std::ptr::null_mut(),
-        max_file_title: 0,
-        initial_dir: std::ptr::null(),
-        title: title.as_ptr(),
-        flags: OFN_EXPLORER
-            | OFN_ALLOWMULTISELECT
-            | OFN_FILEMUSTEXIST
-            | OFN_PATHMUSTEXIST
-            | OFN_NOCHANGEDIR,
-        file_offset: 0,
-        file_extension: 0,
-        def_ext: def_ext.as_ptr(),
-        cust_data: 0,
-        hook: std::ptr::null(),
-        template_name: std::ptr::null(),
-        pv_reserved: std::ptr::null_mut(),
-        dw_reserved: 0,
-        flags_ex: 0,
-    };
-
-    // SAFETY: `ofn` and all referenced UTF-16 buffers outlive the synchronous Win32 modal dialog call.
-    let accepted = unsafe { GetOpenFileNameW(&raw mut ofn) };
-    if accepted == 0 {
-        return Vec::new();
-    }
-
-    parse_multiselect_utf16_buffer(&file_buf)
-}
-
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn parse_multiselect_utf16_buffer(buf: &[u16]) -> Vec<PathBuf> {
-    let mut parts: Vec<String> = Vec::new();
-    let mut start = 0_usize;
-    for (idx, &ch) in buf.iter().enumerate() {
-        if ch == 0 {
-            if idx == start {
-                break;
-            }
-            parts.push(String::from_utf16_lossy(&buf[start..idx]));
-            start = idx + 1;
-        }
-    }
-    match parts.as_slice() {
-        [] => Vec::new(),
-        [single] => vec![PathBuf::from(single)],
-        [dir, files @ ..] => {
-            let base = PathBuf::from(dir);
-            files.iter().map(|f| base.join(f)).collect()
-        }
     }
 }

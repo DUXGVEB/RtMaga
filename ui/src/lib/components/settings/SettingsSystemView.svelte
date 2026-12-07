@@ -27,30 +27,16 @@
 <div in:viewReveal|local={{ duration: 165, y: 6 }} class="flex flex-col gap-5">
   <!-- Version / About Summary -->
   <SettingGroup id="settings-about" title={t.appUpdatesSection}>
-    <SettingRow
-      label={`RtMaga v${appReleaseStore.currentVersion}`}
-      description={appReleaseStore.release?.updateAvailable
-        ? t.releaseAvailableBanner(appReleaseStore.release.latestVersion)
-        : t.settingsUpToDateShort}
-      layout="responsive"
-    >
-      <div class="flex flex-wrap items-center gap-2">
-        {#if appReleaseStore.release?.updateAvailable}
-          <button
-            type="button"
-            onclick={() => appReleaseStore.openPrompt()}
-            class="gpu-press inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
-            style="background-color: var(--accent); color: var(--accent-fg);"
-          >
-            <Download size={12} aria-hidden="true" />
-            <span>v{appReleaseStore.release.latestVersion}</span>
-          </button>
-        {/if}
+    <div class="px-4 py-3.5">
+      <div class="flex min-h-[28px] flex-nowrap items-center gap-2">
+        <span class="min-w-0 truncate whitespace-nowrap text-sm leading-snug font-medium" style="color: var(--text);">
+          RtMaga v{appReleaseStore.currentVersion}
+        </span>
         <button
           type="button"
           onclick={() => appReleaseStore.checkNow()}
           disabled={appReleaseStore.checking}
-          class="setting-btn"
+          class="setting-btn shrink-0 whitespace-nowrap"
         >
           <RefreshCw
             size={12}
@@ -59,8 +45,24 @@
           />
           <span>{t.checkReleaseNow}</span>
         </button>
+        {#if appReleaseStore.release?.updateAvailable}
+          <button
+            type="button"
+            onclick={() => appReleaseStore.openPrompt()}
+            class="gpu-press inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold"
+            style="background-color: var(--accent); color: var(--accent-fg);"
+          >
+            <Download size={12} aria-hidden="true" />
+            <span>v{appReleaseStore.release.latestVersion}</span>
+          </button>
+        {/if}
       </div>
-    </SettingRow>
+      <p class="mt-0.5 text-xs leading-snug" style="color: var(--text-muted);">
+        {appReleaseStore.release?.updateAvailable
+          ? t.releaseAvailableBanner(appReleaseStore.release.latestVersion)
+          : t.settingsUpToDateShort}
+      </p>
+    </div>
   </SettingGroup>
 
   <!-- Progressive Disclosure: Feedback Composer -->
@@ -115,10 +117,6 @@
     font-size: 0.75rem;
     font-weight: 600;
     cursor: pointer;
-  }
-
-  .setting-btn:hover:not(:disabled) {
-    background-color: var(--surface-hover);
   }
 
   .setting-btn:disabled {

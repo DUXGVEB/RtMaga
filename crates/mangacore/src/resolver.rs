@@ -419,6 +419,48 @@ fn inspect_png(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
             detail: "PNG declares zero width or height".to_owned(),
         });
     }
+
+    // Walk PNG chunks to verify byte completeness and presence of the IEND trailer.
+    let mut pos = 8_usize;
+    let mut saw_iend = false;
+    while pos + 12 <= bytes.len() {
+        let chunk_len = usize::try_from(u32::from_be_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]))
+        .map_err(|_| ImageValidationError::TruncatedOrCorrupted {
+            format: "png",
+            detail: "PNG chunk length overflow".to_owned(),
+        })?;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let next = pos
+            .checked_add(12)
+            .and_then(|v| v.checked_add(chunk_len))
+            .ok_or_else(|| ImageValidationError::TruncatedOrCorrupted {
+                format: "png",
+                detail: "PNG chunk bounds overflow".to_owned(),
+            })?;
+        if next > bytes.len() {
+            return Err(ImageValidationError::TruncatedOrCorrupted {
+                format: "png",
+                detail: "truncated PNG chunk payload".to_owned(),
+            });
+        }
+        if chunk_type == b"IEND" {
+            saw_iend = true;
+            break;
+        }
+        pos = next;
+    }
+    if !saw_iend {
+        return Err(ImageValidationError::TruncatedOrCorrupted {
+            format: "png",
+            detail: "PNG truncated before IEND trailer".to_owned(),
+        });
+    }
+
     Ok(ImageHeaderInfo {
         format: DetectedImageFormat::Png,
         width,
@@ -437,6 +479,7 @@ fn inspect_jpeg(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
     let mut pos = 2_usize;
     let mut dims: Option<(u32, u32)> = None;
     let mut saw_sos = false;
+    let mut sos_payload_start = 0_usize;
 
     while pos + 3 < bytes.len() {
         while pos < bytes.len() && bytes[pos] != 0xFF {
@@ -457,12 +500,11 @@ fn inspect_jpeg(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
         if marker == 0xD9 {
             break;
         }
-        if marker == 0xDA {
-            saw_sos = true;
-            break;
-        }
         if pos + 1 >= bytes.len() {
-            break;
+            return Err(ImageValidationError::TruncatedOrCorrupted {
+                format: "jpeg",
+                detail: "truncated JPEG segment length".to_owned(),
+            });
         }
         let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
         if seg_len < 2 || pos + seg_len > bytes.len() {
@@ -470,6 +512,11 @@ fn inspect_jpeg(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
                 format: "jpeg",
                 detail: "truncated JPEG segment marker".to_owned(),
             });
+        }
+        if marker == 0xDA {
+            saw_sos = true;
+            sos_payload_start = pos + seg_len;
+            break;
         }
         if is_jpeg_sof_marker(marker) {
             if seg_len < 7 || pos + 6 >= bytes.len() {
@@ -502,12 +549,58 @@ fn inspect_jpeg(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
         });
     }
 
+    // Verify complete entropy scan followed by JPEG EOI (`0xFF 0xD9`), skipping byte-stuffed `0xFF 0x00`.
+    if !jpeg_has_eoi_marker(bytes, sos_payload_start) {
+        return Err(ImageValidationError::TruncatedOrCorrupted {
+            format: "jpeg",
+            detail: "JPEG truncated before EOI marker (0xFFD9)".to_owned(),
+        });
+    }
+
     Ok(ImageHeaderInfo {
         format: DetectedImageFormat::Jpeg,
         width,
         height,
         byte_len: bytes.len(),
     })
+}
+
+fn jpeg_has_eoi_marker(bytes: &[u8], start: usize) -> bool {
+    let mut scan_pos = start;
+    while scan_pos + 1 < bytes.len() {
+        if bytes[scan_pos] == 0xFF {
+            let mut next_pos = scan_pos + 1;
+            while next_pos < bytes.len() && bytes[next_pos] == 0xFF {
+                next_pos += 1;
+            }
+            if next_pos >= bytes.len() {
+                break;
+            }
+            let marker = bytes[next_pos];
+            if marker == 0xD9 {
+                return bytes.len().saturating_sub(next_pos + 1) <= 64;
+            }
+            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) || marker == 0xD8
+            {
+                scan_pos = next_pos + 1;
+                continue;
+            }
+            if next_pos + 2 >= bytes.len() {
+                break;
+            }
+            let seg_len = usize::from(u16::from_be_bytes([
+                bytes[next_pos + 1],
+                bytes[next_pos + 2],
+            ]));
+            if seg_len < 2 || next_pos + 1 + seg_len > bytes.len() {
+                break;
+            }
+            scan_pos = next_pos + 1 + seg_len;
+        } else {
+            scan_pos += 1;
+        }
+    }
+    false
 }
 
 const fn is_jpeg_sof_marker(marker: u8) -> bool {
@@ -524,7 +617,30 @@ fn inspect_webp(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
             detail: "truncated WebP RIFF header".to_owned(),
         });
     }
+    let riff_payload =
+        usize::try_from(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]))
+            .unwrap_or(usize::MAX);
+    let expected_total = riff_payload.saturating_add(8);
+    if riff_payload < 12 || bytes.len() < expected_total {
+        return Err(ImageValidationError::TruncatedOrCorrupted {
+            format: "webp",
+            detail: format!(
+                "truncated WebP payload (expected {expected_total} bytes, got {})",
+                bytes.len()
+            ),
+        });
+    }
     let chunk = &bytes[12..16];
+    let first_chunk_len = usize::try_from(u32::from_le_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19],
+    ]))
+    .unwrap_or(usize::MAX);
+    if 20_usize.saturating_add(first_chunk_len) > bytes.len() {
+        return Err(ImageValidationError::TruncatedOrCorrupted {
+            format: "webp",
+            detail: "truncated WebP primary chunk".to_owned(),
+        });
+    }
     let (width, height) = if chunk == b"VP8 " {
         if bytes.len() < 30 || bytes[23] != 0x9D || bytes[24] != 0x01 || bytes[25] != 0x2A {
             return Err(ImageValidationError::TruncatedOrCorrupted {
@@ -578,7 +694,7 @@ fn inspect_webp(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
 }
 
 fn inspect_gif(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
-    if bytes.len() < 14 {
+    if bytes.len() < 20 {
         return Err(ImageValidationError::TruncatedOrCorrupted {
             format: "gif",
             detail: "truncated GIF logical screen descriptor".to_owned(),
@@ -590,6 +706,18 @@ fn inspect_gif(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
         return Err(ImageValidationError::TruncatedOrCorrupted {
             format: "gif",
             detail: "GIF declares zero dimensions".to_owned(),
+        });
+    }
+    let tail_start = bytes.len().saturating_sub(16);
+    let has_trailer = bytes[tail_start..]
+        .iter()
+        .rev()
+        .find(|&&b| b != 0x00)
+        .is_some_and(|&b| b == 0x3B);
+    if !has_trailer {
+        return Err(ImageValidationError::TruncatedOrCorrupted {
+            format: "gif",
+            detail: "GIF truncated before 0x3B trailer".to_owned(),
         });
     }
     Ok(ImageHeaderInfo {
@@ -605,6 +733,27 @@ fn inspect_bmp(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
         return Err(ImageValidationError::TruncatedOrCorrupted {
             format: "bmp",
             detail: "truncated BMP DIB header".to_owned(),
+        });
+    }
+    let declared_size =
+        usize::try_from(u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]])).unwrap_or(0);
+    let pixel_offset = usize::try_from(u32::from_le_bytes([
+        bytes[10], bytes[11], bytes[12], bytes[13],
+    ]))
+    .unwrap_or(0);
+    if pixel_offset < 26 || pixel_offset >= bytes.len() {
+        return Err(ImageValidationError::TruncatedOrCorrupted {
+            format: "bmp",
+            detail: "invalid BMP pixel offset".to_owned(),
+        });
+    }
+    if declared_size > 0 && bytes.len() < declared_size {
+        return Err(ImageValidationError::TruncatedOrCorrupted {
+            format: "bmp",
+            detail: format!(
+                "truncated BMP payload (declared {declared_size} bytes, got {})",
+                bytes.len()
+            ),
         });
     }
     let width = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
@@ -625,31 +774,102 @@ fn inspect_bmp(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
 }
 
 fn inspect_isobmff(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
-    let major = &bytes[8..12];
-    let is_avif_brand = matches!(
-        major,
-        b"avif" | b"avis" | b"mif1" | b"msf1" | b"heic" | b"heix"
-    ) || bytes[12..bytes.len().min(48)]
-        .windows(4)
-        .any(|w| w == b"avif" || w == b"avis");
-    if !is_avif_brand {
-        return Err(ImageValidationError::UnsupportedFormat {
-            hint: format!("ISO BMFF container with non-AVIF brand {major:?}"),
-        });
-    }
     if bytes.len() < 32 {
         return Err(ImageValidationError::TruncatedOrCorrupted {
             format: "avif",
             detail: "truncated AVIF container".to_owned(),
         });
     }
-    let (width, height) = find_ispe_dimensions(bytes).unwrap_or((0, 0));
+    let ftyp_size =
+        usize::try_from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])).unwrap_or(0);
+    if ftyp_size < 16 || ftyp_size > bytes.len() {
+        return Err(ImageValidationError::TruncatedOrCorrupted {
+            format: "avif",
+            detail: "truncated ISO BMFF ftyp box".to_owned(),
+        });
+    }
+    let major = &bytes[8..12];
+    let compat_brands = &bytes[16..ftyp_size];
+    let has_avif_compat = compat_brands
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|brand| brand == b"avif" || brand == b"avis");
+    let is_avif_brand = matches!(major, b"avif" | b"avis")
+        || (matches!(major, b"mif1" | b"msf1") && has_avif_compat);
+    if !is_avif_brand {
+        return Err(ImageValidationError::UnsupportedFormat {
+            hint: format!("ISO BMFF container with non-AVIF brand {major:?}"),
+        });
+    }
+
+    // Walk top-level boxes to confirm complete container (no truncated box + mdat present).
+    let mut pos = 0_usize;
+    let mut saw_mdat = false;
+    while pos + 8 <= bytes.len() {
+        let (box_size, header_len) =
+            read_isobmff_box_size(bytes, pos, bytes.len()).ok_or_else(|| {
+                ImageValidationError::TruncatedOrCorrupted {
+                    format: "avif",
+                    detail: "truncated AVIF box header".to_owned(),
+                }
+            })?;
+        if box_size < header_len || pos.saturating_add(box_size) > bytes.len() {
+            return Err(ImageValidationError::TruncatedOrCorrupted {
+                format: "avif",
+                detail: "truncated AVIF container box".to_owned(),
+            });
+        }
+        if &bytes[pos + 4..pos + 8] == b"mdat" && box_size > header_len {
+            saw_mdat = true;
+        }
+        pos += box_size;
+    }
+    if !saw_mdat {
+        return Err(ImageValidationError::TruncatedOrCorrupted {
+            format: "avif",
+            detail: "AVIF container missing mdat image payload".to_owned(),
+        });
+    }
+    let Some((width, height)) = find_ispe_dimensions(bytes) else {
+        return Err(ImageValidationError::TruncatedOrCorrupted {
+            format: "avif",
+            detail: "AVIF missing ispe image dimensions".to_owned(),
+        });
+    };
     Ok(ImageHeaderInfo {
         format: DetectedImageFormat::Avif,
         width,
         height,
         byte_len: bytes.len(),
     })
+}
+
+fn read_isobmff_box_size(bytes: &[u8], pos: usize, end: usize) -> Option<(usize, usize)> {
+    if pos + 8 > end || pos + 8 > bytes.len() {
+        return None;
+    }
+    let size_u32 = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+    if size_u32 == 0 {
+        Some((end.saturating_sub(pos), 8))
+    } else if size_u32 == 1 {
+        if pos + 16 > end || pos + 16 > bytes.len() {
+            return None;
+        }
+        let large = u64::from_be_bytes([
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+            bytes[pos + 12],
+            bytes[pos + 13],
+            bytes[pos + 14],
+            bytes[pos + 15],
+        ]);
+        Some((usize::try_from(large).ok()?, 16))
+    } else {
+        Some((usize::try_from(size_u32).ok()?, 8))
+    }
 }
 
 fn find_ispe_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -663,40 +883,29 @@ fn scan_isobmff_range(bytes: &[u8], start: usize, end: usize, depth: u8) -> Opti
     }
     let mut pos = start;
     while pos + 8 <= end && pos + 8 <= bytes.len() {
-        let size_u32 =
-            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
-        let box_size = if size_u32 == 0 {
-            end.saturating_sub(pos)
-        } else {
-            usize::try_from(size_u32).ok()?
+        let Some((box_size, header_len)) = read_isobmff_box_size(bytes, pos, end) else {
+            break;
         };
-        if box_size < 8 || pos.saturating_add(box_size) > end {
+        if box_size < header_len || pos.saturating_add(box_size) > end {
             break;
         }
         let kind = &bytes[pos + 4..pos + 8];
-        if kind == b"ispe" && box_size >= 20 {
-            let w = u32::from_be_bytes([
-                bytes[pos + 12],
-                bytes[pos + 13],
-                bytes[pos + 14],
-                bytes[pos + 15],
-            ]);
-            let h = u32::from_be_bytes([
-                bytes[pos + 16],
-                bytes[pos + 17],
-                bytes[pos + 18],
-                bytes[pos + 19],
-            ]);
+        if kind == b"ispe" && box_size >= header_len + 12 {
+            let p = pos + header_len;
+            let w = u32::from_be_bytes([bytes[p + 4], bytes[p + 5], bytes[p + 6], bytes[p + 7]]);
+            let h = u32::from_be_bytes([bytes[p + 8], bytes[p + 9], bytes[p + 10], bytes[p + 11]]);
             if w > 0 && h > 0 {
                 return Some((w, h));
             }
         }
-        if kind == b"meta" && box_size > 12 {
-            if let Some(d) = scan_isobmff_range(bytes, pos + 12, pos + box_size, depth + 1) {
+        if kind == b"meta" && box_size > header_len + 4 {
+            if let Some(d) =
+                scan_isobmff_range(bytes, pos + header_len + 4, pos + box_size, depth + 1)
+            {
                 return Some(d);
             }
         } else if matches!(kind, b"iprp" | b"ipco")
-            && let Some(d) = scan_isobmff_range(bytes, pos + 8, pos + box_size, depth + 1)
+            && let Some(d) = scan_isobmff_range(bytes, pos + header_len, pos + box_size, depth + 1)
         {
             return Some(d);
         }
@@ -718,5 +927,81 @@ fn sniff_unsupported_hint(bytes: &[u8]) -> String {
         "JSON payload returned instead of image bytes".to_owned()
     } else {
         "payload header does not match JPEG, PNG, WebP, GIF, BMP, or AVIF".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_jpeg_with_eoi() -> Vec<u8> {
+        // SOI + SOF0 (800x1024) + SOS + minimal entropy payload + EOI
+        vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x04, 0x00, 0x03, 0x20, 0x01, 0x01, 0x11,
+            0x00, // SOF0 800x1024
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
+            0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x11, 0x22, 0x33, // entropy scan
+            0xFF, 0xD9, // EOI
+        ]
+    }
+
+    #[test]
+    fn rejects_truncated_jpeg_without_eoi_and_accepts_complete_jpeg() {
+        let complete = minimal_jpeg_with_eoi();
+        let truncated = &complete[..complete.len() - 2];
+        assert!(
+            matches!(
+                inspect_image_bytes(truncated),
+                Err(ImageValidationError::TruncatedOrCorrupted { format: "jpeg", .. })
+            ),
+            "truncated 800x1024 JPEG without 0xFFD9 must be rejected"
+        );
+        let info = inspect_image_bytes(&complete).expect("complete JPEG must pass");
+        assert_eq!(info.format, DetectedImageFormat::Jpeg);
+        assert_eq!((info.width, info.height), (800, 1024));
+    }
+
+    #[test]
+    fn rejects_truncated_png_webp_gif_and_misclassified_heic() {
+        // PNG missing IEND
+        let trunc_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\x20\x00\x00\x04\xb0\x08\x02\x00\x00\x00\x00\x00\x00\x00";
+        assert!(matches!(
+            inspect_image_bytes(trunc_png),
+            Err(ImageValidationError::TruncatedOrCorrupted { format: "png", .. })
+        ));
+
+        // WebP with declared RIFF length larger than buffer
+        let mut trunc_webp = Vec::new();
+        trunc_webp.extend_from_slice(b"RIFF");
+        trunc_webp.extend_from_slice(&500_u32.to_le_bytes());
+        trunc_webp.extend_from_slice(b"WEBP");
+        trunc_webp.extend_from_slice(b"VP8 ");
+        trunc_webp.extend_from_slice(&400_u32.to_le_bytes());
+        trunc_webp.extend_from_slice(&[0, 0, 0, 0x9D, 0x01, 0x2A, 0x20, 0x03, 0x00, 0x04]);
+        assert!(matches!(
+            inspect_image_bytes(&trunc_webp),
+            Err(ImageValidationError::TruncatedOrCorrupted { format: "webp", .. })
+        ));
+
+        // GIF missing 0x3B trailer
+        let mut trunc_gif = b"GIF89a".to_vec();
+        trunc_gif.extend_from_slice(&200_u16.to_le_bytes());
+        trunc_gif.extend_from_slice(&200_u16.to_le_bytes());
+        trunc_gif.extend_from_slice(&[0x00, 0x00, 0x00, 0x2C, 0, 0, 0, 0, 10, 0, 10, 0, 0]);
+        assert!(matches!(
+            inspect_image_bytes(&trunc_gif),
+            Err(ImageValidationError::TruncatedOrCorrupted { format: "gif", .. })
+        ));
+
+        // HEIC must not be accepted as AVIF
+        let mut heic = Vec::new();
+        heic.extend_from_slice(&24_u32.to_be_bytes());
+        heic.extend_from_slice(b"ftypheic\x00\x00\x00\x00heicmif1");
+        heic.extend_from_slice(&[0_u8; 16]);
+        assert!(matches!(
+            inspect_image_bytes(&heic),
+            Err(ImageValidationError::UnsupportedFormat { .. })
+        ));
     }
 }

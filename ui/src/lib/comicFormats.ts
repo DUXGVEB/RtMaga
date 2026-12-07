@@ -1,5 +1,3 @@
-import type { DialogFilter } from "@tauri-apps/plugin-dialog";
-
 export const COMIC_ARCHIVE_EXTENSIONS = [
   "cbz",
   "zip",
@@ -35,29 +33,6 @@ export const ALL_SUPPORTED_UPLOAD_EXTENSIONS = [
   ...ALL_SUPPORTED_COMIC_EXTENSIONS,
   ...BACKUP_EXTENSIONS,
 ] as const;
-
-export const COMIC_DIALOG_FILTERS: DialogFilter[] = [
-  {
-    name: "All Supported Comics, Images & Backups",
-    extensions: [...ALL_SUPPORTED_COMIC_EXTENSIONS, "tachibk"],
-  },
-  {
-    name: "External Backups (TACHIBK, PROTO.GZ)",
-    extensions: [...BACKUP_EXTENSIONS],
-  },
-  {
-    name: "Comic Archives (CBZ, CBR, CB7, CBT, ZIP, RAR, 7z, TAR)",
-    extensions: [...COMIC_ARCHIVE_EXTENSIONS],
-  },
-  {
-    name: "Ebooks & Documents (EPUB, PDF)",
-    extensions: [...COMIC_DOC_EXTENSIONS],
-  },
-  {
-    name: "Images (JPG, PNG, WebP, AVIF, GIF, BMP)",
-    extensions: [...COMIC_IMAGE_EXTENSIONS],
-  },
-];
 
 /**
  * Broad accept string for WebView `<input type="file">`.

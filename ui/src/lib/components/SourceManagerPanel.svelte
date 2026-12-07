@@ -162,22 +162,8 @@
       }
       return false;
     });
-    const onKeydown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      if (editTarget && !savingEdit) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        editTarget = null;
-      } else if (addModalOpen && !addingSource) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        addModalOpen = false;
-      }
-    };
-    window.addEventListener("keydown", onKeydown, { capture: true });
     return () => {
       unregisterBack();
-      window.removeEventListener("keydown", onKeydown, { capture: true });
     };
   });
 
@@ -726,28 +712,18 @@
       ? searchResult.groups.reduce((sum, g) => sum + g.entries.length, 0)
       : 0
   );
+  /** Opens the Add Source dialog; used by the Settings header inline button. */
+  export function openAddModal() {
+    if (!modalGuard.canAct()) return;
+    modalGuard.lock();
+    addModalOpen = true;
+  }
 </script>
 
 <div class="flex flex-col gap-4">
   {#if scope === "supplemental"}
     <!-- Minimal Supplemental Sources (Settings > Network & LAN > Additional Sources):
          NO tag-filtering, NO search/filter clutter, NO CMS/disabled badges — ONLY Name + URL + minimal actions -->
-    <div class="flex items-center justify-end">
-      <button
-        type="button"
-        use:pressable
-        onclick={() => {
-          if (!modalGuard.canAct()) return;
-          modalGuard.lock();
-          addModalOpen = true;
-        }}
-        class="btn-3d btn-3d-accent inline-flex min-h-[36px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold"
-      >
-        <Plus size={14} />
-        <span>{t.sourcesAddBtn}</span>
-      </button>
-    </div>
-
     {#if loadingSources}
       <div class="flex flex-col gap-2">
         {#each Array(2) as _, i (i)}
@@ -1116,7 +1092,12 @@
     </div>
   {:else}
     <!-- Unified Brand-Agnostic Extension & Repository Import Panel -->
-    <ExtensionImportPanel />
+    <ExtensionImportPanel
+      onSourceAdded={() => {
+        libraryCache.invalidateSources();
+        void loadSources(false);
+      }}
+    />
 
     <!-- Collapsible Japanese Official Free Portals (collapsed by default) -->
     <section

@@ -45,8 +45,11 @@ const PHONE_SPAM_RE = /(?:\+?\d[\s.-]?){9,13}/;
 
 export function sanitizeTagLabel(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  const trimmed = raw.replace(/\s+/g, " ").trim();
-  if (!trimmed || trimmed.length > 48) return null;
+  const trimmed = raw.normalize("NFC").replace(/\s+/g, " ").trim();
+  const charCount = [...trimmed].length;
+  if (charCount === 0 || charCount > 48) return null;
+  const hasCjk = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/.test(trimmed);
+  if (!hasCjk && charCount < 2) return null;
   if (trimmed.startsWith("@") || trimmed.includes("://")) return null;
   if (URL_OR_HANDLE_RE.test(trimmed)) return null;
   if (DOMAIN_TLD_RE.test(trimmed)) return null;

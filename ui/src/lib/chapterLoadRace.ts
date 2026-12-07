@@ -44,6 +44,14 @@ export function isStaleChapterLoad(generation: number, currentGeneration: number
   return generation !== currentGeneration;
 }
 
+/** Process-lifetime monotonic request ID generator preventing cross-mount IPC abort collisions. */
+let globalChapterRequestSeq = 0;
+
+export function nextChapterRequestId(): number {
+  globalChapterRequestSeq += 1;
+  return globalChapterRequestSeq;
+}
+
 /**
  * Decides whether a chapter-load rejection should be silently discarded.
  * Used by the Reader catch handler so only benign cancellations are suppressed.

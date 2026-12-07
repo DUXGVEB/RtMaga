@@ -211,7 +211,7 @@
   <label class="flex flex-col gap-1.5">
     <span class="font-medium">{t.feedbackDescLabel}</span>
     <textarea
-      rows="4"
+      rows="5"
       bind:value={description}
       placeholder={t.feedbackDescPlaceholder}
       class="w-full rounded-xl border p-3 text-xs outline-none"

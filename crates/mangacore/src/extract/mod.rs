@@ -1,7 +1,11 @@
 //! Adaptive comic content extraction strategies (Native HTML and Structured Data / APIs).
 
+pub mod api_probe;
 pub mod html;
+pub mod js_deobfuscate;
+pub mod sequence_probe;
 pub mod structured;
+pub mod variants;
 
 pub use html::{
     HtmlExtractionOutput, HtmlMinimumPolicy, extract_chapter_html_adaptive,

@@ -47,6 +47,14 @@ export interface FlipMorphFrame {
   isIdentity: boolean;
 }
 
+export interface SlideUpFrame {
+  translateY: number;
+  shellOpacity: number;
+  chromeOpacity: number;
+  transformCss: string;
+  isIdentity: boolean;
+}
+
 export interface UnderlyingDetailsState {
   progress: number;
   scale: number;
@@ -323,6 +331,30 @@ export function computeFlipMorphTransform(
 }
 
 /**
+ * Computes GPU-composited upward slide-in transform (`translate3d(0, dy, 0)`) from `progress = 0`
+ * (off-screen below by `travelPx`) to `progress = 1` (settled at `0px`).
+ */
+export function computeSlideUpTransform(progress: number, travelPx = 560): SlideUpFrame {
+  const p = Number.isFinite(progress) ? progress : 1;
+  const clampedP = clamp(p, 0, 1);
+  const safeTravel = Math.max(48, Number.isFinite(travelPx) ? travelPx : 560);
+  const translateY = Math.max(-24, (1 - p) * safeTravel);
+  const shellOpacity = clamp(clampedP * 2.4, 0, 1);
+  const chromeOpacity = smoothstep(0.12, 0.72, clampedP);
+  const isIdentity = Math.abs(p - 1) <= 1e-4 && Math.abs(translateY) <= 0.25;
+
+  return {
+    translateY: isIdentity ? 0 : translateY,
+    shellOpacity: isIdentity ? 1 : shellOpacity,
+    chromeOpacity: isIdentity ? 1 : chromeOpacity,
+    transformCss: isIdentity
+      ? "translate3d(0px, 0px, 0)"
+      : `translate3d(0px, ${translateY.toFixed(2)}px, 0)`,
+    isIdentity,
+  };
+}
+
+/**
  * Computes the underlying Manga details view depth transform (`scale(1 -> 0.95)`),
  * subtle iOS corner rounding (`0 -> 16px`), and dimmed scrim opacity (`0 -> 0.48`)
  * driven in exact lockstep with the Flex modal spring progress `p`.
@@ -574,5 +606,852 @@ export function computeChromaticAberration(
     edgeCyanTransformCss: `translate3d(${cyanOffsetX.toFixed(3)}px, ${cyanOffsetY.toFixed(3)}px, 0)`,
     titleRedTransformCss: `translate3d(${titleRedOffsetX.toFixed(3)}px, ${titleRedOffsetY.toFixed(3)}px, 0)`,
     titleCyanTransformCss: `translate3d(${titleCyanOffsetX.toFixed(3)}px, ${titleCyanOffsetY.toFixed(3)}px, 0)`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Island 3-Pass Dual-Track Presentation Engine
+// ---------------------------------------------------------------------------
+
+export const DYNAMIC_ISLAND_SPEC = Object.freeze({
+  perspectivePx: 760,
+  perspectiveOriginXPct: 50,
+  perspectiveOriginYPct: 65,
+  squircleExponentN: 4,
+  squircleRadiusRatio: 0.22,
+  openDurationMs: 750,
+  closeDurationMs: 600,
+  closeUiCutoffMs: 33,
+  glassRevealDurationMs: 180,
+  snapDetachGapPx: 3.5,
+  sminKOpenStartPx: 28,
+  sminKPreSnapPx: 18,
+  sminKCloseMinPx: 24,
+  sminKCloseMaxPx: 34,
+  maxRotateYOpenDeg: 36,
+  maxRotateYCloseDeg: 42,
+  maxRotateZDeg: -3.5,
+  peakDeltaP: 0.55,
+  openSprings: {
+    pillHeight: { stiffness: 420, damping: 40, delayMs: 0 },
+    cardX: { stiffness: 280, damping: 33, delayMs: 0 },
+    cardWidth: { stiffness: 260, damping: 32, delayMs: 25 },
+    cardY: { stiffness: 260, damping: 32, delayMs: 35 },
+    cardHeight: { stiffness: 320, damping: 35, delayMs: 115 },
+    cardFlip: { stiffness: 300, damping: 34, delayMs: 0 },
+    saveSlide: { stiffness: 450, damping: 42, delayMs: 0 },
+  },
+  closeSprings: {
+    cardHeight: { stiffness: 460, damping: 42, delayMs: 0 },
+    cardWidth: { stiffness: 420, damping: 40, delayMs: 55 },
+    cardX: { stiffness: 420, damping: 40, delayMs: 55 },
+    cardY: { stiffness: 420, damping: 40, delayMs: 45 },
+    pillRecoil: { stiffness: 520, damping: 45, delayMs: 85 },
+    cardFlip: { stiffness: 420, damping: 40, delayMs: 0 },
+    saveSlide: { stiffness: 1400, damping: 74, delayMs: 0 },
+  },
+});
+
+export interface DynamicIslandTilt {
+  deltaP: number;
+  rotateYDeg: number;
+  rotateZDeg: number;
+}
+
+export interface DynamicIslandPass1State {
+  active: boolean;
+  showProxyCard: boolean;
+  pillOpacity: number;
+  silhouetteOpacity: number;
+  pillRect: RectLike;
+  proxyCardRect: RectLike;
+  separationPx: number;
+  sminKPx: number;
+  squircleRadiusPx: number;
+  cardTiltZDeg: number;
+}
+
+export interface DynamicIslandPass2State {
+  visible: boolean;
+  opacity: number;
+  glassReveal: number;
+  blackVeilOpacity: number;
+  flipDeg: number;
+  showingBackFace: boolean;
+  perspectivePx: number;
+  perspectiveOriginCss: string;
+  transformOriginCss: string;
+  transformCss: string;
+  squircleClipPathCss: string;
+  squircleRadiusPx: number;
+  cardRect: RectLike;
+  tilt: DynamicIslandTilt;
+}
+
+export interface DynamicIslandPass3State {
+  coverOpacity: number;
+  headerOpacity: number;
+  headerBlurPx: number;
+  lowerOpacity: number;
+  lowerBlurPx: number;
+  lowerTranslateYPx: number;
+  saveSlideProgress: number;
+  saveBarOpacity: number;
+  saveBarTranslateYPx: number;
+}
+
+export interface DynamicIslandState {
+  mode: "open" | "close";
+  handoffMode: "metaball" | "glass";
+  closeStage: "none" | "retract-save" | "retract-card";
+  phaseElapsedMs: number;
+  cardCloseElapsedMs: number;
+  glassElapsedMs: number;
+  cutoffElapsedMs: number;
+  pillFadeElapsedMs: number;
+  pillOpacity: number;
+  glassReveal: number;
+  uiOpacity: number;
+  pW: SpringState;
+  pH: SpringState;
+  pX: SpringState;
+  pY: SpringState;
+  pPill: SpringState;
+  pFlip: SpringState;
+  pSave: SpringState;
+  settled: boolean;
+}
+
+export interface DynamicIslandStepResult {
+  state: DynamicIslandState;
+  progress: number;
+  backdropOpacity: number;
+  pass1: DynamicIslandPass1State;
+  pass2: DynamicIslandPass2State;
+  pass3: DynamicIslandPass3State;
+}
+
+/**
+ * Inigo Quilez polynomial smooth-minimum for metaball SDF union.
+ */
+export function polynomialSmin(a: number, b: number, k: number): number {
+  if (!Number.isFinite(k) || k <= 0.001) {
+    return Math.min(a, b);
+  }
+  const h = Math.max(k - Math.abs(a - b), 0) / k;
+  return Math.min(a, b) - h * h * k * 0.25;
+}
+
+/**
+ * Dynamic `smin` smoothing radius `k(sep)` that tapers cleanly to `0` at `sep >= 3.5px`
+ * to prevent taffy/gum-stretch artifacts on detachment, and ramps `[24, 34]px` on refusion.
+ */
+export function computeDynamicMetaballK(
+  sepPx: number,
+  mode: "open" | "close",
+  kBase?: number
+): number {
+  if (mode === "open") {
+    const base = kBase ?? DYNAMIC_ISLAND_SPEC.sminKOpenStartPx;
+    if (sepPx >= DYNAMIC_ISLAND_SPEC.snapDetachGapPx) return 0;
+    const taper = 1 - smoothstep(-6, DYNAMIC_ISLAND_SPEC.snapDetachGapPx, sepPx);
+    return Math.max(0, base * taper);
+  }
+  if (sepPx >= DYNAMIC_ISLAND_SPEC.snapDetachGapPx) return 0;
+  const fusionT = smoothstep(DYNAMIC_ISLAND_SPEC.snapDetachGapPx, -18, sepPx);
+  return (
+    DYNAMIC_ISLAND_SPEC.sminKCloseMinPx +
+    (DYNAMIC_ISLAND_SPEC.sminKCloseMaxPx - DYNAMIC_ISLAND_SPEC.sminKCloseMinPx) * fusionT
+  );
+}
+
+/**
+ * Signed distance to a 2D superellipse squircle centered at origin (`n = 4.0`).
+ */
+export function sdSquircle2D(
+  px: number,
+  py: number,
+  halfW: number,
+  halfH: number,
+  radius: number,
+  exponentN = DYNAMIC_ISLAND_SPEC.squircleExponentN
+): number {
+  const r = clamp(radius, 0, Math.min(halfW, halfH));
+  const qx = Math.abs(px) - (halfW - r);
+  const qy = Math.abs(py) - (halfH - r);
+  const mx = Math.max(qx, 0);
+  const my = Math.max(qy, 0);
+  const n = Math.max(2, exponentN);
+  const outside = Math.pow(Math.pow(mx, n) + Math.pow(my, n), 1 / n);
+  const inside = Math.min(Math.max(qx, qy), 0);
+  return outside + inside - r;
+}
+
+const squircleClipCache = new Map<string, string>();
+
+/**
+ * Generates a continuous iOS superellipse (`n = 4`) CSS `clip-path: polygon(...)` string
+ * in percentage coordinates for crisp GPU-accelerated squircle clipping.
+ */
+export function buildSquircleClipPathCss(
+  width: number,
+  height: number,
+  radius: number,
+  exponentN = DYNAMIC_ISLAND_SPEC.squircleExponentN,
+  segmentsPerCorner = 10
+): string {
+  const w = Math.max(1, width);
+  const h = Math.max(1, height);
+  const r = clamp(radius, 1, Math.min(w, h) * 0.5);
+  const n = Math.max(2, exponentN);
+  const steps = Math.max(4, Math.round(segmentsPerCorner));
+  const cacheKey = `${Math.round((w / h) * 20)}:${Math.round((r / Math.min(w, h)) * 100)}:${n}:${steps}`;
+  const cached = squircleClipCache.get(cacheKey);
+  if (cached) return cached;
+  const pts: string[] = [];
+
+  const pushPt = (x: number, y: number) => {
+    const xp = clamp((x / w) * 100, 0, 100).toFixed(2);
+    const yp = clamp((y / h) * 100, 0, 100).toFixed(2);
+    pts.push(`${xp}% ${yp}%`);
+  };
+
+  // Top-right corner: angle 0 -> pi/2 from center (w - r, r)
+  for (let i = 0; i <= steps; i += 1) {
+    const theta = (i / steps) * (Math.PI / 2);
+    const cx = Math.pow(Math.cos(theta), 2 / n);
+    const cy = Math.pow(Math.sin(theta), 2 / n);
+    pushPt(w - r + r * cx, r - r * cy);
+  }
+  // Top-left corner: angle pi/2 -> pi from center (r, r)
+  for (let i = 0; i <= steps; i += 1) {
+    const theta = (i / steps) * (Math.PI / 2);
+    const cx = Math.pow(Math.sin(theta), 2 / n);
+    const cy = Math.pow(Math.cos(theta), 2 / n);
+    pushPt(r - r * cx, r - r * cy);
+  }
+  // Bottom-left corner: angle pi -> 3pi/2 from center (r, h - r)
+  for (let i = 0; i <= steps; i += 1) {
+    const theta = (i / steps) * (Math.PI / 2);
+    const cx = Math.pow(Math.cos(theta), 2 / n);
+    const cy = Math.pow(Math.sin(theta), 2 / n);
+    pushPt(r - r * cx, h - r + r * cy);
+  }
+  // Bottom-right corner: angle 3pi/2 -> 2pi from center (w - r, h - r)
+  for (let i = 0; i <= steps; i += 1) {
+    const theta = (i / steps) * (Math.PI / 2);
+    const cx = Math.pow(Math.sin(theta), 2 / n);
+    const cy = Math.pow(Math.cos(theta), 2 / n);
+    pushPt(w - r + r * cx, h - r + r * cy);
+  }
+
+  const result = `polygon(${pts.join(", ")})`;
+  if (squircleClipCache.size >= 64) {
+    const oldestKey = squircleClipCache.keys().next().value;
+    if (oldestKey !== undefined) squircleClipCache.delete(oldestKey);
+  }
+  squircleClipCache.set(cacheKey, result);
+  return result;
+}
+
+/**
+ * Couples 3D `rotateY` and CCW `rotateZ` to the nonnegative width-vs-height phase lag `deltaP`.
+ * Both open (width leads height) and close (height collapses ahead of width) yield `deltaP >= 0`,
+ * guaranteeing identical CCW tilt direction on open and close.
+ */
+export function computeCoupledCardTilt(
+  pW: number,
+  pH: number,
+  mode: "open" | "close"
+): DynamicIslandTilt {
+  const deltaP = clamp(pW - pH, 0, 1);
+  const norm = clamp(deltaP / DYNAMIC_ISLAND_SPEC.peakDeltaP, 0, 1);
+  const maxRotY =
+    mode === "close"
+      ? DYNAMIC_ISLAND_SPEC.maxRotateYCloseDeg
+      : DYNAMIC_ISLAND_SPEC.maxRotateYOpenDeg;
+  const rotateYDeg = cleanZero(maxRotY * Math.sin((Math.PI / 2) * norm));
+  const rotateZDeg = cleanZero(DYNAMIC_ISLAND_SPEC.maxRotateZDeg * norm);
+  return { deltaP, rotateYDeg, rotateZDeg };
+}
+
+/**
+ * Balanced symmetric S-curve (`0 -> 1`) with zero velocity at both ends and
+ * peak-to-average speed ratio `π / 2 ≈ 1.57x` (no exponential whiplash or tail crawl).
+ */
+export function easeBalanced(t: number): number {
+  const c = clamp(t, 0, 1);
+  return 0.5 - 0.5 * Math.cos(Math.PI * c);
+}
+
+/**
+ * Exact inverse of `easeBalanced` for seamless mid-flight reversals.
+ */
+export function invertEaseBalanced(y: number): number {
+  const c = clamp(y, 0, 1);
+  return Math.acos(clamp(1 - 2 * c, -1, 1)) / Math.PI;
+}
+
+/**
+ * Symmetric opacity curve keyed to 3D flip angle:
+ * - Back face (`180°..90°`): `0.50`
+ * - Front face (`90°..0°`): smoothly ramps `0.50 -> 1.00`
+ */
+export function computeFlipOpacity(flipDeg: number): number {
+  if (flipDeg >= 90) return 0.5;
+  return 0.5 + 0.5 * (1 - smoothstep(0, 90, flipDeg));
+}
+
+const SAVE_TUCKED_TRANSLATE_Y_PX = -56;
+const PILL_FADE_MS = 120;
+
+export function createDynamicIslandState(initialOpen = false): DynamicIslandState {
+  const v = initialOpen ? 1 : 0;
+  return {
+    mode: initialOpen ? "open" : "close",
+    handoffMode: initialOpen ? "glass" : "metaball",
+    closeStage: "none",
+    phaseElapsedMs: initialOpen
+      ? DYNAMIC_ISLAND_SPEC.openDurationMs + 200
+      : DYNAMIC_ISLAND_SPEC.closeDurationMs + 200,
+    cardCloseElapsedMs: initialOpen ? 0 : DYNAMIC_ISLAND_SPEC.closeDurationMs + 200,
+    glassElapsedMs: initialOpen ? DYNAMIC_ISLAND_SPEC.glassRevealDurationMs : 0,
+    cutoffElapsedMs: initialOpen ? 0 : DYNAMIC_ISLAND_SPEC.closeUiCutoffMs,
+    pillFadeElapsedMs: initialOpen ? PILL_FADE_MS : 0,
+    pillOpacity: initialOpen ? 0 : 1,
+    glassReveal: initialOpen ? 1 : 0,
+    uiOpacity: initialOpen ? 1 : 0,
+    pW: { value: v, velocity: 0 },
+    pH: { value: v, velocity: 0 },
+    pX: { value: v, velocity: 0 },
+    pY: { value: v, velocity: 0 },
+    pPill: { value: v, velocity: 0 },
+    pFlip: { value: v, velocity: 0 },
+    pSave: { value: v, velocity: 0 },
+    settled: true,
+  };
+}
+
+function fastCutoffEase(t: number): number {
+  const c = clamp(t, 0, 1);
+  return 1 - Math.pow(c, 2.6);
+}
+
+function computeRectSeparationPx(a: RectLike, b: RectLike): number {
+  const gapX = Math.max(b.left - (a.left + a.width), a.left - (b.left + b.width));
+  const gapY = Math.max(b.top - (a.top + a.height), a.top - (b.top + b.height));
+  if (gapX > 0 || gapY > 0) {
+    return Math.hypot(Math.max(gapX, 0), Math.max(gapY, 0));
+  }
+  return Math.max(gapX, gapY);
+}
+
+/**
+ * Returns an immediately settled Dynamic Island snapshot for reduced-motion or initial mount.
+ */
+export function createSettledDynamicIslandFrame(
+  open: boolean,
+  anchorRect: RectLike | null | undefined,
+  cardTargetRect: RectLike,
+  viewport: { width: number; height: number }
+): DynamicIslandStepResult {
+  const state = createDynamicIslandState(open);
+  const fallbackPill: RectLike = {
+    left: 10,
+    top: Math.max(16, viewport.height * 0.5 - 90),
+    width: 46,
+    height: 180,
+  };
+  const rawPill =
+    anchorRect && anchorRect.width > 0 && anchorRect.height > 0 ? anchorRect : fallbackPill;
+  const pillW = clamp(rawPill.width, 44, 132);
+  const pillH = clamp(rawPill.height, 36, 56);
+  const pillLeft = rawPill.left + (rawPill.width - pillW) * 0.5;
+  const pillTop = rawPill.top + (rawPill.height - pillH) * 0.5;
+  const pillCompactW = pillW * 0.72;
+  const pillCompactH = pillH * 0.78;
+  const pillRect: RectLike = open
+    ? {
+        left: pillLeft + (pillW - pillCompactW) * 0.5,
+        top: pillTop + (pillH - pillCompactH) * 0.5,
+        width: pillCompactW,
+        height: pillCompactH,
+      }
+    : { left: pillLeft, top: pillTop, width: pillW, height: pillH };
+
+  const curCardRect = open ? cardTargetRect : pillRect;
+  const squircleRadiusPx =
+    Math.min(curCardRect.width, curCardRect.height) * DYNAMIC_ISLAND_SPEC.squircleRadiusRatio;
+
+  return {
+    state,
+    progress: open ? 1 : 0,
+    backdropOpacity: open ? 1 : 0,
+    pass1: {
+      active: false,
+      showProxyCard: false,
+      pillOpacity: 0,
+      silhouetteOpacity: 0,
+      pillRect,
+      proxyCardRect: curCardRect,
+      separationPx: open ? DYNAMIC_ISLAND_SPEC.snapDetachGapPx : -10,
+      sminKPx: 0,
+      squircleRadiusPx,
+      cardTiltZDeg: 0,
+    },
+    pass2: {
+      visible: open,
+      opacity: open ? 1 : 0,
+      glassReveal: open ? 1 : 0,
+      blackVeilOpacity: open ? 0 : 1,
+      flipDeg: open ? 0 : 180,
+      showingBackFace: !open,
+      perspectivePx: DYNAMIC_ISLAND_SPEC.perspectivePx,
+      perspectiveOriginCss: `${DYNAMIC_ISLAND_SPEC.perspectiveOriginXPct}% ${DYNAMIC_ISLAND_SPEC.perspectiveOriginYPct}%`,
+      transformOriginCss: "50% 50%",
+      transformCss: "",
+      squircleClipPathCss: buildSquircleClipPathCss(
+        curCardRect.width,
+        curCardRect.height,
+        squircleRadiusPx
+      ),
+      squircleRadiusPx,
+      cardRect: curCardRect,
+      tilt: { deltaP: 0, rotateYDeg: 0, rotateZDeg: 0 },
+    },
+    pass3: {
+      coverOpacity: open ? 1 : 0,
+      headerOpacity: open ? 1 : 0,
+      headerBlurPx: 0,
+      lowerOpacity: open ? 1 : 0,
+      lowerBlurPx: 0,
+      lowerTranslateYPx: 0,
+      saveSlideProgress: open ? 1 : 0,
+      saveBarOpacity: open ? 1 : 0,
+      saveBarTranslateYPx: open ? 0 : SAVE_TUCKED_TRANSLATE_Y_PX,
+    },
+  };
+}
+
+/**
+ * Advances the 3-pass Dynamic Island dual-track animation pipeline by `dtSec`.
+ */
+export function stepDynamicIsland(
+  prev: Readonly<DynamicIslandState>,
+  targetOpen: boolean,
+  dtSec: number,
+  anchorRect: RectLike | null | undefined,
+  cardTargetRect: RectLike,
+  viewport: { width: number; height: number }
+): DynamicIslandStepResult {
+  const nextMode: "open" | "close" = targetOpen ? "open" : "close";
+  const modeChanged = prev.mode !== nextMode;
+  const safeDt = clamp(Number.isFinite(dtSec) ? dtSec : 1 / 60, 0, MAX_INTEGRATION_DT_SEC);
+  const dtMs = safeDt * 1000;
+
+  let phaseElapsedMs = modeChanged ? dtMs : prev.phaseElapsedMs + dtMs;
+  let cardCloseElapsedMs = modeChanged ? 0 : prev.cardCloseElapsedMs;
+  let glassElapsedMs = modeChanged ? 0 : prev.glassElapsedMs;
+  let cutoffElapsedMs = modeChanged ? 0 : prev.cutoffElapsedMs;
+  let pillFadeElapsedMs = modeChanged ? 0 : prev.pillFadeElapsedMs;
+  let handoffMode = prev.handoffMode;
+  let closeStage: "none" | "retract-save" | "retract-card" =
+    nextMode === "open" ? "none" : modeChanged ? "retract-save" : prev.closeStage;
+
+  if (prev.settled && !modeChanged) {
+    return createSettledDynamicIslandFrame(targetOpen, anchorRect, cardTargetRect, viewport);
+  }
+
+  if (modeChanged && nextMode === "open") {
+    if (prev.handoffMode === "glass") {
+      glassElapsedMs = prev.glassReveal * DYNAMIC_ISLAND_SPEC.glassRevealDurationMs;
+      const resumedP = Math.max(prev.pX.value, prev.pW.value, prev.pH.value);
+      phaseElapsedMs = Math.max(150, invertEaseBalanced(resumedP) * 540);
+      pillFadeElapsedMs = PILL_FADE_MS;
+    } else {
+      const resumedP = Math.max(prev.pX.value, prev.pW.value, prev.pH.value);
+      phaseElapsedMs = invertEaseBalanced(resumedP) * 500 + dtMs;
+    }
+  } else if (modeChanged && nextMode === "close") {
+    if (prev.handoffMode === "metaball") {
+      closeStage = "retract-card";
+      cutoffElapsedMs = DYNAMIC_ISLAND_SPEC.closeUiCutoffMs;
+      const resumedP = Math.max(prev.pX.value, prev.pW.value, prev.pH.value);
+      cardCloseElapsedMs = invertEaseBalanced(1 - resumedP) * 420 + dtMs;
+    } else if (prev.pSave.value <= 0.08) {
+      closeStage = "retract-card";
+      const resumedP = Math.max(prev.pX.value, prev.pW.value, prev.pH.value);
+      cardCloseElapsedMs = invertEaseBalanced(1 - resumedP) * 420 + dtMs;
+    } else {
+      closeStage = "retract-save";
+      phaseElapsedMs = invertEaseBalanced(1 - prev.pSave.value) * 160 + dtMs;
+    }
+  } else if (nextMode === "close" && closeStage === "none") {
+    closeStage = prev.pSave.value > 0.08 ? "retract-save" : "retract-card";
+  }
+
+  let pW = 0;
+  let pH = 0;
+  let pX = 0;
+  let pY = 0;
+  let pPill = 0;
+  let pFlip = 0;
+  let pSave = 0;
+
+  if (nextMode === "open") {
+    const tCard = phaseElapsedMs;
+    pX = easeBalanced(clamp(tCard / 500, 0, 1));
+    pY = easeBalanced(clamp((tCard - 20) / 500, 0, 1));
+    pW = easeBalanced(clamp(tCard / 480, 0, 1));
+    pH = easeBalanced(clamp((tCard - 70) / 470, 0, 1));
+    pPill = easeBalanced(clamp(tCard / 300, 0, 1));
+    pSave = easeBalanced(clamp((tCard - 520) / 230, 0, 1));
+  } else if (closeStage === "retract-save") {
+    pW = prev.pW.value;
+    pH = prev.pH.value;
+    pX = prev.pX.value;
+    pY = prev.pY.value;
+    pPill = prev.pPill.value;
+    pFlip = prev.pFlip.value;
+    pSave = 1 - easeBalanced(clamp(phaseElapsedMs / 160, 0, 1));
+    if (pSave <= 0.005 || phaseElapsedMs >= 160) {
+      pSave = 0;
+      closeStage = "retract-card";
+      cardCloseElapsedMs = 0;
+    }
+  } else {
+    cardCloseElapsedMs += dtMs;
+    const tc = cardCloseElapsedMs;
+    pH = 1 - easeBalanced(clamp(tc / 380, 0, 1));
+    pW = 1 - easeBalanced(clamp((tc - 55) / 385, 0, 1));
+    pX = 1 - easeBalanced(clamp((tc - 30) / 410, 0, 1));
+    pY = 1 - easeBalanced(clamp((tc - 20) / 420, 0, 1));
+    pPill = 1 - easeBalanced(clamp((tc - 60) / 380, 0, 1));
+    pFlip = 1 - easeBalanced(clamp(tc / 320, 0, 1));
+    pSave = 0;
+  }
+
+  const freezeCardClose = nextMode === "close" && closeStage === "retract-save";
+
+  const makeChannel = (val: number, settled: boolean): SpringStepResult => ({
+    value: val,
+    velocity: 0,
+    settled,
+  });
+  const pWRes = makeChannel(pW, nextMode === "open" ? phaseElapsedMs >= 480 : closeStage === "retract-card" && cardCloseElapsedMs >= 440);
+  const pHRes = makeChannel(pH, nextMode === "open" ? phaseElapsedMs >= 540 : closeStage === "retract-card" && cardCloseElapsedMs >= 380);
+  const pXRes = makeChannel(pX, nextMode === "open" ? phaseElapsedMs >= 500 : closeStage === "retract-card" && cardCloseElapsedMs >= 440);
+  const pYRes = makeChannel(pY, nextMode === "open" ? phaseElapsedMs >= 520 : closeStage === "retract-card" && cardCloseElapsedMs >= 440);
+  const pPillRes = makeChannel(pPill, nextMode === "open" ? phaseElapsedMs >= 300 : closeStage === "retract-card" && cardCloseElapsedMs >= 440);
+  const pSaveRes = makeChannel(pSave, nextMode === "open" ? phaseElapsedMs >= 750 : pSave <= 0);
+
+  const fallbackPill: RectLike = {
+    left: 146,
+    top: Math.max(16, viewport.height - 190),
+    width: 118,
+    height: 44,
+  };
+  const rawPill =
+    anchorRect && anchorRect.width > 0 && anchorRect.height > 0 ? anchorRect : fallbackPill;
+  const pillW = clamp(rawPill.width, 44, 132);
+  const pillH = clamp(rawPill.height, 36, 56);
+  const pillLeft = rawPill.left + (rawPill.width - pillW) * 0.5;
+  const pillTop = rawPill.top + (rawPill.height - pillH) * 0.5;
+  const pillCompactW = pillW * 0.72;
+  const pillCompactH = pillH * 0.78;
+  const curPillW = pillW + (pillCompactW - pillW) * pPill;
+  const curPillH = pillH + (pillCompactH - pillH) * pPill;
+  const pillRect: RectLike = {
+    left: pillLeft + (pillW - curPillW) * 0.5,
+    top: pillTop + (pillH - curPillH) * 0.5,
+    width: curPillW,
+    height: curPillH,
+  };
+  const pillCompactRect: RectLike = {
+    left: pillLeft + (pillW - pillCompactW) * 0.5,
+    top: pillTop + (pillH - pillCompactH) * 0.5,
+    width: pillCompactW,
+    height: pillCompactH,
+  };
+
+  const preWidth = pillW;
+  const preHeight = Math.max(pillH, Math.min(cardTargetRect.height, pillH * 1.35));
+  const curW = Math.max(12, preWidth + (cardTargetRect.width - preWidth) * pW);
+  const curH = Math.max(12, preHeight + (cardTargetRect.height - preHeight) * pH);
+  const curLeft = pillLeft + (cardTargetRect.left - pillLeft) * pX;
+  const curTop = pillTop + (cardTargetRect.top - pillTop) * pY;
+  const curCardRect: RectLike = { left: curLeft, top: curTop, width: curW, height: curH };
+
+  const boxSep = computeRectSeparationPx(pillRect, curCardRect);
+  const targetBoxSep = computeRectSeparationPx(pillCompactRect, cardTargetRect);
+  const separationPx =
+    targetBoxSep >= DYNAMIC_ISLAND_SPEC.snapDetachGapPx
+      ? boxSep
+      : Math.max(boxSep, -6 + clamp(Math.max(pW, pX, pY) / 0.52, 0, 1) * 10.5);
+  const squircleRadiusPx = Math.min(curW, curH) * DYNAMIC_ISLAND_SPEC.squircleRadiusRatio;
+
+  let glassReveal = handoffMode === "glass" ? prev.glassReveal : 0;
+  let uiCutoffFactor = handoffMode === "glass" ? prev.uiOpacity : 0;
+  let pillOpacity = prev.pillOpacity;
+
+  if (nextMode === "open") {
+    if (handoffMode === "metaball" && (separationPx >= DYNAMIC_ISLAND_SPEC.snapDetachGapPx || phaseElapsedMs >= 240)) {
+      handoffMode = "glass";
+      glassElapsedMs = 0;
+      pillFadeElapsedMs = 0;
+      glassReveal = 0;
+      pillOpacity = 1;
+      pFlip = 0;
+    } else if (handoffMode === "glass") {
+      glassElapsedMs += dtMs;
+      pillFadeElapsedMs += dtMs;
+      glassReveal = clamp(glassElapsedMs / DYNAMIC_ISLAND_SPEC.glassRevealDurationMs, 0, 1);
+      pillOpacity = clamp(1 - pillFadeElapsedMs / PILL_FADE_MS, 0, 1);
+      pFlip = easeBalanced(clamp((phaseElapsedMs - 180) / 360, 0, 1));
+    } else {
+      glassReveal = 0;
+      pillOpacity = 1;
+      pFlip = 0;
+    }
+  } else {
+    if (handoffMode === "metaball") {
+      uiCutoffFactor = 0;
+      glassReveal = 0;
+      pillOpacity = 1;
+    } else if (freezeCardClose) {
+      uiCutoffFactor = prev.uiOpacity;
+      glassReveal = prev.glassReveal;
+      pillOpacity = 0;
+    } else {
+      if (cardCloseElapsedMs >= 270) {
+        cutoffElapsedMs += dtMs;
+        const cutT = clamp(cutoffElapsedMs / DYNAMIC_ISLAND_SPEC.closeUiCutoffMs, 0, 1);
+        const eased = fastCutoffEase(cutT);
+        uiCutoffFactor = Math.min(prev.uiOpacity, eased);
+        glassReveal = Math.min(prev.glassReveal, eased);
+        if (cutT >= 1 || cardCloseElapsedMs >= 303) {
+          handoffMode = "metaball";
+          uiCutoffFactor = 0;
+          glassReveal = 0;
+          pillOpacity = 1;
+        }
+      } else {
+        uiCutoffFactor = prev.uiOpacity;
+        glassReveal = prev.glassReveal;
+        pillOpacity = 0;
+      }
+    }
+  }
+
+  const pFlipRes = makeChannel(pFlip, nextMode === "open" ? pFlip >= 1 : pFlip <= 0);
+
+  const allSettled =
+    pWRes.settled &&
+    pHRes.settled &&
+    pXRes.settled &&
+    pYRes.settled &&
+    pPillRes.settled &&
+    pSaveRes.settled &&
+    (nextMode === "open"
+      ? pFlipRes.settled && glassReveal >= 1 && pillOpacity <= 0.005
+      : handoffMode === "metaball" && closeStage === "retract-card");
+
+  const tilt = allSettled ? { deltaP: 0, rotateYDeg: 0, rotateZDeg: 0 } : computeCoupledCardTilt(pW, pH, nextMode);
+  const flipDeg = allSettled ? (targetOpen ? 0 : 180) : cleanZero(180 * (1 - pFlip));
+  const showingBackFace = flipDeg > 90;
+  const sminKPx = computeDynamicMetaballK(separationPx, nextMode);
+
+  let silhouetteOpacity = 0;
+  if (handoffMode === "metaball") {
+    silhouetteOpacity =
+      nextMode === "open"
+        ? 0.5 * easeBalanced(clamp(phaseElapsedMs / 120, 0, 1))
+        : 0.5 * (1 - easeBalanced(clamp((cardCloseElapsedMs - 303) / 137, 0, 1)));
+  } else if (nextMode === "open") {
+    silhouetteOpacity = 0.5 * pillOpacity;
+  }
+
+  const pass1Active =
+    nextMode === "open"
+      ? !allSettled && (handoffMode === "metaball" || pillOpacity > 0.005)
+      : !allSettled && handoffMode === "metaball";
+  const showProxyCard = handoffMode === "metaball" && !allSettled;
+
+  const pass2Visible = handoffMode === "glass" && (targetOpen || !allSettled);
+  const pass2Opacity = pass2Visible ? (allSettled && targetOpen ? 1 : computeFlipOpacity(flipDeg)) : 0;
+  const blackVeilOpacity = pass2Visible ? clamp(1 - glassReveal, 0, 1) : 1;
+  const backdropOpacity = allSettled
+    ? targetOpen
+      ? 1
+      : 0
+    : nextMode === "close" && closeStage === "retract-save"
+      ? 1
+      : clamp(pass2Visible ? pass2Opacity : silhouetteOpacity * 2, 0, 1);
+
+  const sx = curCardRect.width / Math.max(1, cardTargetRect.width);
+  const sy = curCardRect.height / Math.max(1, cardTargetRect.height);
+  const dx =
+    curCardRect.left + curCardRect.width * 0.5 - (cardTargetRect.left + cardTargetRect.width * 0.5);
+  const dy =
+    curCardRect.top + curCardRect.height * 0.5 - (cardTargetRect.top + cardTargetRect.height * 0.5);
+  const isIdentity = allSettled && targetOpen;
+
+  const transformCss = isIdentity
+    ? ""
+    : `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)}) rotateY(${flipDeg.toFixed(2)}deg) rotateZ(${tilt.rotateZDeg.toFixed(2)}deg)`;
+
+  const squircleClipPathCss = buildSquircleClipPathCss(curW, curH, squircleRadiusPx);
+
+  let pass3: DynamicIslandPass3State;
+  if (nextMode === "open") {
+    const coverT = smoothstep(140, 320, phaseElapsedMs);
+    const headerT = smoothstep(240, 420, phaseElapsedMs);
+    const lowerT = smoothstep(300, 480, phaseElapsedMs);
+    pass3 = {
+      coverOpacity: allSettled ? 1 : coverT,
+      headerOpacity: allSettled ? 1 : headerT,
+      headerBlurPx: allSettled ? 0 : cleanZero((1 - headerT) * 6),
+      lowerOpacity: allSettled ? 1 : lowerT,
+      lowerBlurPx: allSettled ? 0 : cleanZero((1 - lowerT) * 7),
+      lowerTranslateYPx: allSettled ? 0 : cleanZero((1 - lowerT) * 8),
+      saveSlideProgress: allSettled ? 1 : pSave,
+      saveBarOpacity: allSettled ? 1 : clamp(pSave * 1.35, 0, 1),
+      saveBarTranslateYPx: allSettled ? 0 : cleanZero((1 - pSave) * SAVE_TUCKED_TRANSLATE_Y_PX),
+    };
+  } else {
+    pass3 = {
+      coverOpacity: uiCutoffFactor,
+      headerOpacity: uiCutoffFactor,
+      headerBlurPx: 0,
+      lowerOpacity: uiCutoffFactor,
+      lowerBlurPx: 0,
+      lowerTranslateYPx: 0,
+      saveSlideProgress: pSave,
+      saveBarOpacity: clamp(pSave * 1.35, 0, 1) * uiCutoffFactor,
+      saveBarTranslateYPx: cleanZero((1 - pSave) * SAVE_TUCKED_TRANSLATE_Y_PX),
+    };
+  }
+
+  return {
+    state: {
+      mode: nextMode,
+      handoffMode,
+      closeStage,
+      phaseElapsedMs,
+      cardCloseElapsedMs,
+      glassElapsedMs,
+      cutoffElapsedMs,
+      pillFadeElapsedMs,
+      pillOpacity,
+      glassReveal,
+      uiOpacity: nextMode === "open" ? pass3.headerOpacity : uiCutoffFactor,
+      pW: { value: pWRes.value, velocity: pWRes.velocity },
+      pH: { value: pHRes.value, velocity: pHRes.velocity },
+      pX: { value: pXRes.value, velocity: pXRes.velocity },
+      pY: { value: pYRes.value, velocity: pYRes.velocity },
+      pPill: { value: pPillRes.value, velocity: pPillRes.velocity },
+      pFlip: { value: pFlipRes.value, velocity: pFlipRes.velocity },
+      pSave: { value: pSaveRes.value, velocity: pSaveRes.velocity },
+      settled: allSettled,
+    },
+    progress: clamp((pW + pH) * 0.5, 0, 1),
+    backdropOpacity,
+    pass1: {
+      active: pass1Active,
+      showProxyCard,
+      pillOpacity,
+      silhouetteOpacity,
+      pillRect,
+      proxyCardRect: curCardRect,
+      separationPx,
+      sminKPx,
+      squircleRadiusPx,
+      cardTiltZDeg: tilt.rotateZDeg,
+    },
+    pass2: {
+      visible: pass2Visible,
+      opacity: pass2Opacity,
+      glassReveal,
+      blackVeilOpacity,
+      flipDeg,
+      showingBackFace,
+      perspectivePx: DYNAMIC_ISLAND_SPEC.perspectivePx,
+      perspectiveOriginCss: `${DYNAMIC_ISLAND_SPEC.perspectiveOriginXPct}% ${DYNAMIC_ISLAND_SPEC.perspectiveOriginYPct}%`,
+      transformOriginCss: "50% 50%",
+      transformCss,
+      squircleClipPathCss,
+      squircleRadiusPx,
+      cardRect: curCardRect,
+      tilt,
+    },
+    pass3,
+  };
+}
+
+export const FLEX_COVER_DRAG_THRESHOLD_PX = 8;
+
+export interface CoverDragGestureParams {
+  startX: number;
+  startY: number;
+  currentX: number;
+  currentY: number;
+  cardRect: RectLike;
+  direction: "row" | "column";
+  currentPlacement: "start" | "end";
+  initialPanX: number;
+  initialPanY: number;
+}
+
+export interface CoverDragGestureResult {
+  exceededThreshold: boolean;
+  panX: number;
+  panY: number;
+  dragOffsetX: number;
+  dragOffsetY: number;
+  swapTargetPlacement: "start" | "end" | null;
+}
+
+/**
+ * Pure tap-vs-drag disambiguator and cover-swap evaluator for direct cover manipulation.
+ */
+export function evaluateCoverDragGesture(
+  params: CoverDragGestureParams
+): CoverDragGestureResult {
+  const dx = params.currentX - params.startX;
+  const dy = params.currentY - params.startY;
+  const dist = Math.hypot(dx, dy);
+  const exceededThreshold = dist > FLEX_COVER_DRAG_THRESHOLD_PX;
+
+  const w = Math.max(1, params.cardRect.width);
+  const h = Math.max(1, params.cardRect.height);
+  const panX = clamp(params.initialPanX + (dx / (w * 0.45)), -1, 1);
+  const panY = clamp(params.initialPanY + (dy / (h * 0.45)), -1, 1);
+
+  let swapTargetPlacement: "start" | "end" | null = null;
+  if (exceededThreshold) {
+    if (params.direction === "row") {
+      const midX = params.cardRect.left + w * 0.5;
+      if (params.currentPlacement === "start" && params.currentX > midX && dx > w * 0.24) {
+        swapTargetPlacement = "end";
+      } else if (params.currentPlacement === "end" && params.currentX < midX && dx < -w * 0.24) {
+        swapTargetPlacement = "start";
+      }
+    } else {
+      const midY = params.cardRect.top + h * 0.5;
+      if (params.currentPlacement === "start" && params.currentY > midY && dy > h * 0.24) {
+        swapTargetPlacement = "end";
+      } else if (params.currentPlacement === "end" && params.currentY < midY && dy < -h * 0.24) {
+        swapTargetPlacement = "start";
+      }
+    }
+  }
+
+  return {
+    exceededThreshold,
+    panX,
+    panY,
+    dragOffsetX: exceededThreshold ? dx : 0,
+    dragOffsetY: exceededThreshold ? dy : 0,
+    swapTargetPlacement,
   };
 }

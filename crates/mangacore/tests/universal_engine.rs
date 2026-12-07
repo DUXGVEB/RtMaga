@@ -31,7 +31,7 @@ fn parse_url(raw: &str) -> Url {
 }
 
 fn minimal_valid_png(width: u32, height: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(33);
+    let mut out = Vec::with_capacity(45);
     out.extend_from_slice(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
     out.extend_from_slice(&13_u32.to_be_bytes());
     out.extend_from_slice(b"IHDR");
@@ -39,6 +39,9 @@ fn minimal_valid_png(width: u32, height: u32) -> Vec<u8> {
     out.extend_from_slice(&height.to_be_bytes());
     out.extend_from_slice(&[8, 2, 0, 0, 0]);
     out.extend_from_slice(&[0_u8; 4]);
+    out.extend_from_slice(&0_u32.to_be_bytes());
+    out.extend_from_slice(b"IEND");
+    out.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
     out
 }
 
@@ -102,17 +105,21 @@ fn minimal_webp_vp8x(width: u32, height: u32) -> Vec<u8> {
 }
 
 fn minimal_gif(width: u16, height: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(14);
+    let mut out = Vec::with_capacity(24);
     out.extend_from_slice(b"GIF89a");
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&[0xF7, 0x00, 0x00, 0x00]);
+    out.extend_from_slice(&[0x80, 0x00, 0x00]); // GCT flag (2 entries)
+    out.extend_from_slice(&[0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF]); // 2 RGB entries
+    out.extend_from_slice(&[0x2C, 0x00, 0x00, 0x00, 0x00, 0x3B]); // image sep + trailer
     out
 }
 
 fn minimal_bmp(width: u32, height: u32) -> Vec<u8> {
-    let mut out = vec![0_u8; 26];
+    let mut out = vec![0_u8; 58];
     out[0..2].copy_from_slice(b"BM");
+    out[2..6].copy_from_slice(&58_u32.to_le_bytes());
+    out[10..14].copy_from_slice(&54_u32.to_le_bytes());
     out[14..18].copy_from_slice(&40_u32.to_le_bytes());
     out[18..22].copy_from_slice(&width.to_le_bytes());
     out[22..26].copy_from_slice(&height.to_le_bytes());
@@ -154,6 +161,9 @@ fn minimal_avif(width: u32, height: u32) -> Vec<u8> {
 
     let mut out = ftyp;
     out.extend_from_slice(&meta);
+    out.extend_from_slice(&12_u32.to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    out.extend_from_slice(&[0x00_u8; 4]);
     out
 }
 

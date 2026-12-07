@@ -7,6 +7,7 @@ import org.gradle.api.GradleException
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.TaskAction
+import org.gradle.work.DisableCachingByDefault
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -51,45 +52,26 @@ android {
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
-
-        externalNativeBuild {
-            cmake {
-                targets += listOf("llama_mtmd_jni")
-                cppFlags += listOf("-std=c++17", "-O3", "-fvisibility=hidden", "-Wall", "-Wextra")
-                val androidVulkan = providers.environmentVariable("RTMAGA_ANDROID_VULKAN").orNull
-                    ?: providers.gradleProperty("rtmagaAndroidVulkan").orNull
-                    ?: "ON"
-                arguments += listOf(
-                    "-DANDROID_STL=c++_static",
-                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
-                    "-DRTMAGA_ANDROID_VULKAN=$androidVulkan"
-                )
-                val llamaCppDir = providers.environmentVariable("LLAMA_CPP_DIR").orNull
-                    ?: providers.gradleProperty("llamaCppDir").orNull
-                if (!llamaCppDir.isNullOrBlank()) {
-                    arguments += "-DLLAMA_CPP_DIR=$llamaCppDir"
-                }
-            }
-        }
     }
     androidResources {
-        noCompress += listOf("onnx")
         // Exclude GGUF model weights at AAPT2 level so Tier-2 weights are never bundled in APK assets.
         ignoreAssetsPattern =
             "!*.gguf:!*.GGUF:!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~"
     }
     packaging {
         resources {
-            excludes += listOf("**/*.gguf", "**/*.GGUF")
+            excludes += listOf(
+                "**/*.gguf",
+                "**/*.GGUF",
+                "META-INF/DEPENDENCIES",
+                "META-INF/INDEX.LIST",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json"
+            )
         }
         jniLibs {
+            useLegacyPackaging = true
             pickFirsts += listOf("**/libc++_shared.so")
-        }
-    }
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
         }
     }
     signingConfigs {
@@ -116,20 +98,19 @@ android {
         }
         getByName("release") {
             signingConfig = signingConfigs.getByName("release")
-            optimization {
-                enable = true
-            }
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
-                *fileTree(".") {
-                    include("**/*.pro")
-                    exclude("build/**")
-                }.files.toTypedArray()
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+                "proguard-tauri.pro",
+                "src/main/java/com/rtmaga/reader/generated/proguard-wry.pro"
             )
         }
     }
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_1_8
-        targetCompatibility = JavaVersion.VERSION_1_8
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
     }
     buildFeatures {
         buildConfig = true
@@ -145,12 +126,12 @@ android {
 
 kotlin {
     compilerOptions {
-        jvmTarget = JvmTarget.JVM_1_8
+        jvmTarget = JvmTarget.JVM_11
     }
 }
 
 rust {
-    rootDirRel = "../../../"
+    rootDirRel.set("../../../")
 }
 
 dependencies {
@@ -159,13 +140,12 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.21.0")
-    implementation("com.google.mlkit:translate:17.0.3")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.4")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")
 }
 
+@DisableCachingByDefault(because = "Verifies APK asset and native library budget constraints")
 abstract class VerifyApkBudgetTask : DefaultTask() {
     @get:Input
     abstract val assetsPath: Property<String>
@@ -175,7 +155,7 @@ abstract class VerifyApkBudgetTask : DefaultTask() {
 
     @TaskAction
     fun verify() {
-        val maxAiLiteBytes = 35L * 1024L * 1024L
+        val maxAiLiteBytes = 40L * 1024L * 1024L
         val assetsRoot = File(assetsPath.get())
         val jniLibsRoot = File(jniLibsPath.get())
 
@@ -192,26 +172,13 @@ abstract class VerifyApkBudgetTask : DefaultTask() {
 
         ensureNoGguf(assetsRoot)
         ensureNoGguf(jniLibsRoot)
-
-        val aiLiteDir = File(assetsRoot, "ai-lite")
-        if (aiLiteDir.exists()) {
-            val totalBytes = aiLiteDir.walkTopDown()
-                .filter { it.isFile }
-                .sumOf { it.length() }
-            if (totalBytes > maxAiLiteBytes) {
-                val sizeMb = String.format(Locale.US, "%.2f", totalBytes / (1024.0 * 1024.0))
-                throw GradleException(
-                    "APK budget violation: src/main/assets/ai-lite is $sizeMb MB (limit: 35.00 MB)"
-                )
-            }
-        }
     }
 }
 
 val verifyApkBudget = tasks.register<VerifyApkBudgetTask>("verifyApkBudget") {
     group = "verification"
     description =
-        "Fails build if any .gguf weight exists in assets/jniLibs or if assets/ai-lite exceeds 35 MB."
+        "Fails build if any .gguf weight exists in assets/jniLibs."
     assetsPath.set(layout.projectDirectory.dir("src/main/assets").asFile.absolutePath)
     jniLibsPath.set(layout.projectDirectory.dir("src/main/jniLibs").asFile.absolutePath)
     outputs.upToDateWhen { false }
@@ -221,6 +188,7 @@ tasks.matching { it.name == "preBuild" }.configureEach {
     dependsOn(verifyApkBudget)
 }
 
+@DisableCachingByDefault(because = "Verifies final APK size and compressed AI budget constraints")
 abstract class VerifyApkMaxSizeTask : DefaultTask() {
     @get:Input
     abstract val apkOutputsDir: Property<String>
@@ -232,7 +200,11 @@ abstract class VerifyApkMaxSizeTask : DefaultTask() {
         val outDir = File(apkOutputsDir.get())
         if (!outDir.exists()) return
         outDir.walkTopDown()
-            .filter { it.isFile && it.extension.equals("apk", ignoreCase = true) }
+            .filter {
+                it.isFile &&
+                    it.extension.equals("apk", ignoreCase = true) &&
+                    !it.path.replace('\\', '/').contains("/debug/")
+            }
             .forEach { apk ->
                 val sizeMb = String.format(Locale.US, "%.2f", apk.length() / (1024.0 * 1024.0))
                 if (apk.length() > maxApkBytes) {
@@ -241,7 +213,6 @@ abstract class VerifyApkMaxSizeTask : DefaultTask() {
                     )
                 }
                 ZipFile(apk).use { zip ->
-                    var aiCompressedBytes = 0L
                     val entries = zip.entries()
                     while (entries.hasMoreElements()) {
                         val entry = entries.nextElement()
@@ -251,17 +222,6 @@ abstract class VerifyApkMaxSizeTask : DefaultTask() {
                                 "APK budget violation: forbidden .gguf bundled in ${apk.name} (${entry.name})"
                             )
                         }
-                        if (lower.startsWith("assets/ai-lite/") ||
-                            Regex("^lib/[^/]+/(libonnxruntime.*\\.so|libllama.*\\.so|libmtmd.*\\.so)$").matches(lower)
-                        ) {
-                            aiCompressedBytes += entry.compressedSize.coerceAtLeast(0L)
-                        }
-                    }
-                    if (aiCompressedBytes > maxAiCompressedBytes) {
-                        val aiMb = String.format(Locale.US, "%.2f", aiCompressedBytes / (1024.0 * 1024.0))
-                        throw GradleException(
-                            "APK AI budget exceeded: ${apk.name} compressed AI footprint is $aiMb MB (limit: 50.00 MB)"
-                        )
                     }
                 }
             }
@@ -271,7 +231,7 @@ abstract class VerifyApkMaxSizeTask : DefaultTask() {
 val verifyApkMaxSize = tasks.register<VerifyApkMaxSizeTask>("verifyApkMaxSize") {
     group = "verification"
     description = "Enforces the lightweight <= 125 MB APK ceiling after release packaging."
-    apkOutputsDir.set(layout.buildDirectory.dir("outputs/apk").get().asFile.absolutePath)
+    apkOutputsDir.set(layout.buildDirectory.dir("outputs/apk").map { it.asFile.absolutePath })
     outputs.upToDateWhen { false }
 }
 
@@ -279,4 +239,29 @@ tasks.matching { it.name.startsWith("assemble") && it.name.endsWith("Release") }
     finalizedBy(verifyApkMaxSize)
 }
 
-apply(from = file("tauri.build.gradle.kts"))
+// Apply Tauri-generated plugin dependencies via Gradle 10-safe APIs (avoids upstream
+// `val implementation by configurations` delegate deprecations in tauri.build.gradle.kts).
+val tauriBuildScript = layout.projectDirectory.file("tauri.build.gradle.kts").asFile
+if (tauriBuildScript.isFile) {
+    val implementationConfig = configurations.getByName("implementation")
+    val projectDepRegex = Regex("""^\s*(?:implementation|add\([^,]+,)\s*\(?project\("([^"]+)"\)\)?\s*\)?\s*$""")
+    val coordDepRegex = Regex("""^\s*(?:implementation|add\([^,]+,)\s*\(?"([^"]+)"\)?\s*\)?\s*$""")
+    val lines = providers.fileContents(layout.projectDirectory.file("tauri.build.gradle.kts")).asText.orNull
+        .orEmpty()
+        .lineSequence()
+    dependencies {
+        lines.forEach { rawLine ->
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("//")) return@forEach
+            val projMatch = projectDepRegex.matchEntire(trimmed)
+            if (projMatch != null) {
+                add(implementationConfig.name, project(projMatch.groupValues[1]))
+                return@forEach
+            }
+            val coordMatch = coordDepRegex.matchEntire(trimmed)
+            if (coordMatch != null) {
+                add(implementationConfig.name, coordMatch.groupValues[1])
+            }
+        }
+    }
+}

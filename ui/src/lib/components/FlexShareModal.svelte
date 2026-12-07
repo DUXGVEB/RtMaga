@@ -1,28 +1,17 @@
 <script lang="ts">
-  import {
-    Copy,
-    Download,
-    Image as ImageIcon,
-    RotateCcw,
-    Share2,
-    SlidersHorizontal,
-    Sparkles,
-    Trash2,
-    Upload,
-    User,
-    X,
-  } from "lucide-svelte";
+  import { Check, Download, X } from "lucide-svelte";
   import { onDestroy, onMount, untrack } from "svelte";
   import { api, formatAppError, imgProxyUrl } from "../api";
   import { sanitizeTagList } from "../tagSanitizer";
   import { router } from "../stores/router.svelte";
   import {
     DEFAULT_FLEX_SURFACE_PALETTE,
-    FLEX_CARD_ASPECT_RATIOS,
+    FLEX_CARD_COLOR_PALETTE,
     FLEX_COMMENT_MAX_CHARS,
-    FLEX_STATIC_PRESETS,
+    FLEX_REVIEWER_NAME_MAX_CHARS,
     buildFlexCardFilename,
     clampNumber,
+    computeFlexCardLayout,
     extractDarkSurfacePaletteFromRgba,
     packMediaBinaryEnvelope,
     renderFlexCardToContext,
@@ -30,39 +19,39 @@
     resolveFlexCardStrings,
     resolvePreviewDimensions,
     resolveStaticDimensions,
+    sanitizeReviewerName,
+    splitGraphemes,
     type FlexCardAspectRatio,
     type FlexCardComposerState,
+    type FlexCardCoverPlacement,
     type FlexCardDictionary,
+    type FlexCardInfoBgMode,
     type FlexCardRenderPayload,
     type FlexCardStaticPreset,
     type FlexCardSurfacePalette,
   } from "../flexCard";
   import {
-    FLEX_MORPH_SPRING,
-    FLEX_TILT_MAX_DEG,
-    FLEX_TILT_SPRING,
-    FLEX_UNDERLYING_MAX_SCRIM_OPACITY,
-    computeFlipMorphTransform,
-    computePointerTiltTarget,
-    computeSpecularGlare,
-    createGyroTiltState,
-    formatCardTiltTransformCss,
-    stepGyroTilt,
-    stepSpring,
-    type GyroTiltState,
+    createDynamicIslandState,
+    createSettledDynamicIslandFrame,
+    stepDynamicIsland,
+    type DynamicIslandState,
+    type DynamicIslandStepResult,
     type RectLike,
-    type SpringState,
   } from "../flexCardMotion";
   import { prefersReducedMotion, pressable } from "../motion";
-  import { deviceEnv } from "../stores/deviceEnv.svelte";
+  import { bodyPortal } from "../portal";
   import { settingsStore } from "../stores/settings.svelte";
   import { toasts } from "../stores/toast.svelte";
   import type { FlexWorkerRequest, FlexWorkerResponse } from "../workers/flexCardWorker";
   import FlexCard from "./FlexCard.svelte";
+  import FlexEditorBottomSheet, { type FlexEditorSheetKind } from "./FlexEditorBottomSheet.svelte";
   import LatticeLoader from "./LatticeLoader.svelte";
-  import ToggleSwitch from "./ToggleSwitch.svelte";
+  import MetaballSilhouetteCanvas from "./MetaballSilhouetteCanvas.svelte";
 
   const AVATAR_STORAGE_KEY = "rtmaga.flexCard.avatarDataUrl";
+  const REVIEWER_NAME_STORAGE_KEY = "rtmaga.flexCard.reviewerName";
+  const SHOW_REVIEWER_NAME_STORAGE_KEY = "rtmaga.flexCard.showReviewerName";
+  const SAVE_CHECKMARK_MS = 1500;
 
   let {
     title,
@@ -99,22 +88,22 @@
   const cleanTags = $derived(sanitizeTagList(tags));
   const activeAccentHex = $derived(settingsStore.value.ui.darkAccent || "#f43f5e");
 
-  // Composer state (unified dark surface, zero color picker, zero GIF mode)
+  // Composer state
   let aspectRatio = $state<FlexCardAspectRatio>("4:3");
   let shadowEnabled = $state<boolean>(true);
+  let infoBgMode = $state<FlexCardInfoBgMode>("blur");
+  let infoBgColor = $state<string>(FLEX_CARD_COLOR_PALETTE[0]);
   let selectedTags = $state<string[]>([]);
   let personalNote = $state<string>("");
+  let reviewerName = $state<string>("");
+  let showReviewerName = $state<boolean>(false);
   let staticPreset = $state<FlexCardStaticPreset>("1080p");
-
-  // Cohesive dark surface tint derived automatically from cover artwork
+  let coverPlacement = $state<FlexCardCoverPlacement>("start");
   let surfacePalette = $state<FlexCardSurfacePalette>({ ...DEFAULT_FLEX_SURFACE_PALETTE });
 
-  // Cover framing & optional custom cover
-  let useCustomCover = $state<boolean>(false);
+  // Cover & framing state
   let originalCoverBlob = $state<Blob | null>(null);
   let originalCoverBlobUrl = $state<string | null>(null);
-  let customCoverFile = $state<File | null>(null);
-  let customCoverBlobUrl = $state<string | null>(null);
   let coverLoading = $state<boolean>(false);
   let coverError = $state<boolean>(false);
   let loadedCoverToken = $state<string | null>(null);
@@ -122,99 +111,149 @@
   let coverZoom = $state<number>(1.0);
   let coverPanX = $state<number>(0);
   let coverPanY = $state<number>(0);
-  let draggingCover = $state<boolean>(false);
-  let dragStartX = 0;
-  let dragStartY = 0;
-  let dragOriginPanX = 0;
-  let dragOriginPanY = 0;
-  let coverBoxEl = $state<HTMLDivElement | null>(null);
-  let coverFileInputEl = $state<HTMLInputElement | null>(null);
-
-  // Optional local circular user avatar (persisted across cards; clean silhouette fallback when unset)
   let avatarDataUrl = $state<string | null>(null);
-  let avatarFileInputEl = $state<HTMLInputElement | null>(null);
 
-  // Export state
-  let exportingAction = $state<"save" | "copy" | "share" | null>(null);
-  let exportStatusLabel = $state<string>("");
+  // Contextual bottom sheet & export state
+  let activeSheet = $state<FlexEditorSheetKind | null>(null);
+  let sheetMetrics = $state<{ heightPx: number; keyboardInsetPx: number }>({
+    heightPx: 0,
+    keyboardInsetPx: 0,
+  });
+  let isExporting = $state<boolean>(false);
+  let saveSuccess = $state<boolean>(false);
+  let saveSuccessTimer: number | null = null;
+  let exportFeedback = $state<{ kind: "idle" | "saving" | "success" | "error"; message: string }>({
+    kind: "idle",
+    message: "",
+  });
+
   let viewportWidth = $state<number>(typeof window !== "undefined" ? window.innerWidth : 412);
+  let viewportHeight = $state<number>(typeof window !== "undefined" ? window.innerHeight : 820);
 
-  // Worker lifecycle (PNG-only OffscreenCanvas worker)
+  // Worker lifecycle
   const WORKER_IDLE_TIMEOUT_MS = 5000;
   let activeWorker: Worker | null = null;
   let workerSeq = 0;
   let workerIdleTimer: number | null = null;
   let pendingWorkerCancel: ((reason: string) => void) | null = null;
   let coverFetchAbort: AbortController | null = null;
-  let resizeMeasureRaf: number | null = null;
   let destroyed = false;
 
-  // Motion DOM refs & spring state
-  let modalBackdropEl = $state<HTMLDivElement | null>(null);
-  let modalSheetEl = $state<HTMLDivElement | null>(null);
-  let controlsPaneEl = $state<HTMLDivElement | null>(null);
-  let cardSurfaceEl = $state<HTMLDivElement | null>(null);
-  let glareOverlayEl = $state<HTMLDivElement | null>(null);
-
+  // Dynamic Island 3-pass animation state
   let internalClosing = $state<boolean>(false);
   let reducedMotion = $state<boolean>(prefersReducedMotion());
-
   const effectiveOpen = $derived(open && !internalClosing);
-  const tiltAllowed = $derived(
-    effectiveOpen && !reducedMotion && !draggingCover && exportingAction === null
-  );
 
-  // FLIP open/close spring
-  let morphSpring: SpringState = { value: 0, velocity: 0 };
-  let morphTarget = 1;
-  let morphRafId: number | null = null;
-  let morphLastTime = 0;
-  let morphMounted = false;
-  let measuredTargetRect: RectLike | null = null;
-  let measuredTargetRadius = 16;
+  let islandState: DynamicIslandState = createDynamicIslandState(false);
+  let islandFrame = $state<DynamicIslandStepResult>(
+    createSettledDynamicIslandFrame(
+      false,
+      null,
+      { left: 20, top: 180, width: 320, height: 240 },
+      { width: 412, height: 820 }
+    )
+  );
+  let animRafId: number | null = null;
+  let animLastTime = 0;
+  let animMounted = false;
   let closedNotified = false;
 
-  // 3D tilt + specular glare spring
-  let tiltSpringX: SpringState = { value: 0, velocity: 0 };
-  let tiltSpringY: SpringState = { value: 0, velocity: 0 };
-  let tiltTargetX = 0;
-  let tiltTargetY = 0;
-  let tiltRafId: number | null = null;
-  let tiltLastTime = 0;
-  let gyroState: GyroTiltState = createGyroTiltState();
-  let gyroLastTime = 0;
-  let gyroPermissionPrompted = false;
-  let gyroListenerAttached = false;
-  let pointerHoveringCard = false;
-
   const activeCoverUrl = $derived(
-    useCustomCover && customCoverBlobUrl
-      ? customCoverBlobUrl
-      : (originalCoverBlobUrl ?? (coverToken && !coverError ? imgProxyUrl(coverToken) : null))
+    coverToken && !coverError ? imgProxyUrl(coverToken) : originalCoverBlobUrl
   );
 
-  const previewDims = $derived(
-    resolvePreviewDimensions(aspectRatio, Math.min(420, Math.max(220, viewportWidth - 40)), 430)
+  const previewMaxWidth = $derived(Math.min(400, Math.max(220, viewportWidth - 36)));
+  const previewMaxHeight = $derived(
+    Math.min(310, Math.max(180, Math.round(viewportHeight * 0.42)))
   );
+  const previewDims = $derived(
+    resolvePreviewDimensions(aspectRatio, previewMaxWidth, previewMaxHeight)
+  );
+
+  const cardTargetRect = $derived<RectLike>({
+    left: Math.round((viewportWidth - previewDims.width) * 0.5),
+    top: Math.round((viewportHeight - previewDims.height) * 0.5 - 24),
+    width: previewDims.width,
+    height: previewDims.height,
+  });
 
   const composerState = $derived<FlexCardComposerState>({
     title,
     aspectRatio,
     shadowEnabled,
+    infoBgMode,
+    infoBgColor,
     selectedTags,
     totalChapters,
     chaptersRead,
     personalNote,
+    reviewerName,
+    showReviewerName,
     coverTransform: {
       zoom: coverZoom,
       panX: coverPanX,
       panY: coverPanY,
     },
+    coverPlacement,
     surfacePalette,
     accentHex: activeAccentHex,
   });
 
   const resolvedPreviewState = $derived(resolveFlexCardRenderState(composerState));
+  const previewLayout = $derived(
+    computeFlexCardLayout(
+      previewDims.width,
+      previewDims.height,
+      aspectRatio,
+      shadowEnabled,
+      coverPlacement
+    )
+  );
+
+  const isMorphing = $derived(!islandFrame.state.settled);
+  const isCardInteractive = $derived(effectiveOpen && !isExporting && islandFrame.state.settled);
+
+  const previewFit = $derived(() => {
+    const occupiedBottom = sheetMetrics.heightPx + sheetMetrics.keyboardInsetPx;
+    if (occupiedBottom <= 0) return { liftY: 0, scale: 1 };
+    const safeTop = 12;
+    const closeReserve = 40;
+    const saveReserve = 62;
+    const stackH = closeReserve + previewDims.height + saveReserve;
+    const availH = Math.max(140, viewportHeight - safeTop - 12 - occupiedBottom - 16);
+    const scale = stackH > availH ? clampNumber(availH / stackH, 0.52, 1) : 1;
+    const targetCenterY = safeTop + 12 + availH * 0.5;
+    const defaultCenterY = cardTargetRect.top + (previewDims.height + saveReserve - closeReserve) * 0.5;
+    return {
+      liftY: Math.min(0, targetCenterY - defaultCenterY),
+      scale,
+    };
+  });
+
+  function clearSaveSuccessTimer() {
+    if (saveSuccessTimer !== null) {
+      window.clearTimeout(saveSuccessTimer);
+      saveSuccessTimer = null;
+    }
+  }
+
+  function triggerSaveCheckmark() {
+    clearSaveSuccessTimer();
+    saveSuccess = true;
+    saveSuccessTimer = window.setTimeout(() => {
+      saveSuccessTimer = null;
+      if (!destroyed) saveSuccess = false;
+    }, SAVE_CHECKMARK_MS);
+  }
+
+  function closeBitmapSafely(bitmap: ImageBitmap | null) {
+    if (!bitmap) return;
+    try {
+      bitmap.close();
+    } catch {
+      // Ignore already-closed ImageBitmap.
+    }
+  }
 
   async function sampleCoverSurfaceTint(blob: Blob) {
     let bitmap: ImageBitmap | null = null;
@@ -231,21 +270,14 @@
       ctx.drawImage(bitmap, 0, 0, sampleSize, sampleSize);
       const data = ctx.getImageData(0, 0, sampleSize, sampleSize).data;
       if (destroyed) return;
-      surfacePalette = extractDarkSurfacePaletteFromRgba(
-        data,
-        sampleSize,
-        sampleSize,
-        activeAccentHex
-      );
+      surfacePalette = extractDarkSurfacePaletteFromRgba(data, sampleSize, sampleSize, activeAccentHex);
     } catch {
       // Keep default dark obsidian surface on decode failure.
     } finally {
       closeBitmapSafely(bitmap);
-      bitmap = null;
       if (scratch) {
         scratch.width = 0;
         scratch.height = 0;
-        scratch = null;
       }
     }
   }
@@ -258,9 +290,7 @@
   }
 
   async function captureImgElementBlob(img: HTMLImageElement | null): Promise<Blob | null> {
-    if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
-      return null;
-    }
+    if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) return null;
     let canvas: HTMLCanvasElement | null = null;
     try {
       canvas = document.createElement("canvas");
@@ -276,7 +306,6 @@
       if (canvas) {
         canvas.width = 0;
         canvas.height = 0;
-        canvas = null;
       }
     }
   }
@@ -294,6 +323,12 @@
       }).catch(() => null);
       if (destroyed || controller.signal.aborted) return;
       if (!res || !res.ok) {
+        res = await fetch(imgProxyUrl(token, true, { full: true }), {
+          signal: controller.signal,
+        }).catch(() => null);
+      }
+      if (destroyed || controller.signal.aborted) return;
+      if (!res || !res.ok) {
         res = await fetch(imgProxyUrl(token), { signal: controller.signal }).catch(() => null);
       }
       if (destroyed || controller.signal.aborted) return;
@@ -301,74 +336,35 @@
       let blob: Blob | null = null;
       if (res && res.ok) {
         const fetched = await res.blob().catch(() => null);
-        if (fetched && fetched.size > 0) {
-          blob = fetched;
-        }
+        if (fetched && fetched.size > 0) blob = fetched;
       }
       if (destroyed || controller.signal.aborted) return;
-
-      if (!blob) {
-        blob = await captureImgElementBlob(previewCoverImgEl);
-      }
+      if (!blob) blob = await captureImgElementBlob(previewCoverImgEl);
       if (destroyed || controller.signal.aborted) return;
 
       if (!blob || blob.size === 0) {
-        if (!previewCoverImgEl?.complete || !previewCoverImgEl?.naturalWidth) {
-          coverError = true;
-        }
+        if (!previewCoverImgEl?.complete || !previewCoverImgEl?.naturalWidth) coverError = true;
         return;
       }
-
-      if (originalCoverBlobUrl) {
-        URL.revokeObjectURL(originalCoverBlobUrl);
-      }
+      if (originalCoverBlobUrl) URL.revokeObjectURL(originalCoverBlobUrl);
       originalCoverBlob = blob;
       originalCoverBlobUrl = URL.createObjectURL(blob);
       coverError = false;
       await sampleCoverSurfaceTint(blob);
     } finally {
-      if (coverFetchAbort === controller) {
-        coverFetchAbort = null;
-      }
-      if (!destroyed) {
-        coverLoading = false;
-      }
+      if (coverFetchAbort === controller) coverFetchAbort = null;
+      if (!destroyed) coverLoading = false;
     }
   }
 
   $effect(() => {
     const tok = coverToken;
     untrack(() => {
-      if (tok && tok !== loadedCoverToken && !destroyed) {
-        void loadOriginalCover(tok);
-      }
+      if (tok && tok !== loadedCoverToken && !destroyed) void loadOriginalCover(tok);
     });
   });
 
-  function handleCustomCoverPicked(e: Event) {
-    const input = e.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    input.value = "";
-    if (!file) return;
-
-    if (customCoverBlobUrl) {
-      URL.revokeObjectURL(customCoverBlobUrl);
-    }
-    customCoverFile = file;
-    customCoverBlobUrl = URL.createObjectURL(file);
-    useCustomCover = true;
-    coverZoom = 1;
-    coverPanX = 0;
-    coverPanY = 0;
-    void sampleCoverSurfaceTint(file);
-  }
-
-  async function handleAvatarPicked(e: Event) {
-    const input = e.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    input.value = "";
-    if (!file) return;
-
+  async function handleAvatarPicked(file: File) {
     let bitmap: ImageBitmap | null = null;
     let canvas: HTMLCanvasElement | null = null;
     try {
@@ -383,23 +379,23 @@
       canvas.height = target;
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
       ctx.drawImage(bitmap, sx, sy, minSide, minSide, 0, 0, target, target);
       const dataUrl = canvas.toDataURL("image/png");
       avatarDataUrl = dataUrl;
       try {
         localStorage.setItem(AVATAR_STORAGE_KEY, dataUrl);
       } catch {
-        // Storage quota exceeded; keep in-memory for current session.
+        // Ignore storage quota errors.
       }
     } catch {
       // Ignore invalid image file.
     } finally {
       closeBitmapSafely(bitmap);
-      bitmap = null;
       if (canvas) {
         canvas.width = 0;
         canvas.height = 0;
-        canvas = null;
       }
     }
   }
@@ -409,7 +405,42 @@
     try {
       localStorage.removeItem(AVATAR_STORAGE_KEY);
     } catch {
-      // Ignore storage access errors.
+      // Ignore.
+    }
+  }
+
+  function updatePersonalNote(raw: string) {
+    personalNote = splitGraphemes(raw.normalize("NFC"))
+      .slice(0, FLEX_COMMENT_MAX_CHARS)
+      .join("");
+  }
+
+  function updateReviewerName(raw: string) {
+    const clamped = splitGraphemes(raw.normalize("NFC"))
+      .slice(0, FLEX_REVIEWER_NAME_MAX_CHARS)
+      .join("");
+    reviewerName = clamped;
+    try {
+      localStorage.setItem(REVIEWER_NAME_STORAGE_KEY, sanitizeReviewerName(clamped));
+    } catch {
+      // Ignore.
+    }
+  }
+
+  function setShowReviewerName(next: boolean) {
+    showReviewerName = next;
+    try {
+      localStorage.setItem(SHOW_REVIEWER_NAME_STORAGE_KEY, next ? "1" : "0");
+    } catch {
+      // Ignore.
+    }
+  }
+
+  function toggleTag(tag: string) {
+    if (selectedTags.includes(tag)) {
+      selectedTags = selectedTags.filter((item) => item !== tag);
+    } else if (selectedTags.length < 18) {
+      selectedTags = [...selectedTags, tag];
     }
   }
 
@@ -417,66 +448,9 @@
     if (!avatarDataUrl) return null;
     try {
       const res = await fetch(avatarDataUrl);
-      if (!res.ok) return null;
-      return await res.blob();
+      return res.ok ? await res.blob() : null;
     } catch {
       return null;
-    }
-  }
-
-  function resetCoverFraming() {
-    coverZoom = 1;
-    coverPanX = 0;
-    coverPanY = 0;
-  }
-
-  function toggleTag(tag: string) {
-    if (selectedTags.includes(tag)) {
-      selectedTags = selectedTags.filter((item) => item !== tag);
-    } else if (selectedTags.length < 12) {
-      selectedTags = [...selectedTags, tag];
-    }
-  }
-
-  function onCoverPointerDown(e: PointerEvent) {
-    if (!activeCoverUrl || !coverBoxEl) return;
-    draggingCover = true;
-    pointerHoveringCard = false;
-    setTiltTarget(0, 0);
-    dragStartX = e.clientX;
-    dragStartY = e.clientY;
-    dragOriginPanX = coverPanX;
-    dragOriginPanY = coverPanY;
-    coverBoxEl.setPointerCapture(e.pointerId);
-  }
-
-  function onCoverPointerMove(e: PointerEvent) {
-    if (!draggingCover || !coverBoxEl) return;
-    const rect = coverBoxEl.getBoundingClientRect();
-    const dx = (e.clientX - dragStartX) / Math.max(40, rect.width * 0.5);
-    const dy = (e.clientY - dragStartY) / Math.max(40, rect.height * 0.5);
-    coverPanX = clampNumber(dragOriginPanX + dx, -1, 1);
-    coverPanY = clampNumber(dragOriginPanY + dy, -1, 1);
-  }
-
-  function onCoverPointerUp(e: PointerEvent) {
-    if (!draggingCover) return;
-    draggingCover = false;
-    gyroState = createGyroTiltState();
-    gyroLastTime = 0;
-    try {
-      coverBoxEl?.releasePointerCapture(e.pointerId);
-    } catch {
-      // Ignore if pointer already released.
-    }
-  }
-
-  function closeBitmapSafely(bitmap: ImageBitmap | null) {
-    if (!bitmap) return;
-    try {
-      bitmap.close();
-    } catch {
-      // Ignore already-closed ImageBitmap.
     }
   }
 
@@ -492,17 +466,13 @@
     if (!activeWorker || destroyed) return;
     workerIdleTimer = window.setTimeout(() => {
       workerIdleTimer = null;
-      if (exportingAction === null) {
-        terminateActiveWorker();
-      }
+      if (!isExporting) terminateActiveWorker();
     }, WORKER_IDLE_TIMEOUT_MS);
   }
 
   function getOrCreateWorker(): Worker | null {
     clearWorkerIdleTimer();
-    if (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined") {
-      return null;
-    }
+    if (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined") return null;
     if (!activeWorker) {
       try {
         activeWorker = new Worker(
@@ -533,34 +503,65 @@
     }
   }
 
+  async function runMainThreadFallback(
+    payload: FlexCardRenderPayload,
+    coverBlob: Blob | null,
+    avatarBlob: Blob | null
+  ): Promise<FlexWorkerResponse> {
+    let coverBitmap: ImageBitmap | null = null;
+    let avatarBitmap: ImageBitmap | null = null;
+    let canvas: HTMLCanvasElement | null = null;
+    try {
+      if (destroyed || !effectiveOpen) return { id: 0, ok: false, error: "Flex Card export cancelled" };
+      if (coverBlob) coverBitmap = await createImageBitmap(coverBlob);
+      if (avatarBlob) {
+        try {
+          avatarBitmap = await createImageBitmap(avatarBlob);
+        } catch {
+          avatarBitmap = null;
+        }
+      }
+      canvas = document.createElement("canvas");
+      canvas.width = payload.width;
+      canvas.height = payload.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return { id: 0, ok: false, error: "Canvas 2D context unavailable" };
+
+      renderFlexCardToContext(ctx, coverBitmap, payload, avatarBitmap);
+      closeBitmapSafely(coverBitmap);
+      coverBitmap = null;
+      closeBitmapSafely(avatarBitmap);
+      avatarBitmap = null;
+
+      const pngBlob = await new Promise<Blob | null>((resolve) => canvas?.toBlob(resolve, "image/png"));
+      canvas.width = 0;
+      canvas.height = 0;
+      canvas = null;
+      if (!pngBlob) return { id: 0, ok: false, error: "Failed to encode static PNG canvas" };
+      return { id: 0, ok: true, kind: "render-static", pngBuffer: await pngBlob.arrayBuffer() };
+    } catch (err) {
+      return { id: 0, ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      closeBitmapSafely(coverBitmap);
+      closeBitmapSafely(avatarBitmap);
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    }
+  }
+
   async function runWorkerRender(
     payload: FlexCardRenderPayload,
     coverBlob: Blob | null,
     avatarBlob: Blob | null
   ): Promise<FlexWorkerResponse> {
-    if (destroyed || !effectiveOpen) {
-      throw new Error("Flex Card export cancelled");
-    }
-
     const worker = getOrCreateWorker();
-    if (!worker) {
-      return runMainThreadFallback(payload, coverBlob, avatarBlob);
-    }
-
-    let coverBytes: ArrayBuffer | null = null;
-    let avatarBytes: ArrayBuffer | null = null;
+    if (!worker) return runMainThreadFallback(payload, coverBlob, avatarBlob);
     try {
-      if (coverBlob) {
-        coverBytes = await coverBlob.arrayBuffer();
-      }
-      if (avatarBlob) {
-        avatarBytes = await avatarBlob.arrayBuffer();
-      }
-      if (destroyed || !effectiveOpen) {
-        coverBytes = null;
-        avatarBytes = null;
-        throw new Error("Flex Card export cancelled");
-      }
+      const coverBytes = coverBlob ? await coverBlob.arrayBuffer() : null;
+      const avatarBytes = avatarBlob ? await avatarBlob.arrayBuffer() : null;
+      if (destroyed || !effectiveOpen) throw new Error("Flex Card export cancelled");
 
       const id = ++workerSeq;
       const transfer: Transferable[] = [];
@@ -576,18 +577,13 @@
         avatarMimeType: avatarBlob?.type || null,
       };
 
-      coverBytes = null;
-      avatarBytes = null;
-
       return await new Promise<FlexWorkerResponse>((resolve, reject) => {
         let settled = false;
         const cleanup = () => {
           worker.removeEventListener("message", onMsg);
           worker.removeEventListener("error", onErr);
           worker.removeEventListener("messageerror", onMsgErr);
-          if (pendingWorkerCancel === cancelRequest) {
-            pendingWorkerCancel = null;
-          }
+          if (pendingWorkerCancel === cancelRequest) pendingWorkerCancel = null;
         };
         const onMsg = (ev: MessageEvent<FlexWorkerResponse>) => {
           if (settled || ev.data.id !== id) return;
@@ -613,7 +609,6 @@
           cleanup();
           reject(new Error(reason));
         };
-
         pendingWorkerCancel = cancelRequest;
         worker.addEventListener("message", onMsg);
         worker.addEventListener("error", onErr);
@@ -621,8 +616,6 @@
         worker.postMessage(req, transfer);
       });
     } catch (err) {
-      coverBytes = null;
-      avatarBytes = null;
       terminateActiveWorker();
       if (destroyed || !effectiveOpen) {
         throw err instanceof Error ? err : new Error("Flex Card export cancelled");
@@ -631,209 +624,61 @@
     }
   }
 
-  async function runMainThreadFallback(
-    payload: FlexCardRenderPayload,
-    coverBlob: Blob | null,
-    avatarBlob: Blob | null
-  ): Promise<FlexWorkerResponse> {
-    let coverBitmap: ImageBitmap | null = null;
-    let avatarBitmap: ImageBitmap | null = null;
-    let canvas: HTMLCanvasElement | null = null;
-    let ctx: CanvasRenderingContext2D | null = null;
-    try {
-      if (destroyed || !effectiveOpen) {
-        return { id: 0, ok: false, error: "Flex Card export cancelled" };
-      }
-      if (coverBlob) {
-        coverBitmap = await createImageBitmap(coverBlob);
-      }
-      if (avatarBlob) {
-        try {
-          avatarBitmap = await createImageBitmap(avatarBlob);
-        } catch {
-          avatarBitmap = null;
-        }
-      }
-      if (destroyed || !effectiveOpen) {
-        return { id: 0, ok: false, error: "Flex Card export cancelled" };
-      }
-      canvas = document.createElement("canvas");
-      canvas.width = payload.width;
-      canvas.height = payload.height;
-      ctx = canvas.getContext("2d");
-      if (!ctx) {
-        return { id: 0, ok: false, error: "Canvas 2D context unavailable" };
-      }
-
-      renderFlexCardToContext(ctx, coverBitmap, payload, avatarBitmap);
-      closeBitmapSafely(coverBitmap);
-      coverBitmap = null;
-      closeBitmapSafely(avatarBitmap);
-      avatarBitmap = null;
-
-      let pngBlob: Blob | null = await new Promise<Blob | null>((resolve) =>
-        canvas?.toBlob(resolve, "image/png")
-      );
-      ctx = null;
-      canvas.width = 0;
-      canvas.height = 0;
-      canvas = null;
-
-      if (!pngBlob) {
-        return { id: 0, ok: false, error: "Failed to encode static PNG canvas" };
-      }
-      const pngBuffer = await pngBlob.arrayBuffer();
-      pngBlob = null;
-      return { id: 0, ok: true, kind: "render-static", pngBuffer };
-    } catch (err) {
-      return {
-        id: 0,
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    } finally {
-      closeBitmapSafely(coverBitmap);
-      coverBitmap = null;
-      closeBitmapSafely(avatarBitmap);
-      avatarBitmap = null;
-      ctx = null;
-      if (canvas) {
-        canvas.width = 0;
-        canvas.height = 0;
-        canvas = null;
-      }
-    }
-  }
-
-  async function renderStaticPngBytes(): Promise<{
-    bytes: Uint8Array;
-    fileName: string;
-    isHeavyExport: boolean;
-  }> {
-    if (!useCustomCover && !originalCoverBlob && coverToken) {
-      await loadOriginalCover(coverToken);
-    }
-    const exportCoverBlob: Blob | null =
-      useCustomCover && customCoverFile
-        ? customCoverFile
-        : (originalCoverBlob ?? (await captureImgElementBlob(previewCoverImgEl)));
-    const exportAvatarBlob =
-      resolvedPreviewState.personalNote.length > 0 ? await resolveAvatarBlob() : null;
-
-    exportStatusLabel = ft.flexCardExportingStatic;
-    const resolved = resolveFlexCardRenderState(composerState);
-    const dims = resolveStaticDimensions(aspectRatio, staticPreset);
-    const isHeavyStatic = staticPreset === "2K" || staticPreset === "4K";
-    const payload: FlexCardRenderPayload = {
-      resolved,
-      width: dims.width,
-      height: dims.height,
-    };
-
-    let workerRes: FlexWorkerResponse | null = await runWorkerRender(
-      payload,
-      exportCoverBlob,
-      exportAvatarBlob
-    );
-    if (!workerRes.ok) {
-      const message = workerRes.error;
-      workerRes = null;
-      throw new Error(message);
-    }
-    const pngBytes = new Uint8Array(workerRes.pngBuffer);
-    workerRes = null;
-    return {
-      bytes: pngBytes,
-      fileName: buildFlexCardFilename(title),
-      isHeavyExport: isHeavyStatic,
-    };
-  }
-
-  async function handleExportAction(action: "save" | "copy" | "share") {
-    if (exportingAction !== null || destroyed || !effectiveOpen) return;
-    exportingAction = action;
-    let mediaBytes: Uint8Array | null = null;
-    let envelope: Uint8Array | null = null;
+  async function handleSaveImage() {
+    if (isExporting || destroyed || !effectiveOpen) return;
+    activeSheet = null;
+    clearSaveSuccessTimer();
+    saveSuccess = false;
+    isExporting = true;
+    exportFeedback = { kind: "saving", message: ft.flexCardExportingStatic };
     let shouldTerminateWorkerNow = false;
     try {
-      const { bytes, fileName, isHeavyExport } = await renderStaticPngBytes();
-      mediaBytes = bytes;
-      shouldTerminateWorkerNow = isHeavyExport;
-
-      if (destroyed || !effectiveOpen) {
-        shouldTerminateWorkerNow = true;
-        return;
+      if (!originalCoverBlob && coverToken) {
+        await loadOriginalCover(coverToken);
       }
+      const exportCoverBlob = originalCoverBlob ?? (await captureImgElementBlob(previewCoverImgEl));
+      const exportAvatarBlob =
+        resolvedPreviewState.personalNote.length > 0 ? await resolveAvatarBlob() : null;
 
-      if (action === "share" && !deviceEnv.isAndroid) {
-        if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
-          const shareCopy = new Uint8Array(mediaBytes);
-          const shareFile = new File([shareCopy], fileName, { type: "image/png" });
-          const shareData: ShareData = { files: [shareFile], title };
-          const canNativeWebShare =
-            typeof navigator.canShare === "function" ? navigator.canShare(shareData) : false;
-          if (canNativeWebShare) {
-            if (shouldTerminateWorkerNow) {
-              terminateActiveWorker();
-            }
-            try {
-              await navigator.share(shareData);
-              if (!destroyed) {
-                toasts.push(ft.flexCardSharedToast, "success", 2400);
-              }
-              return;
-            } catch (shareErr) {
-              if (shareErr instanceof DOMException && shareErr.name === "AbortError") {
-                return;
-              }
-            }
-          }
-        }
-      }
+      const resolved = resolveFlexCardRenderState(composerState);
+      const dims = resolveStaticDimensions(aspectRatio, staticPreset);
+      shouldTerminateWorkerNow = staticPreset === "2K" || staticPreset === "4K";
+      const payload: FlexCardRenderPayload = { resolved, width: dims.width, height: dims.height };
 
-      envelope = packMediaBinaryEnvelope(fileName, "image/png", mediaBytes);
-      mediaBytes = null;
+      const workerRes = await runWorkerRender(payload, exportCoverBlob, exportAvatarBlob);
+      if (!workerRes.ok) throw new Error(workerRes.error);
+      if (destroyed || !effectiveOpen) return;
 
-      if (shouldTerminateWorkerNow) {
-        terminateActiveWorker();
-      }
+      const envelope = packMediaBinaryEnvelope(
+        buildFlexCardFilename(title),
+        "image/png",
+        new Uint8Array(workerRes.pngBuffer)
+      );
+      if (shouldTerminateWorkerNow) terminateActiveWorker();
 
-      if (action === "save") {
-        const res = await api.saveFlexCardMedia(envelope);
-        envelope = null;
-        if (!destroyed && !res.cancelled && res.saved) {
-          toasts.push(ft.flexCardSavedToast(res.fileName), "success", 2800);
-        }
-      } else if (action === "share") {
-        const res = await api.shareFlexCardMedia(envelope);
-        envelope = null;
-        if (!destroyed && res.shared) {
-          toasts.push(
-            res.mode === "desktop_clipboard" ? ft.flexCardCopiedToast : ft.flexCardSharedToast,
-            "success",
-            2400
-          );
-        }
+      const res = await api.saveFlexCardMedia(envelope);
+      if (destroyed) return;
+      if (res.cancelled) {
+        exportFeedback = { kind: "idle", message: "" };
+      } else if (res.saved) {
+        triggerSaveCheckmark();
+        const msg = ft.flexCardSavedToast(res.fileName);
+        exportFeedback = { kind: "success", message: msg };
+        toasts.push(msg, "success", 2800);
       } else {
-        const res = await api.copyFlexCardToClipboard(envelope);
-        envelope = null;
-        if (!destroyed && res.copied) {
-          toasts.push(ft.flexCardCopiedToast, "success", 2400);
-        }
+        exportFeedback = { kind: "error", message: ft.flexCardExportErrorToast };
+        toasts.push(ft.flexCardExportErrorToast, "error", 3200);
       }
     } catch (err) {
       shouldTerminateWorkerNow = true;
       if (!destroyed && effectiveOpen) {
         const formatted = formatAppError(err, settingsStore.value.language);
-        toasts.push(formatted.detail || ft.flexCardExportErrorToast, "error", 3600);
+        const msg = formatted.detail || ft.flexCardExportErrorToast;
+        exportFeedback = { kind: "error", message: msg };
+        toasts.push(msg, "error", 3600);
       }
     } finally {
-      mediaBytes = null;
-      envelope = null;
-      if (!destroyed) {
-        exportingAction = null;
-        exportStatusLabel = "";
-      }
+      if (!destroyed) isExporting = false;
       if (shouldTerminateWorkerNow || destroyed || !effectiveOpen) {
         terminateActiveWorker();
       } else {
@@ -842,275 +687,14 @@
     }
   }
 
-  function cancelMorphRaf() {
-    if (morphRafId !== null) {
-      cancelAnimationFrame(morphRafId);
-      morphRafId = null;
-    }
-  }
+  // -------------------------------------------------------------------------
+  // 3-Pass Dynamic Island Animation Loop
+  // -------------------------------------------------------------------------
 
-  function cancelTiltRaf() {
-    if (tiltRafId !== null) {
-      cancelAnimationFrame(tiltRafId);
-      tiltRafId = null;
-    }
-  }
-
-  function clearTiltLayerWillChange() {
-    if (cardSurfaceEl) cardSurfaceEl.style.willChange = "";
-    if (glareOverlayEl) glareOverlayEl.style.willChange = "";
-  }
-
-  function applyTiltFrame(rx: number, ry: number, resting: boolean) {
-    const isFlat = Math.abs(rx) < 0.02 && Math.abs(ry) < 0.02;
-
-    if (cardSurfaceEl) {
-      if (resting && isFlat) {
-        cardSurfaceEl.style.transform = "";
-        cardSurfaceEl.style.willChange = "";
-      } else {
-        cardSurfaceEl.style.willChange = "transform";
-        cardSurfaceEl.style.transform = formatCardTiltTransformCss(rx, ry);
-      }
-    }
-
-    const glare = computeSpecularGlare(rx, ry, FLEX_TILT_MAX_DEG, false);
-    if (glareOverlayEl) {
-      if (resting && glare.opacity <= 0.001) {
-        glareOverlayEl.style.opacity = "0";
-        glareOverlayEl.style.transform = "translate3d(0%, 0%, 0)";
-        glareOverlayEl.style.willChange = "";
-      } else {
-        glareOverlayEl.style.willChange = "transform, opacity";
-        glareOverlayEl.style.transform = glare.transformCss;
-        glareOverlayEl.style.opacity = glare.opacity.toFixed(4);
-      }
-    }
-  }
-
-  function tickTilt(now: number) {
-    tiltRafId = null;
-    if (destroyed) return;
-    const dt = tiltLastTime > 0 ? Math.max(0, (now - tiltLastTime) / 1000) : 1 / 60;
-    tiltLastTime = now;
-
-    const nextX = stepSpring(
-      tiltSpringX,
-      tiltTargetX,
-      dt,
-      FLEX_TILT_SPRING.stiffness,
-      FLEX_TILT_SPRING.damping,
-      FLEX_TILT_SPRING.precision,
-      FLEX_TILT_SPRING.velocityPrecision
-    );
-    const nextY = stepSpring(
-      tiltSpringY,
-      tiltTargetY,
-      dt,
-      FLEX_TILT_SPRING.stiffness,
-      FLEX_TILT_SPRING.damping,
-      FLEX_TILT_SPRING.precision,
-      FLEX_TILT_SPRING.velocityPrecision
-    );
-
-    tiltSpringX = { value: nextX.value, velocity: nextX.velocity };
-    tiltSpringY = { value: nextY.value, velocity: nextY.velocity };
-
-    const settled = nextX.settled && nextY.settled;
-    applyTiltFrame(nextX.value, nextY.value, settled);
-
-    if (!settled) {
-      tiltRafId = requestAnimationFrame(tickTilt);
-    } else {
-      tiltLastTime = 0;
-    }
-  }
-
-  function setTiltTarget(rx: number, ry: number, immediate = false) {
-    tiltTargetX = clampNumber(rx, -FLEX_TILT_MAX_DEG, FLEX_TILT_MAX_DEG);
-    tiltTargetY = clampNumber(ry, -FLEX_TILT_MAX_DEG, FLEX_TILT_MAX_DEG);
-    if (immediate || reducedMotion) {
-      cancelTiltRaf();
-      tiltSpringX = { value: tiltTargetX, velocity: 0 };
-      tiltSpringY = { value: tiltTargetY, velocity: 0 };
-      tiltLastTime = 0;
-      applyTiltFrame(tiltTargetX, tiltTargetY, true);
-      return;
-    }
-    if (tiltRafId === null) {
-      tiltLastTime = performance.now();
-      tiltRafId = requestAnimationFrame(tickTilt);
-    }
-  }
-
-  function onCardPointerEnter(e: PointerEvent) {
-    if (!tiltAllowed || draggingCover || e.pointerType === "touch" || !cardSurfaceEl) return;
-    pointerHoveringCard = true;
-    const next = computePointerTiltTarget(
-      e.clientX,
-      e.clientY,
-      cardSurfaceEl.getBoundingClientRect(),
-      FLEX_TILT_MAX_DEG
-    );
-    setTiltTarget(next.rotateX, next.rotateY);
-  }
-
-  function onCardPointerMove(e: PointerEvent) {
-    if (!tiltAllowed || draggingCover || e.pointerType === "touch" || !cardSurfaceEl) return;
-    pointerHoveringCard = true;
-    const next = computePointerTiltTarget(
-      e.clientX,
-      e.clientY,
-      cardSurfaceEl.getBoundingClientRect(),
-      FLEX_TILT_MAX_DEG
-    );
-    setTiltTarget(next.rotateX, next.rotateY);
-  }
-
-  function onCardPointerLeave() {
-    pointerHoveringCard = false;
-    setTiltTarget(0, 0);
-  }
-
-  function onDeviceOrientation(e: DeviceOrientationEvent) {
-    if (destroyed || !tiltAllowed || pointerHoveringCard) return;
-    if (
-      e.beta === null ||
-      e.gamma === null ||
-      !Number.isFinite(e.beta) ||
-      !Number.isFinite(e.gamma)
-    ) {
-      return;
-    }
-    const now = performance.now();
-    const dt = gyroLastTime > 0 ? Math.max(0.001, (now - gyroLastTime) / 1000) : 1 / 60;
-    gyroLastTime = now;
-    const orientationAngle =
-      typeof window !== "undefined" && typeof window.screen?.orientation?.angle === "number"
-        ? window.screen.orientation.angle
-        : 0;
-    gyroState = stepGyroTilt(
-      gyroState,
-      { beta: e.beta, gamma: e.gamma, orientationAngle },
-      dt,
-      { maxDeg: FLEX_TILT_MAX_DEG }
-    );
-    setTiltTarget(gyroState.rotateX, gyroState.rotateY);
-  }
-
-  function attachGyroListener() {
-    if (gyroListenerAttached || typeof window === "undefined") return;
-    window.addEventListener("deviceorientation", onDeviceOrientation, { passive: true });
-    gyroListenerAttached = true;
-  }
-
-  function maybeRequestGyroPermissionOnTouch(e: PointerEvent) {
-    if (e.pointerType !== "touch" || gyroListenerAttached || gyroPermissionPrompted) return;
-    if (typeof window === "undefined" || typeof DeviceOrientationEvent === "undefined") return;
-    const ctor = DeviceOrientationEvent as unknown as {
-      requestPermission?: () => Promise<string>;
-    };
-    if (typeof ctor.requestPermission !== "function") return;
-    gyroPermissionPrompted = true;
-    void ctor
-      .requestPermission()
-      .then((res) => {
-        if (!destroyed && res === "granted") {
-          attachGyroListener();
-        }
-      })
-      .catch(() => {
-        // Sensor permission denied or unavailable.
-      });
-  }
-
-  function measureModalTarget() {
-    if (!modalSheetEl) return;
-    const prevTransform = modalSheetEl.style.transform;
-    const prevRadius = modalSheetEl.style.borderRadius;
-    modalSheetEl.style.transform = "";
-    modalSheetEl.style.borderRadius = "";
-    const rect = modalSheetEl.getBoundingClientRect();
-    const computedRadius = Number.parseFloat(getComputedStyle(modalSheetEl).borderTopLeftRadius);
-    if (rect.width > 0 && rect.height > 0) {
-      measuredTargetRect = {
-        left: rect.left,
-        top: rect.top,
-        width: rect.width,
-        height: rect.height,
-      };
-    }
-    if (Number.isFinite(computedRadius) && computedRadius >= 0) {
-      measuredTargetRadius = computedRadius;
-    }
-    modalSheetEl.style.transform = prevTransform;
-    modalSheetEl.style.borderRadius = prevRadius;
-  }
-
-  function applyMorphFrame(progress: number, resting: boolean) {
-    onMorphProgress?.(progress);
-    if (!modalSheetEl) return;
-
-    const frame = computeFlipMorphTransform(
-      anchorRect,
-      measuredTargetRect,
-      progress,
-      anchorRadius,
-      measuredTargetRadius
-    );
-
-    if (resting && frame.isIdentity) {
-      modalSheetEl.style.transform = "";
-      modalSheetEl.style.borderRadius = "";
-      modalSheetEl.style.opacity = "1";
-      modalSheetEl.style.willChange = "";
-      if (controlsPaneEl) {
-        controlsPaneEl.style.opacity = "";
-        controlsPaneEl.style.willChange = "";
-      }
-      if (modalBackdropEl) {
-        modalBackdropEl.style.willChange = "";
-        modalBackdropEl.style.opacity = onMorphProgress
-          ? "0"
-          : FLEX_UNDERLYING_MAX_SCRIM_OPACITY.toFixed(4);
-      }
-      return;
-    }
-
-    if (resting && morphTarget === 0) {
-      modalSheetEl.style.transform = frame.transformCss;
-      modalSheetEl.style.borderRadius = frame.borderRadiusCss;
-      modalSheetEl.style.opacity = "0";
-      modalSheetEl.style.willChange = "";
-      if (controlsPaneEl) {
-        controlsPaneEl.style.opacity = "0";
-        controlsPaneEl.style.willChange = "";
-      }
-      if (modalBackdropEl) {
-        modalBackdropEl.style.opacity = "0";
-        modalBackdropEl.style.willChange = "";
-      }
-      return;
-    }
-
-    modalSheetEl.style.willChange = "transform, opacity";
-    modalSheetEl.style.transform = frame.transformCss;
-    modalSheetEl.style.borderRadius = frame.borderRadiusCss;
-    modalSheetEl.style.opacity = frame.shellOpacity.toFixed(4);
-    if (controlsPaneEl) {
-      controlsPaneEl.style.willChange = "opacity";
-      controlsPaneEl.style.opacity = frame.chromeOpacity.toFixed(4);
-    }
-    if (modalBackdropEl) {
-      if (onMorphProgress) {
-        modalBackdropEl.style.opacity = "0";
-        modalBackdropEl.style.willChange = "";
-      } else {
-        modalBackdropEl.style.willChange = "opacity";
-        modalBackdropEl.style.opacity = (
-          FLEX_UNDERLYING_MAX_SCRIM_OPACITY * clampNumber(progress, 0, 1)
-        ).toFixed(4);
-      }
+  function cancelAnimRaf() {
+    if (animRafId !== null) {
+      cancelAnimationFrame(animRafId);
+      animRafId = null;
     }
   }
 
@@ -1118,208 +702,148 @@
     if (closedNotified) return;
     closedNotified = true;
     abortCoverFetch();
-    terminateActiveWorker("Flex Card modal closed");
-    if (onClosed) {
-      onClosed();
-    } else {
-      onClose();
-    }
+    terminateActiveWorker("Flex Card closed");
+    if (onClosed) onClosed();
+    else onClose();
   }
 
-  function tickMorph(now: number) {
-    morphRafId = null;
+  function tickIsland(now: number) {
+    animRafId = null;
     if (destroyed) return;
-    const dt = morphLastTime > 0 ? Math.max(0, (now - morphLastTime) / 1000) : 1 / 60;
-    morphLastTime = now;
+    const dt = animLastTime > 0 ? Math.max(0, (now - animLastTime) / 1000) : 1 / 60;
+    animLastTime = now;
 
-    const next = stepSpring(
-      morphSpring,
-      morphTarget,
+    const target = effectiveOpen;
+    const next = stepDynamicIsland(
+      islandState,
+      target,
       dt,
-      FLEX_MORPH_SPRING.stiffness,
-      FLEX_MORPH_SPRING.damping,
-      FLEX_MORPH_SPRING.precision,
-      FLEX_MORPH_SPRING.velocityPrecision
+      anchorRect,
+      cardTargetRect,
+      { width: viewportWidth, height: viewportHeight }
     );
-    morphSpring = { value: next.value, velocity: next.velocity };
-    applyMorphFrame(next.value, next.settled);
+    islandState = next.state;
+    islandFrame = next;
+    onMorphProgress?.(next.progress);
 
-    if (!next.settled) {
-      morphRafId = requestAnimationFrame(tickMorph);
+    if (!next.state.settled) {
+      animRafId = requestAnimationFrame(tickIsland);
     } else {
-      morphLastTime = 0;
-      if (morphTarget === 0) {
-        finishCloseIfNeeded();
-      }
+      animLastTime = 0;
+      if (!target) finishCloseIfNeeded();
     }
   }
 
-  function driveMorphTarget(nextTarget: number) {
-    morphTarget = nextTarget;
-    if (nextTarget === 1) {
-      closedNotified = false;
-    }
+  function driveIslandTarget(target: boolean) {
+    if (target) closedNotified = false;
     if (reducedMotion) {
-      cancelMorphRaf();
-      morphSpring = { value: nextTarget, velocity: 0 };
-      morphLastTime = 0;
-      applyMorphFrame(nextTarget, true);
-      if (nextTarget === 0) {
-        finishCloseIfNeeded();
-      }
+      cancelAnimRaf();
+      const settledFrame = createSettledDynamicIslandFrame(
+        target,
+        anchorRect,
+        cardTargetRect,
+        { width: viewportWidth, height: viewportHeight }
+      );
+      islandState = settledFrame.state;
+      islandFrame = settledFrame;
+      onMorphProgress?.(target ? 1 : 0);
+      if (!target) finishCloseIfNeeded();
       return;
     }
-    if (morphRafId === null) {
-      morphLastTime = performance.now();
-      morphRafId = requestAnimationFrame(tickMorph);
+    if (animRafId === null) {
+      animLastTime = performance.now();
+      animRafId = requestAnimationFrame(tickIsland);
     }
   }
 
   $effect(() => {
-    const target = effectiveOpen ? 1 : 0;
-    if (!morphMounted) return;
-    if (target === 0) {
-      pointerHoveringCard = false;
-      setTiltTarget(0, 0, reducedMotion);
-      terminateActiveWorker("Flex Card modal closed");
+    const target = effectiveOpen;
+    if (!animMounted) return;
+    if (!target) {
+      activeSheet = null;
+      terminateActiveWorker("Flex Card closing");
     }
-    driveMorphTarget(target);
+    driveIslandTarget(target);
   });
 
-  $effect(() => {
-    if (!tiltAllowed) {
-      pointerHoveringCard = false;
-      setTiltTarget(0, 0, reducedMotion);
+  function handleBackdropClick() {
+    if (activeSheet !== null) {
+      activeSheet = null;
+      return;
     }
-  });
-
-  function cancelResizeMeasureRaf() {
-    if (resizeMeasureRaf !== null) {
-      cancelAnimationFrame(resizeMeasureRaf);
-      resizeMeasureRaf = null;
-    }
-  }
-
-  function disposeResources() {
-    destroyed = true;
-    abortCoverFetch();
-    cancelResizeMeasureRaf();
-    cancelMorphRaf();
-    cancelTiltRaf();
-    clearTiltLayerWillChange();
-    if (modalSheetEl) modalSheetEl.style.willChange = "";
-    if (modalBackdropEl) modalBackdropEl.style.willChange = "";
-    if (controlsPaneEl) controlsPaneEl.style.willChange = "";
-    onMorphProgress?.(0);
-    terminateActiveWorker("Flex Card modal unmounted");
-    if (originalCoverBlobUrl) {
-      URL.revokeObjectURL(originalCoverBlobUrl);
-      originalCoverBlobUrl = null;
-    }
-    if (customCoverBlobUrl) {
-      URL.revokeObjectURL(customCoverBlobUrl);
-      customCoverBlobUrl = null;
-    }
-    originalCoverBlob = null;
-    customCoverFile = null;
+    handleRequestClose();
   }
 
   function handleRequestClose() {
-    if (exportingAction !== null || !effectiveOpen) return;
-    if (onClosed) {
-      onClose();
-    } else {
-      internalClosing = true;
-    }
+    if (isExporting || !effectiveOpen) return;
+    activeSheet = null;
+    if (onClosed) onClose();
+    else internalClosing = true;
   }
 
   onMount(() => {
-    selectedTags = cleanTags.slice(0, 6);
+    selectedTags = cleanTags.slice(0, 12);
     try {
       const savedAvatar = localStorage.getItem(AVATAR_STORAGE_KEY);
-      if (savedAvatar && savedAvatar.startsWith("data:image/")) {
-        avatarDataUrl = savedAvatar;
-      }
+      if (savedAvatar && savedAvatar.startsWith("data:image/")) avatarDataUrl = savedAvatar;
+      const savedName = localStorage.getItem(REVIEWER_NAME_STORAGE_KEY);
+      if (savedName) reviewerName = sanitizeReviewerName(savedName);
+      if (localStorage.getItem(SHOW_REVIEWER_NAME_STORAGE_KEY) === "1") showReviewerName = true;
     } catch {
       // Ignore storage read errors.
     }
-
-    if (coverToken && coverToken !== loadedCoverToken) {
-      void loadOriginalCover(coverToken);
-    }
+    if (coverToken && coverToken !== loadedCoverToken) void loadOriginalCover(coverToken);
 
     reducedMotion = prefersReducedMotion();
-    measureModalTarget();
-    morphMounted = true;
-
-    const initialTarget = effectiveOpen ? 1 : 0;
-    if (reducedMotion) {
-      morphSpring = { value: initialTarget, velocity: 0 };
-      applyMorphFrame(initialTarget, true);
-    } else {
-      morphSpring = { value: 0, velocity: 0 };
-      applyMorphFrame(0, false);
-      driveMorphTarget(initialTarget);
-    }
-
-    if (typeof window !== "undefined" && typeof DeviceOrientationEvent !== "undefined") {
-      const ctor = DeviceOrientationEvent as unknown as {
-        requestPermission?: () => Promise<string>;
-      };
-      if (typeof ctor.requestPermission !== "function") {
-        attachGyroListener();
-      }
-    }
+    animMounted = true;
+    islandState = createDynamicIslandState(false);
+    islandFrame = createSettledDynamicIslandFrame(
+      false,
+      anchorRect,
+      cardTargetRect,
+      { width: viewportWidth, height: viewportHeight }
+    );
+    driveIslandTarget(effectiveOpen);
 
     const onResize = () => {
       if (typeof window !== "undefined") {
         viewportWidth = window.innerWidth;
+        viewportHeight = window.innerHeight;
       }
-      if (destroyed || morphRafId !== null || morphTarget !== 1) return;
-      if (resizeMeasureRaf !== null) return;
-      resizeMeasureRaf = requestAnimationFrame(() => {
-        resizeMeasureRaf = null;
-        if (destroyed || morphRafId !== null || morphTarget !== 1) return;
-        measureModalTarget();
-      });
     };
     const unregisterBack = router.registerBackInterceptor(() => {
-      if (effectiveOpen && exportingAction === null) {
+      if (activeSheet !== null) {
+        activeSheet = null;
+        return true;
+      }
+      if (effectiveOpen && !isExporting) {
         handleRequestClose();
         return true;
       }
       return false;
     });
-    const onKeydown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || !effectiveOpen) return;
-      if (exportingAction !== null) return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      handleRequestClose();
-    };
-
     window.addEventListener("resize", onResize, { passive: true });
-    window.addEventListener("keydown", onKeydown, { capture: true });
-
     return () => {
       unregisterBack();
       window.removeEventListener("resize", onResize);
-      window.removeEventListener("keydown", onKeydown, { capture: true });
-      if (gyroListenerAttached) {
-        window.removeEventListener("deviceorientation", onDeviceOrientation);
-        gyroListenerAttached = false;
-      }
     };
   });
 
   onDestroy(() => {
-    disposeResources();
+    destroyed = true;
+    clearSaveSuccessTimer();
+    abortCoverFetch();
+    cancelAnimRaf();
+    onMorphProgress?.(0);
+    terminateActiveWorker("Flex Card unmounted");
+    if (originalCoverBlobUrl) URL.revokeObjectURL(originalCoverBlobUrl);
   });
 </script>
 
 <div
-  class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
-  style="padding-top: max(0.75rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right); pointer-events: {effectiveOpen ? 'auto' : 'none'};"
+  use:bodyPortal={{ zIndex: 65, lockScroll: false }}
+  class="fixed inset-0 z-[65] isolate overflow-hidden"
+  style="pointer-events: {effectiveOpen ? 'auto' : 'none'}; touch-action: none; overscroll-behavior: contain;"
   role="dialog"
   aria-modal="true"
   aria-label={ft.flexCardModalTitle}
@@ -1328,466 +852,327 @@
   data-anchor-y={anchorRect ? Math.round(anchorRect.top) : undefined}
   data-anchor-w={anchorRect ? Math.round(anchorRect.width) : undefined}
   data-anchor-h={anchorRect ? Math.round(anchorRect.height) : undefined}
+  data-anchor-radius={anchorRadius}
 >
+  <!-- Dimmed Backdrop (non-fullscreen floating overlay) -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    bind:this={modalBackdropEl}
-    onclick={handleRequestClose}
-    class="fixed inset-0"
-    style="background-color: {onMorphProgress ? 'transparent' : '#000'}; opacity: 0;"
+    onclick={handleBackdropClick}
+    onwheel={(e) => e.preventDefault()}
+    data-flex-modal-backdrop
+    class="fixed inset-0 bg-black/55"
+    style="opacity: {islandFrame.backdropOpacity.toFixed(3)};"
   ></div>
 
+  <!-- Pass 1: Solid Black Metaball SDF Silhouette (isolated from text/covers/backdrop-filter) -->
+  <MetaballSilhouetteCanvas
+    active={islandFrame.pass1.active}
+    showProxyCard={islandFrame.pass1.showProxyCard}
+    pillOpacity={islandFrame.pass1.pillOpacity}
+    silhouetteOpacity={islandFrame.pass1.silhouetteOpacity}
+    pillRect={islandFrame.pass1.pillRect}
+    proxyCardRect={islandFrame.pass1.proxyCardRect}
+    sminKPx={islandFrame.pass1.sminKPx}
+    squircleRadiusPx={islandFrame.pass1.squircleRadiusPx}
+    cardTiltZDeg={islandFrame.pass1.cardTiltZDeg}
+    {viewportWidth}
+    {viewportHeight}
+  />
+
+  <!-- Save Image Layer (strictly z-[15] behind z-[20] Flex Card so it slides out from behind on open & retracts behind first on close) -->
   <div
-    bind:this={modalSheetEl}
-    data-flex-modal-sheet
-    class="modal-cq relative z-10 flex max-h-[calc(100dvh-1rem-var(--safe-top))] w-full max-w-5xl flex-col overflow-hidden rounded-t-3xl border-t shadow-2xl sm:max-h-[min(90dvh,860px)] sm:rounded-2xl sm:border"
-    style="background-color: var(--surface); border-color: var(--border); box-shadow: var(--shadow-lg); transform-origin: center center; opacity: 0;"
+    data-flex-save-layer
+    class="pointer-events-none fixed inset-0 z-[15]"
+    style="visibility: {islandFrame.pass2.visible && islandFrame.pass3.saveSlideProgress > 0.005 ? 'visible' : 'hidden'};"
   >
-    <!-- Header -->
     <div
-      class="flex shrink-0 items-center justify-between gap-3 border-b px-4 py-3 sm:px-5"
-      style="border-color: var(--border);"
-    >
-      <div class="flex min-w-0 items-center gap-2">
-        <span
-          class="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
-          style="background-color: var(--accent-soft); color: var(--accent);"
-        >
-          <Sparkles size={16} />
-        </span>
-        <div class="min-w-0">
-          <h2 class="truncate text-sm font-bold tracking-tight sm:text-base">
-            {ft.flexCardModalTitle}
-          </h2>
-        </div>
-      </div>
-
-      <button
-        type="button"
-        use:pressable
-        disabled={exportingAction !== null}
-        onclick={handleRequestClose}
-        aria-label={ft.flexCardClose}
-        class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border disabled:opacity-45"
-        style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text-muted);"
-      >
-        <X size={16} />
-      </button>
-    </div>
-
-    <!-- Main Composer Body (Unified FlexCard Preview + Controls) -->
-    <div class="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto overscroll-contain lg:grid-cols-[minmax(340px,460px)_1fr] lg:overflow-hidden">
-      <!-- Live Unified Flex Card Preview Pane -->
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div
-        onpointerdown={maybeRequestGyroPermissionOnTouch}
-        class="flex flex-col items-center justify-center gap-3 border-b px-4 py-5 lg:overflow-y-auto lg:border-r lg:border-b-0 lg:px-6"
-        style="background-color: var(--surface-subtle); border-color: var(--border);"
-      >
-        <FlexCard
-          resolved={resolvedPreviewState}
-          width={previewDims.width}
-          height={previewDims.height}
-          coverUrl={activeCoverUrl}
-          avatarUrl={avatarDataUrl}
-          {coverLoading}
-          coverError={coverError && Boolean(coverToken)}
-          retryCoverLabel={ft.flexCardRetryCover}
-          interactive={true}
-          {draggingCover}
-          bind:surfaceEl={cardSurfaceEl}
-          bind:coverBoxEl={coverBoxEl}
-          bind:coverImgEl={previewCoverImgEl}
-          bind:glareOverlayEl={glareOverlayEl}
-          onCoverLoad={() => {
-            coverError = false;
-            if (!useCustomCover && !originalCoverBlob && previewCoverImgEl) {
-              void captureImgElementBlob(previewCoverImgEl).then((captured) => {
-                if (captured && !originalCoverBlob && !destroyed) {
-                  originalCoverBlob = captured;
-                  void sampleCoverSurfaceTint(captured);
-                }
-              });
-            }
-          }}
-          onCoverError={() => {
-            if (!useCustomCover && !originalCoverBlobUrl) {
-              coverError = true;
-            }
-          }}
-          onRetryCover={() => {
-            if (coverToken) void loadOriginalCover(coverToken);
-          }}
-          {onCoverPointerDown}
-          {onCoverPointerMove}
-          {onCoverPointerUp}
-          {onCardPointerEnter}
-          {onCardPointerMove}
-          {onCardPointerLeave}
-        />
-      </div>
-
-      <!-- Scrollable Controls Pane -->
-      <div
-        bind:this={controlsPaneEl}
-        class="flex flex-col gap-4 p-4 sm:p-5 lg:overflow-y-auto lg:overscroll-contain"
-      >
-        <!-- Aspect Ratio (4 Ratio Groups / 7 Ratios) & Shadow Toggle -->
-        <section
-          class="flex flex-col gap-3 rounded-2xl border p-3.5"
-          style="background-color: var(--surface-subtle); border-color: var(--border);"
-        >
-          <div class="flex flex-col gap-1.5">
-            <span class="text-[11px] font-semibold uppercase tracking-wide" style="color: var(--text-muted);">
-              {ft.flexCardAspectRatioLabel}
-            </span>
-            <div class="grid grid-cols-4 gap-1.5 sm:grid-cols-7">
-              {#each FLEX_CARD_ASPECT_RATIOS as ratio (ratio)}
-                <button
-                  type="button"
-                  use:pressable
-                  aria-pressed={aspectRatio === ratio}
-                  onclick={() => {
-                    aspectRatio = ratio;
-                  }}
-                  class="min-h-[34px] rounded-lg border px-2 text-xs font-semibold transition-colors"
-                  style="
-                    border-color: {aspectRatio === ratio ? 'var(--accent)' : 'var(--border)'};
-                    background-color: {aspectRatio === ratio ? 'var(--accent)' : 'var(--surface)'};
-                    color: {aspectRatio === ratio ? 'var(--accent-fg, #fff)' : 'var(--text)'};
-                  "
-                >
-                  {ratio}
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div
-            class="flex items-center justify-between gap-3 border-t pt-2.5"
-            style="border-color: var(--border);"
-          >
-            <span class="text-xs font-semibold">{ft.flexCardDropShadowToggle}</span>
-            <ToggleSwitch
-              checked={shadowEnabled}
-              ariaLabel={ft.flexCardDropShadowToggle}
-              size="sm"
-              onchange={(next) => {
-                shadowEnabled = next;
-              }}
-            />
-          </div>
-        </section>
-
-        <!-- Cover Replacement & Focal Framing -->
-        <section
-          class="flex flex-col gap-3 rounded-2xl border p-3.5"
-          style="background-color: var(--surface-subtle); border-color: var(--border);"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5 text-xs font-bold">
-              <ImageIcon size={14} style="color: var(--accent);" />
-              <span>{ft.flexCardCoverSectionLabel}</span>
-            </div>
-            <div class="flex items-center gap-1.5">
-              <input
-                bind:this={coverFileInputEl}
-                type="file"
-                accept="image/*"
-                class="hidden"
-                onchange={handleCustomCoverPicked}
-              />
-              <button
-                type="button"
-                use:pressable
-                onclick={() => coverFileInputEl?.click()}
-                class="btn-3d btn-3d-surface inline-flex min-h-[30px] items-center gap-1.5 rounded-lg px-2.5 text-[11px] font-semibold"
-              >
-                <Upload size={12} />
-                <span>{ft.flexCardUploadCover}</span>
-              </button>
-              <button
-                type="button"
-                use:pressable
-                onclick={resetCoverFraming}
-                class="btn-3d btn-3d-subtle inline-flex min-h-[30px] items-center gap-1 rounded-lg px-2 text-[11px] font-medium"
-                title={ft.flexCardResetCover}
-              >
-                <RotateCcw size={12} />
-                <span>{ft.flexCardResetCover}</span>
-              </button>
-            </div>
-          </div>
-
-          {#if customCoverFile}
-            <div class="flex items-center justify-between gap-3">
-              <span class="text-xs font-medium">{ft.flexCardUseCustomCover}</span>
-              <ToggleSwitch
-                checked={useCustomCover}
-                ariaLabel={ft.flexCardUseCustomCover}
-                size="sm"
-                onchange={(next) => {
-                  useCustomCover = next;
-                }}
-              />
-            </div>
-          {/if}
-
-          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-            <label class="flex flex-col gap-1">
-              <div class="flex items-center justify-between text-[11px]" style="color: var(--text-muted);">
-                <span>{ft.flexCardCoverZoom}</span>
-                <span>{Math.round(coverZoom * 100)}%</span>
-              </div>
-              <input
-                type="range"
-                min="1"
-                max="2.5"
-                step="0.05"
-                bind:value={coverZoom}
-                class="w-full accent-[var(--accent)]"
-              />
-            </label>
-            <label class="flex flex-col gap-1">
-              <div class="flex items-center justify-between text-[11px]" style="color: var(--text-muted);">
-                <span>{ft.flexCardCoverPanX}</span>
-                <span>{Math.round(coverPanX * 100)}%</span>
-              </div>
-              <input
-                type="range"
-                min="-1"
-                max="1"
-                step="0.02"
-                bind:value={coverPanX}
-                class="w-full accent-[var(--accent)]"
-              />
-            </label>
-            <label class="flex flex-col gap-1">
-              <div class="flex items-center justify-between text-[11px]" style="color: var(--text-muted);">
-                <span>{ft.flexCardCoverPanY}</span>
-                <span>{Math.round(coverPanY * 100)}%</span>
-              </div>
-              <input
-                type="range"
-                min="-1"
-                max="1"
-                step="0.02"
-                bind:value={coverPanY}
-                class="w-full accent-[var(--accent)]"
-              />
-            </label>
-          </div>
-        </section>
-
-        <!-- Tags, Personal Review & Circular Reviewer Avatar -->
-        <section
-          class="flex flex-col gap-3 rounded-2xl border p-3.5"
-          style="background-color: var(--surface-subtle); border-color: var(--border);"
-        >
-          <div class="flex items-center gap-1.5 text-xs font-bold">
-            <SlidersHorizontal size={14} style="color: var(--accent);" />
-            <span>{ft.flexCardFieldsSectionLabel}</span>
-          </div>
-
-          {#if cleanTags.length > 0}
-            <div class="flex flex-col gap-1.5">
-              <span class="text-[11px] font-semibold" style="color: var(--text-muted);">
-                {ft.flexCardTagsLabel} ({selectedTags.length}/{Math.min(cleanTags.length, 12)})
-              </span>
-              <div class="flex flex-wrap gap-1.5">
-                {#each cleanTags.slice(0, 18) as tag (tag)}
-                  {@const active = selectedTags.includes(tag)}
-                  <button
-                    type="button"
-                    use:pressable
-                    aria-pressed={active}
-                    onclick={() => toggleTag(tag)}
-                    class="pill-3d rounded-lg border px-2 py-0.5 text-[11px] font-medium"
-                    style="
-                      border-color: {active ? 'var(--accent)' : 'var(--border)'};
-                      background-color: {active ? 'var(--accent-soft)' : 'var(--surface)'};
-                      color: {active ? 'var(--accent)' : 'var(--text-muted)'};
-                    "
-                  >
-                    {tag}
-                  </button>
-                {/each}
-              </div>
-            </div>
-          {/if}
-
-          <div
-            class="flex flex-col gap-2 border-t pt-2.5"
-            style="border-color: var(--border);"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <label for="flex-personal-note" class="text-xs font-semibold">
-                {ft.flexCardPersonalNoteLabel}
-              </label>
-              <span class="font-mono text-[11px] font-semibold" style="color: var(--text-muted);">
-                {Array.from(personalNote).length}/{FLEX_COMMENT_MAX_CHARS}
-              </span>
-            </div>
-            <textarea
-              id="flex-personal-note"
-              rows="2"
-              maxlength={FLEX_COMMENT_MAX_CHARS}
-              bind:value={personalNote}
-              placeholder={ft.flexCardPersonalNotePlaceholder}
-              class="w-full resize-none rounded-xl border px-3 py-2 text-xs leading-relaxed outline-none"
-              style="
-                background-color: var(--surface);
-                border-color: var(--border);
-                color: var(--text);
-              "
-            ></textarea>
-
-            <!-- Optional Circular Avatar Picker (persisted locally) -->
-            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <div class="flex items-center gap-2">
-                <div
-                  class="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-full border"
-                  style="border-color: var(--border-strong); background-color: var(--surface);"
-                >
-                  {#if avatarDataUrl}
-                    <img src={avatarDataUrl} alt="" class="h-full w-full object-cover" />
-                  {:else}
-                    <User size={14} style="color: var(--text-muted);" />
-                  {/if}
-                </div>
-                <span class="text-xs font-medium">{ft.flexCardAvatarLabel}</span>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <input
-                  bind:this={avatarFileInputEl}
-                  type="file"
-                  accept="image/*"
-                  class="hidden"
-                  onchange={handleAvatarPicked}
-                />
-                <button
-                  type="button"
-                  use:pressable
-                  onclick={() => avatarFileInputEl?.click()}
-                  class="btn-3d btn-3d-surface inline-flex min-h-[28px] items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold"
-                >
-                  <Upload size={11} />
-                  <span>{ft.flexCardAvatarUploadBtn}</span>
-                </button>
-                {#if avatarDataUrl}
-                  <button
-                    type="button"
-                    use:pressable
-                    onclick={clearAvatar}
-                    class="btn-3d btn-3d-subtle inline-flex min-h-[28px] items-center gap-1 rounded-lg px-2 text-[11px] font-medium"
-                  >
-                    <Trash2 size={11} />
-                    <span>{ft.flexCardAvatarClearBtn}</span>
-                  </button>
-                {/if}
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Static PNG Quality Selector -->
-        <section
-          class="flex flex-col gap-2 rounded-2xl border p-3.5"
-          style="background-color: var(--surface-subtle); border-color: var(--border);"
-        >
-          <span class="text-[11px] font-semibold uppercase tracking-wide" style="color: var(--text-muted);">
-            {ft.flexCardResolutionLabel}
-          </span>
-          <div class="grid grid-cols-4 gap-1.5">
-            {#each FLEX_STATIC_PRESETS as preset (preset)}
-              <button
-                type="button"
-                use:pressable
-                onclick={() => {
-                  staticPreset = preset;
-                }}
-                class="min-h-[32px] rounded-lg border px-2 text-xs font-semibold"
-                style="
-                  border-color: {staticPreset === preset ? 'var(--accent)' : 'var(--border)'};
-                  background-color: {staticPreset === preset ? 'var(--accent)' : 'var(--surface)'};
-                  color: {staticPreset === preset ? 'var(--accent-fg, #fff)' : 'var(--text)'};
-                "
-              >
-                {preset}
-              </button>
-            {/each}
-          </div>
-        </section>
-      </div>
-    </div>
-
-    <!-- Fixed Bottom Action Bar -->
-    <div
-      class="flex shrink-0 items-center justify-between gap-2.5 border-t px-4 py-3 sm:px-5"
+      class="pointer-events-none absolute flex flex-col items-center"
       style="
-        background-color: var(--surface);
-        border-color: var(--border);
-        padding-bottom: max(0.75rem, var(--safe-bottom));
+        left: {cardTargetRect.left}px;
+        top: {cardTargetRect.top + previewDims.height}px;
+        width: {cardTargetRect.width}px;
+        transform: translate3d(0px, {previewFit().liftY.toFixed(1)}px, 0) scale({previewFit().scale.toFixed(4)});
+        transform-origin: 50% 0%;
+        transition: {isMorphing || reducedMotion ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'};
       "
     >
-      <div class="hidden min-w-0 items-center gap-2 text-xs sm:flex" style="color: var(--text-muted);">
-        {#if exportingAction !== null}
-          <LatticeLoader size="xs" tone="inherit" inline />
-          <span class="truncate font-medium">{exportStatusLabel}</span>
-        {:else}
-          <span class="truncate font-medium">PNG · {aspectRatio} · {staticPreset}</span>
+      <div
+        data-flex-save-tray
+        class="mt-3 flex flex-col items-center gap-1.5"
+        style="
+          pointer-events: {islandFrame.pass3.saveSlideProgress > 0.7 && effectiveOpen ? 'auto' : 'none'};
+          opacity: {islandFrame.pass3.saveBarOpacity.toFixed(3)};
+          transform: translate3d(0px, {islandFrame.pass3.saveBarTranslateYPx.toFixed(2)}px, 0);
+        "
+      >
+        <button
+          type="button"
+          use:pressable
+          disabled={isExporting}
+          onclick={() => void handleSaveImage()}
+          data-flex-save-btn
+          data-save-state={saveSuccess ? "saved" : "idle"}
+          aria-label={ft.flexCardSaveImageBtn}
+          class="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-full border px-6 text-xs font-bold shadow-lg transition-colors disabled:opacity-55 {saveSuccess
+            ? 'border-emerald-500 bg-emerald-500 text-white'
+            : `border-white/20 bg-black/75 text-white ${isMorphing ? '' : 'backdrop-blur-md'}`}"
+        >
+          {#if isExporting}
+            <LatticeLoader size="xs" tone="inherit" inline />
+            <span>{ft.flexCardExportingStatic}</span>
+          {:else if saveSuccess}
+            <Check size={16} strokeWidth={2.75} />
+            <span>{ft.flexCardSaveImageBtn}</span>
+          {:else}
+            <Download size={15} />
+            <span>{ft.flexCardSaveImageBtn}</span>
+          {/if}
+        </button>
+
+        {#if exportFeedback.kind === "success" || exportFeedback.kind === "error"}
+          <p
+            role={exportFeedback.kind === "error" ? "alert" : "status"}
+            data-flex-export-feedback={exportFeedback.kind}
+            class="m-0 rounded-full px-3 py-0.5 text-[11px] font-medium backdrop-blur-md"
+            style="
+              background-color: {exportFeedback.kind === 'error' ? 'rgba(127, 29, 29, 0.85)' : 'rgba(6, 78, 59, 0.85)'};
+              color: #f8fafc;
+            "
+          >
+            {exportFeedback.message}
+          </p>
         {/if}
-      </div>
-
-      <div class="grid w-full grid-cols-3 items-stretch gap-2 sm:flex sm:w-auto sm:items-center sm:justify-end">
-        <button
-          type="button"
-          use:pressable
-          disabled={exportingAction !== null}
-          onclick={() => void handleExportAction("copy")}
-          title={ft.flexCardCopyBtn}
-          aria-label={ft.flexCardCopyBtn}
-          class="btn-3d btn-3d-surface inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold disabled:opacity-50 sm:px-4"
-        >
-          {#if exportingAction === "copy"}
-            <LatticeLoader size="xs" tone="inherit" inline />
-          {:else}
-            <Copy size={15} class="shrink-0" />
-          {/if}
-          <span class="truncate">{ft.flexCardCopyBtn}</span>
-        </button>
-
-        <button
-          type="button"
-          use:pressable
-          disabled={exportingAction !== null}
-          onclick={() => void handleExportAction("share")}
-          class="btn-3d btn-3d-surface inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold disabled:opacity-50 sm:px-4"
-        >
-          {#if exportingAction === "share"}
-            <LatticeLoader size="xs" tone="inherit" inline />
-          {:else}
-            <Share2 size={15} class="shrink-0" />
-          {/if}
-          <span class="truncate">{ft.flexCardShareBtn}</span>
-        </button>
-
-        <button
-          type="button"
-          use:pressable
-          disabled={exportingAction !== null}
-          onclick={() => void handleExportAction("save")}
-          class="btn-3d btn-3d-accent inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold disabled:opacity-50 sm:px-5"
-        >
-          {#if exportingAction === "save"}
-            <LatticeLoader size="xs" tone="inherit" inline />
-          {:else}
-            <Download size={15} class="shrink-0" />
-          {/if}
-          <span class="truncate">{ft.flexCardSaveBtn}</span>
-        </button>
       </div>
     </div>
   </div>
+
+  <!-- Pass 2: 3D Perspective Floating Card Stage -->
+  <div
+    data-flex-perspective-stage
+    class="pointer-events-none fixed inset-0 z-[20]"
+    style="
+      perspective: {islandFrame.pass2.perspectivePx}px;
+      perspective-origin: {islandFrame.pass2.perspectiveOriginCss};
+    "
+  >
+    <div
+      data-flex-floating-anchor
+      class="pointer-events-none absolute flex flex-col items-center"
+      style="
+        left: {cardTargetRect.left}px;
+        top: {cardTargetRect.top}px;
+        width: {cardTargetRect.width}px;
+        transform-style: preserve-3d;
+        transform: translate3d(0px, {previewFit().liftY.toFixed(1)}px, 0) scale({previewFit().scale.toFixed(4)});
+        transition: {isMorphing || reducedMotion ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'};
+      "
+    >
+      <!-- Close Pill Top-Right (absolute so Pass 2 top matches cardTargetRect.top) -->
+      <button
+        type="button"
+        use:pressable
+        disabled={isExporting}
+        onclick={handleRequestClose}
+        aria-label={ft.flexCardClose}
+        class="pointer-events-auto absolute -top-10 right-0 inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/55 text-white/90 transition-opacity disabled:opacity-45 {isMorphing ? '' : 'backdrop-blur-md'}"
+        style="opacity: {islandFrame.pass3.saveBarOpacity.toFixed(3)};"
+      >
+        <X size={15} />
+      </button>
+
+      <!-- Two-Sided 3D Flipping Shell (preserve-3d; opacity applied per-face so preserve-3d never flattens) -->
+      <div
+        data-flex-card-shell-3d
+        class="relative"
+        style="
+          transform-style: preserve-3d;
+          visibility: {islandFrame.pass2.visible ? 'visible' : 'hidden'};
+          transform-origin: {islandFrame.pass2.transformOriginCss};
+          transform: {islandFrame.pass2.transformCss || 'none'};
+          will-change: {isMorphing ? 'transform' : 'auto'};
+        "
+      >
+        <!-- Front Face (0deg) -->
+        <div
+          data-flex-card-front
+          class="relative"
+          style="
+            opacity: {islandFrame.pass2.opacity.toFixed(3)};
+            backface-visibility: hidden;
+            -webkit-backface-visibility: hidden;
+            transform: rotateY(0deg);
+            clip-path: {isMorphing ? islandFrame.pass2.squircleClipPathCss : 'none'};
+          "
+        >
+          <!-- Pass 3: Isolated Interactive Flex Card Content -->
+          <FlexCard
+            resolved={resolvedPreviewState}
+            width={previewDims.width}
+            height={previewDims.height}
+            coverUrl={activeCoverUrl}
+            avatarUrl={avatarDataUrl}
+            {coverLoading}
+            coverError={coverError && Boolean(coverToken)}
+            retryCoverLabel={ft.flexCardRetryCover}
+            bind:coverImgEl={previewCoverImgEl}
+            editingMode={isCardInteractive}
+            {isMorphing}
+            activeRegion={activeSheet === "color" ? "background" : activeSheet}
+            addCommentHint={ft.flexCardAddCommentHint}
+            addTagsHint={ft.flexCardAddTagsHint}
+            swapCoverHint={ft.flexCardSwapCoverHint}
+            pass3={isMorphing ? islandFrame.pass3 : null}
+            onCoverLoad={() => {
+              coverError = false;
+            }}
+            onCoverError={() => {
+              if (!originalCoverBlobUrl) coverError = true;
+            }}
+            onRetryCover={() => {
+              if (coverToken) void loadOriginalCover(coverToken);
+            }}
+            onTapBackground={() => {
+              activeSheet = activeSheet === "color" ? null : "color";
+            }}
+            onTapComment={() => {
+              activeSheet = activeSheet === "comment" ? null : "comment";
+            }}
+            onTapTags={() => {
+              activeSheet = activeSheet === "tags" ? null : "tags";
+            }}
+            onCoverPanChange={(panX, panY) => {
+              coverPanX = panX;
+              coverPanY = panY;
+            }}
+            onCoverPlacementSwap={(next) => {
+              coverPlacement = next;
+            }}
+          />
+
+          <!-- Liquid Glass Bottom Specular Rim & Subtle Refractive Gloss (excluded from Canvas2D export) -->
+          {#if !isExporting && islandFrame.pass2.glassReveal > 0.01}
+            <div
+              aria-hidden="true"
+              data-flex-liquid-glass-rim
+              class="pointer-events-none absolute z-[25]"
+              style="
+                left: {previewLayout.shadow.padLeft}px;
+                top: {previewLayout.shadow.padTop}px;
+                width: {previewLayout.cardRect.width}px;
+                height: {previewLayout.cardRect.height}px;
+                border-radius: {previewLayout.cardRect.radius}px;
+                opacity: {islandFrame.pass2.glassReveal.toFixed(3)};
+                border-bottom: 1.5px solid rgba(185, 210, 255, 0.48);
+                box-shadow: inset 0 -3px 8px rgba(170, 200, 255, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+                background: linear-gradient(180deg, transparent 74%, rgba(185, 210, 255, 0.08) 100%);
+              "
+            ></div>
+          {/if}
+
+          <!-- Atomic Handoff Solid Black Veil (opacity 1 -> 0 during glassReveal, inset to cardRect) -->
+          {#if islandFrame.pass2.blackVeilOpacity > 0.002}
+            <div
+              aria-hidden="true"
+              data-flex-atomic-veil
+              class="pointer-events-none absolute z-30 bg-black"
+              style="
+                left: {previewLayout.shadow.padLeft}px;
+                top: {previewLayout.shadow.padTop}px;
+                width: {previewLayout.cardRect.width}px;
+                height: {previewLayout.cardRect.height}px;
+                border-radius: {previewLayout.cardRect.radius}px;
+                opacity: {islandFrame.pass2.blackVeilOpacity.toFixed(3)};
+              "
+            ></div>
+          {/if}
+        </div>
+
+        <!-- Back Face (180deg): Dark Obsidian Card Back + RtMaga Crest during extraction/flip -->
+        <div
+          aria-hidden="true"
+          data-flex-card-back
+          class="pointer-events-none absolute flex flex-col items-center justify-center overflow-hidden"
+          style="
+            left: {previewLayout.shadow.padLeft}px;
+            top: {previewLayout.shadow.padTop}px;
+            width: {previewLayout.cardRect.width}px;
+            height: {previewLayout.cardRect.height}px;
+            border-radius: {previewLayout.cardRect.radius}px;
+            opacity: {islandFrame.pass2.opacity.toFixed(3)};
+            backface-visibility: hidden;
+            -webkit-backface-visibility: hidden;
+            transform: rotateY(180deg);
+            clip-path: {isMorphing ? islandFrame.pass2.squircleClipPathCss : 'none'};
+            background: linear-gradient(155deg, #161926 0%, #090b12 58%, #05070b 100%);
+            border: 1px solid rgba(185, 210, 255, 0.28);
+            box-shadow: inset 0 -3px 10px rgba(170, 200, 255, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+          "
+        >
+          <div class="flex flex-col items-center gap-2 opacity-85">
+            <svg width="40" height="40" viewBox="0 0 100 100" fill="none">
+              <rect x="3" y="3" width="94" height="94" rx="24" fill="#181a24" />
+              <rect x="4.25" y="4.25" width="91.5" height="91.5" rx="22.75" stroke="rgba(255, 255, 255, 0.18)" stroke-width="2" />
+              <path d="M21 31.8C21 28.4 24.7 26.4 27.6 28.2L50 41.8L72.4 28.2C75.3 26.4 79 28.4 79 31.8V61.2C79 61.9 78.5 62.5 77.8 62.7C69.1 64.9 60.4 68.7 52.8 73.7V53.6L50 51.9L47.2 53.6V73.7C39.6 68.7 30.9 64.9 22.2 62.7C21.5 62.5 21 61.9 21 61.2V31.8Z" fill="#f8fafc" />
+              <path d="M49.5 52.7L75.6 37.6V41.5L53.4 54.4V73.7H49.5V52.7Z" fill="#0b0d14" />
+              <path d="M53.4 54.4L75.6 41.5V60.2C68.1 62.5 60.6 66.2 53.4 70.9V54.4Z" fill={activeAccentHex} />
+            </svg>
+            <span class="text-xs font-bold tracking-wide text-white/80">RtMaga</span>
+          </div>
+
+          {#if islandFrame.pass2.blackVeilOpacity > 0.002}
+            <div
+              data-flex-atomic-veil-back
+              class="pointer-events-none absolute inset-0 bg-black"
+              style="opacity: {islandFrame.pass2.blackVeilOpacity.toFixed(3)};"
+            ></div>
+          {/if}
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Contextual iOS Frosted Bottom Sheet -->
+  <FlexEditorBottomSheet
+    {activeSheet}
+    {infoBgMode}
+    {infoBgColor}
+    {aspectRatio}
+    {shadowEnabled}
+    {staticPreset}
+    {personalNote}
+    {reviewerName}
+    {showReviewerName}
+    {avatarDataUrl}
+    availableTags={cleanTags}
+    {selectedTags}
+    {ft}
+    onChangeInfoBgMode={(m) => {
+      infoBgMode = m;
+    }}
+    onChangeInfoBgColor={(hex) => {
+      infoBgColor = hex;
+    }}
+    onChangeAspectRatio={(r) => {
+      aspectRatio = r;
+    }}
+    onChangeShadowEnabled={(next) => {
+      shadowEnabled = next;
+    }}
+    onChangeStaticPreset={(p) => {
+      staticPreset = p;
+    }}
+    onUpdatePersonalNote={updatePersonalNote}
+    onUpdateReviewerName={updateReviewerName}
+    onToggleShowReviewerName={setShowReviewerName}
+    onPickAvatar={(file) => void handleAvatarPicked(file)}
+    onClearAvatar={clearAvatar}
+    onToggleTag={toggleTag}
+    onDismiss={() => {
+      activeSheet = null;
+    }}
+    onMetricsChange={(m) => {
+      sheetMetrics = m;
+    }}
+  />
 </div>

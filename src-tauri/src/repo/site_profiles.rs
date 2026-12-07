@@ -7,9 +7,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use mangacore::{
-    CatalogApiTemplate, DEFAULT_PROFILE_MAX_IN_FLIGHT, LearnedApiTemplates, ProfileStore,
-    ProfileStrategy, RefererPolicy, ScrapeError, SiteProfile, SiteSelectors, SkeletonRole,
-    compute_cooldown_secs, normalize_host_key, sanitize_safe_headers,
+    AdaptiveLayer, CatalogApiTemplate, DEFAULT_PROFILE_MAX_IN_FLIGHT, LearnedApiTemplates,
+    ProfileStore, ProfileStrategy, RefererPolicy, ScrapeError, SiteProfile, SiteSelectors,
+    SkeletonRole, compute_cooldown_secs, normalize_host_key, sanitize_safe_headers,
 };
 use sqlx::FromRow;
 
@@ -43,6 +43,11 @@ struct SiteProfileRow {
     created_at: i64,
     updated_at: i64,
     last_used_at: i64,
+    winning_layer: Option<String>,
+    image_url_template_json: Option<String>,
+    has_signed_urls: i64,
+    preferred_encoding: Option<String>,
+    accept_language: Option<String>,
 }
 
 impl From<SiteProfileRow> for SiteProfile {
@@ -98,6 +103,17 @@ impl From<SiteProfileRow> for SiteProfile {
             created_at: row.created_at,
             updated_at: row.updated_at,
             last_used_at: row.last_used_at,
+            winning_layer: row
+                .winning_layer
+                .as_deref()
+                .and_then(AdaptiveLayer::from_storage_str),
+            image_url_template: row
+                .image_url_template_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok()),
+            has_signed_urls: row.has_signed_urls != 0,
+            preferred_encoding: row.preferred_encoding,
+            accept_language: row.accept_language,
         }
     }
 }
@@ -130,7 +146,7 @@ impl SqliteProfileStore {
                     referer_policy, custom_referer, api_template, search_url_template,
                     catalog_api_template, confidence, max_in_flight, stale, stale_reason,
                     relearn_attempts, last_relearn_at, cooldown_until, consecutive_failures,
-                    last_http_status, created_at, updated_at, last_used_at
+                    last_http_status, created_at, updated_at, last_used_at, winning_layer, image_url_template_json, has_signed_urls, preferred_encoding, accept_language
              FROM site_profiles
              ORDER BY last_used_at DESC
              LIMIT 500",
@@ -173,7 +189,7 @@ impl ProfileStore for SqliteProfileStore {
                     referer_policy, custom_referer, api_template, search_url_template,
                     catalog_api_template, confidence, max_in_flight, stale, stale_reason,
                     relearn_attempts, last_relearn_at, cooldown_until, consecutive_failures,
-                    last_http_status, created_at, updated_at, last_used_at
+                    last_http_status, created_at, updated_at, last_used_at, winning_layer, image_url_template_json, has_signed_urls, preferred_encoding, accept_language
              FROM site_profiles
              WHERE host = ?
              LIMIT 1",
@@ -207,7 +223,7 @@ impl ProfileStore for SqliteProfileStore {
                         referer_policy, custom_referer, api_template, search_url_template,
                         catalog_api_template, confidence, max_in_flight, stale, stale_reason,
                         relearn_attempts, last_relearn_at, cooldown_until, consecutive_failures,
-                        last_http_status, created_at, updated_at, last_used_at
+                        last_http_status, created_at, updated_at, last_used_at, winning_layer, image_url_template_json, has_signed_urls, preferred_encoding, accept_language
                  FROM site_profiles
                  WHERE stale = 0 AND (detail_skeleton_hash = ? OR dom_skeleton_hash = ?)
                  ORDER BY confidence DESC, updated_at DESC
@@ -219,7 +235,7 @@ impl ProfileStore for SqliteProfileStore {
                         referer_policy, custom_referer, api_template, search_url_template,
                         catalog_api_template, confidence, max_in_flight, stale, stale_reason,
                         relearn_attempts, last_relearn_at, cooldown_until, consecutive_failures,
-                        last_http_status, created_at, updated_at, last_used_at
+                        last_http_status, created_at, updated_at, last_used_at, winning_layer, image_url_template_json, has_signed_urls, preferred_encoding, accept_language
                  FROM site_profiles
                  WHERE stale = 0 AND (chapter_skeleton_hash = ? OR dom_skeleton_hash = ?)
                  ORDER BY confidence DESC, updated_at DESC
@@ -231,7 +247,7 @@ impl ProfileStore for SqliteProfileStore {
                         referer_policy, custom_referer, api_template, search_url_template,
                         catalog_api_template, confidence, max_in_flight, stale, stale_reason,
                         relearn_attempts, last_relearn_at, cooldown_until, consecutive_failures,
-                        last_http_status, created_at, updated_at, last_used_at
+                        last_http_status, created_at, updated_at, last_used_at, winning_layer, image_url_template_json, has_signed_urls, preferred_encoding, accept_language
                  FROM site_profiles
                  WHERE stale = 0 AND (dom_skeleton_hash = ? OR detail_skeleton_hash = ?)
                  ORDER BY confidence DESC, updated_at DESC
@@ -249,6 +265,10 @@ impl ProfileStore for SqliteProfileStore {
         Ok(row.map(SiteProfile::from))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "SQLite upsert binding adaptive layer, URL template, and encoding columns"
+    )]
     async fn upsert(&self, profile: &SiteProfile) -> Result<(), ScrapeError> {
         let mut clean = profile.clone();
         clean.host = normalize_host_key(&clean.host);
@@ -268,6 +288,11 @@ impl ProfileStore for SqliteProfileStore {
             .catalog_api_template
             .as_ref()
             .and_then(|v| serde_json::to_string(v).ok());
+        let image_url_template_json = clean
+            .image_url_template
+            .as_ref()
+            .and_then(|v| serde_json::to_string(v).ok());
+        let winning_layer_str = clean.winning_layer.map(AdaptiveLayer::as_str);
 
         let row = sqlx::query_as::<_, SiteProfileRow>(
             "INSERT INTO site_profiles (
@@ -276,9 +301,10 @@ impl ProfileStore for SqliteProfileStore {
                 referer_policy, custom_referer, api_template, search_url_template,
                 catalog_api_template, confidence, max_in_flight, stale, stale_reason,
                 relearn_attempts, last_relearn_at, cooldown_until, consecutive_failures,
-                last_http_status, created_at, updated_at, last_used_at
+                last_http_status, created_at, updated_at, last_used_at, winning_layer, image_url_template_json, has_signed_urls, preferred_encoding, accept_language
             ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?
             )
             ON CONFLICT(host) DO UPDATE SET
                 dom_skeleton_hash     = COALESCE(excluded.dom_skeleton_hash, site_profiles.dom_skeleton_hash),
@@ -304,13 +330,18 @@ impl ProfileStore for SqliteProfileStore {
                 consecutive_failures  = excluded.consecutive_failures,
                 last_http_status      = excluded.last_http_status,
                 updated_at            = excluded.updated_at,
-                last_used_at          = excluded.last_used_at
+                last_used_at          = excluded.last_used_at,
+                winning_layer         = COALESCE(excluded.winning_layer, site_profiles.winning_layer),
+                image_url_template_json = COALESCE(excluded.image_url_template_json, site_profiles.image_url_template_json),
+                has_signed_urls       = excluded.has_signed_urls,
+                preferred_encoding    = COALESCE(excluded.preferred_encoding, site_profiles.preferred_encoding),
+                accept_language       = COALESCE(excluded.accept_language, site_profiles.accept_language)
             RETURNING host, dom_skeleton_hash, detail_skeleton_hash, chapter_skeleton_hash,
                       inherited_from_host, strategy, selectors_json, lazy_attrs_json, headers_json,
                       referer_policy, custom_referer, api_template, search_url_template,
                       catalog_api_template, confidence, max_in_flight, stale, stale_reason,
                       relearn_attempts, last_relearn_at, cooldown_until, consecutive_failures,
-                      last_http_status, created_at, updated_at, last_used_at",
+                      last_http_status, created_at, updated_at, last_used_at, winning_layer, image_url_template_json, has_signed_urls, preferred_encoding, accept_language",
         )
         .bind(&clean.host)
         .bind(&clean.dom_skeleton_hash)
@@ -338,6 +369,11 @@ impl ProfileStore for SqliteProfileStore {
         .bind(clean.created_at)
         .bind(clean.updated_at)
         .bind(clean.last_used_at)
+        .bind(winning_layer_str)
+        .bind(&image_url_template_json)
+        .bind(i64::from(clean.has_signed_urls))
+        .bind(&clean.preferred_encoding)
+        .bind(&clean.accept_language)
         .fetch_one(self.db.pool())
         .await
         .map_err(|e| db_err_to_scrape(&e))?;

@@ -139,7 +139,7 @@ pub fn extract_description(doc: &Html) -> Option<String> {
     if let Some(body) = doc
         .select(&DESC_BODY_SEL)
         .map(|el| clean_text(&el.text().collect::<String>()))
-        .find(|s| s.len() >= 12)
+        .find(|s| s.chars().count() >= 8)
     {
         return Some(body);
     }
@@ -155,7 +155,7 @@ pub fn extract_tags_and_genres(doc: &Html) -> (Vec<String>, Vec<String>) {
     for el in doc.select(&GENRE_SEL) {
         let raw = el.text().collect::<String>();
         if let Some(clean) = clean_tag_label(&raw) {
-            let key = clean.to_ascii_lowercase();
+            let key = clean.to_lowercase();
             if seen.insert(key) {
                 genres.push(clean);
                 if genres.len() >= MAX_META_LIST_ITEMS {
@@ -169,7 +169,7 @@ pub fn extract_tags_and_genres(doc: &Html) -> (Vec<String>, Vec<String>) {
     for el in doc.select(&TAG_SEL) {
         let raw = el.text().collect::<String>();
         if let Some(clean) = clean_tag_label(&raw) {
-            let key = clean.to_ascii_lowercase();
+            let key = clean.to_lowercase();
             if seen.insert(key) {
                 tags.push(clean);
                 if tags.len() >= MAX_META_LIST_ITEMS {
@@ -218,17 +218,37 @@ pub fn extract_creators(doc: &Html) -> (Vec<String>, Vec<String>) {
 /// Extracts normalized publication status (`"ongoing"`, `"completed"`, `"hiatus"`) when present.
 pub fn extract_status(doc: &Html) -> Option<String> {
     for el in doc.select(&STATUS_SEL) {
-        let text = clean_text(&el.text().collect::<String>()).to_ascii_lowercase();
-        if text.contains("completed") || text.contains("hoàn thành") || text.contains("full") {
+        let text = crate::encoding::normalize_nfkc_for_matching(&clean_text(
+            &el.text().collect::<String>(),
+        ))
+        .to_lowercase();
+        if text.contains("completed")
+            || text.contains("hoàn thành")
+            || text.contains("full")
+            || text.contains("完結")
+            || text.contains("完结")
+            || text.contains("已完结")
+            || text.contains("완결")
+            || text.contains("заверш")
+        {
             return Some("completed".to_owned());
         }
         if text.contains("ongoing")
             || text.contains("đang tiến hành")
             || text.contains("đang cập nhật")
+            || text.contains("連載中")
+            || text.contains("连载")
+            || text.contains("연재중")
+            || text.contains("онгоинг")
         {
             return Some("ongoing".to_owned());
         }
-        if text.contains("hiatus") || text.contains("tạm ngưng") {
+        if text.contains("hiatus")
+            || text.contains("tạm ngưng")
+            || text.contains("休載")
+            || text.contains("暂停")
+            || text.contains("휴재")
+        {
             return Some("hiatus".to_owned());
         }
     }
@@ -440,9 +460,11 @@ const TAG_SPAM_KEYWORDS: &[&str] = &[
 #[must_use]
 pub fn sanitize_tag_label(raw: &str) -> Option<String> {
     let stripped = TRAILING_COUNT_RE.replace(raw.trim(), "");
-    let cleaned = clean_text(&stripped);
+    let cleaned = crate::encoding::normalize_nfc_display(&clean_text(&stripped));
     let char_len = cleaned.chars().count();
-    if !(2..=48).contains(&char_len) {
+    let has_cjk = cleaned.chars().any(is_cjk_or_kana_or_hangul);
+    let min_len = if has_cjk { 1 } else { 2 };
+    if !(min_len..=48).contains(&char_len) {
         return None;
     }
     if cleaned.starts_with('@') || cleaned.contains("://") {
@@ -490,6 +512,13 @@ pub fn sanitize_tag_list(raw: &[String]) -> Vec<String> {
 
 fn clean_tag_label(raw: &str) -> Option<String> {
     sanitize_tag_label(raw)
+}
+
+fn is_cjk_or_kana_or_hangul(ch: char) -> bool {
+    matches!(
+        u32::from(ch),
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
+    )
 }
 
 #[cfg(test)]

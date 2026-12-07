@@ -2,8 +2,6 @@
   import {
     AlertCircle,
     AlertTriangle,
-    ArrowDown,
-    ArrowUp,
     Bell,
     Bookmark,
     Check,
@@ -106,7 +104,7 @@
   );
 
   const deviceDetectedSub = $derived(
-    deviceEnv.info.skin && deviceEnv.info.skin !== "desktop"
+    deviceEnv.info.skin
       ? `${deviceEnv.info.realDeviceName} · ${deviceEnv.info.skin.toUpperCase()}`
       : deviceEnv.info.realDeviceName
   );
@@ -142,10 +140,82 @@
     updateAccentForMode(mode, mode === "dark" ? DEFAULT_DARK_ACCENT : DEFAULT_LIGHT_ACCENT);
   }
 
-  function reorderNav(index: number, delta: -1 | 1) {
-    onPatch((d) => {
-      d.ui.navOrder = moveNavDestination(d.ui.navOrder, index, delta);
-    });
+  // Pointer (mouse + touch) drag-and-drop reordering for the horizontal nav row.
+  let navRowEl = $state<HTMLDivElement | null>(null);
+  let dragDest = $state<NavDestination | null>(null);
+  let dragOffsetX = $state(0);
+  let previewOrder = $state<NavDestination[] | null>(null);
+  let dragStartX = 0;
+  let dragPointerId: number | null = null;
+  let dragActive = false;
+  const NAV_DRAG_SLOP_PX = 6;
+
+  const displayNavOrder = $derived(previewOrder ?? navOrder);
+
+  function onNavPointerDown(e: PointerEvent, dest: NavDestination) {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    dragPointerId = e.pointerId;
+    dragStartX = e.clientX;
+    dragActive = false;
+    dragDest = dest;
+    dragOffsetX = 0;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  }
+
+  function onNavPointerMove(e: PointerEvent) {
+    if (dragPointerId !== e.pointerId || !dragDest || !navRowEl) return;
+    const dx = e.clientX - dragStartX;
+    if (!dragActive && Math.abs(dx) < NAV_DRAG_SLOP_PX) return;
+    dragActive = true;
+    e.preventDefault();
+    const items = Array.from(navRowEl.querySelectorAll<HTMLElement>("[data-nav-dest]"));
+    const order = [...(previewOrder ?? navOrder)];
+    const from = order.indexOf(dragDest);
+    let target = from;
+    for (let i = 0; i < items.length; i++) {
+      const r = items[i].getBoundingClientRect();
+      if (e.clientX >= r.left && e.clientX <= r.right) {
+        target = i;
+        break;
+      }
+    }
+    if (target !== from) {
+      const draggedEl = items[from];
+      const before = draggedEl?.getBoundingClientRect().left ?? 0;
+      order.splice(from, 1);
+      order.splice(target, 0, dragDest);
+      previewOrder = order;
+      const after = items[target]?.getBoundingClientRect().left ?? before;
+      dragStartX += after - before;
+    }
+    dragOffsetX = e.clientX - dragStartX;
+  }
+
+  function onNavPointerEnd(e: PointerEvent) {
+    if (dragPointerId !== e.pointerId) return;
+    const committed = previewOrder;
+    dragPointerId = null;
+    dragDest = null;
+    dragOffsetX = 0;
+    dragActive = false;
+    previewOrder = null;
+    if (committed && committed.some((d, i) => d !== navOrder[i])) {
+      onPatch((d) => {
+        d.ui.navOrder = committed;
+      });
+    }
+  }
+
+  function onNavKeyDown(e: KeyboardEvent, idx: number) {
+    const delta = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
+    if (!delta) return;
+    e.preventDefault();
+    const updated = moveNavDestination(navOrder, idx, delta);
+    if (updated.some((d, i) => d !== navOrder[i])) {
+      onPatch((d) => {
+        d.ui.navOrder = updated;
+      });
+    }
   }
 
   function resetNavOrder() {
@@ -160,14 +230,6 @@
     { value: "dark", label: t.themeDark },
   ]);
 
-  const readingNotifTimeoutOptions: { value: number; label: string }[] = $derived([
-    { value: 15, label: t.readingNotifTimeout15m },
-    { value: 30, label: t.readingNotifTimeout30m },
-    { value: 60, label: t.readingNotifTimeout1h },
-    { value: 120, label: t.readingNotifTimeout2h },
-    { value: 0, label: t.readingNotifTimeoutOff },
-  ]);
-
   const readingNotifPrivacyOptions: { value: ReadingNotificationPrivacyMode; label: string }[] =
     $derived([
       { value: "auto", label: t.readingNotifPrivacyAuto },
@@ -179,7 +241,6 @@
     onPatch((d) => {
       d.readingNotification = {
         enabled: true,
-        autoDismissMinutes: 30,
         privacyMode: "auto",
       };
     });
@@ -372,58 +433,42 @@
         </button>
       </div>
 
-      <div class="flex flex-col gap-1.5">
-        {#each navOrder as dest, idx (dest)}
+      <div
+        bind:this={navRowEl}
+        class="nav-dnd-row"
+        role="listbox"
+        aria-label={t.navOrderSection}
+        aria-orientation="horizontal"
+      >
+        {#each displayNavOrder as dest, idx (dest)}
           <div
-            animate:flip={{ duration: flipDuration(180) }}
-            class="flex items-center justify-between gap-3 rounded-xl border px-3 py-2"
-            style="border-color: var(--border); background-color: var(--surface-subtle);"
+            animate:flip={{ duration: dragDest === dest ? 0 : flipDuration(160) }}
+            data-nav-dest={dest}
+            role="option"
+            aria-selected={dragDest === dest}
+            tabindex="0"
+            title={navDestLabel(dest)}
+            aria-label="{idx + 1}. {navDestLabel(dest)}"
+            class="nav-dnd-item"
+            class:nav-dnd-item-dragging={dragDest === dest && dragOffsetX !== 0}
+            style="transform: translateX({dragDest === dest ? dragOffsetX : 0}px);"
+            onpointerdown={(e) => onNavPointerDown(e, dest)}
+            onpointermove={onNavPointerMove}
+            onpointerup={onNavPointerEnd}
+            onpointercancel={onNavPointerEnd}
+            onkeydown={(e) => onNavKeyDown(e, idx)}
           >
-            <div class="flex min-w-0 items-center gap-2.5">
-              <span
-                class="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[11px] font-semibold"
-                style="background-color: var(--surface); color: var(--text-muted);"
-              >
-                {idx + 1}
-              </span>
-              <span class="shrink-0" style="color: var(--text-muted);">
-                {#if dest === "home"}
-                  <Home size={15} aria-hidden="true" />
-                {:else if dest === "sources"}
-                  <Compass size={15} aria-hidden="true" />
-                {:else if dest === "bookmarks"}
-                  <Bookmark size={15} aria-hidden="true" />
-                {:else if dest === "history"}
-                  <Clock size={15} aria-hidden="true" />
-                {:else}
-                  <SettingsIcon size={15} aria-hidden="true" />
-                {/if}
-              </span>
-              <span class="truncate text-sm font-medium">{navDestLabel(dest)}</span>
-            </div>
-
-            <div class="flex shrink-0 items-center gap-1">
-              <button
-                type="button"
-                onclick={() => reorderNav(idx, -1)}
-                disabled={idx === 0}
-                class="setting-icon-btn"
-                title={t.navMoveUp}
-                aria-label="{t.navMoveUp}: {navDestLabel(dest)}"
-              >
-                <ArrowUp size={13} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onclick={() => reorderNav(idx, 1)}
-                disabled={idx === navOrder.length - 1}
-                class="setting-icon-btn"
-                title={t.navMoveDown}
-                aria-label="{t.navMoveDown}: {navDestLabel(dest)}"
-              >
-                <ArrowDown size={13} aria-hidden="true" />
-              </button>
-            </div>
+            {#if dest === "home"}
+              <Home size={18} aria-hidden="true" />
+            {:else if dest === "sources"}
+              <Compass size={18} aria-hidden="true" />
+            {:else if dest === "bookmarks"}
+              <Bookmark size={18} aria-hidden="true" />
+            {:else if dest === "history"}
+              <Clock size={18} aria-hidden="true" />
+            {:else}
+              <SettingsIcon size={18} aria-hidden="true" />
+            {/if}
           </div>
         {/each}
       </div>
@@ -484,7 +529,7 @@
     </SettingRow>
 
     <SettingRow label={t.notificationsLabel}>
-      {#if deviceEnv.isAndroid && !notifPerm.granted}
+      {#if !notifPerm.granted}
         <button
           type="button"
           onclick={onRequestNotifPermission}
@@ -518,7 +563,7 @@
     {/snippet}
 
     <SettingRow label={t.readingNotifEnableLabel}>
-      {#if deviceEnv.isAndroid && !notifPerm.granted}
+      {#if !notifPerm.granted}
         <button
           type="button"
           onclick={onRequestNotifPermission}
@@ -543,21 +588,6 @@
 
     {#if s.readingNotification.enabled}
       <div transition:collapseReveal|local class="rn-sub-rows">
-        <SettingRow label={t.readingNotifTimeoutLabel} layout="responsive">
-          <div class="flex flex-wrap gap-1.5">
-            {#each readingNotifTimeoutOptions as opt (opt.value)}
-              <button
-                type="button"
-                onclick={() => onPatch((d) => (d.readingNotification.autoDismissMinutes = opt.value))}
-                class="setting-chip"
-                class:setting-chip-active={s.readingNotification.autoDismissMinutes === opt.value}
-              >
-                {opt.label}
-              </button>
-            {/each}
-          </div>
-        </SettingRow>
-
         <SettingRow
           label={t.readingNotifPrivacyLabel}
           layout="responsive"
@@ -642,30 +672,16 @@
 
   <!-- App Updates -->
   <SettingGroup id="settings-app-updates" title={t.appUpdatesSection}>
-    <SettingRow
-      label={`RtMaga v${appReleaseStore.currentVersion}`}
-      description={appReleaseStore.checkStatus === "idle" && !appReleaseStore.release?.updateAvailable
-        ? t.settingsUpToDateShort
-        : undefined}
-      layout="responsive"
-    >
-      <div class="flex flex-wrap items-center gap-2">
-        {#if appReleaseStore.release?.updateAvailable}
-          <button
-            type="button"
-            onclick={() => appReleaseStore.openPrompt()}
-            class="gpu-press inline-flex min-h-[34px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
-            style="background-color: var(--accent); color: var(--accent-fg);"
-          >
-            <Download size={12} aria-hidden="true" />
-            <span>v{appReleaseStore.release.latestVersion}</span>
-          </button>
-        {/if}
+    <div class="px-4 py-3.5">
+      <div class="flex min-h-[28px] flex-nowrap items-center gap-2">
+        <span class="min-w-0 truncate whitespace-nowrap text-sm leading-snug font-medium" style="color: var(--text);">
+          RtMaga v{appReleaseStore.currentVersion}
+        </span>
         <button
           type="button"
           onclick={() => appReleaseStore.checkNow()}
           disabled={appReleaseStore.checking}
-          class="setting-btn"
+          class="setting-btn shrink-0 whitespace-nowrap"
         >
           <RefreshCw
             size={12}
@@ -674,48 +690,62 @@
           />
           <span>{t.checkReleaseNow}</span>
         </button>
-      </div>
-
-      {#snippet below()}
-        {#if appReleaseStore.checkStatus === "checking"}
-          <div
-            transition:collapseReveal|local
-            class="flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium"
-            style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text-muted);"
+        {#if appReleaseStore.release?.updateAvailable}
+          <button
+            type="button"
+            onclick={() => appReleaseStore.openPrompt()}
+            class="gpu-press inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold"
+            style="background-color: var(--accent); color: var(--accent-fg);"
           >
-            <Loader2 size={13} class="shrink-0 animate-spin" style="color: var(--accent);" />
-            <span>{t.releaseStatusChecking}</span>
-          </div>
-        {:else if appReleaseStore.release?.updateAvailable}
-          <div
-            transition:collapseReveal|local
-            class="flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium"
-            style="background-color: var(--accent-soft); border-color: var(--accent); color: var(--accent);"
-          >
-            <Sparkles size={13} class="shrink-0" aria-hidden="true" />
-            <span>{t.releaseAvailableBanner(appReleaseStore.release.latestVersion)}</span>
-          </div>
-        {:else if appReleaseStore.checkStatus === "up_to_date" && appReleaseStore.statusMessage}
-          <div
-            transition:collapseReveal|local
-            class="flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium"
-            style="background-color: rgba(16, 185, 129, 0.1); border-color: rgba(16, 185, 129, 0.45); color: #10b981;"
-          >
-            <CheckCircle2 size={13} class="shrink-0" aria-hidden="true" />
-            <span>{appReleaseStore.statusMessage}</span>
-          </div>
-        {:else if appReleaseStore.statusMessage && (appReleaseStore.checkStatus === "server_unavailable" || appReleaseStore.checkStatus === "invalid_metadata" || appReleaseStore.checkStatus === "rate_limited" || appReleaseStore.checkStatus === "network_error")}
-          <div
-            transition:collapseReveal|local
-            class="flex items-start gap-2 rounded-xl border px-3 py-2 text-xs font-medium"
-            style="background-color: rgba(239, 68, 68, 0.08); border-color: var(--danger); color: var(--danger);"
-          >
-            <AlertCircle size={13} class="mt-0.5 shrink-0" aria-hidden="true" />
-            <span class="break-words">{appReleaseStore.statusMessage}</span>
-          </div>
+            <Download size={12} aria-hidden="true" />
+            <span>v{appReleaseStore.release.latestVersion}</span>
+          </button>
         {/if}
-      {/snippet}
-    </SettingRow>
+      </div>
+      {#if appReleaseStore.checkStatus === "idle" && !appReleaseStore.release?.updateAvailable}
+        <p class="mt-0.5 text-xs leading-snug" style="color: var(--text-muted);">
+          {t.settingsUpToDateShort}
+        </p>
+      {/if}
+
+      {#if appReleaseStore.checkStatus === "checking"}
+        <div
+          transition:collapseReveal|local
+          class="mt-3 flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium"
+          style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text-muted);"
+        >
+          <Loader2 size={13} class="shrink-0 animate-spin" style="color: var(--accent);" />
+          <span>{t.releaseStatusChecking}</span>
+        </div>
+      {:else if appReleaseStore.release?.updateAvailable}
+        <div
+          transition:collapseReveal|local
+          class="mt-3 flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium"
+          style="background-color: var(--accent-soft); border-color: var(--accent); color: var(--accent);"
+        >
+          <Sparkles size={13} class="shrink-0" aria-hidden="true" />
+          <span>{t.releaseAvailableBanner(appReleaseStore.release.latestVersion)}</span>
+        </div>
+      {:else if appReleaseStore.checkStatus === "up_to_date" && appReleaseStore.statusMessage}
+        <div
+          transition:collapseReveal|local
+          class="mt-3 flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium"
+          style="background-color: rgba(16, 185, 129, 0.1); border-color: rgba(16, 185, 129, 0.45); color: #10b981;"
+        >
+          <CheckCircle2 size={13} class="shrink-0" aria-hidden="true" />
+          <span>{appReleaseStore.statusMessage}</span>
+        </div>
+      {:else if appReleaseStore.statusMessage && (appReleaseStore.checkStatus === "server_unavailable" || appReleaseStore.checkStatus === "invalid_metadata" || appReleaseStore.checkStatus === "rate_limited" || appReleaseStore.checkStatus === "network_error")}
+        <div
+          transition:collapseReveal|local
+          class="mt-3 flex items-start gap-2 rounded-xl border px-3 py-2 text-xs font-medium"
+          style="background-color: rgba(239, 68, 68, 0.08); border-color: var(--danger); color: var(--danger);"
+        >
+          <AlertCircle size={13} class="mt-0.5 shrink-0" aria-hidden="true" />
+          <span class="break-words">{appReleaseStore.statusMessage}</span>
+        </div>
+      {/if}
+    </div>
 
     <SettingRow label={t.checkAppUpdatesLabel}>
       <ToggleSwitch
@@ -728,6 +758,48 @@
 </div>
 
 <style>
+  .nav-dnd-row {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.4rem;
+    border: 1px solid var(--border);
+    border-radius: 0.9rem;
+    background-color: var(--surface-subtle);
+  }
+
+  .nav-dnd-item {
+    display: flex;
+    flex: 1 1 0;
+    min-width: 2.75rem;
+    height: 2.75rem;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border);
+    border-radius: 0.75rem;
+    background-color: var(--surface);
+    color: var(--text-muted);
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .nav-dnd-item:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .nav-dnd-item-dragging {
+    z-index: 1;
+    cursor: grabbing;
+    border-color: var(--accent);
+    color: var(--accent);
+    box-shadow: var(--shadow-sm);
+  }
+
   .seg-btn {
     display: inline-flex;
     min-height: 2rem;
@@ -745,10 +817,6 @@
     transition:
       background-color var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1)),
       color var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1));
-  }
-
-  .seg-btn:hover {
-    color: var(--text);
   }
 
   .seg-btn-active {
@@ -833,10 +901,6 @@
     cursor: pointer;
   }
 
-  .setting-btn:hover:not(:disabled) {
-    background-color: var(--surface-hover);
-  }
-
   .setting-btn:disabled {
     opacity: 0.45;
     cursor: default;
@@ -854,11 +918,6 @@
     background-color: var(--surface-subtle);
     color: var(--text-muted);
     cursor: pointer;
-  }
-
-  .setting-icon-btn:hover:not(:disabled) {
-    color: var(--text);
-    background-color: var(--surface-hover);
   }
 
   .setting-icon-btn:disabled {

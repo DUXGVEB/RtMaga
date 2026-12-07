@@ -120,8 +120,22 @@ impl DohConfig {
         self.provider_id = self.provider_id.trim().to_ascii_lowercase();
         self.profile_id = self.profile_id.trim().to_ascii_lowercase();
         if let Some(id) = self.custom_profile_id.as_mut() {
-            let clean: String = id
-                .trim()
+            let trimmed = id.trim();
+            // Support users pasting a full NextDNS endpoint URL (`https://dns.nextdns.io/abc123`).
+            let extracted = if let Ok(parsed) = Url::parse(trimmed) {
+                parsed
+                    .path_segments()
+                    .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
+                    .unwrap_or(trimmed)
+                    .to_owned()
+            } else {
+                trimmed
+                    .rsplit('/')
+                    .find(|seg| !seg.is_empty())
+                    .unwrap_or(trimmed)
+                    .to_owned()
+            };
+            let clean: String = extracted
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
                 .take(48)
@@ -517,27 +531,30 @@ struct CachedDnsEntry {
     expires_at: Instant,
 }
 
+type DohFlightOutcome = Option<Result<Vec<IpAddr>, String>>;
+
 /// Custom `reqwest` DNS resolver backed by RFC 8484 DNS-over-HTTPS with TTL caching
 /// and single-flight query deduplication.
 #[derive(Debug)]
 pub struct DohResolver {
     endpoint: ResolvedDohEndpoint,
     client: Client,
+    http1_client: Client,
     cache: Arc<DashMap<String, CachedDnsEntry>>,
-    in_flight: Arc<DashMap<String, watch::Sender<bool>>>,
+    in_flight: Arc<DashMap<String, watch::Sender<DohFlightOutcome>>>,
     allow_system_fallback: bool,
 }
 
 struct InFlightGuard {
-    in_flight: Arc<DashMap<String, watch::Sender<bool>>>,
+    in_flight: Arc<DashMap<String, watch::Sender<DohFlightOutcome>>>,
     host: String,
-    tx: watch::Sender<bool>,
+    tx: watch::Sender<DohFlightOutcome>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.in_flight.remove(&self.host);
-        let _ = self.tx.send(true);
+        self.in_flight
+            .remove_if(&self.host, |_, cur| cur.same_channel(&self.tx));
     }
 }
 
@@ -571,17 +588,30 @@ impl DohResolver {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none());
 
+        let mut h1_builder = Client::builder()
+            .user_agent(DEFAULT_USER_AGENT)
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(DOH_QUERY_TIMEOUT)
+            .tcp_nodelay(true)
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+
         if !endpoint.bootstrap_ips.is_empty() {
             builder = builder.resolve_to_addrs(&endpoint.host, &endpoint.bootstrap_ips);
+            h1_builder = h1_builder.resolve_to_addrs(&endpoint.host, &endpoint.bootstrap_ips);
         }
 
         let client = builder
             .build()
             .map_err(|e| ScrapeError::Proxy(format!("failed to initialize DoH client: {e}")))?;
+        let http1_client = h1_builder.build().unwrap_or_else(|_| client.clone());
 
         Ok(Self {
             endpoint,
             client,
+            http1_client,
             cache: Arc::new(DashMap::new()),
             in_flight: Arc::new(DashMap::new()),
             allow_system_fallback: fallback == DohFallbackPolicy::SystemDns,
@@ -634,24 +664,34 @@ impl DohResolver {
             return Ok(ips);
         }
 
-        // Single-flight deduplication: concurrent cold lookups for the same hostname wait on
-        // the active leader query instead of issuing N redundant DoH POSTs.
+        // Single-flight deduplication: concurrent cold lookups for the same hostname share both
+        // success and failure outcomes instead of stampeding the DoH provider on transient errors.
         let maybe_rx = match self.in_flight.entry(lower.clone()) {
             Entry::Occupied(existing) => Some(existing.get().subscribe()),
             Entry::Vacant(vacant) => {
-                let (tx, _rx) = watch::channel(false);
+                let (tx, _rx) = watch::channel(None);
                 vacant.insert(tx.clone());
-                let _guard = InFlightGuard {
+                let guard = InFlightGuard {
                     in_flight: Arc::clone(&self.in_flight),
                     host: lower.clone(),
-                    tx,
+                    tx: tx.clone(),
                 };
-                return self.resolve_host_uncached(&lower).await;
+                let outcome = self.resolve_host_uncached(&lower).await;
+                let _ = tx.send(Some(outcome.clone()));
+                drop(guard);
+                return outcome;
             }
         };
 
         if let Some(mut rx) = maybe_rx {
-            let _ = rx.changed().await;
+            loop {
+                if let Some(outcome) = (*rx.borrow()).clone() {
+                    return outcome;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
             if let Some(ips) = self.lookup_cached(&lower) {
                 return Ok(ips);
             }
@@ -699,12 +739,27 @@ impl DohResolver {
         qtype: u16,
     ) -> Result<(Vec<IpAddr>, u32), String> {
         let wire_query = encode_dns_query(host, qtype)?;
-        let resp = self
-            .client
+        match self.send_query_with_client(&self.client, &wire_query).await {
+            Ok(res) => Ok(res),
+            Err(first_err) => {
+                // Retry once over HTTP/1.1 without pooled connections on transport reset/5xx.
+                self.send_query_with_client(&self.http1_client, &wire_query)
+                    .await
+                    .map_err(|_| first_err)
+            }
+        }
+    }
+
+    async fn send_query_with_client(
+        &self,
+        client: &Client,
+        wire_query: &[u8],
+    ) -> Result<(Vec<IpAddr>, u32), String> {
+        let resp = client
             .post(self.endpoint.url.as_str())
             .header(CONTENT_TYPE, "application/dns-message")
             .header(ACCEPT, "application/dns-message")
-            .body(wire_query)
+            .body(wire_query.to_vec())
             .send()
             .await
             .map_err(|e| format!("DoH transport error: {e}"))?;
@@ -728,6 +783,7 @@ impl Resolve for DohResolver {
         let host = name.as_str().to_owned();
         let endpoint = self.endpoint.clone();
         let client = self.client.clone();
+        let http1_client = self.http1_client.clone();
         let cache = Arc::clone(&self.cache);
         let in_flight = Arc::clone(&self.in_flight);
         let allow_fallback = self.allow_system_fallback;
@@ -736,6 +792,7 @@ impl Resolve for DohResolver {
             let helper = DohResolver {
                 endpoint,
                 client,
+                http1_client,
                 cache,
                 in_flight,
                 allow_system_fallback: allow_fallback,

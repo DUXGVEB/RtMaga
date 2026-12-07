@@ -1,8 +1,8 @@
 # RtMaga Source-Available License (Version 1.0)
 
 Copyright (c) 2025-2026 RtMaga (DUXGVEB). All rights reserved.
-Official Repository: https://github.com/DUXGVEB/Rt-Maga
-Official Releases:   https://github.com/DUXGVEB/Rt-Maga/releases
+Official Repository: https://github.com/DUXGVEB/RtMaga
+Official Releases:   https://github.com/DUXGVEB/RtMaga/releases
 
 > **Maintainer Confirmation Notice:** The copyright holder's full legal name
 > (individual or corporate entity), direct legal/licensing contact email, and
@@ -35,7 +35,7 @@ permitted personal use, and report bugs, subject to all restrictions below.
   **Android**, to the extent applicable), excluding Third-Party Components.
 - **"Official Build"** means an unmodified binary installer, package, archive,
   or executable published directly by the Copyright Holder through Official
-  Releases (`https://github.com/DUXGVEB/Rt-Maga/releases`).
+  Releases (`https://github.com/DUXGVEB/RtMaga/releases`).
 - **"Third-Party Components"** means external libraries, crates, packages,
   frameworks, fonts, or runtimes governed by their own separate licenses as
   documented in `THIRD-PARTY-LICENSES.md` and `NOTICE`.
@@ -136,7 +136,7 @@ repackaged distributions under official icons is strictly prohibited.
 For permission to redistribute builds, deploy RtMaga commercially, integrate
 protected RtMaga modules into another distributed product, or request a bespoke
 commercial license, contact the Copyright Holder through the official repository
-channel (`https://github.com/DUXGVEB/Rt-Maga`) to request written terms prior
+channel (`https://github.com/DUXGVEB/RtMaga`) to request written terms prior
 to any such use.
 
 ---

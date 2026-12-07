@@ -2,6 +2,13 @@
 
 All notable changes to **RtMaga** are documented in this file.
 
+## [4.1.2-beta.3] - 2026-12-05
+
+### Changed & Removed
+- **Android-Only Migration:** Migrated RtMaga strictly to an Android ARM64 (`arm64-v8a`) application built and tested via Android Studio.
+- **Desktop Code & Asset Removal:** Removed desktop-only Rust modules (`window_bounds.rs`, `services/ai/nmt_opus.rs`, `crates/mangacore/src/source/headless.rs`, `src-tauri/src/main.rs`), unused desktop crates (`arboard`, `ort`, `chromiumoxide`, `futures`), Windows/macOS/iOS icons, MSI/NSIS/WiX bundle config, desktop CI job (`build-windows`), and desktop UI branches (fullscreen toggles, drag-and-drop overlays, wide collapsible sidebar, hover-only CSS, and global keyboard shortcut listeners).
+- **Documentation & CI Alignment:** Rewrote `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `scripts/fetch-tier1-models.ps1`, and `.github/workflows/release.yml` exclusively for signed Android ARM64 APK builds and Android Studio development.
+
 ## [4.1.2-beta.2] - 2026-12-05
 
 ### Added & Changed

@@ -128,7 +128,12 @@ fn image_failure_kind(err: &ScrapeError) -> Option<ImageFailureKind> {
         }
         ScrapeError::HttpStatus { status: 415, .. } => Some(ImageFailureKind::InvalidHtml),
         ScrapeError::InvalidImageFormat { detail, .. }
-            if detail.contains("text/html") || detail.contains("edge/challenge") =>
+            if {
+                let lower = detail.to_ascii_lowercase();
+                lower.contains("text/html")
+                    || lower.contains("edge/challenge")
+                    || lower.contains("html error/challenge")
+            } =>
         {
             Some(ImageFailureKind::InvalidHtml)
         }
@@ -300,6 +305,19 @@ fn host_fetch_permit(state: &AppState, url: &Url) -> Arc<Semaphore> {
     sem
 }
 
+/// RAII guard removing an in-flight entry from [`IMAGE_FLIGHTS`] even when the leader future is
+/// dropped mid-flight (e.g. cancelled prefetch or aborted `WebView` request).
+struct ImageFlightGuard {
+    key: String,
+    tx: watch::Sender<Option<Arc<ImageFetchOutcome>>>,
+}
+
+impl Drop for ImageFlightGuard {
+    fn drop(&mut self) {
+        IMAGE_FLIGHTS.remove_if(&self.key, |_, current| current.same_channel(&self.tx));
+    }
+}
+
 /// Runs one fetch per key; concurrent callers await the leader and receive its exact outcome.
 async fn dedup_image_fetch<F, Fut>(key: String, fetch: F) -> Arc<ImageFetchOutcome>
 where
@@ -308,12 +326,12 @@ where
 {
     for _ in 0..3 {
         let (tx, initial_rx) = watch::channel(None);
-        let leader = match IMAGE_FLIGHTS.entry(key.clone()) {
+        let follower_rx = match IMAGE_FLIGHTS.entry(key.clone()) {
             dashmap::mapref::entry::Entry::Occupied(occupied) => {
-                let leader_tx = occupied.get().clone();
+                let rx = occupied.get().subscribe();
                 drop(occupied);
                 drop(initial_rx);
-                Some(leader_tx)
+                Some(rx)
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
                 vacant.insert(tx.clone());
@@ -321,14 +339,11 @@ where
             }
         };
 
-        if let Some(leader_tx) = leader {
-            let mut rx = leader_tx.subscribe();
+        if let Some(mut rx) = follower_rx {
+            drop(tx);
             loop {
                 if let Some(outcome) = (*rx.borrow()).clone() {
                     return outcome;
-                }
-                if leader_tx.is_closed() {
-                    break;
                 }
                 if rx.changed().await.is_err() {
                     break;
@@ -337,9 +352,12 @@ where
             continue;
         }
 
+        let _guard = ImageFlightGuard {
+            key: key.clone(),
+            tx: tx.clone(),
+        };
         let outcome = Arc::new(fetch().await);
         let _ = tx.send(Some(Arc::clone(&outcome)));
-        IMAGE_FLIGHTS.remove_if(&key, |_, current| current.same_channel(&tx));
         return outcome;
     }
 
@@ -423,15 +441,16 @@ async fn fetch_image_candidate_dedup(
         return (*cached).clone().into_result(candidate_url.clone());
     }
     if let Some(remaining) = host_is_cooling_down(candidate_url) {
-        return ImageFetchOutcome::failed(
+        let mut outcome = ImageFetchOutcome::failed(
             StatusCode::TOO_MANY_REQUESTS,
             format!(
                 "host cooldown active for {} more seconds",
                 remaining.as_secs()
             ),
             Some(ImageFailureKind::RateLimited),
-        )
-        .into_result(candidate_url.clone());
+        );
+        outcome.retry_after_secs = Some(remaining.as_secs().max(1));
+        return outcome.into_result(candidate_url.clone());
     }
 
     let fetch_state = state;
@@ -768,6 +787,33 @@ async fn fetch_and_descramble_candidate(
             detail: "upstream returned an empty image".to_owned(),
         });
     }
+    if descramble.is_none() {
+        let bytes_check = fetched.bytes.clone();
+        let ct_check = fetched.content_type.clone();
+        tokio::task::spawn_blocking(move || {
+            let info = mangacore::inspect_image_bytes(&bytes_check)
+                .map_err(|err| format!("invalid image header: {err:?}"))?;
+            if !ct_check.eq_ignore_ascii_case("image/svg+xml")
+                && matches!(
+                    info.format,
+                    mangacore::DetectedImageFormat::Jpeg
+                        | mangacore::DetectedImageFormat::Png
+                        | mangacore::DetectedImageFormat::Webp
+                        | mangacore::DetectedImageFormat::Gif
+                        | mangacore::DetectedImageFormat::Bmp
+                )
+            {
+                image::load_from_memory(&bytes_check)
+                    .map_err(|e| format!("corrupted raster image failed codec decode: {e}"))?;
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| ScrapeError::CorruptedData {
+            detail: format!("image integrity check panicked: {e}"),
+        })?
+        .map_err(|detail| ScrapeError::CorruptedData { detail })?;
+    }
     descramble_if_needed(fetched.bytes, fetched.content_type, descramble.cloned()).await
 }
 
@@ -777,6 +823,21 @@ async fn fetch_and_descramble_candidate(
 /// # Errors
 ///
 /// Returns [`crate::error::AppError`] if the token is invalid or fetching the image fails.
+fn clear_retry_caches_for_url(raw_url: &str) {
+    if let Ok(parsed_target) = Url::parse(raw_url) {
+        if let Some(host) = host_key(&parsed_target) {
+            HOST_COOLDOWNS.remove(&host);
+        }
+        if let Ok(norm) = mangacore::normalize_url(raw_url) {
+            let norm_str = norm.to_string();
+            IMAGE_NEGATIVE_CACHE
+                .retain(|k, _| !k.contains(raw_url) && !k.contains(norm_str.as_str()));
+        } else {
+            IMAGE_NEGATIVE_CACHE.retain(|k, _| !k.contains(raw_url));
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "resolves local, cached, and network image paths with fallback cancellation"
@@ -814,7 +875,9 @@ pub(crate) async fn resolve_image_bytes(
     } else {
         state.images.get(&cache_key, meta.clone()).await
     };
-    if let Some(hit) = cached_hit {
+    if let Some(hit) = cached_hit
+        && mangacore::inspect_image_bytes(&hit.bytes).is_ok()
+    {
         return Ok((hit.bytes.to_vec(), hit.content_type, verified));
     }
 
@@ -946,8 +1009,6 @@ pub(crate) async fn prefetch_page_token_for_generation(
     }
 
     let mut cancel_rx = state.chapter_cancel_tx.subscribe();
-    let cancel_token = CancellationToken::new();
-    let cancel_for_watcher = cancel_token.clone();
 
     let prefetch_fut = async {
         let Some(_flight_guard) = state.images.begin_single_flight(&cache_key).await else {
@@ -978,6 +1039,9 @@ pub(crate) async fn prefetch_page_token_for_generation(
             let Ok(candidate_url) = Url::parse(candidate_str) else {
                 continue;
             };
+            // Do not pass a prefetch-scoped CancellationToken into shared `dedup_image_fetch`;
+            // dropping `prefetch_fut` in `tokio::select!` triggers `ImageFlightGuard` cleanly so
+            // coalesced foreground requests re-elect a leader instead of inheriting a 502 cancel.
             match fetch_image_candidate_dedup(
                 state,
                 &candidate_url,
@@ -985,7 +1049,7 @@ pub(crate) async fn prefetch_page_token_for_generation(
                 &payload.h,
                 payload.d.as_ref(),
                 opts,
-                Some(cancel_token.clone()),
+                None,
             )
             .await
             {
@@ -1007,7 +1071,6 @@ pub(crate) async fn prefetch_page_token_for_generation(
         () = async move {
             loop {
                 if *cancel_rx.borrow() != expected_seq {
-                    cancel_for_watcher.cancel();
                     break;
                 }
                 if cancel_rx.changed().await.is_err() {
@@ -1089,6 +1152,10 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
         };
     }
 
+    if bypass_cache {
+        clear_retry_caches_for_url(&payload.u);
+    }
+
     // Original full-resolution cover request (triggered only when the user clicks to view a cover).
     // Serves from short-lived full_cover_ram or fetches original bytes without overwriting the
     // lightweight compressed thumbnail persisted in `<data_dir>/covers/`.
@@ -1113,16 +1180,16 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
 
     let cache_only = payload.co || payload.u.starts_with(mangacore::CANVAS_CACHE_SCHEME_PREFIX);
 
-    // Always check persistent shared cover store first for cover requests (`payload.c == true`)
-    // so Home, Sources/Browse, Bookmarks, History, Manga detail, and Random share ONE file and
-    // never re-download once persisted. Cache-only canvas pages always serve from local cache.
     if !bypass_cache || cache_only {
         let cached = if payload.c {
             state.images.get_cover(&cache_key, meta.clone()).await
         } else {
             state.images.get(&cache_key, meta.clone()).await
         };
-        if let Some(hit) = cached {
+        if let Some(hit) = cached
+            && (hit.content_type.eq_ignore_ascii_case("image/svg+xml")
+                || mangacore::inspect_image_bytes(&hit.bytes).is_ok())
+        {
             return image_ok_response(hit.bytes.to_vec(), &hit.content_type, policy);
         }
     }

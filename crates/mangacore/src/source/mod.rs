@@ -1,8 +1,6 @@
 //! Domain-agnostic source trait and universal extraction entry points.
 
 pub mod generic;
-#[cfg(feature = "headless")]
-pub mod headless;
 
 use async_trait::async_trait;
 use url::Url;
@@ -10,7 +8,84 @@ use url::Url;
 use crate::diagnostics::ExtractionStrategyKind;
 use crate::error::ScrapeError;
 use crate::http::HttpClient;
-use crate::model::{Chapter, Resolved};
+use crate::model::{CatalogPage, Chapter, Resolved};
+
+/// Returns the rotating-mirror family key for `host` if recognized.
+#[must_use]
+pub fn mirror_family_key(host: &str) -> Option<&'static str> {
+    if crate::is_truyenqq_host(host) {
+        Some("family:truyenqq")
+    } else {
+        None
+    }
+}
+
+/// Opaque outcome returned by dedicated adapter URL resolution dispatch.
+#[derive(Debug)]
+pub struct DedicatedResolveOutcome {
+    /// Opaque adapter identifier for diagnostics, traces, and errors.
+    pub adapter_id: &'static str,
+    /// Resolution result produced by the adapter.
+    pub result: Result<Resolved, ScrapeError>,
+    /// Extraction confidence level.
+    pub confidence: f32,
+}
+
+/// Opaque outcome returned by dedicated adapter chapter fetch dispatch.
+#[derive(Debug)]
+pub struct DedicatedChapterOutcome {
+    /// Opaque adapter identifier for diagnostics, traces, and errors.
+    pub adapter_id: &'static str,
+    /// Chapter fetch result produced by the adapter.
+    pub result: Result<Chapter, ScrapeError>,
+    /// Extraction confidence level.
+    pub confidence: f32,
+}
+
+/// Attempts URL resolution through registered dedicated site adapters, if any.
+///
+/// Returns an opaque [`DedicatedResolveOutcome`] containing `adapter_id` for diagnostics/traces/errors.
+#[expect(
+    clippy::unused_async,
+    reason = "async interface for potential dedicated adapter dispatch"
+)]
+pub async fn try_resolve_dedicated_adapter(
+    http: &HttpClient,
+    url: &Url,
+) -> Option<DedicatedResolveOutcome> {
+    let _ = (http, url);
+    None
+}
+
+/// Attempts chapter fetching through registered dedicated site adapters, if any.
+///
+/// Returns an opaque [`DedicatedChapterOutcome`] containing `adapter_id` for diagnostics/traces/errors.
+#[expect(
+    clippy::unused_async,
+    reason = "async interface for potential dedicated adapter dispatch"
+)]
+pub async fn try_fetch_chapter_dedicated_adapter(
+    http: &HttpClient,
+    url: &Url,
+) -> Option<DedicatedChapterOutcome> {
+    let _ = (http, url);
+    None
+}
+
+/// Attempts catalog browsing through registered dedicated site adapters, if any.
+#[expect(
+    clippy::unused_async,
+    reason = "async interface for potential dedicated adapter dispatch"
+)]
+pub async fn try_browse_catalog_dedicated_adapter(
+    http: &HttpClient,
+    base_url: &Url,
+    query: Option<&str>,
+    page: u32,
+) -> Option<Result<CatalogPage, ScrapeError>> {
+    let _ = (http, base_url, query, page);
+    None
+}
 
 /// Authentication requirement profile declared by a source engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

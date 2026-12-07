@@ -454,15 +454,7 @@ pub(crate) fn spawn_idle_reaper(handle: AppHandle, state: Arc<AppState>) {
     });
 }
 
-#[cfg_attr(
-    not(target_os = "android"),
-    expect(
-        clippy::unused_async,
-        reason = "awaits spawn_blocking Android JNI teardown on target_os = android"
-    )
-)]
 async fn unload_android_extension(app: Option<&AppHandle>, extension_id: i64) {
-    #[cfg(target_os = "android")]
     if let Some(handle) = app {
         let handle_owned = handle.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -470,19 +462,9 @@ async fn unload_android_extension(app: Option<&AppHandle>, extension_id: i64) {
         })
         .await;
     }
-    #[cfg(not(target_os = "android"))]
-    let _ = (app, extension_id);
 }
 
-#[cfg_attr(
-    not(target_os = "android"),
-    expect(
-        clippy::unused_async,
-        reason = "awaits spawn_blocking Android JNI teardown on target_os = android"
-    )
-)]
 async fn unload_android_all(app: Option<&AppHandle>) {
-    #[cfg(target_os = "android")]
     if let Some(handle) = app {
         let handle_owned = handle.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -490,8 +472,6 @@ async fn unload_android_all(app: Option<&AppHandle>) {
         })
         .await;
     }
-    #[cfg(not(target_os = "android"))]
-    let _ = app;
 }
 
 fn is_foreign_process_stage_dir(name: &str, current_pid: u32) -> bool {

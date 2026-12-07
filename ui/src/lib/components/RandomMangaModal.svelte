@@ -30,6 +30,7 @@
     pressable,
     viewReveal,
   } from "../motion";
+  import { bodyPortal } from "../portal";
   import { deviceEnv } from "../stores/deviceEnv.svelte";
   import { libraryCache } from "../stores/libraryCache.svelte";
   import { randomMangaStore, type RandomMangaScope } from "../stores/randomManga.svelte";
@@ -58,6 +59,7 @@
   let isSpinning = $state(false);
   let loadingLibrary = $state(false);
   let initializedForOpen = $state(false);
+  let entryTransitionSettled = $state(false);
 
   let hydrateVersion = 0;
 
@@ -193,10 +195,12 @@
       isSpinning = false;
       loadingLibrary = false;
       initializedForOpen = false;
+      entryTransitionSettled = false;
       return;
     }
 
     untrack(() => {
+      entryTransitionSettled = false;
       const nextScope = randomMangaStore.scope;
       const avoidId = randomMangaStore.lastPickedId;
       scope = nextScope;
@@ -236,7 +240,7 @@
     const unregisterBack = router.registerBackInterceptor(() => {
       if (!randomMangaStore.isOpen) return false;
       if (!isSpinning) {
-        randomMangaStore.close();
+        closeModal();
       }
       return true;
     });
@@ -268,6 +272,7 @@
           window.setTimeout(resolve, 240);
         });
         if (version !== hydrateVersion || !randomMangaStore.isOpen) return;
+        entryTransitionSettled = true;
         await hydrateLibraryMetadata(version);
       })();
     });
@@ -347,55 +352,34 @@
     }
   }
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (!randomMangaStore.isOpen) return;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      closeModal();
-      return;
-    }
-    const target = e.target as HTMLElement | null;
-    const isTyping =
-      target &&
-      (target.tagName === "INPUT" ||
-        target.tagName === "SELECT" ||
-        target.tagName === "TEXTAREA" ||
-        target.isContentEditable);
-    if (!isTyping && !isSpinning && (e.key === "r" || e.key === "R")) {
-      e.preventDefault();
-      handleSpinClick();
-    }
-  }
-
   onDestroy(() => {
     hydrateVersion += 1;
   });
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
 {#if randomMangaStore.isOpen}
   <div
-    class="random-modal-overlay fixed inset-0 z-50 flex items-end justify-center sm:items-center"
+    use:bodyPortal={{ zIndex: 65 }}
+    class="random-modal-overlay fixed inset-0 z-[65] isolate flex items-end justify-center sm:items-center"
     role="dialog"
     aria-modal="true"
     aria-labelledby="random-manga-modal-title"
   >
-    <!-- Backdrop (pure translucent GPU scrim: avoids per-frame full-window blur re-rasterization while opening) -->
+    <!-- Backdrop: strictly synchronized duration with sheet enter/exit lifecycle (GPU opacity only) -->
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      transition:backdropFade|local={{ duration: 140 }}
+      transition:backdropFade|local={{ duration: 180 }}
       onclick={closeModal}
       class="fixed inset-0"
-      style="background-color: rgba(8, 8, 12, 0.56);"
+      style="background-color: rgba(8, 8, 12, 0.58);"
     ></div>
 
     <!-- Modal / Bottom Sheet Container -->
     <div
-      transition:adaptiveOverlay|local={{ isMobile: isCompactMobile, duration: 175 }}
+      transition:adaptiveOverlay|local={{ isMobile: isCompactMobile, duration: 180 }}
       class="relative z-10 flex max-h-[calc(100dvh-0.75rem-var(--safe-top))] w-full max-w-5xl min-w-0 flex-col overflow-hidden rounded-t-3xl border-t sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-2xl sm:border"
-      style="background-color: var(--surface); border-color: var(--border); color: var(--text); box-shadow: var(--shadow-lg); padding-bottom: var(--safe-bottom);"
+      style="background-color: var(--surface); border-color: var(--border); color: var(--text); box-shadow: var(--shadow-lg); padding-bottom: var(--safe-bottom); transform-origin: center center;"
     >
       <div class="sheet-handle sm:hidden" aria-hidden="true"></div>
 
@@ -474,94 +458,87 @@
         </div>
       </div>
 
-      <!-- Quick Genre Filter Bar (clean single dropdown on compact mobile when many genres exist; never clips or duplicates) -->
-      {#if genreStats.length > 0}
-        <div
-          class="flex shrink-0 flex-col gap-2 border-b px-4 py-2.5 sm:flex-row sm:items-center sm:px-5"
-          style="background-color: var(--surface-subtle); border-color: var(--border);"
-        >
-          {#if genreStats.length > MAX_VISIBLE_GENRE_CHIPS}
-            <div class="flex w-full items-center gap-2 sm:hidden">
-              <Tag size={13} class="shrink-0" style="color: var(--text-muted);" />
-              <select
-                aria-label={t.randomMangaGenreFilterLabel}
-                disabled={isSpinning}
-                value={selectedGenre}
-                onchange={(e) => handleGenreChange(e.currentTarget.value)}
-                class="min-h-[34px] min-w-0 flex-1 rounded-lg border px-2.5 py-1 text-xs font-medium outline-none disabled:opacity-45"
-                style="background-color: var(--surface); border-color: var(--border); color: var(--text);"
-              >
-                <option value="__all__">{t.randomMangaGenreAll} ({allLibraryItems.length})</option>
-                {#each genreStats as genre (genre.name)}
-                  <option value={genre.name}>{genre.name} ({genre.count})</option>
-                {/each}
-              </select>
-            </div>
-          {/if}
-
-          <div
-            class="flex min-w-0 flex-1 items-center gap-2 {genreStats.length > MAX_VISIBLE_GENRE_CHIPS
-              ? 'hidden sm:flex'
-              : 'flex'}"
+      <!-- Pre-paint responsive Genre Filter Bar: fixed height from Frame 0 so hydration never
+           swaps chips -> dropdown or shifts the carousel mid-animation -->
+      <div
+        class="flex min-h-[52px] shrink-0 items-center border-b px-4 py-2 sm:px-5"
+        style="background-color: var(--surface-subtle); border-color: var(--border);"
+      >
+        <!-- Compact Mobile (< 640px): consistent single dropdown from Frame 0 (zero chip->select swap) -->
+        <div class="flex w-full items-center gap-2 sm:hidden">
+          <Tag size={13} class="shrink-0" style="color: var(--text-muted);" />
+          <select
+            aria-label={t.randomMangaGenreFilterLabel}
+            disabled={isSpinning || genreStats.length === 0}
+            value={selectedGenre}
+            onchange={(e) => handleGenreChange(e.currentTarget.value)}
+            class="min-h-[34px] min-w-0 flex-1 rounded-lg border px-2.5 py-1 text-xs font-medium outline-none disabled:opacity-60"
+            style="background-color: var(--surface); border-color: var(--border); color: var(--text);"
           >
-            <div class="flex shrink-0 items-center gap-1 text-[11px] font-semibold" style="color: var(--text-muted);">
-              <Tag size={12} />
-              <span class="hidden sm:inline">{t.randomMangaGenreFilterLabel}:</span>
-            </div>
+            <option value="__all__">{t.randomMangaGenreAll} ({allLibraryItems.length})</option>
+            {#each genreStats as genre (genre.name)}
+              <option value={genre.name}>{genre.name} ({genre.count})</option>
+            {/each}
+          </select>
+        </div>
 
-            <div class="reader-no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
+        <!-- Tablet / Desktop (>= 640px): stable chip strip + dropdown slot from Frame 0 -->
+        <div class="hidden min-w-0 flex-1 items-center gap-2 sm:flex">
+          <div class="flex shrink-0 items-center gap-1 text-[11px] font-semibold" style="color: var(--text-muted);">
+            <Tag size={12} />
+            <span>{t.randomMangaGenreFilterLabel}:</span>
+          </div>
+
+          <div class="reader-no-scrollbar flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto py-0.5">
+            <button
+              type="button"
+              disabled={isSpinning}
+              onclick={() => handleGenreChange("__all__")}
+              class="pill-3d shrink-0 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-medium disabled:opacity-45"
+              style="border-color: {selectedGenre === '__all__'
+                ? 'var(--accent)'
+                : 'var(--border)'}; background-color: {selectedGenre === '__all__'
+                ? 'var(--accent-soft)'
+                : 'var(--surface)'}; color: {selectedGenre === '__all__'
+                ? 'var(--accent)'
+                : 'var(--text)'};"
+            >
+              {t.randomMangaGenreAll} ({allLibraryItems.length})
+            </button>
+
+            {#each genreStats.slice(0, MAX_VISIBLE_GENRE_CHIPS) as genre (genre.name)}
+              {@const active = selectedGenre.toLowerCase() === genre.name.toLowerCase()}
               <button
                 type="button"
                 disabled={isSpinning}
-                onclick={() => handleGenreChange("__all__")}
+                onclick={() => handleGenreChange(genre.name)}
                 class="pill-3d shrink-0 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-medium disabled:opacity-45"
-                style="border-color: {selectedGenre === '__all__'
+                style="border-color: {active
                   ? 'var(--accent)'
-                  : 'var(--border)'}; background-color: {selectedGenre === '__all__'
+                  : 'var(--border)'}; background-color: {active
                   ? 'var(--accent-soft)'
-                  : 'var(--surface)'}; color: {selectedGenre === '__all__'
-                  ? 'var(--accent)'
-                  : 'var(--text)'};"
+                  : 'var(--surface)'}; color: {active ? 'var(--accent)' : 'var(--text)'};"
               >
-                {t.randomMangaGenreAll} ({allLibraryItems.length})
+                {genre.name} ({genre.count})
               </button>
-
-              {#each genreStats.slice(0, MAX_VISIBLE_GENRE_CHIPS) as genre (genre.name)}
-                {@const active = selectedGenre.toLowerCase() === genre.name.toLowerCase()}
-                <button
-                  type="button"
-                  disabled={isSpinning}
-                  onclick={() => handleGenreChange(genre.name)}
-                  class="pill-3d shrink-0 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-medium disabled:opacity-45"
-                  style="border-color: {active
-                    ? 'var(--accent)'
-                    : 'var(--border)'}; background-color: {active
-                    ? 'var(--accent-soft)'
-                    : 'var(--surface)'}; color: {active ? 'var(--accent)' : 'var(--text)'};"
-                >
-                  {genre.name} ({genre.count})
-                </button>
-              {/each}
-            </div>
-
-            {#if genreStats.length > MAX_VISIBLE_GENRE_CHIPS}
-              <select
-                aria-label={t.randomMangaGenreFilterLabel}
-                disabled={isSpinning}
-                value={selectedGenre}
-                onchange={(e) => handleGenreChange(e.currentTarget.value)}
-                class="max-w-[11rem] shrink-0 rounded-lg border px-2 py-1 text-[11px] font-medium outline-none disabled:opacity-45"
-                style="background-color: var(--surface); border-color: var(--border); color: var(--text);"
-              >
-                <option value="__all__">{t.randomMangaGenreAll}</option>
-                {#each genreStats as genre (genre.name)}
-                  <option value={genre.name}>{genre.name} ({genre.count})</option>
-                {/each}
-              </select>
-            {/if}
+            {/each}
           </div>
+
+          <select
+            aria-label={t.randomMangaGenreFilterLabel}
+            disabled={isSpinning || genreStats.length === 0}
+            value={selectedGenre}
+            onchange={(e) => handleGenreChange(e.currentTarget.value)}
+            class="min-h-[30px] w-40 shrink-0 rounded-lg border px-2 py-1 text-[11px] font-medium outline-none disabled:opacity-55"
+            style="background-color: var(--surface); border-color: var(--border); color: var(--text);"
+          >
+            <option value="__all__">{t.randomMangaGenreAll}</option>
+            {#each genreStats as genre (genre.name)}
+              <option value={genre.name}>{genre.name} ({genre.count})</option>
+            {/each}
+          </select>
         </div>
-      {/if}
+      </div>
 
       <!-- Responsive Body: Side-by-side on Desktop (lg+), Stacked on Mobile/Android -->
       <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5">
@@ -617,7 +594,7 @@
               onActiveChange={(item) => {
                 if (!item) return;
                 activeItemId = item.id;
-                if (!item.metadataLoaded) {
+                if (entryTransitionSettled && !item.metadataLoaded) {
                   void hydrateSingle(item.id);
                 }
               }}

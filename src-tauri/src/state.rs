@@ -4,14 +4,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
-use mangacore::Registry;
+use mangacore::{CancellationToken, Registry};
 use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinHandle;
 
 use crate::cache::{CatalogCache, ChapterCache, ImageCache};
 use crate::repo::Database;
 use crate::repo::site_profiles::SqliteProfileStore;
-use crate::services::ai::AiEngine;
 use crate::services::app_release::AppReleaseInfo;
 use crate::services::extension_runtime::ExtensionRuntimePool;
 use crate::services::sync::SyncManager;
@@ -58,8 +57,8 @@ pub(crate) struct AppState {
     pub chapter_load_seq: AtomicU64,
     /// Broadcast channel notifying in-flight chapter loads when a newer primary request starts.
     pub chapter_cancel_tx: watch::Sender<u64>,
-    /// Unified 2-tier on-device AI speech-bubble & translation engine.
-    pub ai: AiEngine,
+    /// Active request-scoped primary chapter abort handle `(client_request_id, cancel_token)`.
+    pub active_chapter_abort: std::sync::Mutex<Option<(u64, CancellationToken)>>,
     /// Lazy-loading multi-runtime pool for installed third-party extensions.
     pub ext_runtime: ExtensionRuntimePool,
 }
@@ -77,11 +76,6 @@ impl AppState {
     ) -> Arc<Self> {
         let (chapter_cancel_tx, _rx) = watch::channel(0_u64);
         let (update_cancel_tx, _update_rx) = watch::channel(0_u64);
-        let ai = AiEngine::new_with_engine(
-            &data_dir,
-            settings.accessibility.translation_model_tier,
-            settings.accessibility.translation_engine,
-        );
         let ext_runtime = ExtensionRuntimePool::new(&data_dir);
 
         let max_cache_mb = AtomicU32::new(settings.cache.max_mb);
@@ -106,7 +100,7 @@ impl AppState {
             sync: SyncManager::new(),
             chapter_load_seq: AtomicU64::new(0),
             chapter_cancel_tx,
-            ai,
+            active_chapter_abort: std::sync::Mutex::new(None),
             ext_runtime,
         })
     }

@@ -525,17 +525,28 @@ pub fn extract_generic_filter_schema(
             "/tags/",
             "/category/",
             "/danh-muc/",
+            "/fenlei/",
+            "/genero/",
+            "/generos/",
+            "/categorie/",
+            "/kategori/",
+            "/keyword/",
+            "/label/",
+            "/zhanr/",
+            "/tegi/",
         ]
         .iter()
         .any(|p| path_low.contains(p))
         {
             continue;
         }
-        let label = clean_text(&a.text().collect::<String>());
-        if label.len() < 2 || label.len() > 40 {
+        let label =
+            crate::encoding::normalize_nfc_display(&clean_text(&a.text().collect::<String>()));
+        let char_len = label.chars().count();
+        if !(1..=48).contains(&char_len) {
             continue;
         }
-        let lower_label = label.to_ascii_lowercase();
+        let lower_label = label.to_lowercase();
         if !seen_labels.insert(lower_label.clone()) {
             if let Some(existing) = schema
                 .tags
@@ -1374,7 +1385,7 @@ const fn fold_latin_diacritic(ch: char) -> char {
 /// Estimates age in hours from common Vietnamese, English, or `DD/MM/YYYY` / `YYYY-MM-DD` update strings.
 #[must_use]
 pub fn estimate_age_hours_from_label(raw: &str) -> Option<u64> {
-    let lower = raw.trim().to_lowercase();
+    let lower = crate::encoding::normalize_nfkc_for_matching(raw.trim()).to_lowercase();
     if lower.is_empty() {
         return None;
     }
@@ -1382,10 +1393,20 @@ pub fn estimate_age_hours_from_label(raw: &str) -> Option<u64> {
         || lower.contains("just now")
         || lower.contains("hôm nay")
         || lower.contains("today")
+        || lower.contains("今日")
+        || lower.contains("今天")
+        || lower.contains("刚刚")
+        || lower.contains("오늘")
+        || lower.contains("방금")
     {
         return Some(1);
     }
-    if lower.contains("hôm qua") || lower.contains("yesterday") {
+    if lower.contains("hôm qua")
+        || lower.contains("yesterday")
+        || lower.contains("昨日")
+        || lower.contains("昨天")
+        || lower.contains("어제")
+    {
         return Some(24);
     }
     if let Some(caps) = RELATIVE_TIME_RE.captures(&lower) {

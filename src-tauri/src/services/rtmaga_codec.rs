@@ -32,7 +32,6 @@ pub(crate) const RTMAGA_HEADER_LEN: usize = 24;
 pub(crate) const RTMAGA_VERSION_V1: u16 = 1;
 
 /// MIME type associated with `.rtmaga` backups.
-#[cfg(target_os = "android")]
 pub(crate) const RTMAGA_MIME_TYPE: &str = "application/vnd.rtmaga.backup";
 
 /// Compression bits (`0..=1`): `0` = uncompressed, `1` = LZ4 (`lz4_flex`).

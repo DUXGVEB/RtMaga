@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::android_env::{DeviceEnvInfo, NotificationPermissionInfo, OrientationLockReply};
+use crate::app_release::{AppReleaseInfo, CURRENT_APP_VERSION, InstallUpdateOutcome};
 use crate::cache::{CacheInfo, CacheMangaStats, CacheSourceStats};
 use crate::error::AppError;
 use crate::repo::bookmark::BookmarkSort;
@@ -23,8 +24,6 @@ use crate::repo::history::LastReadingDestination;
 use crate::repo::manga::HideAction;
 use crate::repo::session::CrashRecoverySession;
 use crate::repo::sources::{SourcePlacement, VisibilityFilter, VisibilityPatch};
-use crate::services::ai::{AiDownloadProgressEvent, AiPageMode, AiStatusView, PageAiResultView};
-use crate::services::app_release::{AppReleaseInfo, CURRENT_APP_VERSION, InstallUpdateOutcome};
 use crate::services::backup_service::{
     BackupExportResult, BackupImportMode, BackupImportReport, BackupPreviewView,
     BackupProgressEvent,
@@ -52,7 +51,7 @@ use crate::services::{
     app_release, backup_service, comics, extensions, flex_card, layout_detect, library, reader,
     sources, sync, updater,
 };
-use crate::settings::{ReaderSettings, Settings, SettingsSection, TranslationModelTier};
+use crate::settings::{ReaderSettings, Settings, SettingsSection};
 use crate::state::AppState;
 
 /// Resolves any pasted manga or chapter URL and persists the manga metadata locally.
@@ -167,6 +166,7 @@ pub(crate) async fn get_chapter_stream(
     url: String,
     manga_id: Option<i64>,
     priority: Option<ChapterLoadPriority>,
+    request_id: Option<u64>,
     on_event: Channel<ChapterLoadEvent>,
 ) -> Result<ChapterView, AppError> {
     reader::get_chapter_stream(
@@ -174,6 +174,7 @@ pub(crate) async fn get_chapter_stream(
         &url,
         manga_id,
         priority.unwrap_or_default(),
+        request_id,
         on_event,
     )
     .await
@@ -181,8 +182,11 @@ pub(crate) async fn get_chapter_stream(
 
 /// Cancels any in-flight primary chapter fetch when navigating away or unmounting the reader.
 #[tauri::command]
-pub(crate) async fn cancel_chapter_fetch(state: State<'_, Arc<AppState>>) -> Result<(), AppError> {
-    reader::cancel_chapter_fetches(&state);
+pub(crate) async fn cancel_chapter_fetch(
+    state: State<'_, Arc<AppState>>,
+    request_id: Option<u64>,
+) -> Result<(), AppError> {
+    reader::cancel_chapter_fetches(&state, request_id);
     Ok(())
 }
 
@@ -253,14 +257,14 @@ pub(crate) async fn set_manga_reader_settings(
     library::set_manga_reader_settings(&state, manga_id, reader_settings).await
 }
 
-/// Reads plain text from the native OS clipboard (Android `ClipboardManager` / Windows Win32).
+/// Reads plain text from the native Android `ClipboardManager`.
 #[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "tauri::command extracts owned AppHandle"
-)]
-pub(crate) fn read_clipboard_text(app: AppHandle) -> Result<Option<String>, AppError> {
-    crate::android_env::read_clipboard_text(&app)
+pub(crate) async fn read_clipboard_text(app: AppHandle) -> Result<Option<String>, AppError> {
+    tokio::task::spawn_blocking(move || crate::android_env::read_clipboard_text(&app))
+        .await
+        .map_err(|e| AppError::Internal {
+            message: format!("clipboard task failed: {e}"),
+        })?
 }
 
 /// Opens a validated public `http://` or `https://` manga/chapter URL in the external browser.
@@ -269,11 +273,8 @@ pub(crate) async fn open_external_url(app: AppHandle, url: String) -> Result<(),
     let normalized = mangacore::normalize_url(&url).map_err(AppError::from)?;
     mangacore::http::validate_public_http_url(&normalized).map_err(AppError::from)?;
 
-    #[cfg(target_os = "android")]
-    {
-        if crate::android_env::open_external_url_android(&app, normalized.as_str()).is_ok() {
-            return Ok(());
-        }
+    if crate::android_env::open_external_url_android(&app, normalized.as_str()).is_ok() {
+        return Ok(());
     }
 
     app.opener()
@@ -407,16 +408,7 @@ async fn apply_settings_side_effects(
     state: &Arc<AppState>,
     saved: Settings,
 ) -> Result<Settings, AppError> {
-    let (
-        schedule_changed,
-        doh_changed,
-        proxy_changed,
-        conn_changed,
-        speed_changed,
-        ai_tier_changed,
-        ai_engine_changed,
-        ai_disabled_now,
-    ) = {
+    let (schedule_changed, doh_changed, proxy_changed, conn_changed, speed_changed) = {
         let mut guard = state.settings.write().await;
         let sched = guard.updates.enabled != saved.updates.enabled
             || guard.updates.interval_hours != saved.updates.interval_hours;
@@ -424,31 +416,17 @@ async fn apply_settings_side_effects(
         let prox = guard.proxy != saved.proxy;
         let conn = guard.sources.max_conn_per_host != saved.sources.max_conn_per_host;
         let speed = guard.sources.speed_limit_kbps != saved.sources.speed_limit_kbps;
-        let tier_ch = guard.accessibility.translation_model_tier
-            != saved.accessibility.translation_model_tier;
-        let engine_ch =
-            guard.accessibility.translation_engine != saved.accessibility.translation_engine;
-        let was_ai_active =
-            guard.accessibility.bubble_auto_zoom || guard.accessibility.ai_translation_overlay;
-        let is_ai_active =
-            saved.accessibility.bubble_auto_zoom || saved.accessibility.ai_translation_overlay;
         *guard = saved.clone();
-        (
-            sched,
-            doh,
-            prox,
-            conn,
-            speed,
-            tier_ch,
-            engine_ch,
-            was_ai_active && !is_ai_active,
-        )
+        (sched, doh, prox, conn, speed)
     };
     if doh_changed {
         state.registry.http().set_doh_config(saved.doh.clone());
     }
     if proxy_changed {
         state.registry.http().set_proxy_config(saved.proxy.clone());
+    }
+    if doh_changed || proxy_changed {
+        let _ = state.ext_runtime.unload_all(Some(app)).await;
     }
     if conn_changed {
         state
@@ -461,22 +439,6 @@ async fn apply_settings_side_effects(
             .registry
             .http()
             .set_speed_limit_kbps(saved.sources.speed_limit_kbps);
-    }
-    if ai_tier_changed {
-        state
-            .ai
-            .sync_active_tier(saved.accessibility.translation_model_tier)
-            .await;
-    }
-    if ai_engine_changed {
-        let next_engine = saved.accessibility.translation_engine;
-        state.ai.set_engine(next_engine).await;
-        if !matches!(next_engine, crate::settings::TranslationEngine::AiLocal) {
-            state.ai.unload_tier2(Some(app)).await;
-        }
-    }
-    if ai_disabled_now {
-        let _ = state.ai.hard_unload_and_purge(Some(app)).await;
     }
     let _ = app.emit("settings://changed", &saved);
     state
@@ -547,11 +509,14 @@ pub(crate) async fn delete_manga_permanently(
 #[tauri::command]
 #[expect(
     clippy::fn_params_excessive_bools,
-    clippy::needless_pass_by_value,
     reason = "IPC command toggles Android FLAG_KEEP_SCREEN_ON with owned AppHandle"
 )]
-pub(crate) fn set_keep_screen_on(app: AppHandle, enabled: bool) -> Result<(), AppError> {
-    crate::android_env::set_keep_screen_on(&app, enabled)
+pub(crate) async fn set_keep_screen_on(app: AppHandle, enabled: bool) -> Result<(), AppError> {
+    tokio::task::spawn_blocking(move || crate::android_env::set_keep_screen_on(&app, enabled))
+        .await
+        .map_err(|e| AppError::Internal {
+            message: format!("set_keep_screen_on worker failed: {e}"),
+        })?
 }
 
 /// Checkpoints an active reader session for crash recovery.
@@ -797,72 +762,69 @@ pub(crate) async fn test_doh_provider(config: DohConfig) -> Result<DohTestResult
 
 /// Returns live adaptive device environment info (safe areas, OEM skin, real device name, orientation).
 #[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "tauri::command extracts owned AppHandle"
-)]
-pub(crate) fn get_device_env(app: AppHandle) -> Result<DeviceEnvInfo, AppError> {
-    crate::android_env::get_device_env(&app)
+pub(crate) async fn get_device_env(app: AppHandle) -> Result<DeviceEnvInfo, AppError> {
+    tokio::task::spawn_blocking(move || crate::android_env::get_device_env(&app))
+        .await
+        .map_err(|e| AppError::Internal {
+            message: format!("get_device_env worker failed: {e}"),
+        })?
 }
 
 /// Updates mobile screen orientation lock (`"auto"`, `"portrait"`, or `"landscape"`).
 #[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "tauri::command extracts owned AppHandle"
-)]
-pub(crate) fn set_orientation_lock(
+pub(crate) async fn set_orientation_lock(
     app: AppHandle,
-    mode: &str,
+    mode: String,
 ) -> Result<OrientationLockReply, AppError> {
-    crate::android_env::set_orientation_lock(&app, mode)
+    tokio::task::spawn_blocking(move || crate::android_env::set_orientation_lock(&app, &mode))
+        .await
+        .map_err(|e| AppError::Internal {
+            message: format!("set_orientation_lock worker failed: {e}"),
+        })?
 }
 
 /// Updates Android fullscreen immersive system bars mode.
 #[tauri::command]
 #[expect(
     clippy::fn_params_excessive_bools,
-    clippy::needless_pass_by_value,
     reason = "IPC command toggles immersive fullscreen mode with owned AppHandle"
 )]
-pub(crate) fn set_immersive(app: AppHandle, enabled: bool) -> Result<(), AppError> {
-    crate::android_env::set_immersive(&app, enabled)
+pub(crate) async fn set_immersive(app: AppHandle, enabled: bool) -> Result<(), AppError> {
+    tokio::task::spawn_blocking(move || crate::android_env::set_immersive(&app, enabled))
+        .await
+        .map_err(|e| AppError::Internal {
+            message: format!("set_immersive worker failed: {e}"),
+        })?
 }
 
 /// Checks whether Android/OS notifications are currently permitted.
 #[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "tauri::command extracts owned AppHandle"
-)]
-pub(crate) fn check_notification_permission(
+pub(crate) async fn check_notification_permission(
     app: AppHandle,
 ) -> Result<NotificationPermissionInfo, AppError> {
-    crate::android_env::check_notification_permission(&app)
+    tokio::task::spawn_blocking(move || crate::android_env::check_notification_permission(&app))
+        .await
+        .map_err(|e| AppError::Internal {
+            message: format!("check_notification_permission worker failed: {e}"),
+        })?
 }
 
 /// Requests Android 13+ `POST_NOTIFICATIONS` permission at runtime.
 #[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "tauri::command extracts owned AppHandle"
-)]
-pub(crate) fn request_notification_permission(
+pub(crate) async fn request_notification_permission(
     app: AppHandle,
 ) -> Result<NotificationPermissionInfo, AppError> {
-    crate::android_env::request_notification_permission(&app)
+    tokio::task::spawn_blocking(move || crate::android_env::request_notification_permission(&app))
+        .await
+        .map_err(|e| AppError::Internal {
+            message: format!("request_notification_permission worker failed: {e}"),
+        })?
 }
 
-/// Returns the current runtime platform (`"windows"`, `"android"`, or `"other"`).
+/// Returns the current runtime platform (`"android"`).
 #[tauri::command]
 pub(crate) fn get_platform() -> &'static str {
-    if cfg!(target_os = "android") {
-        "android"
-    } else if cfg!(target_os = "windows") {
-        "windows"
-    } else {
-        "other"
-    }
+    "android"
 }
 
 /// Tests an in-app proxy endpoint and returns connectivity status and latency in milliseconds.
@@ -1046,16 +1008,10 @@ pub(crate) async fn purge_all_page_cache(
 /// Clears both the local disk image cache and the in-memory chapter cache (never touches manga settings).
 #[tauri::command]
 pub(crate) async fn clear_image_cache(
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CacheInfo, AppError> {
     state.images.clear().await?;
     state.chapters.invalidate_all();
-    // Explicit user cache clear also purges transient AI Tier 2/3 caches while preserving Tier 1 context/glossary.
-    let _ = state
-        .ai
-        .hard_unload_and_purge_with_db(Some(&app), &state.db)
-        .await;
     state.images.info().await
 }
 
@@ -1190,16 +1146,7 @@ pub(crate) async fn search_saved_sources_stream(
         .await
 }
 
-/// Opens the native Windows multi-format comic picker when clicked by the user and imports selected files.
-#[tauri::command]
-pub(crate) async fn pick_and_import_cbz(
-    state: State<'_, Arc<AppState>>,
-    target_manga_id: Option<i64>,
-) -> Result<Option<MangaView>, AppError> {
-    comics::pick_and_import_comics_windows(state.data_dir.clone(), &state, target_manga_id).await
-}
-
-/// Imports user-selected or dropped comic files/folders (`.cbz`, `.cbr`, `.cb7`, `.cbt`, `.epub`,
+/// Imports user-selected comic files/folders (`.cbz`, `.cbr`, `.cb7`, `.cbt`, `.epub`,
 /// `.pdf`, image folders, or loose images) into internal app storage.
 #[tauri::command]
 pub(crate) async fn import_cbz_paths(
@@ -1451,7 +1398,7 @@ fn render_short_issue_body(
     if log_count > 0 {
         let _ = writeln!(
             out,
-            "\n*(Full Markdown report with {log_count} sanitized log entries was copied to your clipboard — please paste below.)*"
+            "\n*(Full Markdown report with {log_count} sanitized log entries was copied to your clipboard â€” please paste below.)*"
         );
     }
     out
@@ -1463,7 +1410,7 @@ fn build_github_issue_url(title: &str, label: &str, body: &str) -> String {
     ser.append_pair("labels", label);
     ser.append_pair("body", body);
     format!(
-        "https://github.com/DUXGVEB/Rt-Maga/issues/new?{}",
+        "https://github.com/DUXGVEB/RtMaga/issues/new?{}",
         ser.finish()
     )
 }
@@ -1592,7 +1539,7 @@ pub(crate) async fn set_manga_cover_from_page(
 }
 
 /// Runs non-blocking Rust-assisted Webtoon vs. Manga classification using manual override priority,
-/// metadata hints, and header-only `imagesize` dimension sniffing on the first 2–4 chapter pages.
+/// metadata hints, and header-only `imagesize` dimension sniffing on the first 2â€“4 chapter pages.
 #[tauri::command]
 pub(crate) async fn detect_chapter_layout(
     state: State<'_, Arc<AppState>>,
@@ -1600,389 +1547,6 @@ pub(crate) async fn detect_chapter_layout(
     page_tokens: Vec<String>,
 ) -> Result<LayoutDetectionResult, AppError> {
     layout_detect::detect_chapter_layout(&state, manga_id, &page_tokens).await
-}
-
-/// Returns the live status of the 2-tier on-device AI engine, model availability, and storage path.
-#[tauri::command]
-pub(crate) async fn ai_get_status(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<AiStatusView, AppError> {
-    Ok(state.ai.status(Some(&app)).await)
-}
-
-/// Hot-switches the active AI translation model tier (`lite` or `qwen3_vl_2b`) without restart and
-/// persists the selection in user settings.
-#[tauri::command]
-pub(crate) async fn ai_set_tier(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    tier: TranslationModelTier,
-) -> Result<AiStatusView, AppError> {
-    let status = state.ai.set_tier(Some(&app), tier).await?;
-    persist_ai_tier_setting(&app, &state, status.active_tier).await?;
-    Ok(status)
-}
-
-/// Downloads and verifies the Tier 2 `Qwen3-VL-2B` GGUF + `mmproj` weights (plus Windows `llama.cpp`
-/// sidecar on Windows), streaming progress via `on_progress` and auto-switching upon completion.
-#[tauri::command]
-pub(crate) async fn ai_download_tier2(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    on_progress: Channel<AiDownloadProgressEvent>,
-) -> Result<AiStatusView, AppError> {
-    let proxy = state.current_settings().await.proxy;
-    let status = state
-        .ai
-        .download_tier2(&app, Some(&proxy), on_progress)
-        .await?;
-    persist_ai_tier_setting(&app, &state, status.active_tier).await?;
-    Ok(status)
-}
-
-/// Downloads one or more offline Lite NMT language packs (Windows OPUS-MT ONNX packs or Android
-/// ML Kit offline language models), streaming progress via `on_progress`.
-#[tauri::command]
-pub(crate) async fn ai_download_nmt_packs(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    pack_ids: Vec<String>,
-    on_progress: Channel<AiDownloadProgressEvent>,
-) -> Result<AiStatusView, AppError> {
-    let proxy = state.current_settings().await.proxy;
-    state
-        .ai
-        .download_nmt_packs(&app, &pack_ids, Some(&proxy), on_progress)
-        .await
-}
-
-/// Deletes a downloaded offline Lite NMT language pack from device storage.
-#[tauri::command]
-pub(crate) async fn ai_delete_nmt_pack(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    pack_id: String,
-) -> Result<AiStatusView, AppError> {
-    state.ai.delete_nmt_pack(Some(&app), &pack_id).await
-}
-
-/// Pauses an active Tier 2 AI model download while keeping `.part` files on disk for resume.
-#[tauri::command]
-pub(crate) async fn ai_pause_download(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<AiStatusView, AppError> {
-    Ok(state.ai.pause_download(Some(&app)).await)
-}
-
-/// Cancels any active or paused Tier 2 AI model download completely and cleans up partial temp files.
-#[tauri::command]
-pub(crate) async fn ai_cancel_download(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<AiStatusView, AppError> {
-    Ok(state.ai.cancel_download(Some(&app)).await)
-}
-
-/// Hard-unloads Tier 2, deletes downloaded Tier 2 model weights from disk, and reverts to `lite`.
-#[tauri::command]
-pub(crate) async fn ai_delete_tier2(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<AiStatusView, AppError> {
-    let status = state.ai.delete_tier2(Some(&app)).await?;
-    persist_ai_tier_setting(&app, &state, status.active_tier).await?;
-    Ok(status)
-}
-
-/// Runs speech-bubble detection (`detect_only = true`) or progressive viewport-first on-device
-/// manga page translation, streaming bubbles over `on_progress` as each bubble finishes.
-#[tauri::command]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Tauri IPC command exposes optional streaming channel and viewport focus coordinate"
-)]
-pub(crate) async fn ai_translate_page(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    page_token: String,
-    target_lang: String,
-    detect_only: Option<bool>,
-    generation: Option<u64>,
-    focus_y: Option<u16>,
-    series_id: Option<i64>,
-    chapter_id: Option<String>,
-    page_index: Option<i64>,
-    layout: Option<crate::services::ai::ReadingLayoutMode>,
-    engine_override: Option<crate::settings::TranslationEngine>,
-    force_refresh: Option<bool>,
-    on_progress: Channel<PageAiResultView>,
-) -> Result<PageAiResultView, AppError> {
-    let mode = if detect_only.unwrap_or(false) {
-        AiPageMode::DetectOnly
-    } else {
-        AiPageMode::Translate
-    };
-    let _ = generation;
-    let start_gen = state.ai.current_job_generation();
-    let proxy = state.current_settings().await.proxy;
-    let page_key = crate::services::ai::engine::derive_page_key_pub(&page_token);
-    let (raw_bytes, _mime, _verified) =
-        crate::image_proxy::resolve_image_bytes(&state, &page_token).await?;
-    if state.ai.current_job_generation() != start_gen {
-        return Ok(PageAiResultView {
-            page_key,
-            tier_used: state.ai.active_tier().await,
-            target_lang,
-            detect_only: mode.is_detect_only(),
-            from_cache: false,
-            cancelled: true,
-            aborted: true,
-            elapsed_ms: 0,
-            image_width: 0,
-            image_height: 0,
-            regions: Vec::new(),
-            missing_nmt_packs: Vec::new(),
-            error: None,
-            engine_used: engine_override.unwrap_or(state.ai.active_engine().await),
-            fallback_from_ai_local: false,
-            new_characters: Vec::new(),
-        });
-    }
-    let mut res = state
-        .ai
-        .translate_page_with_context(
-            Some(&app),
-            &raw_bytes,
-            &page_key,
-            &target_lang,
-            mode,
-            focus_y.map(|v| v.min(1000)),
-            None,
-            series_id,
-            chapter_id.as_deref(),
-            page_index,
-            layout,
-            engine_override,
-            force_refresh.unwrap_or(false),
-            Some(&state.db),
-            Some(&proxy),
-        )
-        .await?;
-    res.missing_nmt_packs.clear();
-    if !res.cancelled && !res.aborted && res.error.is_none() {
-        let _ = on_progress.send(res.clone());
-    }
-    Ok(res)
-}
-
-/// Immediately cancels all queued or in-flight page AI jobs and returns the new job generation.
-#[tauri::command]
-pub(crate) async fn ai_cancel_jobs(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<u64, AppError> {
-    Ok(state.ai.cancel_jobs(Some(&app)).await)
-}
-
-/// Cancels active AI jobs, hard-unloads all native runtimes/sidecars, and clears transient RAM
-/// and disk AI caches under `<data_dir>/cache/ai/` while preserving bounded SQLite Tier 1/2/3
-/// caches for instant 0ms re-open.
-#[tauri::command]
-pub(crate) async fn ai_hard_unload_and_purge(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<AiStatusView, AppError> {
-    state.ai.hard_unload_and_purge(Some(&app)).await
-}
-
-/// Switches the active AI translation engine (`gg_translate` or `ai_local`).
-#[tauri::command]
-pub(crate) async fn ai_set_engine(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    engine: crate::settings::TranslationEngine,
-) -> Result<AiStatusView, AppError> {
-    state.ai.set_engine(engine).await;
-    if !matches!(engine, crate::settings::TranslationEngine::AiLocal) {
-        state.ai.unload_tier2(Some(&app)).await;
-    }
-    let mut current = state.current_settings().await;
-    if current.accessibility.translation_engine != engine {
-        current.accessibility.translation_engine = engine;
-        let sanitized = current.sanitized();
-        *state.settings.write().await = sanitized.clone();
-        let _ = state.db.save_settings(&sanitized).await;
-        let _ = app.emit("settings://changed", &sanitized);
-    }
-    Ok(state.ai.status(Some(&app)).await)
-}
-
-/// Fetches the persisted Tier 1 series AI context for `series_id`.
-#[tauri::command]
-pub(crate) async fn ai_get_series_context(
-    state: State<'_, Arc<AppState>>,
-    series_id: i64,
-) -> Result<Option<crate::services::ai::SeriesContextView>, AppError> {
-    state.db.get_series_ai_context(series_id).await
-}
-
-/// Saves or updates the Tier 1 series AI context for `series_id`.
-#[tauri::command]
-pub(crate) async fn ai_save_series_context(
-    state: State<'_, Arc<AppState>>,
-    series_id: i64,
-    main_context: String,
-    context_locked: Option<bool>,
-) -> Result<crate::services::ai::SeriesContextView, AppError> {
-    let truncated = crate::services::ai::context_pipeline::truncate_chars(
-        &main_context,
-        crate::services::ai::context_pipeline::MAX_MAIN_CONTEXT_CHARS,
-    );
-    state
-        .db
-        .upsert_series_ai_context(series_id, &truncated, context_locked.unwrap_or(true))
-        .await
-}
-
-/// Re-runs the 3-Stream Context pipeline for `series_id` using `manga.description` (Stream 1)
-/// and any cached Tier 2 OCR boxes for the series's chapters (Stream 2), saving with
-/// `context_locked = true`.
-#[tauri::command]
-pub(crate) async fn ai_rescan_series_context(
-    state: State<'_, Arc<AppState>>,
-    series_id: i64,
-    raw_description: Option<String>,
-) -> Result<crate::services::ai::SeriesContextView, AppError> {
-    #[derive(serde::Deserialize)]
-    struct StoredOcrBox {
-        bbox: [u16; 4],
-        text: String,
-        confidence: f32,
-    }
-
-    let manga_row = state.db.get_manga_by_id(series_id).await.ok().flatten();
-    let desc = raw_description.or_else(|| manga_row.as_ref().and_then(|m| m.description.clone()));
-    let layout_mode = if manga_row.as_ref().is_some_and(|m| {
-        m.detected_webtoon != 0
-            || m.detected_layout.as_deref().is_some_and(|l| {
-                l.eq_ignore_ascii_case("webtoon")
-                    || l.eq_ignore_ascii_case("vertical_strip")
-                    || l.eq_ignore_ascii_case("continuous_strip")
-            })
-    }) {
-        crate::services::ai::ReadingLayoutMode::Webtoon
-    } else {
-        crate::services::ai::ReadingLayoutMode::Manga
-    };
-
-    let mut chapter_bubbles = Vec::new();
-    if let Ok(ocr_pages) = state.db.get_recent_ocr_json_for_series(series_id, 6).await {
-        for page_json in ocr_pages {
-            if let Ok(boxes) = serde_json::from_str::<Vec<StoredOcrBox>>(&page_json) {
-                let raw_boxes: Vec<crate::services::ai::clustering::RawOcrBox> = boxes
-                    .into_iter()
-                    .map(|b| crate::services::ai::clustering::RawOcrBox {
-                        bbox: b.bbox,
-                        text: b.text,
-                        confidence: b.confidence,
-                    })
-                    .collect();
-                chapter_bubbles.extend(crate::services::ai::clustering::cluster_and_order_bubbles(
-                    &raw_boxes,
-                    layout_mode,
-                ));
-            }
-        }
-    }
-
-    let (rx, expected_gen) = state.ai.subscribe_cancel();
-    crate::services::ai::context_pipeline::run_three_stream_context(
-        &state.db,
-        series_id,
-        desc.as_deref(),
-        &chapter_bubbles,
-        &rx,
-        expected_gen,
-    )
-    .await
-}
-
-/// Lists character glossary entries for `series_id`.
-#[tauri::command]
-pub(crate) async fn ai_list_glossary(
-    state: State<'_, Arc<AppState>>,
-    series_id: i64,
-    approved_only: Option<bool>,
-) -> Result<Vec<crate::services::ai::GlossaryEntryView>, AppError> {
-    state
-        .db
-        .list_series_glossary(series_id, approved_only.unwrap_or(false))
-        .await
-}
-
-/// Inserts or updates a character glossary entry for `series_id`.
-#[tauri::command]
-#[expect(
-    clippy::too_many_arguments,
-    clippy::similar_names,
-    clippy::fn_params_excessive_bools,
-    reason = "Tauri IPC command exposes all glossary entry columns"
-)]
-pub(crate) async fn ai_upsert_glossary_entry(
-    state: State<'_, Arc<AppState>>,
-    series_id: i64,
-    chap_id: String,
-    char_id: String,
-    raw_name: String,
-    translated_name: String,
-    pronouns: String,
-    note: String,
-    approved: bool,
-) -> Result<crate::services::ai::GlossaryEntryView, AppError> {
-    state
-        .db
-        .upsert_glossary_entry(
-            series_id,
-            &chap_id,
-            &char_id,
-            &raw_name,
-            &translated_name,
-            &pronouns,
-            &note,
-            approved,
-        )
-        .await
-}
-
-/// Deletes a character glossary entry by `(series_id, id)`.
-#[tauri::command]
-pub(crate) async fn ai_delete_glossary_entry(
-    state: State<'_, Arc<AppState>>,
-    series_id: i64,
-    id: i64,
-) -> Result<bool, AppError> {
-    state.db.delete_glossary_entry(series_id, id).await
-}
-
-async fn persist_ai_tier_setting(
-    app: &AppHandle,
-    state: &Arc<AppState>,
-    tier: TranslationModelTier,
-) -> Result<(), AppError> {
-    let mut current = state.current_settings().await;
-    if current.accessibility.translation_model_tier == tier {
-        return Ok(());
-    }
-    current.accessibility.translation_model_tier = tier;
-    let saved = state.db.save_settings(&current).await?;
-    {
-        let mut guard = state.settings.write().await;
-        *guard = saved.clone();
-    }
-    let _ = app.emit("settings://changed", &saved);
-    Ok(())
 }
 
 /// Lists all configured extension repositories.
@@ -2037,6 +1601,16 @@ pub(crate) async fn import_extension_from_url(
     repo_id: Option<i64>,
 ) -> Result<InstalledExtensionView, ExtensionError> {
     extensions::import_extension_from_url(&state, &url, repo_id).await
+}
+
+/// Imports a direct URL as either an extension package or (for plain manga website domains such as
+/// `https://example.org`) automatically converts it into a custom saved manga source.
+#[tauri::command]
+pub(crate) async fn import_direct_url_or_source(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+) -> Result<extensions::DirectUrlImportOutcome, ExtensionError> {
+    extensions::import_direct_url_or_source(&state, &url).await
 }
 
 /// Validates and installs an extension from a local filesystem path or uploaded file payload.
@@ -2160,24 +1734,28 @@ pub(crate) async fn update_reading_progress_notification(
 
 /// Dismisses any active Android reading progress notification and cancels pending inactivity timers.
 #[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "tauri::command extracts owned AppHandle"
-)]
-pub(crate) fn dismiss_reading_progress_notification(app: AppHandle) -> Result<(), AppError> {
-    crate::android_notifications::handle_dismiss_reading_progress_notification(&app)
+pub(crate) async fn dismiss_reading_progress_notification(app: AppHandle) -> Result<(), AppError> {
+    tokio::task::spawn_blocking(move || {
+        crate::android_notifications::handle_dismiss_reading_progress_notification(&app)
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        message: format!("dismiss notification task failed: {e}"),
+    })?
 }
 
 /// Drains any buffered reading progress notification tap deep-link (cold start or warm resume).
 #[tauri::command]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "tauri::command extracts owned AppHandle"
-)]
-pub(crate) fn take_pending_reading_notification_action(
+pub(crate) async fn take_pending_reading_notification_action(
     app: AppHandle,
 ) -> Result<Option<crate::android_notifications::ReadingNotificationDeepLink>, AppError> {
-    crate::android_notifications::handle_take_pending_reading_notification_action(&app)
+    tokio::task::spawn_blocking(move || {
+        crate::android_notifications::handle_take_pending_reading_notification_action(&app)
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        message: format!("take pending notification action task failed: {e}"),
+    })?
 }
 
 /// Saves a rendered Flex Card PNG to user storage (Windows Save dialog / Android `MediaStore`).

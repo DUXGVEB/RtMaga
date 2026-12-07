@@ -254,6 +254,8 @@ fn build_pages_from_gallery_value(
             prev: None,
             next: None,
             manga_url: Some(page_url.clone()),
+            is_partial: false,
+            has_signed_urls: false,
         },
         fallback_cover,
     })
@@ -363,6 +365,8 @@ fn extract_from_thumbnail_grid(doc: &Html, page_url: &Url, base: &Url) -> Option
             prev: None,
             next: None,
             manga_url: Some(page_url.clone()),
+            is_partial: false,
+            has_signed_urls: false,
         },
         fallback_cover,
     })

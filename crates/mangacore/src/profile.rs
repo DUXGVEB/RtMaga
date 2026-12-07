@@ -16,6 +16,7 @@ use url::Url;
 
 use crate::error::ScrapeError;
 use crate::recognize::now_unix_secs;
+use crate::url_template::LearnedImageUrlTemplate;
 
 static BODY_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("body").expect("static body selector is valid"));
@@ -47,6 +48,70 @@ const SKELETON_MAX_NODES: usize = 256;
 /// Minimum distinct structural nodes required before a DOM skeleton hash is eligible for
 /// cross-domain mirror matching (prevents collisions on empty SPA shells like `<div id="__next">`).
 const SKELETON_MIN_NODES: usize = 5;
+
+/// Winning extraction layer recorded on a [`SiteProfile`] for L0 fast-routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AdaptiveLayer {
+    /// L0: Domain cache + learned URL template.
+    L0Cache,
+    /// L1: Single static HTML pass (`<img>` + embedded script/JSON).
+    L1StaticHtml,
+    /// L2: Cheap page variants (AMP, `?style=list`, `m.`, Next/Nuxt payload).
+    L2VariantsAndFrame,
+    /// L3: Recognized CMS/engine + standard JSON API.
+    L3EngineApi,
+    /// L4: External JS bundle scan -> discovered API.
+    L4ExternalJs,
+    /// L5: Sandboxed light JS (`boa_engine` / packer) deobfuscation.
+    L5LightJs,
+    /// L6: Sequential URL pattern probe.
+    L6UrlSequence,
+    /// L7: Paginated HTTP single-page reader (`rel=next`).
+    L7PaginatedReader,
+    /// L8: Hidden Android `WebView` (DOM + network log + canvas).
+    L8HiddenWebView,
+    /// L9: Element bitmap crop fallback in `WebView`.
+    L9ElementCapture,
+}
+
+impl AdaptiveLayer {
+    /// Canonical snake-case storage label for SQLite.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::L0Cache => "l0_cache",
+            Self::L1StaticHtml => "l1_static_html",
+            Self::L2VariantsAndFrame => "l2_variants_and_frame",
+            Self::L3EngineApi => "l3_engine_api",
+            Self::L4ExternalJs => "l4_external_js",
+            Self::L5LightJs => "l5_light_js",
+            Self::L6UrlSequence => "l6_url_sequence",
+            Self::L7PaginatedReader => "l7_paginated_reader",
+            Self::L8HiddenWebView => "l8_hidden_webview",
+            Self::L9ElementCapture => "l9_element_capture",
+        }
+    }
+
+    /// Parses a stored SQLite layer label.
+    #[must_use]
+    pub fn from_storage_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "l0_cache" => Some(Self::L0Cache),
+            "l1_static_html" => Some(Self::L1StaticHtml),
+            "l2_variants_and_frame" => Some(Self::L2VariantsAndFrame),
+            "l3_engine_api" => Some(Self::L3EngineApi),
+            "l4_external_js" => Some(Self::L4ExternalJs),
+            "l5_light_js" => Some(Self::L5LightJs),
+            "l6_url_sequence" => Some(Self::L6UrlSequence),
+            "l7_paginated_reader" => Some(Self::L7PaginatedReader),
+            "l8_hidden_webview" => Some(Self::L8HiddenWebView),
+            "l9_element_capture" => Some(Self::L9ElementCapture),
+            _ => None,
+        }
+    }
+}
 
 /// Primary extraction strategy recorded on a learned [`SiteProfile`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -321,6 +386,21 @@ pub struct SiteProfile {
     pub updated_at: i64,
     /// Last successful usage timestamp (Unix seconds).
     pub last_used_at: i64,
+    /// Winning L0–L9 layer from the last successful chapter extraction.
+    #[serde(default)]
+    pub winning_layer: Option<AdaptiveLayer>,
+    /// Cross-chapter image URL template learned from two chapters of a series.
+    #[serde(default)]
+    pub image_url_template: Option<LearnedImageUrlTemplate>,
+    /// `true` when this domain uses expiring signed image URLs (disables template learning).
+    #[serde(default)]
+    pub has_signed_urls: bool,
+    /// Preferred HTML charset label detected for this host (e.g. `"Shift_JIS"`).
+    #[serde(default)]
+    pub preferred_encoding: Option<String>,
+    /// Preferred `Accept-Language` header learned for this host.
+    #[serde(default)]
+    pub accept_language: Option<String>,
 }
 
 impl SiteProfile {
@@ -354,7 +434,18 @@ impl SiteProfile {
             created_at: now_unix,
             updated_at: now_unix,
             last_used_at: now_unix,
+            winning_layer: None,
+            image_url_template: None,
+            has_signed_urls: false,
+            preferred_encoding: None,
+            accept_language: None,
         }
+    }
+
+    /// Returns `true` if this profile has exceeded the 30-day cache TTL.
+    #[must_use]
+    pub const fn is_expired(&self, now_unix: i64) -> bool {
+        now_unix.saturating_sub(self.updated_at) > 30 * 86_400
     }
 
     /// Returns remaining cooldown seconds if this host is currently cooling down at `now_unix`.

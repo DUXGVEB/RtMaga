@@ -3,15 +3,10 @@ import test from "node:test";
 import { adaptiveReaderPanel, tabSlide } from "../src/lib/motion.ts";
 import {
   accumulateScrollTarget,
-  computeHorizontalDynamicDim,
-  computeHorizontalSpringOmega,
   computeScrollDecayLambda,
   computeVerticalDynamicDim,
-  createHorizontalSpringTrack,
   createVerticalSmoothScroller,
   normalizeWheelDelta,
-  resolveHorizontalKeyStep,
-  resolveHorizontalWheelProgress,
   smoothstep01,
   stepCriticallyDampedSpring,
   stepExponentialDecay,
@@ -102,33 +97,6 @@ test("normalizeWheelDelta handles pixel, line, and page modes plus trackpad clas
   });
   assert.equal(sanitized.dx, 0);
   assert.equal(sanitized.dy, 0);
-});
-
-test("horizontal wheel and keyboard direction helpers respect LTR and RTL reading order", () => {
-  // Vertical wheel maps down -> forward (+), up -> backward (-) in BOTH LTR and RTL
-  assert.equal(resolveHorizontalWheelProgress({ dx: 0, dy: 100 }, "ltr"), 100);
-  assert.equal(resolveHorizontalWheelProgress({ dx: 0, dy: 100 }, "rtl"), 100);
-  assert.equal(resolveHorizontalWheelProgress({ dx: 0, dy: -100 }, "ltr"), -100);
-  assert.equal(resolveHorizontalWheelProgress({ dx: 0, dy: -100 }, "rtl"), -100);
-
-  // Horizontal wheel / trackpad swipe flips sign cleanly for RTL vs LTR
-  assert.equal(resolveHorizontalWheelProgress({ dx: 80, dy: 5 }, "ltr"), 80);
-  assert.equal(resolveHorizontalWheelProgress({ dx: -80, dy: 5 }, "ltr"), -80);
-  assert.equal(resolveHorizontalWheelProgress({ dx: -80, dy: 5 }, "rtl"), 80);
-  assert.equal(resolveHorizontalWheelProgress({ dx: 80, dy: 5 }, "rtl"), -80);
-
-  // Keyboard ArrowLeft / ArrowRight respect LTR vs RTL
-  assert.equal(resolveHorizontalKeyStep("ArrowRight", "ltr"), 1);
-  assert.equal(resolveHorizontalKeyStep("ArrowLeft", "ltr"), -1);
-  assert.equal(resolveHorizontalKeyStep("ArrowLeft", "rtl"), 1);
-  assert.equal(resolveHorizontalKeyStep("ArrowRight", "rtl"), -1);
-
-  // PageDown / PageUp / Space / Shift+Space
-  assert.equal(resolveHorizontalKeyStep("PageDown", "rtl"), 1);
-  assert.equal(resolveHorizontalKeyStep("PageUp", "ltr"), -1);
-  assert.equal(resolveHorizontalKeyStep(" ", "rtl", false), 1);
-  assert.equal(resolveHorizontalKeyStep(" ", "rtl", true), -1);
-  assert.equal(resolveHorizontalKeyStep("Escape", "ltr"), 0);
 });
 
 test("stepExponentialDecay is frame-rate independent (60Hz vs 120Hz vs 240Hz) and monotone", () => {
@@ -322,60 +290,6 @@ test("createVerticalSmoothScroller converges cleanly and cancels immediately on 
   assert.equal(settledCount, settledBefore + 1);
 });
 
-test("createHorizontalSpringTrack glides smoothly, snaps on resize/reduced-motion, and cancels cleanly", () => {
-  const clock = createFakeRafClock();
-  let visualX = 0;
-  let lastActive = false;
-  let blocked = false;
-  let reduced = false;
-
-  const track = createHorizontalSpringTrack({
-    onFrame: (pos, active) => {
-      visualX = pos;
-      lastActive = active;
-    },
-    isBlocked: () => blocked,
-    isReducedMotion: () => reduced,
-    raf: clock.raf,
-    cancelRaf: clock.cancelRaf,
-    now: clock.now,
-  });
-
-  // Slide smoothly from 0 -> -800 (LTR next slide)
-  track.animateTo(-800, { omega: 18 });
-  assert.equal(track.isActive(), true);
-
-  for (let i = 0; i < 40 && track.isActive(); i += 1) {
-    clock.stepFrame(16.67);
-  }
-  assert.equal(track.isActive(), false);
-  assert.equal(lastActive, false);
-  assert.equal(visualX, -800);
-
-  // Start sliding to -1600, then trigger resize lock mid-flight -> cancels cleanly
-  track.animateTo(-1600, { omega: 18 });
-  clock.stepFrame(16.67);
-  assert.ok(visualX < -800 && visualX > -1600);
-  const frozenX = visualX;
-  blocked = true;
-  clock.stepFrame(16.67);
-  assert.equal(track.isActive(), false);
-  assert.equal(visualX, frozenX);
-
-  // snapTo overrides immediately even when unblocked
-  blocked = false;
-  track.snapTo(-2400);
-  assert.equal(visualX, -2400);
-  assert.equal(track.isActive(), false);
-
-  // Reduced motion snaps instantaneously with zero rAF frames
-  reduced = true;
-  track.animateTo(-3200, { omega: 18 });
-  assert.equal(visualX, -3200);
-  assert.equal(track.isActive(), false);
-  assert.equal(clock.pendingCount(), 0);
-});
-
 test("computeVerticalDynamicDim interpolates continuously via smoothstep (monotone, bounded, zero snapping)", () => {
   // Disabled or level 0 always stays full brightness
   assert.deepEqual(
@@ -452,54 +366,6 @@ test("computeVerticalDynamicDim interpolates continuously via smoothstep (monoto
   assert.equal(prevLeave, expectedMinBrightness);
 });
 
-test("computeHorizontalDynamicDim interpolates symmetrically and smoothly across live slide travel", () => {
-  const stride = 800;
-  const dimLevel = 60;
-  const minBright = Number((1 - (dimLevel / 100) * 0.85).toFixed(4));
-
-  // Centered slide is full brightness
-  assert.equal(
-    computeHorizontalDynamicDim({
-      offsetFromCenterPx: 0,
-      stridePx: stride,
-      dimEnabled: true,
-      dimLevel,
-    }).brightness,
-    1
-  );
-
-  // Symmetric for left (-) and right (+) peeking slides
-  const leftMid = computeHorizontalDynamicDim({
-    offsetFromCenterPx: -400,
-    stridePx: stride,
-    dimEnabled: true,
-    dimLevel,
-  });
-  const rightMid = computeHorizontalDynamicDim({
-    offsetFromCenterPx: 400,
-    stridePx: stride,
-    dimEnabled: true,
-    dimLevel,
-  });
-  assert.equal(leftMid.brightness, rightMid.brightness);
-  assert.ok(leftMid.brightness > minBright && leftMid.brightness < 1);
-
-  // Monotone smoothstep darkening from 0 -> stride with zero snapping
-  let prev = 1;
-  for (let offset = 0; offset <= stride; offset += 20) {
-    const res = computeHorizontalDynamicDim({
-      offsetFromCenterPx: offset,
-      stridePx: stride,
-      dimEnabled: true,
-      dimLevel,
-    });
-    assert.ok(res.brightness <= prev + 1e-4);
-    assert.ok(prev - res.brightness < 0.08);
-    prev = res.brightness;
-  }
-  assert.equal(prev, minBright);
-});
-
 test("smoothstep01, speed-rate mappings, and desktop motion parity transitions stay well-behaved", () => {
   assert.equal(smoothstep01(-0.5), 0);
   assert.equal(smoothstep01(0), 0);
@@ -512,7 +378,6 @@ test("smoothstep01, speed-rate mappings, and desktop motion parity transitions s
     assert.ok(computeScrollDecayLambda(s, true) > computeScrollDecayLambda(s, false));
   }
   assert.ok(computeScrollDecayLambda(10, false) > computeScrollDecayLambda(1, false));
-  assert.ok(computeHorizontalSpringOmega(10) > computeHorizontalSpringOmega(1));
 
   // Desktop parity transitions in motion.ts produce GPU-only transform + opacity CSS
   const dummyEl = {} as Element;

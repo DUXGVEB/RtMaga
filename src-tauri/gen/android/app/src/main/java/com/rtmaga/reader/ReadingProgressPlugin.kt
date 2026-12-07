@@ -3,7 +3,6 @@ package com.rtmaga.reader
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -55,14 +54,13 @@ class ShowReadingProgressArgs {
   var targetPageIndex: Int = 0
   var targetScrollRatio: Double = 0.0
   var openPopupLabel: String = "Open Pop-up"
-  var timeoutMs: Long = 1_800_000L
   var isActiveReading: Boolean = false
 }
 
 /**
  * Tauri 2 Android plugin delivering silent low-priority reading progress notifications,
  * OEM live island / Android 16+ Live Update capsules, Privacy Mode masking,
- * configurable inactivity auto-dismiss, and OS-adaptive pop-up quick actions.
+ * and OS-adaptive pop-up quick actions.
  */
 @Keep
 @TauriPlugin
@@ -71,7 +69,6 @@ class ReadingProgressPlugin(private val activity: Activity) : Plugin(activity) {
     private const val REQ_CONTENT = 5101
     private const val REQ_PRIMARY_ACTION = 5102
     private const val REQ_POPUP_ACTION = 5103
-    private const val REQ_TIMEOUT_DISMISS = 5104
     private const val REQ_SWIPE_DISMISS = 5105
 
     private const val MAX_COVER_DIM_PX = 256
@@ -86,9 +83,6 @@ class ReadingProgressPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Volatile
     private var webViewRef: WeakReference<WebView>? = null
-
-    @Volatile
-    private var timeoutRunnable: Runnable? = null
 
     /**
      * Captures a cold-start reading notification intent during `MainActivity.onCreate`.
@@ -120,7 +114,6 @@ class ReadingProgressPlugin(private val activity: Activity) : Plugin(activity) {
      */
     fun handleIncomingIntent(activity: Activity, intent: Intent?, webView: WebView?) {
       val parsed = ReadingProgressActionReceiver.extractDeepLinkJson(intent) ?: return
-      cancelScheduledDismiss(activity)
       runCatching {
         NotificationManagerCompat.from(activity)
           .cancel(ReadingProgressActionReceiver.NOTIFICATION_ID)
@@ -164,65 +157,18 @@ class ReadingProgressPlugin(private val activity: Activity) : Plugin(activity) {
       }
     }
 
-    fun cancelScheduledDismiss(context: Context) {
-      synchronized(stateLock) {
-        timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        timeoutRunnable = null
-      }
-      runCatching {
-        val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val dismissIntent = Intent(context, ReadingProgressActionReceiver::class.java).apply {
-          setAction(ReadingProgressActionReceiver.ACTION_TIMEOUT_DISMISS)
-        }
-        val pi = PendingIntent.getBroadcast(
-          context,
-          REQ_TIMEOUT_DISMISS,
-          dismissIntent,
-          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        alarmMgr.cancel(pi)
-      }
-    }
-
-    fun scheduleFallbackDismiss(context: Context, timeoutMs: Long) {
-      cancelScheduledDismiss(context)
-      if (timeoutMs <= 0L) return
-
-      val appCtx = context.applicationContext
-      val runnable = Runnable {
-        runCatching {
-          NotificationManagerCompat.from(appCtx)
-            .cancel(ReadingProgressActionReceiver.NOTIFICATION_ID)
-        }
-      }
-      synchronized(stateLock) {
-        timeoutRunnable = runnable
-      }
-      mainHandler.postDelayed(runnable, timeoutMs)
-
-      runCatching {
-        val alarmMgr = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val dismissIntent = Intent(appCtx, ReadingProgressActionReceiver::class.java).apply {
-          setAction(ReadingProgressActionReceiver.ACTION_TIMEOUT_DISMISS)
-        }
-        val pi = PendingIntent.getBroadcast(
-          appCtx,
-          REQ_TIMEOUT_DISMISS,
-          dismissIntent,
-          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        // Inexact AlarmManager.set requires zero special exact-alarm permissions on Android 12-17.
-        alarmMgr.set(AlarmManager.RTC, System.currentTimeMillis() + timeoutMs, pi)
-      }
-    }
-
     private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
       Thread(runnable, "rtmaga-reading-progress-io").apply { isDaemon = true }
     }
   }
 
+  @Volatile
+  private var silentChannelInitialized: Boolean = false
+  @Volatile
+  private var cachedPopupStrategy: ReadingProgressActionReceiver.PopupStrategy? = null
+
   private fun ensureSilentChannel(channelName: String, channelDescription: String) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    if (silentChannelInitialized || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val mgr = activity.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
       ?: return
     val safeName = channelName.ifBlank { "Reading Progress" }
@@ -241,6 +187,7 @@ class ReadingProgressPlugin(private val activity: Activity) : Plugin(activity) {
       lockscreenVisibility = Notification.VISIBILITY_PRIVATE
     }
     mgr.createNotificationChannel(channel)
+    silentChannelInitialized = true
   }
 
   private fun hasNotificationPermission(): Boolean {
@@ -309,9 +256,6 @@ class ReadingProgressPlugin(private val activity: Activity) : Plugin(activity) {
             put("ticker", pill)
             put("enableFloat", false)
             put("updatable", true)
-            if (args.timeoutMs > 0L) {
-              put("timeout", args.timeoutMs)
-            }
             put(
               "baseInfo",
               JSONObject().apply {
@@ -441,9 +385,6 @@ class ReadingProgressPlugin(private val activity: Activity) : Plugin(activity) {
       if (publicVersion != null) {
         builder.setPublicVersion(publicVersion)
       }
-      if (args.timeoutMs > 0L) {
-        builder.setTimeoutAfter(args.timeoutMs)
-      }
 
       val primaryAction = Notification.Action.Builder(
         null as Icon?,
@@ -496,35 +437,44 @@ class ReadingProgressPlugin(private val activity: Activity) : Plugin(activity) {
   @SuppressLint("MissingPermission")
   @Command
   fun showReadingProgress(invoke: Invoke) {
-    try {
-      val args = invoke.parseArgs(ShowReadingProgressArgs::class.java)
-      ensureSilentChannel(args.channelName, args.channelDescription)
+    val args = try {
+      invoke.parseArgs(ShowReadingProgressArgs::class.java)
+    } catch (ex: Exception) {
+      invoke.reject(ex.message ?: ex.toString())
+      return
+    }
 
-      if (!hasNotificationPermission()) {
-        val res = JSObject()
-        res.put("shown", false)
-        res.put("popupActionIncluded", false)
-        res.put("strategy", "permission_denied")
-        invoke.resolve(res)
-        return
-      }
+    if (args.mangaId <= 0L || args.targetChapterUrl.isBlank()) {
+      val res = JSObject()
+      res.put("shown", false)
+      res.put("popupActionIncluded", false)
+      res.put("strategy", "invalid_target")
+      invoke.resolve(res)
+      return
+    }
 
-      if (args.mangaId <= 0L || args.targetChapterUrl.isBlank()) {
-        val res = JSObject()
-        res.put("shown", false)
-        res.put("popupActionIncluded", false)
-        res.put("strategy", "invalid_target")
-        invoke.resolve(res)
-        return
-      }
+    val pct = args.progressPercent.coerceIn(0, 100)
 
-      val strategy = ReadingProgressActionReceiver.resolvePopupStrategy(activity)
-      val pct = args.progressPercent.coerceIn(0, 100)
+    ioExecutor.execute {
+      try {
+        ensureSilentChannel(args.channelName, args.channelDescription)
 
-      ioExecutor.execute {
-        try {
-          // Privacy Mode strictly omits unblurred cover thumbnails.
-          val coverBitmap = if (args.privacyActive) null else decodeDownscaledCover(args.coverPath)
+        if (!hasNotificationPermission()) {
+          val res = JSObject()
+          res.put("shown", false)
+          res.put("popupActionIncluded", false)
+          res.put("strategy", "permission_denied")
+          invoke.resolve(res)
+          return@execute
+        }
+
+        val strategy = cachedPopupStrategy
+          ?: ReadingProgressActionReceiver.resolvePopupStrategy(activity).also {
+            cachedPopupStrategy = it
+          }
+
+        // Privacy Mode strictly omits unblurred cover thumbnails.
+        val coverBitmap = if (args.privacyActive) null else decodeDownscaledCover(args.coverPath)
           val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
           val contentNonce = UUID.randomUUID().toString()
           val actionNonce = UUID.randomUUID().toString()
@@ -675,9 +625,6 @@ class ReadingProgressPlugin(private val activity: Activity) : Plugin(activity) {
             if (publicVersion != null) {
               builder.setPublicVersion(publicVersion)
             }
-            if (args.timeoutMs > 0L) {
-              builder.setTimeoutAfter(args.timeoutMs)
-            }
 
             builder.addAction(
               0,
@@ -697,35 +644,29 @@ class ReadingProgressPlugin(private val activity: Activity) : Plugin(activity) {
           NotificationManagerCompat.from(activity)
             .notify(ReadingProgressActionReceiver.NOTIFICATION_ID, notification)
 
-          // Belt-and-suspenders Handler + inexact AlarmManager fallback auto-dismissal
-          // (guarantees inactivity timeout on API 24-25 and OEMs ignoring setTimeoutAfter).
-          scheduleFallbackDismiss(activity, args.timeoutMs)
-
           val res = JSObject()
           res.put("shown", true)
           res.put("popupActionIncluded", popupPending != null)
           res.put("strategy", strategy.wireName)
-          invoke.resolve(res)
-        } catch (ex: Exception) {
-          invoke.reject(ex.message ?: ex.toString())
-        }
+        invoke.resolve(res)
+      } catch (ex: Exception) {
+        invoke.reject(ex.message ?: ex.toString())
       }
-    } catch (ex: Exception) {
-      invoke.reject(ex.message ?: ex.toString())
     }
   }
 
   @Command
   fun dismissReadingProgress(invoke: Invoke) {
-    try {
-      cancelScheduledDismiss(activity)
-      NotificationManagerCompat.from(activity)
-        .cancel(ReadingProgressActionReceiver.NOTIFICATION_ID)
-      val res = JSObject()
-      res.put("dismissed", true)
-      invoke.resolve(res)
-    } catch (ex: Exception) {
-      invoke.reject(ex.message ?: ex.toString())
+    ioExecutor.execute {
+      try {
+        NotificationManagerCompat.from(activity)
+          .cancel(ReadingProgressActionReceiver.NOTIFICATION_ID)
+        val res = JSObject()
+        res.put("dismissed", true)
+        invoke.resolve(res)
+      } catch (ex: Exception) {
+        invoke.reject(ex.message ?: ex.toString())
+      }
     }
   }
 

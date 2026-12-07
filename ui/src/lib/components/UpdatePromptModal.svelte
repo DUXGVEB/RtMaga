@@ -56,15 +56,7 @@
     }
   });
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (appReleaseStore.promptOpen && e.key === "Escape" && !appReleaseStore.installing) {
-      e.preventDefault();
-      appReleaseStore.dismissPrompt();
-    }
-  }
 </script>
-
-<svelte:window onkeydown={handleKeydown} />
 
 {#if appReleaseStore.promptOpen && release}
   <div
@@ -170,16 +162,7 @@
       {/if}
 
       <!-- Outcome / Status messages -->
-      {#if appReleaseStore.installStatus === "installing_and_restarting"}
-        <div
-          transition:collapseReveal|local
-          class="flex items-start gap-2 rounded-xl border px-3 py-2.5 text-xs"
-          style="background-color: var(--accent-soft); border-color: var(--accent); color: var(--accent);"
-        >
-          <CheckCircle2 size={15} class="mt-0.5 shrink-0" />
-          <span>{t.updateStatusRestarting}</span>
-        </div>
-      {:else if appReleaseStore.installStatus === "permission_required"}
+      {#if appReleaseStore.installStatus === "permission_required"}
         <div
           transition:collapseReveal|local
           class="flex items-start gap-2 rounded-xl border px-3 py-2.5 text-xs"

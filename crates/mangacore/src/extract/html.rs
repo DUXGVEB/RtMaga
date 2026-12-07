@@ -194,6 +194,8 @@ pub fn extract_chapter_html_adaptive(
             prev: nav.prev,
             next: nav.next,
             manga_url,
+            is_partial: false,
+            has_signed_urls: false,
         })
     } else {
         None
@@ -278,7 +280,37 @@ pub fn extract_chapter_with_cached_selector(
         prev: nav.prev,
         next: nav.next,
         manga_url,
+        is_partial: false,
+        has_signed_urls: false,
     })
+}
+
+fn scan_unknown_data_attrs(el: ElementRef<'_>, base: &Url, urls: &mut Vec<(Url, Option<Url>)>) {
+    for (attr_name, raw_val) in el.value().attrs() {
+        if attr_name.starts_with("data-")
+            && !ADAPTIVE_IMAGE_ATTRS.contains(&attr_name)
+            && looks_like_image_attr_value(raw_val)
+            && let Some(pair) = resolve_image_url(base, raw_val)
+        {
+            push_unique(urls, pair);
+        }
+    }
+}
+
+fn looks_like_image_attr_value(raw: &str) -> bool {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.len() < 5 || t.starts_with("data:") || t.starts_with("javascript:") {
+        return false;
+    }
+    (t.starts_with("http://")
+        || t.starts_with("https://")
+        || t.starts_with("//")
+        || t.starts_with('/'))
+        && (t.contains(".jpg")
+            || t.contains(".jpeg")
+            || t.contains(".png")
+            || t.contains(".webp")
+            || t.contains(".avif"))
 }
 
 fn extract_element_candidate(
@@ -309,6 +341,8 @@ fn extract_element_candidate(
                 }
             }
         }
+
+        scan_unknown_data_attrs(el, base, &mut urls);
 
         if let Some(parent) = el.parent().and_then(ElementRef::wrap)
             && parent.value().name() == "picture"

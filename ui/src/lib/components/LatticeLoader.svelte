@@ -21,14 +21,38 @@
   } = $props();
 
   let elapsedMs = $state(0);
+  let wrapEl = $state<HTMLElement | null>(null);
+  let isVisible = $state(true);
 
   $effect(() => {
-    if (!showTimer || status !== "loading") {
+    const el = wrapEl;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    let inView = true;
+    const sync = () => {
+      isVisible = inView && (typeof document === "undefined" || !document.hidden);
+    };
+    const io = new IntersectionObserver(
+      (entries) => {
+        inView = entries.some((e) => e.isIntersecting);
+        sync();
+      },
+      { rootMargin: "80px" }
+    );
+    io.observe(el);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      io.disconnect();
+      document.removeEventListener("visibilitychange", sync);
+    };
+  });
+
+  $effect(() => {
+    if (!showTimer || status !== "loading" || !isVisible) {
+      if (status === "loading" && !isVisible) return;
       if (status === "loading") elapsedMs = 0;
       return;
     }
-    const started = performance.now();
-    elapsedMs = 0;
+    const started = performance.now() - elapsedMs;
     const id = window.setInterval(() => {
       elapsedMs = performance.now() - started;
     }, 200);
@@ -53,9 +77,11 @@
 </script>
 
 <span
+  bind:this={wrapEl}
   class="lattice-wrap"
   class:lattice-inline={inline}
   class:lattice-stack={!inline && (Boolean(label) || showTimer)}
+  class:lattice-paused={!isVisible}
   role="status"
   aria-live="polite"
   aria-busy={status === "loading"}
@@ -160,7 +186,11 @@
     height: 100%;
     border-radius: 2px;
     background-color: currentColor;
-    will-change: transform, opacity;
+  }
+
+  .lattice-paused .lattice-orbit,
+  .lattice-paused .lattice-center {
+    animation-play-state: paused !important;
   }
 
   .lattice-orbit {

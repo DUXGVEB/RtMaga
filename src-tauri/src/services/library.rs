@@ -580,14 +580,30 @@ pub(crate) async fn enrich_and_cache_catalog_view(
     view
 }
 
-async fn rewrite_raw_url_if_mirrored(state: &AppState, raw_url: &str) -> String {
+pub(crate) async fn rewrite_raw_url_if_mirrored(state: &AppState, raw_url: &str) -> String {
     let Ok(parsed) = normalize_url(raw_url) else {
         return raw_url.to_owned();
     };
     let Some(host) = parsed.host_str() else {
         return raw_url.to_owned();
     };
-    let Ok(Some(saved)) = state.db.find_matching_saved_source(None, Some(host)).await else {
+    let family_key = mangacore::source::mirror_family_key(host);
+    let saved = match state.db.find_matching_saved_source(None, Some(host)).await {
+        Ok(Some(row)) => Some(row),
+        _ => {
+            if let Some(key) = family_key {
+                state
+                    .db
+                    .find_matching_saved_source(Some(key), None)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        }
+    };
+    let Some(saved) = saved else {
         return raw_url.to_owned();
     };
     let Ok(mirror_base) = Url::parse(&saved.base_url) else {
@@ -934,9 +950,10 @@ pub(crate) async fn get_manga(
 
     if mode == FetchMode::RefreshFromWeb && !crate::services::comics::is_local_site(&row.site) {
         let policy = state.current_settings().await.headless_policy();
+        let refresh_url = rewrite_raw_url_if_mirrored(state, &row.url).await;
         let (resolved, _diag) = match state
             .registry
-            .resolve_with_diagnostics(&row.url, policy)
+            .resolve_with_diagnostics(&refresh_url, policy)
             .await
         {
             Ok(pair) => pair,

@@ -166,6 +166,27 @@ pub struct SiteDetectionOutcome {
     pub filter_schema: SiteFilterSchema,
 }
 
+/// Known rotating `TruyenQQ` Vietnamese mirror domains sharing identical structure and URL slugs.
+pub const TRUYENQQ_MIRROR_URLS: &[&str] = &[
+    "https://truyenqqgo.com",
+    "https://truyenqqto.com",
+    "https://truyenqqno.com",
+    "https://truyenqqviet.com",
+    "https://truyenqq.com.vn",
+];
+
+/// Returns `true` when `host` belongs to the `TruyenQQ` mirror domain family.
+#[must_use]
+pub fn is_truyenqq_host(host: &str) -> bool {
+    let bare = host
+        .trim()
+        .trim_start_matches("www.")
+        .trim_start_matches("m.")
+        .to_ascii_lowercase();
+    let label = bare.split('.').next().unwrap_or("");
+    label == "truyenqq" || label.starts_with("truyenqq")
+}
+
 /// Normalizes a website URL down to its root origin (`https://host`) for source deduplication.
 ///
 /// # Errors
@@ -427,6 +448,16 @@ pub async fn browse_or_filter_cms(
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty());
+
+    // Dedicated API/portal fast paths for SPA and web-magazine domains (if any).
+    if let Some(res) =
+        crate::source::try_browse_catalog_dedicated_adapter(http, base_url, clean_query, page_num)
+            .await
+    {
+        let mut cat = res?;
+        cat.filter_schema = merge_filter_schemas(cached_schema, cat.filter_schema);
+        return Ok(cat);
+    }
 
     let default_schema = SiteFilterSchema::default();
     let active_schema = cached_schema.unwrap_or(&default_schema);

@@ -50,6 +50,14 @@ export const SPLASH_TIMING = {
   initialLogoSizePx: 96,
 } as const;
 
+export const BRAND_WORDMARK_DURATION_MS = 380;
+export const BRAND_WORDMARK_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
+export const BRAND_WORDMARK_KEYFRAMES: readonly Keyframe[] = [
+  { opacity: 0, transform: "translate3d(calc(-100% - 0.625rem), 0, 0)", offset: 0 },
+  { opacity: 0.45, offset: 0.28 },
+  { opacity: 1, transform: "translate3d(0, 0, 0)", offset: 1 },
+];
+
 export const SPLASH_EASING = {
   /** Decelerating flight curve (power3.out / cubic-bezier(0.22, 1, 0.36, 1)). */
   flight: "cubic-bezier(0.22, 1, 0.36, 1)",

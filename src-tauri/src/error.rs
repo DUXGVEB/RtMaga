@@ -177,6 +177,10 @@ impl AppError {
 }
 
 impl From<ScrapeError> for AppError {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive ScrapeError-to-AppError taxonomy mapping"
+    )]
     fn from(err: ScrapeError) -> Self {
         match err {
             ScrapeError::InvalidUrl(message) | ScrapeError::DisallowedHost(message) => {
@@ -268,6 +272,25 @@ impl From<ScrapeError> for AppError {
             },
             ScrapeError::Headless(message) => Self::NotRecognized { message },
             ScrapeError::Cancelled => Self::Cancelled { code: "cancelled" },
+            ScrapeError::Classified(detail) => {
+                let mut report = SourceDiagnosticReport::start(
+                    &detail.url,
+                    mangacore::UrlKind::UnsupportedUrl,
+                    detail.host.clone(),
+                );
+                report.http_status = detail.status;
+                report.evidence.clone_from(&detail.evidence);
+                report.apply_failure(
+                    detail.code,
+                    &detail.stage,
+                    mangacore::BrowserFallbackAvailability::Available,
+                );
+                Self::SourceFailure {
+                    code: detail.code,
+                    message: detail.detail,
+                    report: Box::new(report),
+                }
+            }
             other => Self::Internal {
                 message: other.to_string(),
             },

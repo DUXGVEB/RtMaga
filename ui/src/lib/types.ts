@@ -65,19 +65,8 @@ export type DoubleTapAction = "zoom" | "toggle_toolbar" | "next_page" | "disable
 
 export type OneHandedMode = "default" | "left" | "right";
 
-export type TranslationModelTier = "lite" | "qwen3_vl_2b";
-
-export type TranslationEngine = "gg_translate" | "ai_local";
-
 export interface AccessibilitySettings {
   oneHandedMode: OneHandedMode;
-  bubbleAutoZoom: boolean;
-  aiTranslationOverlay: boolean;
-  translationModelTier: TranslationModelTier;
-  translationEngine?: TranslationEngine;
-  newCharacterPromptEnabled?: boolean;
-  translationTargetLang: Language | null;
-  firstAiPromptSeen: boolean;
   reduceMotion?: boolean;
 }
 
@@ -282,7 +271,6 @@ export type ReadingNotificationPrivacyMode = "auto" | "always" | "off";
 
 export interface ReadingNotificationSettings {
   enabled: boolean;
-  autoDismissMinutes: number;
   privacyMode: ReadingNotificationPrivacyMode;
 }
 
@@ -363,7 +351,7 @@ export interface DeviceInsets {
 }
 
 export interface DeviceEnvInfo {
-  platform: "windows" | "android" | "other" | string;
+  platform: "android" | string;
   sdkInt: number;
   manufacturer: string;
   model: string;
@@ -428,6 +416,8 @@ export type SourceErrorCode =
   | "IMAGE_SOURCE_CHANGED"
   | "RATE_LIMITED"
   | "NETWORK_TIMEOUT"
+  | "DNS_RESOLUTION_FAILED"
+  | "TLS_CONNECTION_FAILED"
   | "SERVER_ERROR"
   | "ADAPTER_OUTDATED"
   | "ADAPTER_EXECUTION_FAILED"
@@ -908,7 +898,7 @@ export interface CrashRecoverySession {
   chapterName: string;
   scrollRatio: number;
   pageIndex: number;
-  readingMode: ReadingOrientation;
+  readingMode: string;
   updatedAt: number;
 }
 
@@ -991,7 +981,6 @@ export interface UpdateDownloadProgress {
 }
 
 export type InstallStatus =
-  | "installing_and_restarting"
   | "installer_launched"
   | "permission_required"
   | "opened_browser";
@@ -1183,140 +1172,6 @@ export interface LayoutDetectionResult {
   sampledPages: number;
 }
 
-export type AiModelStatus = "ready" | "not_downloaded" | "downloading" | "verifying" | "error";
-
-export interface AiModelEntryView {
-  tier: TranslationModelTier;
-  id: string;
-  displayName: string;
-  status: AiModelStatus;
-  installedBytes: number;
-  requiredBytes: number;
-  ready: boolean;
-  bundled: boolean;
-  accelerator: string;
-}
-
-export interface AiNmtPackView {
-  id: string;
-  displayName: string;
-  sourceLang: string;
-  targetLang: string;
-  status: AiModelStatus;
-  installedBytes: number;
-  requiredBytes: number;
-  ready: boolean;
-}
-
-export interface AiStatusView {
-  activeTier: TranslationModelTier;
-  platform: string;
-  storageDir: string;
-  tier1Ready: boolean;
-  ocrReady?: boolean;
-  tier2Supported: boolean;
-  tier2Ready: boolean;
-  downloading: boolean;
-  downloadPaused?: boolean;
-  tier2PartialBytes?: number;
-  vulkanSupported: boolean;
-  loadedInMemory: boolean;
-  activeJobs: number;
-  models: AiModelEntryView[];
-  nmtPacks: AiNmtPackView[];
-  activeEngine?: TranslationEngine;
-}
-
-export type AiDownloadStage =
-  | "starting"
-  | "downloading"
-  | "paused"
-  | "verifying"
-  | "extracting"
-  | "completed"
-  | "cancelled"
-  | "failed";
-
-export interface AiDownloadProgressEvent {
-  stage: AiDownloadStage;
-  assetId: string;
-  fileIndex: number;
-  fileCount: number;
-  downloadedBytes: number;
-  totalBytes: number;
-  percent: number;
-  speedBytesPerSec: number;
-  message?: string | null;
-}
-
-export type BubbleRole = "dialogue" | "thought" | "narration" | "sfx";
-
-export type ReadingLayoutMode = "manga" | "webtoon";
-
-export interface NormalizedRect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-export interface TranslatedRegionView {
-  text: string;
-  sourceText?: string | null;
-  bbox: [number, number, number, number];
-  confidence: number;
-  id?: number;
-  rect?: NormalizedRect;
-  role?: BubbleRole;
-}
-
-export interface NewCharacterCandidate {
-  charId: string;
-  rawName: string;
-  translatedName: string;
-  pronouns: string;
-  note: string;
-}
-
-export interface SeriesContextView {
-  seriesId: number;
-  mainContext: string;
-  contextLocked: boolean;
-  updatedAt: number;
-}
-
-export interface GlossaryEntryView {
-  id: number;
-  seriesId: number;
-  chapId: string;
-  charId: string;
-  rawName: string;
-  translatedName: string;
-  pronouns: string;
-  note: string;
-  approved: boolean;
-  updatedAt: number;
-}
-
-export interface PageAiResultView {
-  pageKey: string;
-  tierUsed: TranslationModelTier;
-  targetLang: string;
-  detectOnly: boolean;
-  fromCache: boolean;
-  cancelled: boolean;
-  elapsedMs: number;
-  imageWidth: number;
-  imageHeight: number;
-  regions: TranslatedRegionView[];
-  missingNmtPacks?: AiNmtPackView[];
-  error?: string | null;
-  engineUsed?: TranslationEngine;
-  fallbackFromAiLocal?: boolean;
-  aborted?: boolean;
-  newCharacters?: NewCharacterCandidate[];
-}
-
 export type ExtensionHostStatus = "supported" | "unsupported_os";
 
 export interface ExtensionRepoEntryView {
@@ -1351,6 +1206,10 @@ export interface InstalledExtensionView {
   hostStatus: ExtensionHostStatus;
   installedAt: number;
 }
+
+export type DirectUrlImportOutcome =
+  | { kind: "extension"; extension: InstalledExtensionView }
+  | { kind: "savedSource"; source: SavedSourceView };
 
 export type ExtensionError =
   | { kind: "invalid_or_unsupported"; message: string; detail?: string | null }
@@ -1427,6 +1286,8 @@ export type {
   FlexCardAspectRatio,
   FlexCardClipboardResult,
   FlexCardCoverTransform,
+  FlexCardInfoBgMode,
+  FlexCardInkTheme,
   FlexCardLayoutDirection,
   FlexCardMediaSaveResult,
   FlexCardShareResult,

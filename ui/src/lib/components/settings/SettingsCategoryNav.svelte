@@ -113,9 +113,6 @@
           <div class="truncate text-sm font-semibold" style="color: var(--text);">
             {cat.label}
           </div>
-          <div class="mt-0.5 truncate text-xs" style="color: var(--text-muted);">
-            {cat.summary}
-          </div>
         </div>
         <ChevronRight size={16} aria-hidden="true" class="shrink-0" style="color: var(--text-muted);" />
       </button>
@@ -145,21 +142,11 @@
       color var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1));
   }
 
-  .sidebar-item:hover {
-    background-color: var(--surface-hover);
-    color: var(--text);
-  }
-
   .sidebar-item-active {
     border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
     background-color: var(--accent-soft);
     color: var(--accent);
     font-weight: 600;
-  }
-
-  .sidebar-item-active:hover {
-    background-color: var(--accent-soft);
-    color: var(--accent);
   }
 
   .mobile-row {
@@ -179,10 +166,6 @@
 
   .mobile-row-divider {
     border-top: 1px solid var(--border);
-  }
-
-  .mobile-row:hover {
-    background-color: var(--surface-hover);
   }
 
   .mobile-row:active {

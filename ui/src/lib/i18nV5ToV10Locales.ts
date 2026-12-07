@@ -2,7 +2,6 @@ import type {
   V5Dictionary,
   V6Dictionary,
   V7Dictionary,
-  V8Dictionary,
   V9Dictionary,
   V10Dictionary,
 } from "./i18n";
@@ -64,18 +63,6 @@ export const V5_EXTRA_LOCALES: Record<ExtraLocale, V5Dictionary> = {
     appFullscreenExit: "窗口模式 (F11)",
 
     prevChapter: "上一话",
-    endCardFinishedLabel: "本话已读完",
-    endCardPagesSummary: (pages) => `共阅读 ${pages} 页`,
-    endCardMetadataHeading: "章节信息与汉化组",
-    endCardCreditsLabel: "制作/汉化组",
-    endCardCreditsPlaceholder: "暂无汉化组信息",
-    endCardSourceLabel: "来源",
-    endCardReturnLastPage: "返回最后一页",
-    zoneNextPageLabel: "下一页",
-    zonePrevPageLabel: "上一页",
-    zoneToggleHudLabel: "显示/隐藏工具栏",
-    horizontalNoGapLabel: "无缝拼接页面",
-    horizontalNoGapDesc: "横向模式下将相邻页面紧贴拼接，不留间隙。",
 
     settingsTabGeneral: "常规",
     settingsTabReader: "阅读器",
@@ -157,18 +144,6 @@ export const V5_EXTRA_LOCALES: Record<ExtraLocale, V5Dictionary> = {
     appFullscreenExit: "ウィンドウ表示 (F11)",
 
     prevChapter: "前の話",
-    endCardFinishedLabel: "この話を読み終えました",
-    endCardPagesSummary: (pages) => `${pages} ページ読了`,
-    endCardMetadataHeading: "チャプター情報・クレジット",
-    endCardCreditsLabel: "クレジット",
-    endCardCreditsPlaceholder: "翻訳グループ情報はありません",
-    endCardSourceLabel: "ソース",
-    endCardReturnLastPage: "最終ページへ戻る",
-    zoneNextPageLabel: "次のページ",
-    zonePrevPageLabel: "前のページ",
-    zoneToggleHudLabel: "ツールバー切替",
-    horizontalNoGapLabel: "ページを隙間なく結合",
-    horizontalNoGapDesc: "横読みモードで見開きページ間の余白をなくします。",
 
     settingsTabGeneral: "一般",
     settingsTabReader: "リーダー",
@@ -250,18 +225,6 @@ export const V5_EXTRA_LOCALES: Record<ExtraLocale, V5Dictionary> = {
     appFullscreenExit: "Оконный режим (F11)",
 
     prevChapter: "Предыдущая глава",
-    endCardFinishedLabel: "Глава прочитана",
-    endCardPagesSummary: (pages) => `Прочитано страниц: ${pages}`,
-    endCardMetadataHeading: "Сведения о главе и переводчиках",
-    endCardCreditsLabel: "Перевод",
-    endCardCreditsPlaceholder: "Нет данных о команде перевода",
-    endCardSourceLabel: "Источник",
-    endCardReturnLastPage: "К последней странице",
-    zoneNextPageLabel: "Следующая страница",
-    zonePrevPageLabel: "Предыдущая страница",
-    zoneToggleHudLabel: "Показать/скрыть панель",
-    horizontalNoGapLabel: "Стыковать страницы без зазора",
-    horizontalNoGapDesc: "Соединяет страницы вплотную без промежутков в горизонтальном режиме.",
 
     settingsTabGeneral: "Основные",
     settingsTabReader: "Читалка",
@@ -343,18 +306,6 @@ export const V5_EXTRA_LOCALES: Record<ExtraLocale, V5Dictionary> = {
     appFullscreenExit: "창 모드 (F11)",
 
     prevChapter: "이전 화",
-    endCardFinishedLabel: "챕터 읽기 완료",
-    endCardPagesSummary: (pages) => `${pages}페이지 읽음`,
-    endCardMetadataHeading: "챕터 정보 및 번역팀",
-    endCardCreditsLabel: "크레딧",
-    endCardCreditsPlaceholder: "번역팀 정보가 없습니다",
-    endCardSourceLabel: "소스",
-    endCardReturnLastPage: "마지막 페이지로 돌아가기",
-    zoneNextPageLabel: "다음 페이지",
-    zonePrevPageLabel: "이전 페이지",
-    zoneToggleHudLabel: "도구 모음 토글",
-    horizontalNoGapLabel: "페이지 빈틈없이 붙이기",
-    horizontalNoGapDesc: "가로 모드에서 페이지 사이 간격을 없애고 맞붙입니다.",
 
     settingsTabGeneral: "일반",
     settingsTabReader: "리더",
@@ -436,18 +387,6 @@ export const V5_EXTRA_LOCALES: Record<ExtraLocale, V5Dictionary> = {
     appFullscreenExit: "โหมดหน้าต่าง (F11)",
 
     prevChapter: "ตอนก่อนหน้า",
-    endCardFinishedLabel: "อ่านตอนนี้จบแล้ว",
-    endCardPagesSummary: (pages) => `อ่านแล้ว ${pages} หน้า`,
-    endCardMetadataHeading: "ข้อมูลตอนและผู้แปล",
-    endCardCreditsLabel: "เครดิต",
-    endCardCreditsPlaceholder: "ไม่มีข้อมูลกลุ่มผู้แปล",
-    endCardSourceLabel: "แหล่งที่มา",
-    endCardReturnLastPage: "กลับไปหน้าสุดท้าย",
-    zoneNextPageLabel: "หน้าถัดไป",
-    zonePrevPageLabel: "หน้าก่อนหน้า",
-    zoneToggleHudLabel: "สลับแถบเครื่องมือ",
-    horizontalNoGapLabel: "ต่อหน้าแบบไร้ช่องว่าง",
-    horizontalNoGapDesc: "เชื่อมหน้าแนวนอนชิดขอบกันโดยไม่มีระยะห่าง",
 
     settingsTabGeneral: "ทั่วไป",
     settingsTabReader: "ตัวอ่าน",
@@ -524,8 +463,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     accentResetModeBtn: "默认",
     navOrderSection: "导航栏排序",
     navOrderDesc: "自定义侧边栏与底部导航标签顺序",
-    navMoveUp: "上移",
-    navMoveDown: "下移",
     navResetOrderBtn: "恢复默认顺序",
   },
   ja: {
@@ -574,8 +511,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     accentResetModeBtn: "デフォルト",
     navOrderSection: "ナビゲーション順序",
     navOrderDesc: "サイドバーと下部タブの表示順を並び替えます",
-    navMoveUp: "上へ移動",
-    navMoveDown: "下へ移動",
     navResetOrderBtn: "順序をリセット",
   },
   ru: {
@@ -624,8 +559,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     accentResetModeBtn: "По умолчанию",
     navOrderSection: "Порядок навигации",
     navOrderDesc: "Измените порядок вкладок боковой и нижней панели",
-    navMoveUp: "Выше",
-    navMoveDown: "Ниже",
     navResetOrderBtn: "Сбросить порядок",
   },
   ko: {
@@ -674,8 +607,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     accentResetModeBtn: "기본값",
     navOrderSection: "탐색 탭 순서",
     navOrderDesc: "사이드바 및 하단 탐색 탭 순서를 재정렬합니다",
-    navMoveUp: "위로",
-    navMoveDown: "아래로",
     navResetOrderBtn: "순서 초기화",
   },
   th: {
@@ -724,8 +655,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     accentResetModeBtn: "ค่าเริ่มต้น",
     navOrderSection: "ลำดับแถบนำทาง",
     navOrderDesc: "จัดเรียงลำดับแท็บแถบด้านข้างและแถบด้านล่าง",
-    navMoveUp: "เลื่อนขึ้น",
-    navMoveDown: "เลื่อนลง",
     navResetOrderBtn: "รีเซ็ตลำดับ",
   },
 };
@@ -1451,14 +1380,6 @@ export const V7_EXTRA_LOCALES: Record<ExtraLocale, V7Dictionary> = {
     feedbackSavedFileToast: (path) => `บันทึกรายงานไว้ที่ ${path} แล้ว`,
     feedbackReportSourceShortcut: "แจ้งปัญหาแหล่งที่มานี้",
   },
-};
-
-export const V8_EXTRA_LOCALES: Record<ExtraLocale, V8Dictionary> = {
-  zh: { landscapeAutoSpreadLabel: "横屏自动双页跨页显示" },
-  ja: { landscapeAutoSpreadLabel: "横向き時に自動で2ページ見開き" },
-  ru: { landscapeAutoSpreadLabel: "Авторазворот на 2 страницы в альбомном режиме" },
-  ko: { landscapeAutoSpreadLabel: "가로 모드에서 자동 2페이지 펼침" },
-  th: { landscapeAutoSpreadLabel: "แสดง 2 หน้าคู่อัตโนมัติในแนวนอน" },
 };
 
 export const V9_EXTRA_LOCALES: Record<ExtraLocale, V9Dictionary> = {

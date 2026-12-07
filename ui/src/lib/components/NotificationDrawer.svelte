@@ -40,16 +40,8 @@
       }
       return false;
     });
-    const onKeydown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      closeDrawerSafely();
-    };
-    window.addEventListener("keydown", onKeydown, { capture: true });
     return () => {
       unregisterBack();
-      window.removeEventListener("keydown", onKeydown, { capture: true });
     };
   });
 

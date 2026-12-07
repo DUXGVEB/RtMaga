@@ -171,6 +171,7 @@ pub(crate) enum ReaderBg {
     FollowTheme,
 }
 
+/// Vertical reader layout sub-mode.
 /// Top-level reading scroll orientation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -179,20 +180,8 @@ pub(crate) enum ReadingOrientation {
     /// Top-to-bottom vertical reading (Continuous Strip or Vertical Grouped Scroll).
     #[default]
     Vertical,
-    /// Left-to-right or right-to-left horizontal grouped reading.
+    /// Left-to-right or right-to-left horizontal grouped reading (Single Page / Double Spread).
     Horizontal,
-}
-
-/// Vertical reader layout sub-mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub(crate) enum VerticalLayoutMode {
-    /// Continuous seamless vertical scrolling without page/group snapping.
-    #[default]
-    ContinuousStrip,
-    /// Vertical scrolling partitioned into configurable page groups with optional group snap.
-    VerticalGrouped,
 }
 
 /// Horizontal reading direction.
@@ -219,6 +208,57 @@ pub(crate) enum HorizontalSnapMode {
     /// Snap per configured page group.
     #[default]
     Group,
+}
+
+/// Persisted configuration specific to Horizontal Reading Mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct HorizontalModeSettings {
+    /// Number of pages displayed together in each horizontal group (`1..=8`).
+    pub pages_per_group: u8,
+    /// Spacing between pages inside a group (`0..=48 px`).
+    pub page_gap_px: u8,
+    /// Spacing between neighboring groups (`8..=96 px`).
+    pub group_gap_px: u8,
+    /// Left-to-right or right-to-left reading flow.
+    pub direction: HorizontalDirection,
+    /// Scroll snap mode (`none`, `page`, or `group`).
+    pub snap_mode: HorizontalSnapMode,
+    /// Center active page groups inside the viewport.
+    pub center_groups: bool,
+    /// Dim pages/groups outside the focused group.
+    pub dim_unfocused: bool,
+    /// Dimming strength (`0..=100%`).
+    pub dim_level: u8,
+    /// Join horizontal pages seamlessly edge-to-edge with zero spacing (`0px`).
+    pub no_gap_mode: bool,
+}
+
+impl Default for HorizontalModeSettings {
+    fn default() -> Self {
+        Self {
+            pages_per_group: 1,
+            page_gap_px: 8,
+            group_gap_px: 32,
+            direction: HorizontalDirection::Ltr,
+            snap_mode: HorizontalSnapMode::Group,
+            center_groups: true,
+            dim_unfocused: false,
+            dim_level: 50,
+            no_gap_mode: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub(crate) enum VerticalLayoutMode {
+    /// Continuous seamless vertical scrolling without page/group snapping.
+    #[default]
+    ContinuousStrip,
+    /// Vertical scrolling partitioned into configurable page groups with optional group snap.
+    VerticalGrouped,
 }
 
 /// Group alignment inside the viewport for Vertical Grouped Scroll.
@@ -268,46 +308,6 @@ impl Default for VerticalModeSettings {
             alignment: GroupAlignment::Center,
             dim_unfocused: false,
             dim_level: 50,
-            no_gap_mode: false,
-        }
-    }
-}
-
-/// Persisted configuration specific to Horizontal Reading Mode.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub(crate) struct HorizontalModeSettings {
-    /// Number of pages displayed together in each horizontal group (`1..=8`).
-    pub pages_per_group: u8,
-    /// Spacing between pages inside a group (`0..=48 px`).
-    pub page_gap_px: u8,
-    /// Spacing between neighboring groups (`8..=96 px`).
-    pub group_gap_px: u8,
-    /// Left-to-right or right-to-left reading flow.
-    pub direction: HorizontalDirection,
-    /// Scroll snap mode (`none`, `page`, or `group`).
-    pub snap_mode: HorizontalSnapMode,
-    /// Center active page groups inside the viewport.
-    pub center_groups: bool,
-    /// Dim pages/groups outside the focused group.
-    pub dim_unfocused: bool,
-    /// Dimming strength (`0..=100%`).
-    pub dim_level: u8,
-    /// Join horizontal pages seamlessly edge-to-edge with zero spacing (`0px`).
-    pub no_gap_mode: bool,
-}
-
-impl Default for HorizontalModeSettings {
-    fn default() -> Self {
-        Self {
-            pages_per_group: 1,
-            page_gap_px: 8,
-            group_gap_px: 36,
-            direction: HorizontalDirection::Ltr,
-            snap_mode: HorizontalSnapMode::Group,
-            center_groups: true,
-            dim_unfocused: true,
-            dim_level: 55,
             no_gap_mode: false,
         }
     }
@@ -440,7 +440,7 @@ pub(crate) enum DoubleTapAction {
     Zoom,
     /// Toggle top/bottom reader toolbars.
     ToggleToolbar,
-    /// Advance to the next page (horizontal) or scroll down one viewport (vertical).
+    /// Scroll down one viewport.
     NextPage,
     /// Disable double-tap gesture handling.
     Disabled,
@@ -463,8 +463,7 @@ pub(crate) struct ReaderBehaviorSettings {
     /// Horizontal side margin in CSS pixels for vertical reading (`0..=64 px`).
     pub vertical_margin_px: u8,
     /// Adjustable scroll / input navigation responsiveness speed (`1..=10`, default `5`).
-    /// Controls vertical smooth scroll speed and horizontal input repeat pacing without adding
-    /// horizontal slide transitions.
+    /// Controls vertical smooth scroll speed.
     pub navigation_speed: u8,
 }
 
@@ -649,71 +648,14 @@ pub(crate) enum OneHandedMode {
     Right,
 }
 
-/// Active on-device AI translation and speech-bubble detection model tier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub(crate) enum TranslationModelTier {
-    /// Tier 1 built-in compact OCR + NMT pipeline (`PP-OCRv6_tiny` + ML Kit / ONNX).
-    #[default]
-    Lite,
-    /// Tier 2 optional high-accuracy multimodal VLM (`Qwen3-VL-2B-Instruct-IQ4_XS` + `mmproj`).
-    #[serde(rename = "qwen3_vl_2b")]
-    Qwen3Vl2B,
-}
-
-/// Active AI translation engine selected by the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub(crate) enum TranslationEngine {
-    #[default]
-    GgTranslate,
-    AiLocal,
-}
-
-/// Accessibility, one-handed ergonomics, Bubble Auto-Zoom, and AI Translation Overlay preferences.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Accessibility and one-handed ergonomics preferences.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Accessibility settings DTO serialized directly to the Svelte frontend"
-)]
 pub(crate) struct AccessibilitySettings {
     /// Ergonomic thumb-zone layout alignment (`default`, `left`, or `right`).
     pub one_handed_mode: OneHandedMode,
-    /// Enable tap-to-zoom speech bubble focus inside the reader.
-    pub bubble_auto_zoom: bool,
-    /// Enable on-device AI translation overlay over detected speech bubbles.
-    pub ai_translation_overlay: bool,
-    /// Active AI translation engine tier (`lite` or `qwen3_vl_2b`).
-    pub translation_model_tier: TranslationModelTier,
-    /// Active AI translation engine (`gg_translate` or `ai_local`).
-    pub translation_engine: TranslationEngine,
-    /// Whether to prompt the user when new characters are discovered during AI translation.
-    pub new_character_prompt_enabled: bool,
-    /// Optional explicit AI translation target language (`None` follows app UI language).
-    pub translation_target_lang: Option<String>,
-    /// Tracks whether the user has acknowledged the first-time AI feature disclosure prompt.
-    pub first_ai_prompt_seen: bool,
     /// Force motion off inside the app regardless of the platform setting.
     pub reduce_motion: bool,
-}
-
-impl Default for AccessibilitySettings {
-    fn default() -> Self {
-        Self {
-            one_handed_mode: OneHandedMode::default(),
-            bubble_auto_zoom: false,
-            ai_translation_overlay: false,
-            translation_model_tier: TranslationModelTier::default(),
-            translation_engine: TranslationEngine::default(),
-            new_character_prompt_enabled: true,
-            translation_target_lang: None,
-            first_ai_prompt_seen: false,
-            reduce_motion: false,
-        }
-    }
 }
 
 /// Local image disk cache limits.
@@ -729,13 +671,6 @@ impl Default for CacheSettings {
         Self { max_mb: 128 }
     }
 }
-
-/// Allowed auto-dismiss inactivity timeouts (in minutes) for the Android reading progress notification.
-/// `0` disables automatic timeout dismissal.
-pub(crate) const READING_NOTIF_TIMEOUT_PRESETS: [u16; 5] = [0, 15, 30, 60, 120];
-
-/// Default auto-dismiss inactivity timeout (in minutes) for the Android reading progress notification.
-pub(crate) const DEFAULT_READING_NOTIF_TIMEOUT_MINS: u16 = 30;
 
 /// Privacy masking behavior for Android reading progress notifications and lock-screen display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -757,8 +692,6 @@ pub(crate) enum ReadingNotificationPrivacyMode {
 pub(crate) struct ReadingNotificationSettings {
     /// Show a silent low-priority reading progress notification with quick resume actions.
     pub enabled: bool,
-    /// Auto-dismiss inactivity timeout in minutes (`0` = off, `15`, `30`, `60`, or `120`).
-    pub auto_dismiss_minutes: u16,
     /// Controls title/cover masking for sensitive manga (`auto`, `always`, or `off`).
     pub privacy_mode: ReadingNotificationPrivacyMode,
 }
@@ -767,19 +700,8 @@ impl Default for ReadingNotificationSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            auto_dismiss_minutes: DEFAULT_READING_NOTIF_TIMEOUT_MINS,
             privacy_mode: ReadingNotificationPrivacyMode::Auto,
         }
-    }
-}
-
-impl ReadingNotificationSettings {
-    /// Normalizes the auto-dismiss timeout to an allowed preset (`0 | 15 | 30 | 60 | 120`).
-    pub(crate) fn sanitized(mut self) -> Self {
-        if !READING_NOTIF_TIMEOUT_PRESETS.contains(&self.auto_dismiss_minutes) {
-            self.auto_dismiss_minutes = DEFAULT_READING_NOTIF_TIMEOUT_MINS;
-        }
-        self
     }
 }
 
@@ -795,7 +717,7 @@ pub(crate) struct Settings {
     pub ui: UiCustomizationSettings,
     /// Device identity settings (real + custom display name).
     pub device: DeviceSettings,
-    /// Vertical & Horizontal reader settings.
+    /// Vertical reader settings.
     pub reader: ReaderSettings,
     /// Floating action buttons visibility & placement settings.
     pub floating: FloatingButtonsSettings,
@@ -803,7 +725,7 @@ pub(crate) struct Settings {
     pub accessibility: AccessibilitySettings,
     /// Background chapter and app update check settings.
     pub updates: UpdateSettings,
-    /// Android reading progress notification, auto-dismiss timeout, and privacy preferences.
+    /// Android reading progress notification and privacy preferences.
     pub reading_notification: ReadingNotificationSettings,
     /// Scraper source settings.
     pub sources: SourceSettings,
@@ -832,14 +754,6 @@ impl Settings {
                 Some(trimmed)
             }
         });
-        self.accessibility.translation_target_lang =
-            self.accessibility.translation_target_lang.and_then(|raw| {
-                let norm = raw.trim().to_ascii_lowercase();
-                match norm.as_str() {
-                    "en" | "vi" | "zh" | "ja" | "ru" | "ko" | "th" => Some(norm),
-                    _ => None,
-                }
-            });
 
         self.reader = self.reader.sanitized();
 
@@ -857,7 +771,6 @@ impl Settings {
         sanitize_floating_pos(&mut self.floating.orientation_lock);
 
         self.updates.interval_hours = self.updates.interval_hours.clamp(1, 48);
-        self.reading_notification = self.reading_notification.sanitized();
         self.sources.max_conn_per_host = self.sources.max_conn_per_host.clamp(1, 8);
         self.sources.speed_limit_kbps = self.sources.speed_limit_kbps.min(MAX_SPEED_LIMIT_KBPS);
         self.doh = self.doh.sanitized();
@@ -913,14 +826,11 @@ impl Settings {
                 "navOrder": self.ui.nav_order,
             },
             "reader": {
-                "orientation": self.reader.orientation,
                 "preloadImages": self.reader.preload_images,
                 "autoNextChapter": self.reader.auto_next_chapter,
                 "autoWebtoonDetect": self.reader.auto_webtoon_detect,
-                "tapZonesEnabled": self.reader.tap_zones_enabled,
                 "orientationLock": self.reader.orientation_lock,
                 "verticalNoGap": self.reader.vertical.no_gap_mode,
-                "horizontalNoGap": self.reader.horizontal.no_gap_mode,
                 "verticalMarginPx": self.reader.behavior.vertical_margin_px,
                 "navigationSpeed": self.reader.behavior.navigation_speed,
                 "doubleTapAction": self.reader.behavior.double_tap_action,
@@ -954,16 +864,11 @@ impl Settings {
             },
             "readingNotification": {
                 "enabled": self.reading_notification.enabled,
-                "autoDismissMinutes": self.reading_notification.auto_dismiss_minutes,
                 "privacyMode": self.reading_notification.privacy_mode,
             },
             "accessibility": {
                 "oneHandedMode": self.accessibility.one_handed_mode,
-                "bubbleAutoZoom": self.accessibility.bubble_auto_zoom,
-                "aiTranslationOverlay": self.accessibility.ai_translation_overlay,
-                "translationModelTier": self.accessibility.translation_model_tier,
-                "translationTargetLang": self.accessibility.translation_target_lang,
-                "firstAiPromptSeen": self.accessibility.first_ai_prompt_seen,
+                "reduceMotion": self.accessibility.reduce_motion,
             },
         })
     }
@@ -999,8 +904,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_horizontal_reader_config_still_deserializes() {
+        let json = r#"{
+            "reader": {
+                "orientation": "horizontal",
+                "horizontal": { "pagesPerGroup": 2, "direction": "rtl", "snapMode": "page" }
+            }
+        }"#;
+        let parsed = serde_json::from_str::<Settings>(json)
+            .expect("legacy horizontal reader config must still parse")
+            .sanitized();
+        assert_eq!(parsed.reader.vertical, VerticalModeSettings::default());
+    }
+
+    #[test]
     fn deserializes_legacy_and_v2_frontend_json_payloads() {
-        // Pre-2.0 JSON lacking `orientation`, `vertical`, `horizontal`, `proxy`, and `checkAppUpdates`.
+        // Pre-2.0 JSON lacking `vertical`, `proxy`, and `checkAppUpdates`.
         let legacy_json = r#"{
             "theme": "dark",
             "reader": {
@@ -1019,27 +938,21 @@ mod tests {
             .sanitized();
         assert_eq!(parsed.language, Language::En);
         assert_eq!(parsed.theme, Theme::Dark);
-        assert_eq!(parsed.reader.orientation, ReadingOrientation::Vertical);
         assert_eq!(
             parsed.reader.vertical.layout_mode,
             VerticalLayoutMode::ContinuousStrip
         );
         assert_eq!(parsed.reader.vertical.page_gap_px, 12);
         assert_eq!(parsed.reader.gap_px, 12);
-        assert_eq!(parsed.reader.horizontal.pages_per_group, 1);
         assert!(!parsed.proxy.enabled);
         assert!(!parsed.proxy.allow_direct_fallback);
         assert!(parsed.updates.check_app_updates);
 
         // Out-of-bounds values must clamp cleanly without panicking.
         let mut wild = Settings::default();
-        wild.reader.horizontal.pages_per_group = 0;
-        wild.reader.horizontal.dim_level = 250;
         wild.reader.vertical.pages_per_group = 99;
         wild.reader.vertical.group_gap_px = 2;
         let clamped = wild.sanitized();
-        assert_eq!(clamped.reader.horizontal.pages_per_group, 1);
-        assert_eq!(clamped.reader.horizontal.dim_level, 100);
         assert_eq!(clamped.reader.vertical.pages_per_group, 8);
         assert_eq!(clamped.reader.vertical.group_gap_px, 8);
     }
@@ -1051,29 +964,19 @@ mod tests {
         assert!(!s.reader.vertical.no_gap_mode);
         assert!(!s.doh.enabled);
 
-        // Enabling No-Gap must NOT destroy the user's configured vertical or horizontal gaps.
+        // Enabling No-Gap must NOT destroy the user's configured vertical gap.
         s.reader.vertical.page_gap_px = 16;
         s.reader.vertical.no_gap_mode = true;
-        s.reader.horizontal.page_gap_px = 12;
-        s.reader.horizontal.group_gap_px = 40;
-        s.reader.horizontal.no_gap_mode = true;
         let with_no_gap = s.sanitized();
         assert!(with_no_gap.reader.vertical.no_gap_mode);
         assert_eq!(with_no_gap.reader.vertical.page_gap_px, 16);
-        assert!(with_no_gap.reader.horizontal.no_gap_mode);
-        assert_eq!(with_no_gap.reader.horizontal.page_gap_px, 12);
-        assert_eq!(with_no_gap.reader.horizontal.group_gap_px, 40);
 
         // Disabling No-Gap immediately retains the preserved page gaps.
         let mut disabled = with_no_gap;
         disabled.reader.vertical.no_gap_mode = false;
-        disabled.reader.horizontal.no_gap_mode = false;
         let restored = disabled.sanitized();
         assert!(!restored.reader.vertical.no_gap_mode);
         assert_eq!(restored.reader.vertical.page_gap_px, 16);
-        assert!(!restored.reader.horizontal.no_gap_mode);
-        assert_eq!(restored.reader.horizontal.page_gap_px, 12);
-        assert_eq!(restored.reader.horizontal.group_gap_px, 40);
 
         // Resetting the Network section restores System DNS (disabled) and Direct proxy mode.
         let mut net = restored;
@@ -1146,23 +1049,6 @@ mod tests {
             OneHandedMode::Default,
             "default one-handed mode should be Default"
         );
-        assert!(
-            !legacy.accessibility.bubble_auto_zoom,
-            "bubble_auto_zoom defaults to false"
-        );
-        assert!(
-            !legacy.accessibility.ai_translation_overlay,
-            "ai_translation_overlay defaults to false"
-        );
-        assert_eq!(
-            legacy.accessibility.translation_model_tier,
-            TranslationModelTier::Lite,
-            "translation_model_tier defaults to Lite"
-        );
-        assert!(
-            !legacy.accessibility.first_ai_prompt_seen,
-            "first_ai_prompt_seen defaults to false"
-        );
 
         let payload = r#"{
             "accessibility": {
@@ -1174,33 +1060,15 @@ mod tests {
             }
         }"#;
         let parsed = serde_json::from_str::<Settings>(payload)
-            .expect("v3.3 accessibility payload must parse")
+            .expect("legacy accessibility payload must parse")
             .sanitized();
         assert_eq!(
             parsed.accessibility.one_handed_mode,
             OneHandedMode::Left,
             "left one-handed mode round-trips"
         );
-        assert!(parsed.accessibility.bubble_auto_zoom, "bubble zoom enabled");
-        assert!(
-            parsed.accessibility.ai_translation_overlay,
-            "ai overlay enabled"
-        );
-        assert_eq!(
-            parsed.accessibility.translation_model_tier,
-            TranslationModelTier::Qwen3Vl2B,
-            "qwen3_vl_2b tier round-trips"
-        );
-        assert!(
-            parsed.accessibility.first_ai_prompt_seen,
-            "first prompt seen flag round-trips"
-        );
 
         let serialized = serde_json::to_value(&parsed).expect("settings serialize cleanly");
-        assert_eq!(
-            serialized["accessibility"]["translationModelTier"], "qwen3_vl_2b",
-            "Qwen3Vl2B must serialize as exact snake_case key qwen3_vl_2b"
-        );
         assert_eq!(
             serialized["accessibility"]["oneHandedMode"], "left",
             "OneHandedMode::Left must serialize as left"
@@ -1208,7 +1076,7 @@ mod tests {
 
         let diag = parsed.redacted_for_diagnostics();
         assert_eq!(
-            diag["accessibility"]["translationModelTier"], "qwen3_vl_2b",
+            diag["accessibility"]["oneHandedMode"], "left",
             "diagnostics snapshot includes accessibility section"
         );
 
@@ -1231,10 +1099,6 @@ mod tests {
             "reading_notification.enabled defaults to true"
         );
         assert_eq!(
-            legacy.reading_notification.auto_dismiss_minutes, 30,
-            "reading_notification.auto_dismiss_minutes defaults to 30"
-        );
-        assert_eq!(
             legacy.reading_notification.privacy_mode,
             ReadingNotificationPrivacyMode::Auto,
             "reading_notification.privacy_mode defaults to auto"
@@ -1255,22 +1119,12 @@ mod tests {
             "disabled toggle round-trips"
         );
         assert_eq!(
-            parsed.reading_notification.auto_dismiss_minutes, 120,
-            "120m preset round-trips"
-        );
-        assert_eq!(
             parsed.reading_notification.privacy_mode,
             ReadingNotificationPrivacyMode::Always,
             "always privacy mode round-trips"
         );
 
-        let mut invalid = parsed;
-        invalid.reading_notification.auto_dismiss_minutes = 42;
-        let sanitized = invalid.sanitized();
-        assert_eq!(
-            sanitized.reading_notification.auto_dismiss_minutes, 30,
-            "unrecognized timeout must sanitize back to 30m default"
-        );
+        let sanitized = parsed.sanitized();
 
         let diag = sanitized.redacted_for_diagnostics();
         assert_eq!(

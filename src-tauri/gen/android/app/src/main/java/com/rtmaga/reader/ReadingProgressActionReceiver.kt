@@ -17,7 +17,7 @@ import java.util.UUID
 import org.json.JSONObject
 
 /**
- * Handles reading-progress notification actions, inactivity timeout auto-dismissal,
+ * Handles reading-progress notification actions
  * and OS-adaptive floating / freeform / split-screen launch strategy selection.
  */
 @Keep
@@ -45,7 +45,6 @@ class ReadingProgressActionReceiver : BroadcastReceiver() {
 
     const val ACTION_RESUME_OR_NEXT = "com.rtmaga.reader.action.READING_RESUME"
     const val ACTION_OPEN_POPUP = "com.rtmaga.reader.action.READING_OPEN_POPUP"
-    const val ACTION_TIMEOUT_DISMISS = "com.rtmaga.reader.action.READING_TIMEOUT_DISMISS"
     const val ACTION_DISMISS = "com.rtmaga.reader.action.READING_DISMISS"
 
     const val EXTRA_MANGA_ID = "com.rtmaga.reader.extra.MANGA_ID"
@@ -322,6 +321,9 @@ class ReadingProgressActionReceiver : BroadcastReceiver() {
       intent.removeExtra(EXTRA_ACTION_KIND)
       intent.removeExtra(EXTRA_OPEN_POPUP)
       intent.removeExtra(EXTRA_NONCE)
+      if (intent.extras == null) {
+        intent.putExtra("com.rtmaga.reader.EXTRA_GUARD", "")
+      }
     }
 
     /**
@@ -363,14 +365,12 @@ class ReadingProgressActionReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent?) {
     val action = intent?.action ?: return
     when (action) {
-      ACTION_TIMEOUT_DISMISS, ACTION_DISMISS -> {
-        ReadingProgressPlugin.cancelScheduledDismiss(context)
+      ACTION_DISMISS -> {
         runCatching {
           NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
         }
       }
       ACTION_RESUME_OR_NEXT, ACTION_OPEN_POPUP -> {
-        ReadingProgressPlugin.cancelScheduledDismiss(context)
         runCatching {
           NotificationManagerCompat.from(context).cancel(NOTIFICATION_ID)
         }

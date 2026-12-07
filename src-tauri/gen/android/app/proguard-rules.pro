@@ -34,16 +34,6 @@
 -keep class com.rtmaga.reader.ExportBackupSafArgs { *; }
 -keep class com.rtmaga.reader.SaveImageToGalleryArgs { *; }
 -keep class com.rtmaga.reader.OpenExternalUrlArgs { *; }
--keep class com.rtmaga.reader.AiRuntimePlugin { *; }
--keep class com.rtmaga.reader.RunTier1Args { *; }
--keep class com.rtmaga.reader.RunTier2Args { *; }
--keep class com.rtmaga.reader.TranslateChunkArgs { *; }
--keep class com.rtmaga.reader.DetectGroupsArgs { *; }
--keep class com.rtmaga.reader.InferTier2TextArgs { *; }
--keep class com.rtmaga.reader.MlKitModelArgs { *; }
--keep class com.rtmaga.reader.LlamaMtmdBridge { *; }
--keep class ai.onnxruntime.** { *; }
--keep class com.google.mlkit.** { *; }
 -keep class com.rtmaga.reader.ReadingProgressPlugin { *; }
 -keep class com.rtmaga.reader.ReadingProgressPlugin$* { *; }
 -keep class com.rtmaga.reader.ShowReadingProgressArgs { *; }
@@ -69,3 +59,34 @@
 -keep class com.rtmaga.reader.StartExtractArgs { *; }
 -keep class com.rtmaga.reader.PollExtractArgs { *; }
 -keep class com.rtmaga.reader.CancelExtractArgs { *; }
+
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+
+# Keep Tauri runtime, plugin reflection bridge, and Jackson serialization used by Invoke.parseArgs.
+-keep class app.tauri.** { *; }
+-keep class com.fasterxml.jackson.** { *; }
+-keep @androidx.annotation.Keep class * { *; }
+-keepclassmembers class * {
+    @androidx.annotation.Keep *;
+    @app.tauri.annotation.Command *;
+    @app.tauri.annotation.ActivityCallback *;
+    @app.tauri.annotation.PermissionCallback *;
+}
+
+# Keep generated Tauri/Wry JNI entrypoints, activity, helpers, and app plugin nested models.
+-keep class com.rtmaga.reader.MainActivity { *; }
+-keep class com.rtmaga.reader.Rust { *; }
+-keep class com.rtmaga.reader.Logger { *; }
+-keep class com.rtmaga.reader.Logger$* { *; }
+-keep class com.rtmaga.reader.PermissionHelper { *; }
+-keep class com.rtmaga.reader.StorageCleaner { *; }
+-keep class com.rtmaga.reader.DeviceEnvPlugin$* { *; }
+-keep class com.rtmaga.reader.*Args { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+
+# Keep AndroidX Startup/Lifecycle.
+-keep class androidx.lifecycle.ProcessLifecycleInitializer { *; }
+-keep class androidx.startup.** { *; }
+-dontwarn java.beans.**

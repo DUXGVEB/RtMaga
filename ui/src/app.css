@@ -201,11 +201,7 @@ input[type="radio"] {
   border-radius: 999px;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: var(--text-muted);
-}
-
-/* Hide reading viewport scrollbar cleanly on both Mobile and PC while keeping smooth scroll. */
+/* Hide reading viewport scrollbar cleanly on Android while keeping smooth scroll. */
 .reader-no-scrollbar {
   scrollbar-width: none;
   -ms-overflow-style: none;
@@ -225,15 +221,9 @@ input[type="radio"] {
     radial-gradient(52rem 28rem at 92% 0%, color-mix(in srgb, var(--accent) 4%, transparent), transparent 58%);
 }
 
-/* Frosted glass chrome: optional static blur desktop-only; solid GPU-cheap surface on Android WebView. */
+/* Solid GPU-cheap chrome surfaces for Android WebView (no expensive backdrop-filter passes). */
 .glass-chrome {
   background-color: var(--surface-glass-solid);
-}
-
-:root:not([data-platform="android"]) .glass-chrome {
-  background-color: var(--surface-glass);
-  backdrop-filter: blur(18px) saturate(145%);
-  -webkit-backdrop-filter: blur(18px) saturate(145%);
 }
 
 /* High-legibility elevated popover/toast surface over busy manga artwork. */
@@ -243,25 +233,13 @@ input[type="radio"] {
   box-shadow: var(--shadow-lg);
 }
 
-:root:not([data-platform="android"]) .popover-surface {
-  background-color: var(--surface-popover);
-  backdrop-filter: blur(20px) saturate(150%);
-  -webkit-backdrop-filter: blur(20px) saturate(150%);
-}
-
-/* Modal & sheet scrim: static blur desktop-only, clean opaque tint on Android WebView. */
+/* Modal & sheet scrim: GPU-only translucent scrim. */
 .modal-backdrop {
-  background-color: rgba(8, 8, 12, 0.56);
-}
-
-:root:not([data-platform="android"]) .modal-backdrop {
-  background-color: rgba(8, 8, 12, 0.48);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background-color: rgba(8, 8, 12, 0.58);
 }
 
 /* GPU Filter Guard: strip all backdrop-filter utilities on Android WebView to keep 60/120fps locked. */
-:root[data-platform="android"] [class*="backdrop-blur"] {
+[class*="backdrop-blur"] {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
@@ -296,7 +274,7 @@ input[type="radio"] {
     opacity var(--dur-fast) var(--ease-out);
 }
 
-.gpu-press:active:not(:disabled),
+.gpu-press:active:not(:disabled):not([data-press-pending="true"]):not([data-press-cancelled="true"]),
 .gpu-press[data-pressed="true"]:not(:disabled) {
   transform: translate3d(0, 1px, 0) scale(0.955);
 }
@@ -316,13 +294,7 @@ input[type="radio"] {
   cursor: not-allowed;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .btn-3d:hover:not(:disabled) {
-    transform: translate3d(0, -1px, 0);
-  }
-}
-
-.btn-3d:active:not(:disabled),
+.btn-3d:active:not(:disabled):not([data-press-pending="true"]):not([data-press-cancelled="true"]),
 .btn-3d[data-pressed="true"]:not(:disabled) {
   transform: translate3d(0, 1.5px, 0) scale(0.94);
 }
@@ -331,16 +303,13 @@ input[type="radio"] {
   background-color: var(--accent);
   color: var(--accent-fg);
   border: 1px solid color-mix(in srgb, var(--accent-hover) 68%, transparent);
-  box-shadow: var(--btn-3d-shadow-accent);
+  box-shadow:
+    var(--btn-3d-specular-accent),
+    0 2px 0 color-mix(in srgb, var(--accent-hover) 72%, #000),
+    0 3px 6px -2px rgba(0, 0, 0, 0.24);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .btn-3d-accent:hover:not(:disabled) {
-    box-shadow: var(--btn-3d-shadow-accent-hover);
-  }
-}
-
-.btn-3d-accent:active:not(:disabled),
+.btn-3d-accent:active:not(:disabled):not([data-press-pending="true"]):not([data-press-cancelled="true"]),
 .btn-3d-accent[data-pressed="true"]:not(:disabled) {
   box-shadow: var(--btn-3d-shadow-accent-active);
 }
@@ -349,16 +318,13 @@ input[type="radio"] {
   background-color: var(--surface);
   color: var(--text);
   border: 1px solid var(--border-strong);
-  box-shadow: var(--btn-3d-shadow-surface);
+  box-shadow:
+    var(--btn-3d-specular),
+    0 2px 0 rgba(0, 0, 0, 0.22),
+    0 2px 4px -1px rgba(0, 0, 0, 0.14);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .btn-3d-surface:hover:not(:disabled) {
-    box-shadow: var(--btn-3d-shadow-surface-hover);
-  }
-}
-
-.btn-3d-surface:active:not(:disabled),
+.btn-3d-surface:active:not(:disabled):not([data-press-pending="true"]):not([data-press-cancelled="true"]),
 .btn-3d-surface[data-pressed="true"]:not(:disabled) {
   box-shadow: var(--btn-3d-shadow-surface-active);
 }
@@ -367,16 +333,12 @@ input[type="radio"] {
   background-color: var(--surface-subtle);
   color: var(--text);
   border: 1px solid var(--border);
-  box-shadow: var(--btn-3d-shadow-subtle);
+  box-shadow:
+    var(--btn-3d-specular),
+    0 1.5px 0 rgba(0, 0, 0, 0.16);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .btn-3d-subtle:hover:not(:disabled) {
-    box-shadow: var(--btn-3d-shadow-surface);
-  }
-}
-
-.btn-3d-subtle:active:not(:disabled),
+.btn-3d-subtle:active:not(:disabled):not([data-press-pending="true"]):not([data-press-cancelled="true"]),
 .btn-3d-subtle[data-pressed="true"]:not(:disabled) {
   box-shadow: var(--btn-3d-shadow-subtle-active);
 }
@@ -388,13 +350,7 @@ input[type="radio"] {
   box-shadow: var(--btn-3d-shadow-danger);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .btn-3d-danger:hover:not(:disabled) {
-    opacity: 0.94;
-  }
-}
-
-.btn-3d-danger:active:not(:disabled),
+.btn-3d-danger:active:not(:disabled):not([data-press-pending="true"]):not([data-press-cancelled="true"]),
 .btn-3d-danger[data-pressed="true"]:not(:disabled) {
   box-shadow: var(--btn-3d-shadow-danger-active);
 }
@@ -404,45 +360,18 @@ input[type="radio"] {
   cursor: pointer;
   user-select: none;
   -webkit-tap-highlight-color: transparent;
-  box-shadow: var(--btn-3d-shadow-subtle);
+  box-shadow:
+    var(--btn-3d-specular),
+    0 1.5px 0 rgba(0, 0, 0, 0.16);
   transition:
     transform var(--dur-press) var(--ease-tactile),
     opacity var(--dur-fast) var(--ease-out);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .pill-3d:hover:not(:disabled) {
-    transform: translate3d(0, -1px, 0);
-    box-shadow: var(--btn-3d-shadow-surface);
-  }
-}
-
-.pill-3d:active:not(:disabled),
+.pill-3d:active:not(:disabled):not([data-press-pending="true"]):not([data-press-cancelled="true"]),
 .pill-3d[data-pressed="true"]:not(:disabled) {
   transform: translate3d(0, 1px, 0) scale(0.94);
   box-shadow: var(--btn-3d-shadow-subtle-active);
-}
-
-/* Android WebView GPU Guard: crisp low-radius tactile shadows without heavy blur pass overhead */
-:root[data-platform="android"] .btn-3d-accent {
-  box-shadow:
-    var(--btn-3d-specular-accent),
-    0 2px 0 color-mix(in srgb, var(--accent-hover) 72%, #000),
-    0 3px 6px -2px rgba(0, 0, 0, 0.24);
-}
-
-:root[data-platform="android"] .btn-3d-surface {
-  box-shadow:
-    var(--btn-3d-specular),
-    0 2px 0 rgba(0, 0, 0, 0.22),
-    0 2px 4px -1px rgba(0, 0, 0, 0.14);
-}
-
-:root[data-platform="android"] .btn-3d-subtle,
-:root[data-platform="android"] .pill-3d {
-  box-shadow:
-    var(--btn-3d-specular),
-    0 1.5px 0 rgba(0, 0, 0, 0.16);
 }
 
 .card-press {
@@ -451,13 +380,7 @@ input[type="radio"] {
     opacity var(--dur-fast) var(--ease-out);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .card-press:hover {
-    transform: translate3d(0, -2px, 0);
-  }
-}
-
-.card-press:active,
+.card-press:active:not([data-press-pending="true"]):not([data-press-cancelled="true"]),
 .card-press[data-pressed="true"] {
   transform: scale(0.97) !important;
 }
@@ -552,7 +475,7 @@ input[type="radio"] {
 }
 
 .stagger-item {
-  animation: rtmaga-stagger-enter var(--dur-base) var(--ease-out) both;
+  animation: rtmaga-stagger-enter var(--dur-base) var(--ease-out) backwards;
   animation-delay: var(--stagger-delay, 0ms);
 }
 
@@ -569,7 +492,7 @@ input[type="radio"] {
 }
 
 .hero-emerge {
-  animation: rtmaga-hero-emerge 170ms var(--ease-out) both;
+  animation: rtmaga-hero-emerge 170ms var(--ease-out) backwards;
   animation-delay: var(--stagger-delay, 0ms);
 }
 
@@ -703,6 +626,13 @@ input[type="radio"] {
   }
 }
 
+/* Pause all CSS animations when WebView is backgrounded or Reader HUD is hidden (prevents idle DequeueBuffer spam). */
+:root[data-page-hidden="true"] *,
+[data-hud-hidden="true"],
+[data-hud-hidden="true"] * {
+  animation-play-state: paused !important;
+}
+
 /* Narrow desktop & compact portrait header/toolbar sizing down to 340px width. */
 .compact-header-btn {
   min-width: 40px;
@@ -783,17 +713,23 @@ input[type="radio"] {
     transform: none !important;
   }
 
-  .btn-3d:hover,
   .btn-3d:active,
   .btn-3d[data-pressed="true"],
-  .pill-3d:hover,
   .pill-3d:active,
   .pill-3d[data-pressed="true"],
-  .card-press:hover,
   .card-press:active,
   .card-press[data-pressed="true"],
   .gpu-press:active,
   .gpu-press[data-pressed="true"] {
     transform: none !important;
   }
+}
+
+.ai-lowfps-spin {
+  animation: spin 1.6s steps(6, end) infinite;
+}
+
+[data-page-hidden="true"] .ai-lowfps-spin,
+[data-hud-hidden="true"] .ai-lowfps-spin {
+  animation-play-state: paused !important;
 }

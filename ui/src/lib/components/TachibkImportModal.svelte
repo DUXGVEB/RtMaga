@@ -177,13 +177,6 @@
     onClose();
   }
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (preview && e.key === "Escape" && !importing) {
-      e.preventDefault();
-      handleCancel();
-    }
-  }
-
   async function handleConfirmImport() {
     if (!preview || importing) return;
     const { indices } = effectiveSelection();
@@ -209,8 +202,6 @@
     }
   }
 </script>
-
-<svelte:window onkeydown={handleKeydown} />
 
 {#if preview}
   <div

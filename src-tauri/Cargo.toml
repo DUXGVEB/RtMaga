@@ -1,6 +1,6 @@
 [package]
 name = "rtmaga"
-description = "RtMaga desktop manga reader built with Tauri 2 and Rust."
+description = "RtMaga Android manga reader built with Tauri 2 and Rust."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -29,6 +29,7 @@ image.workspace = true
 imagesize.workspace = true
 infer.workspace = true
 lz4_flex.workspace = true
+mangacore = { path = "../crates/mangacore" }
 moka.workspace = true
 piccolo.workspace = true
 prost.workspace = true
@@ -55,14 +56,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 wasmi.workspace = true
-
-[target.'cfg(not(target_os = "android"))'.dependencies]
-arboard.workspace = true
-mangacore = { path = "../crates/mangacore", features = ["headless"] }
-ort.workspace = true
-
-[target.'cfg(target_os = "android")'.dependencies]
-mangacore = { path = "../crates/mangacore", default-features = false }
 
 [lints]
 workspace = true

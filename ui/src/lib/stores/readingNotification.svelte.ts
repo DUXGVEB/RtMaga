@@ -196,7 +196,6 @@ class ReadingNotificationStore {
   }
 
   private async pollPendingAction() {
-    if (!deviceEnv.isAndroid) return;
     try {
       const pending = await api.takePendingReadingNotificationAction();
       if (pending) {
@@ -289,7 +288,6 @@ class ReadingNotificationStore {
    * crossing the >95% `Next Chapter` threshold, or exiting/backgrounding the reader.
    */
   syncProgress(snapshot: ReadingProgressNotificationSnapshot, immediate = false) {
-    if (!deviceEnv.isAndroid) return;
     if (!snapshot.mangaId || !snapshot.chapterUrl.trim()) return;
 
     const prefs = settingsStore.value.readingNotification;
@@ -341,7 +339,6 @@ class ReadingNotificationStore {
       this.throttleTimer = null;
     }
     this.hasPosted = false;
-    if (!deviceEnv.isAndroid) return;
     void api.dismissReadingProgressNotification().catch(() => {
       // Ignore outside Tauri Android runtime.
     });

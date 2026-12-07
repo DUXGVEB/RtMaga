@@ -28,6 +28,7 @@ use crate::repo::extensions::{
     ExtensionRepoRow, InstalledExtensionRow, UpsertExtensionRepo, UpsertInstalledExtension,
 };
 use crate::repo::now_unix_secs;
+use crate::repo::sources::SourcePlacement;
 use crate::services::extension_runtime::DEFAULT_IDLE_UNLOAD_DURATION;
 use crate::services::extension_runtime::fingerprint::{
     MAX_EXTENSION_PACKAGE_BYTES, StagingTempDir, StoredRepoEntry, filename_from_url,
@@ -37,7 +38,20 @@ use crate::services::extension_runtime::provider::{
     ExtensionCatalogPage, ExtensionChapterEntry, ExtensionMangaDetails, ExtensionPageItem,
     SourceProvider,
 };
+use crate::services::sources::{SavedSourceView, add_saved_source};
 use crate::state::AppState;
+
+/// Outcome of importing a user-provided Direct URL: either an installed extension package
+/// or a plain manga website automatically onboarded as a custom saved source.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[non_exhaustive]
+pub(crate) enum DirectUrlImportOutcome {
+    /// URL resolved to a valid extension package or manifest and was installed.
+    Extension { extension: InstalledExtensionView },
+    /// URL resolved to a plain manga website domain and was saved as a custom manga source.
+    SavedSource { source: Box<SavedSourceView> },
+}
 
 /// Maximum number of HTTP redirects followed when fetching a repository or extension URL.
 const MAX_HTTP_REDIRECTS: usize = 5;
@@ -211,23 +225,14 @@ enum RemoteFetchOutcome {
         final_url: Url,
         bytes: Vec<u8>,
         etag: Option<String>,
+        content_type: Option<String>,
     },
 }
 
-/// Returns the normalized host operating system identifier for runtime compatibility checks.
+/// Returns the normalized host operating system identifier (`"android"`).
 #[must_use]
 pub(crate) const fn current_host_os() -> &'static str {
-    if cfg!(target_os = "android") {
-        "android"
-    } else if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else if cfg!(target_os = "linux") {
-        "linux"
-    } else {
-        "other"
-    }
+    "android"
 }
 
 /// Checks whether `runtime_kind` is supported on `host_os`.
@@ -305,6 +310,7 @@ pub(crate) async fn add_extension_repo(
         final_url,
         bytes,
         etag,
+        ..
     } = outcome
     else {
         return Err(ExtensionError::invalid(
@@ -379,6 +385,7 @@ pub(crate) async fn refresh_extension_repo(
             final_url,
             bytes,
             etag,
+            ..
         } => {
             let parsed = parse_and_validate_repo_index(&bytes, &final_url)?;
             let serialized_entries =
@@ -466,6 +473,121 @@ pub(crate) async fn import_extension_from_url(
         repo_id,
     )
     .await
+}
+
+const EXTENSION_PACKAGE_SUFFIXES: &[&str] = &[
+    ".json", ".wasm", ".apk", ".zip", ".cs3", ".aix", ".stt", ".js", ".mjs", ".cjs", ".ts", ".lua",
+    ".dex", ".jar", ".tgz", ".gz",
+];
+
+fn looks_like_package_or_code_url(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = url.path().to_ascii_lowercase();
+    if EXTENSION_PACKAGE_SUFFIXES
+        .iter()
+        .any(|ext| path.ends_with(ext))
+    {
+        return true;
+    }
+    if host == "raw.githubusercontent.com"
+        || host == "gist.githubusercontent.com"
+        || ((host == "github.com" || host == "gitlab.com")
+            && (path.contains("/blob/") || path.contains("/raw/") || path.contains("/releases/")))
+    {
+        return true;
+    }
+    false
+}
+
+fn payload_looks_like_html_document(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let head: String = trimmed.chars().take(64).collect();
+    let lower = head.to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.starts_with("<head")
+        || lower.starts_with("<body")
+        || lower.starts_with("<!--")
+}
+
+/// Imports a Direct URL as an extension package, or automatically converts plain manga website
+/// domains (such as `https://example.org`) into a custom saved manga source.
+///
+/// # Errors
+///
+/// Returns [`ExtensionError`] on invalid/disallowed URL, invalid package payload, or database error.
+pub(crate) async fn import_direct_url_or_source(
+    state: &AppState,
+    raw_url: &str,
+) -> Result<DirectUrlImportOutcome, ExtensionError> {
+    let parsed = normalize_url(raw_url)?;
+    validate_public_http_url(&parsed)?;
+
+    let is_plain_domain_candidate = !looks_like_package_or_code_url(&parsed);
+
+    match fetch_remote_bytes(state, parsed.as_str(), None).await {
+        Ok(RemoteFetchOutcome::Ok {
+            final_url,
+            bytes,
+            content_type,
+            ..
+        }) => {
+            let inferred_name = filename_from_url(&final_url);
+            let is_html_ct = content_type.as_deref().is_some_and(|ct| {
+                let lower = ct.to_ascii_lowercase();
+                lower.contains("text/html") || lower.contains("application/xhtml+xml")
+            });
+            match install_validated_bytes(
+                state,
+                &bytes,
+                inferred_name.as_deref(),
+                Some(final_url.as_str()),
+                None,
+            )
+            .await
+            {
+                Ok(extension) => Ok(DirectUrlImportOutcome::Extension { extension }),
+                Err(ExtensionError::InvalidOrUnsupported { .. })
+                    if is_plain_domain_candidate
+                        && !looks_like_package_or_code_url(&final_url)
+                        && (is_html_ct || payload_looks_like_html_document(&bytes)) =>
+                {
+                    let source =
+                        add_saved_source(state, final_url.as_str(), None, SourcePlacement::Auto)
+                            .await
+                            .map_err(|e| ExtensionError::Network {
+                                message: e.to_string(),
+                            })?;
+                    Ok(DirectUrlImportOutcome::SavedSource {
+                        source: Box::new(source),
+                    })
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Ok(RemoteFetchOutcome::NotModified { .. }) => Err(ExtensionError::invalid(
+            "Invalid or unsupported extension package.",
+            None,
+        )),
+        Err(fetch_err) => {
+            // Plain manga websites (including catalog/series subpaths behind Cloudflare or
+            // rotating mirrors like `example.org`) onboard via RtMaga's DoH/mirror pipeline.
+            if is_plain_domain_candidate && parsed.host_str().is_some() {
+                let source = add_saved_source(state, parsed.as_str(), None, SourcePlacement::Auto)
+                    .await
+                    .map_err(|e| ExtensionError::Network {
+                        message: e.to_string(),
+                    })?;
+                return Ok(DirectUrlImportOutcome::SavedSource {
+                    source: Box::new(source),
+                });
+            }
+            Err(fetch_err)
+        }
+    }
 }
 
 /// Validates and installs an extension from either a local filesystem `path` or a Base64-encoded
@@ -905,6 +1027,11 @@ async fn fetch_remote_bytes(
         .get(ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let resp_content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
 
     if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
         return Ok(RemoteFetchOutcome::NotModified { etag: resp_etag });
@@ -949,6 +1076,7 @@ async fn fetch_remote_bytes(
         final_url,
         bytes: body,
         etag: resp_etag,
+        content_type: resp_content_type,
     })
 }
 
@@ -991,8 +1119,12 @@ fn build_extension_http_client(
                     message: format!("Configured proxy is invalid: {err}"),
                 });
             }
-            Err(_) => {}
+            Err(_) => {
+                builder = builder.no_proxy();
+            }
         }
+    } else {
+        builder = builder.no_proxy();
     }
 
     builder.build().map_err(|e| ExtensionError::Internal {
@@ -1075,8 +1207,6 @@ mod tests {
     };
     use crate::services::extension_runtime::http_manifest::HttpManifestProvider;
     use crate::services::extension_runtime::js_runtime::JsSourceProvider;
-    #[cfg(not(target_os = "android"))]
-    use crate::services::extension_runtime::jvm_dex_runtime::JvmDexSourceProvider;
     use crate::services::extension_runtime::lua_runtime::LuaSourceProvider;
     use crate::services::extension_runtime::provider::{
         SandboxedHttpRequest, SandboxedHttpResponse, SandboxedHttpTransport, SourceProvider,
@@ -2060,17 +2190,6 @@ mod tests {
         assert!(
             matches!(err, ExtensionError::InvalidOrUnsupported { .. }),
             "Lua fuel exhaustion must return structured error, got: {err:?}"
-        );
-    }
-
-    #[cfg(not(target_os = "android"))]
-    #[tokio::test]
-    async fn jvm_dex_provider_returns_explicit_unsupported_host_os_on_non_android() {
-        let err = JvmDexSourceProvider::new(1, PathBuf::from("demo.apk"), None)
-            .expect_err("JVM/DEX provider must reject non-Android hosts cleanly");
-        assert!(
-            matches!(err, ExtensionError::UnsupportedHostOs { .. }),
-            "non-Android DEX instantiation must return UnsupportedHostOs, got: {err:?}"
         );
     }
 

@@ -40,7 +40,19 @@ async fn resolve_mirrored_chapter_url(state: &AppState, url: &url::Url) -> url::
     let Some(host) = url.host_str() else {
         return url.clone();
     };
-    let Ok(Some(saved)) = state.db.find_matching_saved_source(None, Some(host)).await else {
+    let saved_opt = match state.db.find_matching_saved_source(None, Some(host)).await {
+        Ok(Some(saved)) => Some(saved),
+        _ => match mangacore::source::mirror_family_key(host) {
+            Some(family_key) => state
+                .db
+                .find_matching_saved_source(Some(family_key), None)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        },
+    };
+    let Some(saved) = saved_opt else {
         return url.clone();
     };
     let Ok(mirror_base) = url::Url::parse(&saved.base_url) else {
@@ -166,7 +178,7 @@ impl Tier3PageSink for ImageCachePageSink {
     }
 }
 
-/// Resolved chapter payload delivered to the Svelte vertical/horizontal reader.
+/// Resolved chapter payload delivered to the Svelte vertical reader.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ChapterView {
@@ -356,7 +368,7 @@ pub(crate) async fn get_chapter(
     known_manga_id: Option<i64>,
     priority: ChapterLoadPriority,
 ) -> Result<ChapterView, AppError> {
-    get_chapter_inner(state, raw_url, known_manga_id, priority, None).await
+    get_chapter_inner(state, raw_url, known_manga_id, priority, None, None).await
 }
 
 /// Fetches a chapter while streaming incremental [`ChapterLoadEvent::PageReady`] events over
@@ -370,6 +382,7 @@ pub(crate) async fn get_chapter_stream(
     raw_url: &str,
     known_manga_id: Option<i64>,
     priority: ChapterLoadPriority,
+    request_id: Option<u64>,
     on_event: Channel<ChapterLoadEvent>,
 ) -> Result<ChapterView, AppError> {
     let _ = on_event.send(ChapterLoadEvent::Started {
@@ -380,6 +393,7 @@ pub(crate) async fn get_chapter_stream(
         raw_url,
         known_manga_id,
         priority,
+        request_id,
         Some(on_event.clone()),
     )
     .await
@@ -394,6 +408,33 @@ pub(crate) async fn get_chapter_stream(
     }
 }
 
+fn advance_chapter_seq(state: &AppState) -> u64 {
+    let mut next = 0_u64;
+    state.chapter_cancel_tx.send_modify(|seq| {
+        *seq = seq.saturating_add(1);
+        next = *seq;
+        state.chapter_load_seq.store(next, Ordering::Release);
+    });
+    next
+}
+
+struct ActiveChapterAbortGuard {
+    state: Arc<AppState>,
+    scoped_id: u64,
+}
+
+impl Drop for ActiveChapterAbortGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.state.active_chapter_abort.lock()
+            && active
+                .as_ref()
+                .is_some_and(|(active_id, _)| *active_id == self.scoped_id)
+        {
+            *active = None;
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "coordinates local archive dispatch, locked-chapter short-circuiting, streaming Tier 3 sink, scrape cancellation, and warm prefetch"
@@ -403,15 +444,41 @@ async fn get_chapter_inner(
     raw_url: &str,
     known_manga_id: Option<i64>,
     priority: ChapterLoadPriority,
+    request_id: Option<u64>,
     on_event: Option<Channel<ChapterLoadEvent>>,
 ) -> Result<ChapterView, AppError> {
-    let chapter_seq = if priority == ChapterLoadPriority::Primary {
-        let next = state.chapter_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = state.chapter_cancel_tx.send(next);
-        next
-    } else {
-        state.chapter_load_seq.load(Ordering::Acquire)
-    };
+    let (chapter_seq, primary_cancel_token, _abort_guard) =
+        if priority == ChapterLoadPriority::Primary {
+            let mut active = state
+                .active_chapter_abort
+                .lock()
+                .expect("active_chapter_abort lock poisoned");
+            // Validate stale request order BEFORE advancing `chapter_load_seq` so an out-of-order
+            // IPC call can never cancel or supersede a newer primary chapter scrape.
+            if let (Some(req_id), Some((prev_id, _))) = (request_id, active.as_ref())
+                && *prev_id > req_id
+            {
+                return Err(AppError::Cancelled { code: "cancelled" });
+            }
+            if let Some((_, prev_token)) = active.take() {
+                prev_token.cancel();
+            }
+            let next = advance_chapter_seq(state);
+            let token = CancellationToken::new();
+            let scoped_id = request_id.unwrap_or(next);
+            *active = Some((scoped_id, token.clone()));
+            drop(active);
+            (
+                next,
+                Some(token),
+                Some(ActiveChapterAbortGuard {
+                    state: Arc::clone(state),
+                    scoped_id,
+                }),
+            )
+        } else {
+            (state.chapter_load_seq.load(Ordering::Acquire), None, None)
+        };
 
     if crate::services::comics::is_tachibk_url(raw_url.trim()) {
         return Err(AppError::NotFound {
@@ -503,6 +570,7 @@ async fn get_chapter_inner(
                 policy,
                 priority,
                 chapter_seq,
+                primary_cancel_token.clone(),
                 page_sink,
             ),
         )
@@ -603,10 +671,12 @@ async fn get_chapter_inner(
                 return Err(app_err);
             }
         };
-        state
-            .chapters
-            .insert(fetch_url.clone(), Arc::clone(&fetched))
-            .await;
+        if !partial_extract && !fetched.images.is_empty() {
+            state
+                .chapters
+                .insert(fetch_url.clone(), Arc::clone(&fetched))
+                .await;
+        }
         fetched
     };
 
@@ -655,15 +725,39 @@ async fn get_chapter_inner(
     Ok(view)
 }
 
-/// Cancels any in-flight primary chapter scrape (e.g. when the reader unmounts or navigates away).
-pub(crate) fn cancel_chapter_fetches(state: &AppState) {
-    let next_seq = state.chapter_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
-    let _ = state.chapter_cancel_tx.send(next_seq);
+/// Cancels the in-flight primary chapter scrape matching `request_id` (or any active scrape when
+/// `request_id` is `None`). Stale cancellation requests with an older ID are ignored so unordered
+/// IPC cleanups can never abort a newer primary chapter fetch.
+pub(crate) fn cancel_chapter_fetches(state: &AppState, request_id: Option<u64>) {
+    let mut active = state
+        .active_chapter_abort
+        .lock()
+        .expect("active_chapter_abort lock poisoned");
+    if let Some(target_id) = request_id {
+        let matches_active = active
+            .as_ref()
+            .is_some_and(|(active_id, _)| *active_id == target_id);
+        if !matches_active {
+            return;
+        }
+        if let Some((_, token)) = active.take() {
+            token.cancel();
+        }
+        drop(active);
+        let _ = advance_chapter_seq(state);
+        return;
+    }
+
+    if let Some((_, token)) = active.take() {
+        token.cancel();
+    }
+    drop(active);
+    let _ = advance_chapter_seq(state);
 }
 
 async fn wait_until_seq_superseded(rx: &mut tokio::sync::watch::Receiver<u64>, expected_seq: u64) {
     loop {
-        if *rx.borrow() != expected_seq {
+        if *rx.borrow() > expected_seq {
             return;
         }
         if rx.changed().await.is_err() {
@@ -678,6 +772,7 @@ async fn fetch_chapter_respecting_cancel(
     policy: mangacore::HeadlessPolicy,
     priority: ChapterLoadPriority,
     my_seq: u64,
+    scoped_cancel: Option<CancellationToken>,
     page_sink: Arc<dyn Tier3PageSink>,
 ) -> Result<
     Result<
@@ -686,7 +781,11 @@ async fn fetch_chapter_respecting_cancel(
     >,
     AppError,
 > {
-    if state.chapter_load_seq.load(Ordering::Acquire) != my_seq {
+    if state.chapter_load_seq.load(Ordering::Acquire) > my_seq
+        || scoped_cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    {
         return Err(AppError::Cancelled { code: "cancelled" });
     }
 
@@ -695,14 +794,19 @@ async fn fetch_chapter_respecting_cancel(
         ChapterLoadPriority::Prefetch => RequestPriority::Prefetch,
     };
     let mut rx = state.chapter_cancel_tx.subscribe();
-    let cancel_token = CancellationToken::new();
+    let cancel_token = scoped_cancel.unwrap_or_default();
     let cancel_for_watcher = cancel_token.clone();
+    let cancel_for_direct = cancel_token.clone();
 
     tokio::select! {
         biased;
         () = async move {
-            wait_until_seq_superseded(&mut rx, my_seq).await;
-            cancel_for_watcher.cancel();
+            tokio::select! {
+                () = wait_until_seq_superseded(&mut rx, my_seq) => {
+                    cancel_for_watcher.cancel();
+                }
+                () = cancel_for_direct.cancelled() => {}
+            }
         } => Err(AppError::Cancelled { code: "cancelled" }),
         res = state.registry.chapter_with_stream(
             url,
@@ -773,6 +877,16 @@ fn build_chapter_view_with_context(
 }
 
 fn infer_image_ext_and_mime(bytes: &[u8], declared_mime: &str) -> (&'static str, &'static str) {
+    if let Ok(info) = mangacore::inspect_image_bytes(bytes) {
+        return match info.format.mime_type() {
+            "image/png" => ("png", "image/png"),
+            "image/webp" => ("webp", "image/webp"),
+            "image/gif" => ("gif", "image/gif"),
+            "image/avif" => ("avif", "image/avif"),
+            "image/bmp" => ("bmp", "image/bmp"),
+            _ => ("jpg", "image/jpeg"),
+        };
+    }
     if let Some(kind) = infer::get(bytes) {
         return match kind.mime_type() {
             "image/png" => ("png", "image/png"),
@@ -780,7 +894,8 @@ fn infer_image_ext_and_mime(bytes: &[u8], declared_mime: &str) -> (&'static str,
             "image/gif" => ("gif", "image/gif"),
             "image/avif" => ("avif", "image/avif"),
             "image/bmp" => ("bmp", "image/bmp"),
-            _ => ("jpg", "image/jpeg"),
+            "image/jpeg" => ("jpg", "image/jpeg"),
+            _ => ("bin", "application/octet-stream"),
         };
     }
     let lower = declared_mime.to_ascii_lowercase();
@@ -841,90 +956,50 @@ pub(crate) async fn download_reader_image(
     let file_name = format!("{slug}_p{page_num:03}_{ts}.{ext}");
     let byte_len = u64::try_from(bytes.len()).unwrap_or(0);
 
-    #[cfg(target_os = "android")]
-    {
-        let cache_dir = app
-            .path()
-            .app_cache_dir()
-            .unwrap_or_else(|_| state.data_dir.join("tmp"));
-        let nonce: u64 = rand::random();
-        let tmp_path = cache_dir.join(format!("rtmaga_img_{nonce:016x}.{ext}"));
-        let tmp_for_write = tmp_path.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            if let Some(parent) = tmp_for_write.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| AppError::Internal {
-                    message: format!("failed to prepare image cache dir: {e}"),
-                })?;
-            }
-            std::fs::write(&tmp_for_write, &bytes).map_err(|e| AppError::Internal {
-                message: format!("failed to stage image for gallery: {e}"),
-            })
-        })
-        .await
-        .map_err(|e| AppError::Internal {
-            message: format!("image stage worker failed: {e}"),
-        })??;
-
-        let res = crate::android_env::save_image_to_gallery(app, &tmp_path, &file_name, mime);
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        let reply = res?;
-        Ok(SavedImageOutcome {
-            saved_path: reply.saved_path,
-            file_name,
-            bytes: byte_len,
-        })
-    }
-
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = mime;
-        let base_dir = app
-            .path()
-            .picture_dir()
-            .or_else(|_| app.path().download_dir())
-            .or_else(|_| app.path().app_local_data_dir())
-            .map_err(|e| AppError::Internal {
-                message: format!("failed to resolve Pictures/Downloads directory: {e}"),
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| state.data_dir.join("tmp"));
+    let nonce: u64 = rand::random();
+    let tmp_path = cache_dir.join(format!("rtmaga_img_{nonce:016x}.{ext}"));
+    let tmp_for_write = tmp_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+        if let Some(parent) = tmp_for_write.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| AppError::Internal {
+                message: format!("failed to prepare image cache dir: {e}"),
             })?;
-        let target_dir = base_dir.join("RtMaga");
-        let dest_path = target_dir.join(&file_name);
-        let dest_for_write = dest_path.clone();
-
-        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            std::fs::create_dir_all(&target_dir).map_err(|e| AppError::Internal {
-                message: format!("failed to create Pictures/RtMaga folder: {e}"),
-            })?;
-            let nonce: u64 = rand::random();
-            let tmp = dest_for_write.with_extension(format!("{ext}.tmp.{nonce:08x}"));
-            if let Err(err) = std::fs::write(&tmp, &bytes) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(AppError::Internal {
-                    message: format!("failed to write image file: {err}"),
-                });
-            }
-            if let Err(err) = std::fs::rename(&tmp, &dest_for_write) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(AppError::Internal {
-                    message: format!("failed to finalize saved image: {err}"),
-                });
-            }
-            Ok(())
+        }
+        std::fs::write(&tmp_for_write, &bytes).map_err(|e| AppError::Internal {
+            message: format!("failed to stage image for gallery: {e}"),
         })
-        .await
-        .map_err(|e| AppError::Internal {
-            message: format!("image save worker failed: {e}"),
-        })??;
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        message: format!("image stage worker failed: {e}"),
+    })??;
 
-        let display_path = dest_path
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
-            .to_owned();
-        Ok(SavedImageOutcome {
-            saved_path: display_path,
-            file_name,
-            bytes: byte_len,
-        })
-    }
+    let app_handle = app.clone();
+    let tmp_for_save = tmp_path.clone();
+    let file_name_for_save = file_name.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::android_env::save_image_to_gallery(
+            &app_handle,
+            &tmp_for_save,
+            &file_name_for_save,
+            mime,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        message: format!("gallery save worker failed: {e}"),
+    })?;
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    let reply = res?;
+    Ok(SavedImageOutcome {
+        saved_path: reply.saved_path,
+        file_name,
+        bytes: byte_len,
+    })
 }
 
 /// Persists a reader page image as the cover for `manga_id`, caching it persistently in the
@@ -1182,6 +1257,8 @@ mod tests {
             prev: None,
             next: None,
             manga_url: None,
+            is_partial: false,
+            has_signed_urls: false,
         };
         let ctx = StoredChapterContext {
             manga_id: Some(77),

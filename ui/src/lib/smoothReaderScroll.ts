@@ -15,8 +15,6 @@ export const WHEEL_DELTA_PIXEL = 0;
 export const WHEEL_DELTA_LINE = 1;
 export const WHEEL_DELTA_PAGE = 2;
 
-export type HorizontalReadingDirection = "ltr" | "rtl";
-
 export interface WheelDeltaInput {
   deltaX: number;
   deltaY: number;
@@ -78,17 +76,6 @@ export interface VerticalDimInput {
   dimLevel: number;
   focalFraction?: number;
   focalBandHalfFraction?: number;
-  fadeRangeFraction?: number;
-}
-
-export interface HorizontalDimInput {
-  /** Signed or unsigned screen-space px offset from viewport center to slide center. */
-  offsetFromCenterPx: number;
-  /** Stride/width in px representing one full slide away from center. */
-  stridePx: number;
-  dimEnabled: boolean;
-  dimLevel: number;
-  deadzoneFraction?: number;
   fadeRangeFraction?: number;
 }
 
@@ -156,53 +143,6 @@ export function normalizeWheelDelta(input: WheelDeltaInput): NormalizedWheelDelt
 }
 
 /**
- * Maps a normalized wheel delta to signed reading progression in Horizontal mode:
- * - Positive = advance forward (Next page/group, +1)
- * - Negative = go backward (Previous page/group, -1)
- *
- * Vertical wheel (`|dy| >= |dx|`) always maps scrolling down (`dy > 0`) to forward (+).
- * Horizontal wheel/trackpad (`|dx| > |dy|`) respects reading direction (LTR vs RTL).
- */
-export function resolveHorizontalWheelProgress(
-  delta: Pick<NormalizedWheelDelta, "dx" | "dy">,
-  direction: HorizontalReadingDirection
-): number {
-  const dx = finiteOrZero(delta.dx);
-  const dy = finiteOrZero(delta.dy);
-  if (Math.abs(dy) >= Math.abs(dx)) {
-    return dy;
-  }
-  return direction === "rtl" ? -dx : dx;
-}
-
-/**
- * Maps horizontal-mode keyboard navigation keys to a reading step (`1` = next, `-1` = prev, `0` = none),
- * strictly honoring LTR vs RTL for `ArrowLeft` / `ArrowRight`.
- */
-export function resolveHorizontalKeyStep(
-  key: string,
-  direction: HorizontalReadingDirection,
-  shiftKey = false
-): -1 | 0 | 1 {
-  if (key === "ArrowLeft") {
-    return direction === "rtl" ? 1 : -1;
-  }
-  if (key === "ArrowRight") {
-    return direction === "rtl" ? -1 : 1;
-  }
-  if (key === "PageDown") {
-    return 1;
-  }
-  if (key === "PageUp") {
-    return -1;
-  }
-  if (key === " ") {
-    return shiftKey ? -1 : 1;
-  }
-  return 0;
-}
-
-/**
  * Maps user navigation speed (`1..=10`) to frame-rate-independent exponential decay
  * rate `lambda` (s^-1) for vertical smooth scrolling.
  */
@@ -210,15 +150,6 @@ export function computeScrollDecayLambda(navigationSpeed: number, isTrackpad = f
   const s = clamp(Math.round(finiteOrZero(navigationSpeed) || 5), 1, 10);
   const baseLambda = 10.5 + (s - 1) * 1.1;
   return isTrackpad ? Math.max(28, baseLambda * 2.0) : baseLambda;
-}
-
-/**
- * Maps user navigation speed (`1..=10`) to critically-damped spring angular frequency
- * `omega` (rad/s) for horizontal slide transitions.
- */
-export function computeHorizontalSpringOmega(navigationSpeed: number): number {
-  const s = clamp(Math.round(finiteOrZero(navigationSpeed) || 5), 1, 10);
-  return 13.5 + (s - 1) * 1.15;
 }
 
 /**
@@ -402,32 +333,6 @@ export function computeVerticalDynamicDim(input: VerticalDimInput): DynamicDimRe
 
   const fadeRangePx = Math.max(80, input.viewportHeight * fadeRangeFrac);
   const normalizedDistance = clamp(distPx / fadeRangePx, 0, 1);
-  const maxDim = (clamp(input.dimLevel, 0, 100) / 100) * 0.85;
-  const overlayOpacity = Number((maxDim * smoothstep01(normalizedDistance)).toFixed(4));
-  const brightness = Number((1 - overlayOpacity).toFixed(4));
-
-  return {
-    normalizedDistance: Number(normalizedDistance.toFixed(4)),
-    brightness,
-    overlayOpacity,
-  };
-}
-
-/**
- * Computes continuous brightness & scrim opacity for a horizontal slide based on its
- * live screen-space offset from viewport center.
- */
-export function computeHorizontalDynamicDim(input: HorizontalDimInput): DynamicDimResult {
-  if (!input.dimEnabled || input.dimLevel <= 0 || input.stridePx <= 0) {
-    return { normalizedDistance: 0, brightness: 1, overlayOpacity: 0 };
-  }
-
-  const absOffset = Math.abs(finiteOrZero(input.offsetFromCenterPx));
-  const stride = Math.max(1, finiteOrZero(input.stridePx));
-  const deadzone = stride * clamp(input.deadzoneFraction ?? 0.04, 0, 0.25);
-  const fadeRange = Math.max(1, stride * clamp(input.fadeRangeFraction ?? 0.82, 0.1, 1.5));
-
-  const normalizedDistance = clamp((absOffset - deadzone) / fadeRange, 0, 1);
   const maxDim = (clamp(input.dimLevel, 0, 100) / 100) * 0.85;
   const overlayOpacity = Number((maxDim * smoothstep01(normalizedDistance)).toFixed(4));
   const brightness = Number((1 - overlayOpacity).toFixed(4));
@@ -646,142 +551,6 @@ export function createVerticalSmoothScroller(
       const pos = hooks.getPosition();
       stopLoop();
       state = { current: pos, target: pos, active: false };
-    },
-
-    isActive() {
-      return state.active && rafId !== null;
-    },
-
-    getState() {
-      return { ...state };
-    },
-  };
-}
-
-export interface HorizontalSpringTrackHooks {
-  onFrame: (position: number, active: boolean) => void;
-  isReducedMotion?: () => boolean;
-  isBlocked?: () => boolean;
-  raf?: (cb: (ts: number) => void) => number;
-  cancelRaf?: (id: number) => void;
-  now?: () => number;
-}
-
-export interface HorizontalSpringTrack {
-  animateTo: (
-    targetX: number,
-    opts?: { omega?: number; reducedMotion?: boolean; immediate?: boolean }
-  ) => void;
-  snapTo: (x: number) => void;
-  cancel: () => void;
-  isActive: () => boolean;
-  getState: () => SpringScrollState;
-}
-
-/**
- * Stateful rAF horizontal track spring controller built on `stepCriticallyDampedSpring`.
- * Drives GPU `translate3d(x, 0, 0)` smoothly across wheel/keyboard/drag transitions with
- * instant interruption and zero-drift snapping on resize/chapter switch/reduced motion.
- */
-export function createHorizontalSpringTrack(
-  hooks: HorizontalSpringTrackHooks
-): HorizontalSpringTrack {
-  const scheduleRaf =
-    hooks.raf ??
-    ((cb: (ts: number) => void) =>
-      typeof window !== "undefined" ? window.requestAnimationFrame(cb) : 0);
-  const clearRaf =
-    hooks.cancelRaf ??
-    ((id: number) => {
-      if (typeof window !== "undefined") window.cancelAnimationFrame(id);
-    });
-  const getNow =
-    hooks.now ??
-    (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
-
-  let rafId: number | null = null;
-  let lastTs = 0;
-  let activeOmega = 18;
-  let state: SpringScrollState = { position: 0, velocity: 0, target: 0, active: false };
-
-  const stopRaf = () => {
-    if (rafId !== null) {
-      clearRaf(rafId);
-      rafId = null;
-    }
-  };
-
-  const tick = (ts: number) => {
-    rafId = null;
-    if (!state.active || hooks.isBlocked?.()) {
-      stopRaf();
-      state = { ...state, velocity: 0, active: false };
-      hooks.onFrame(state.position, false);
-      return;
-    }
-
-    const dtMs = lastTs > 0 ? Math.max(0, ts - lastTs) : 16.67;
-    lastTs = ts;
-
-    const reduced = Boolean(hooks.isReducedMotion?.());
-    const next = stepCriticallyDampedSpring(state, {
-      dtMs,
-      omega: activeOmega,
-      reducedMotion: reduced,
-    });
-
-    state = next;
-    hooks.onFrame(next.position, next.active);
-
-    if (next.active) {
-      rafId = scheduleRaf(tick);
-    }
-  };
-
-  return {
-    animateTo(targetX, opts = {}) {
-      const target = finiteOrZero(targetX);
-      const reduced = opts.reducedMotion ?? Boolean(hooks.isReducedMotion?.());
-      if (opts.omega !== undefined && Number.isFinite(opts.omega)) {
-        activeOmega = Math.max(1, opts.omega);
-      }
-
-      if (opts.immediate || reduced || hooks.isBlocked?.()) {
-        stopRaf();
-        state = { position: target, velocity: 0, target, active: false };
-        hooks.onFrame(target, false);
-        return;
-      }
-
-      if (Math.abs(target - state.position) <= 0.4 && Math.abs(state.velocity) <= 2.0) {
-        stopRaf();
-        state = { position: target, velocity: 0, target, active: false };
-        hooks.onFrame(target, false);
-        return;
-      }
-
-      state = {
-        position: state.position,
-        velocity: state.velocity,
-        target,
-        active: true,
-      };
-      if (rafId === null) {
-        lastTs = getNow();
-        rafId = scheduleRaf(tick);
-      }
-    },
-
-    snapTo(x) {
-      const safeX = finiteOrZero(x);
-      stopRaf();
-      state = { position: safeX, velocity: 0, target: safeX, active: false };
-      hooks.onFrame(safeX, false);
-    },
-
-    cancel() {
-      stopRaf();
-      state = { ...state, velocity: 0, target: state.position, active: false };
     },
 
     isActive() {

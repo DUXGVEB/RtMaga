@@ -37,8 +37,7 @@ use crate::services::comics::zip_epub::{
 
 pub(crate) use importer::{
     append_comic_staging_chunk, begin_comic_staging, delete_local_files_for_manga,
-    finish_comic_staging_import, import_comic_paths, load_local_chapter,
-    pick_and_import_comics_windows, read_local_page_bytes,
+    finish_comic_staging_import, import_comic_paths, load_local_chapter, read_local_page_bytes,
 };
 pub(crate) use tachibk::{
     TachibkBackupPreview, TachibkImportReport, TachibkImportRequest, detect_tachibk_paths,

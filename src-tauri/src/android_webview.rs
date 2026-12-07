@@ -5,7 +5,6 @@
 //! into [`mangacore::Tier3PageSink`], syncing cookies into [`mangacore::HttpClient`], and deleting
 //! staging temp directories unconditionally on exit.
 
-#[cfg(target_os = "android")]
 mod imp {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -320,11 +319,21 @@ mod imp {
                                         .and_then(serde_json::Value::as_u64)
                                         .and_then(|n| usize::try_from(n).ok())
                                         .filter(|n| *n > 0);
+                                    let capture_kind = match ev
+                                        .get("captureKind")
+                                        .and_then(serde_json::Value::as_str)
+                                    {
+                                        Some("element_screenshot") => {
+                                            mangacore::PageCaptureKind::ElementScreenshot
+                                        }
+                                        _ => mangacore::PageCaptureKind::CanvasWebp,
+                                    };
                                     let page = StreamedCanvasPage {
                                         page_index: idx,
                                         total_hint,
                                         webp_bytes: Bytes::from(bytes),
                                         mime_type: info.format.mime_type().to_owned(),
+                                        capture_kind,
                                     };
                                     if sink.on_canvas_page(page).await.is_ok() {
                                         canvas_pages_streamed += 1;
@@ -416,6 +425,10 @@ mod imp {
                 canvas_pages_streamed,
                 partial,
                 canvas_selector_detected,
+                captured_image_urls: Vec::new(),
+                layout_dom_images: Vec::new(),
+                harvested_user_agent: None,
+                access_gate_detected: None,
             })
         }
 
@@ -437,5 +450,4 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "android")]
 pub(crate) use imp::{AndroidWebViewBackend, init_plugin};

@@ -127,7 +127,6 @@
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
     transform: translate3d(0, 0, 0) scale(1, 1);
     transform-origin: left center;
-    will-change: transform;
     transition:
       transform 280ms var(--ease-spring, cubic-bezier(0.34, 1.4, 0.64, 1)),
       opacity 160ms ease;

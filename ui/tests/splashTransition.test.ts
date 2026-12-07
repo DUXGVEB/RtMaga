@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  BRAND_WORDMARK_DURATION_MS,
+  BRAND_WORDMARK_EASING,
+  BRAND_WORDMARK_KEYFRAMES,
   computeSplashFlipGeometry,
   createSplashReadyGate,
   formatSplashFlightTransform,
@@ -30,6 +33,11 @@ test("SPLASH_TIMING and SPLASH_EASING stay within choreography budgets", () => {
   assert.ok(SPLASH_TIMING.reducedFadeMs <= 150);
   assert.ok(SPLASH_TIMING.failsafeTimeoutMs <= 2000);
   assert.equal(SPLASH_EASING.flight, "cubic-bezier(0.22, 1, 0.36, 1)");
+  assert.equal(BRAND_WORDMARK_DURATION_MS, 380);
+  assert.equal(BRAND_WORDMARK_EASING, SPLASH_EASING.flight);
+  assert.equal(BRAND_WORDMARK_KEYFRAMES.length, 3);
+  assert.equal(BRAND_WORDMARK_KEYFRAMES[0].opacity, 0);
+  assert.equal(BRAND_WORDMARK_KEYFRAMES[2].opacity, 1);
 });
 
 test("computeSplashFlipGeometry computes exact center-to-center dx, dy, and uniform scale", () => {

@@ -17,12 +17,13 @@
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/Theme.rtmaga"
+        android:extractNativeLibs="true"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|density|fontScale|layoutDirection"
             android:resizeableActivity="true"
             android:supportsPictureInPicture="false"
-            android:launchMode="singleTask"
+            android:launchMode="singleTop"
             android:label="@string/main_activity_title"
             android:name=".MainActivity"
             android:exported="true">
@@ -46,7 +47,6 @@
             <intent-filter>
                 <action android:name="com.rtmaga.reader.action.READING_RESUME" />
                 <action android:name="com.rtmaga.reader.action.READING_OPEN_POPUP" />
-                <action android:name="com.rtmaga.reader.action.READING_TIMEOUT_DISMISS" />
                 <action android:name="com.rtmaga.reader.action.READING_DISMISS" />
             </intent-filter>
         </receiver>

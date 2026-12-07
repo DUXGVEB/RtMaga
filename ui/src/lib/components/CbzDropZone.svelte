@@ -1,16 +1,13 @@
 <script lang="ts">
-  import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
   import { ChevronDown, FileArchive, FolderOpen, Upload } from "lucide-svelte";
   import { onMount } from "svelte";
   import { api, formatAppError } from "../api";
   import {
     BROWSER_FILE_ACCEPT,
-    COMIC_DIALOG_FILTERS,
     isBackupFilename,
     shouldUploadBrowserFile,
   } from "../comicFormats";
-  import { backdropFade, badgePop, popoverPop, pressable } from "../motion";
+  import { badgePop, popoverPop, pressable } from "../motion";
   import { libraryCache } from "../stores/libraryCache.svelte";
   import { router } from "../stores/router.svelte";
   import { settingsStore } from "../stores/settings.svelte";
@@ -32,35 +29,16 @@
   } = $props();
 
   let importing = $state(false);
-  let dragOver = $state(false);
   let menuOpen = $state(false);
-  let platform = $state<"windows" | "android" | "other">("windows");
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let folderInputEl = $state<HTMLInputElement | null>(null);
   let menuRootEl = $state<HTMLDivElement | null>(null);
   let backupPreview = $state<TachibkBackupPreview | null>(null);
 
   const t = $derived(settingsStore.t);
-
   const importMangaLabel = $derived(() => t.importMangaBtn);
-
   const importFilesLabel = $derived(() => t.importFilesOption || t.cbzPickBtn);
-
   const importFolderLabel = $derived(() => t.importFolderOption || t.cbzPickFolderBtn);
-
-  const localizedDialogFilters = $derived.by(() => {
-    const names = [
-      t.cbzFilterAll,
-      t.cbzFilterBackups,
-      t.cbzFilterArchives,
-      t.cbzFilterDocs,
-      t.cbzFilterImages,
-    ];
-    return COMIC_DIALOG_FILTERS.map((flt, idx) => ({
-      name: names[idx] ?? flt.name,
-      extensions: flt.extensions,
-    }));
-  });
 
   function showImportError(err: unknown) {
     const formatted = formatAppError(err, settingsStore.value.language);
@@ -72,9 +50,6 @@
   }
 
   onMount(() => {
-    let unlisten: (() => void) | null = null;
-    let disposed = false;
-
     const unregisterBack = router.registerBackInterceptor(() => {
       if (menuOpen) {
         menuOpen = false;
@@ -91,56 +66,11 @@
       menuOpen = false;
     };
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && menuOpen) {
-        menuOpen = false;
-      }
-    };
-
     document.addEventListener("pointerdown", onDocPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-
-    void api
-      .getPlatform()
-      .then((p) => {
-        if (!disposed) platform = p;
-      })
-      .catch(() => {});
-
-    void (async () => {
-      try {
-        const fn = await getCurrentWindow().onDragDropEvent((event) => {
-          if (disposed || importing) return;
-          if (event.payload.type === "over" || event.payload.type === "enter") {
-            dragOver = true;
-          } else if (event.payload.type === "leave") {
-            dragOver = false;
-          } else if (event.payload.type === "drop") {
-            dragOver = false;
-            const droppedPaths = event.payload.paths.filter((p) => p.trim().length > 0);
-            if (droppedPaths.length > 0) {
-              // Hand all dropped files & folders to Rust magic-byte detection so mislabeled
-              // archives (e.g. a RAR named .cbz) and chapter/series folders import seamlessly.
-              void importDroppedPaths(droppedPaths);
-            }
-          }
-        });
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      } catch {
-        // Non-Tauri preview or unsupported platform: file picker buttons still work.
-      }
-    })();
 
     return () => {
-      disposed = true;
       unregisterBack();
       document.removeEventListener("pointerdown", onDocPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-      if (unlisten) unlisten();
     };
   });
 
@@ -151,40 +81,6 @@
       onImported(manga);
     } else {
       router.goManga(manga.id);
-    }
-  }
-
-  async function importDroppedPaths(paths: string[]) {
-    if (importing || paths.length === 0) return;
-    menuOpen = false;
-    importing = true;
-    try {
-      let backupPaths: string[] = [];
-      if (!compact) {
-        backupPaths = await api.detectTachibkPaths(paths).catch(() => []);
-      }
-
-      const backupSet = new Set(backupPaths);
-      const comicPaths = paths.filter((p) => !backupSet.has(p));
-
-      if (comicPaths.length > 0) {
-        const manga = await api.importCbzPaths(comicPaths, targetMangaId);
-        if (backupPaths.length > 0) {
-          libraryCache.invalidate();
-          toasts.push(t.cbzImportedToast(manga.title, manga.chapters.length), "success", 3000);
-        } else {
-          await finishImport(manga);
-        }
-      }
-
-      if (backupPaths.length > 0) {
-        const preview = await api.previewTachibkBackup(backupPaths[0]);
-        backupPreview = preview;
-      }
-    } catch (err) {
-      showImportError(err);
-    } finally {
-      importing = false;
     }
   }
 
@@ -200,66 +96,16 @@
     onBackupImported?.(report);
   }
 
-  function normalizeDialogSelection(selected: string | string[] | null): string[] {
-    if (!selected) return [];
-    return Array.isArray(selected) ? selected.filter((p) => p.trim().length > 0) : [selected];
-  }
-
-  async function handlePickFilesClick() {
+  function handlePickFilesClick() {
     menuOpen = false;
     if (importing) return;
-    if (platform !== "android") {
-      try {
-        const picked = await openNativeDialog({
-          multiple: true,
-          directory: false,
-          filters: localizedDialogFilters,
-        });
-        const paths = normalizeDialogSelection(picked);
-        if (paths.length > 0) {
-          await importDroppedPaths(paths);
-        }
-        return;
-      } catch {
-        // Fallback to native Win32 picker command if dialog plugin is unavailable.
-        if (platform === "windows") {
-          importing = true;
-          try {
-            const manga = await api.pickAndImportCbz(targetMangaId);
-            if (manga) {
-              await finishImport(manga);
-            }
-          } catch (err) {
-            showImportError(err);
-          } finally {
-            importing = false;
-          }
-          return;
-        }
-      }
-    }
     fileInputEl?.click();
   }
 
-  async function handlePickFolderClick(e?: MouseEvent) {
+  function handlePickFolderClick(e?: MouseEvent) {
     e?.stopPropagation();
     menuOpen = false;
     if (importing) return;
-    if (platform !== "android") {
-      try {
-        const picked = await openNativeDialog({
-          multiple: true,
-          directory: true,
-        });
-        const paths = normalizeDialogSelection(picked);
-        if (paths.length > 0) {
-          await importDroppedPaths(paths);
-        }
-        return;
-      } catch {
-        // Fall through to WebView folder input if native dialog unavailable.
-      }
-    }
     folderInputEl?.click();
   }
 
@@ -329,7 +175,7 @@
       type="button"
       use:pressable
       disabled={importing}
-      onclick={() => void handlePickFilesClick()}
+      onclick={handlePickFilesClick}
       class="btn-3d btn-3d-subtle inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold disabled:opacity-55"
       style="background-color: var(--accent-soft); border-color: var(--accent); color: var(--accent);"
     >
@@ -346,7 +192,7 @@
         <button
           type="button"
           use:pressable
-          onclick={(e) => void handlePickFolderClick(e)}
+          onclick={(e) => handlePickFolderClick(e)}
           class="btn-3d btn-3d-surface inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium"
           title={t.cbzPickFolderBtn}
         >
@@ -357,7 +203,6 @@
     {/if}
   </div>
 {:else}
-  <!-- Compact 3D "Import Manga" button matching the exact size/elevation of Home's "Random" button -->
   <div bind:this={menuRootEl} class="relative inline-flex">
     <button
       type="button"
@@ -396,7 +241,7 @@
           type="button"
           role="menuitem"
           use:pressable
-          onclick={() => void handlePickFilesClick()}
+          onclick={handlePickFilesClick}
           class="btn-3d btn-3d-subtle flex min-h-[38px] w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-xs font-semibold"
           style="background-color: var(--surface); border-color: transparent;"
         >
@@ -407,7 +252,7 @@
           type="button"
           role="menuitem"
           use:pressable
-          onclick={(e) => void handlePickFolderClick(e)}
+          onclick={(e) => handlePickFolderClick(e)}
           class="btn-3d btn-3d-subtle flex min-h-[38px] w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-xs font-semibold"
           style="background-color: var(--surface); border-color: transparent;"
         >
@@ -417,29 +262,6 @@
       </div>
     {/if}
   </div>
-
-  <!-- Full-viewport subtle drag-and-drop overlay rendered ONLY while actively dragging files -->
-  {#if dragOver}
-    <div
-      transition:backdropFade|local={{ duration: 130 }}
-      class="pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-5"
-      style="background-color: rgba(8, 8, 12, 0.44);"
-      aria-hidden="true"
-    >
-      <div
-        class="flex flex-col items-center gap-3 rounded-3xl border-2 border-dashed px-10 py-8 text-center shadow-2xl"
-        style="background-color: var(--surface); border-color: var(--accent); color: var(--text);"
-      >
-        <div
-          class="flex h-12 w-12 items-center justify-center rounded-2xl"
-          style="background-color: var(--accent-soft); color: var(--accent);"
-        >
-          <FileArchive size={24} />
-        </div>
-        <div class="text-sm font-bold">{importMangaLabel()}</div>
-      </div>
-    </div>
-  {/if}
 {/if}
 
 <TachibkImportModal

@@ -9,7 +9,7 @@ and logos in the **RtMaga** repository and **Official Builds** (targeting
 works owned by:
 
 - **Copyright Notice:** `Copyright (c) 2025-2026 RtMaga (DUXGVEB). All rights reserved.`
-- **Official Repository:** `https://github.com/DUXGVEB/Rt-Maga`
+- **Official Repository:** `https://github.com/DUXGVEB/RtMaga`
 
 Original RtMaga materials include, without limitation:
 - Rust core source-parsing, detection, diagnostic, and resolver engine

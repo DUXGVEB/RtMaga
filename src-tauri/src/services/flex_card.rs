@@ -1,22 +1,15 @@
 // Copyright (c) 2025-2026 RtMaga (DUXGVEB). Source-available, not Open Source.
 // See LICENSE and COPYRIGHT.md in the repository root for permitted uses and restrictions.
 
-//! Manga Flex Share Card backend service: native PNG media save (Windows save dialog / Pictures
-//! fallback, Android `MediaStore` via `FlexSharePlugin`), native clipboard image handoff
-//! (Windows `arboard`, Android `FileProvider` URI), and Android share-sheet intent dispatch.
+//! Manga Flex Share Card backend service: native Android PNG media save (`MediaStore` via
+//! `FlexSharePlugin`), clipboard image handoff (`FileProvider` URI), and share-sheet intent dispatch.
 
-#[cfg(not(target_os = "android"))]
-use std::borrow::Cow;
-use std::path::Path;
-#[cfg(target_os = "android")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
-#[cfg(not(target_os = "android"))]
-use tauri::Manager;
 use tauri::ipc::{InvokeBody, Request};
 
 use crate::error::AppError;
@@ -26,9 +19,6 @@ const MAX_MEDIA_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Hard ceiling for metadata JSON header inside raw binary IPC media envelopes.
 const MAX_ENVELOPE_META_BYTES: usize = 16 * 1024;
-
-/// PNG 8-byte magic header.
-const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// Verified media format supported by Flex Card save, share & clipboard actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +101,6 @@ struct FlexMediaJsonPayload {
 }
 
 /// RAII cleanup guard that deletes a temporary cache file on drop unless disarmed.
-#[cfg(target_os = "android")]
 #[derive(Debug)]
 struct TempMediaGuard {
     path: PathBuf,
@@ -155,12 +144,13 @@ pub(crate) fn validate_flex_media_bytes(
         });
     }
 
-    let kind = if bytes.len() >= PNG_MAGIC.len() && bytes[..PNG_MAGIC.len()] == PNG_MAGIC {
-        FlexMediaKind::Png
-    } else {
-        return Err(AppError::InvalidImageFormat {
-            message: "Flex Card media must be a valid PNG image".to_owned(),
-        });
+    let kind = match mangacore::inspect_image_bytes(bytes) {
+        Ok(info) if info.format == mangacore::DetectedImageFormat::Png => FlexMediaKind::Png,
+        _ => {
+            return Err(AppError::InvalidImageFormat {
+                message: "Flex Card media must be a valid complete PNG image".to_owned(),
+            });
+        }
     };
 
     let norm_mime = declared_mime.trim().to_ascii_lowercase();
@@ -354,271 +344,37 @@ pub(crate) async fn save_flex_card_media(
     request: &Request<'_>,
 ) -> Result<FlexCardMediaSaveResult, AppError> {
     let media = parse_media_request(request)?;
-
-    #[cfg(target_os = "android")]
-    {
-        save_media_android(app, media).await
-    }
-
-    #[cfg(not(target_os = "android"))]
-    {
-        save_media_desktop(app, media).await
-    }
+    save_media_android(app, media).await
 }
 
-/// Copies a rendered Flex Card PNG to the native OS clipboard.
-///
-/// - On Desktop (Windows): PNGs are decoded off-runtime and placed directly as native RGBA image
-///   data via `arboard`.
-/// - On Android: writes bytes into app cache and delegates to `FlexSharePlugin.copyImageToClipboard`
-///   which exposes a `FileProvider` `content://` URI via `ClipData.newUri`.
+/// Copies a rendered Flex Card PNG to the Android clipboard via `FlexSharePlugin.copyImageToClipboard`
+/// (`FileProvider` `content://` URI via `ClipData.newUri`).
 ///
 /// # Errors
 ///
 /// Returns [`AppError`] if the payload is invalid or clipboard handoff fails.
 pub(crate) async fn copy_flex_card_to_clipboard(
-    #[cfg_attr(
-        not(target_os = "android"),
-        expect(
-            unused_variables,
-            reason = "desktop clipboard writes RGBA directly without app paths"
-        )
-    )]
     app: &AppHandle,
     request: &Request<'_>,
 ) -> Result<FlexCardClipboardResult, AppError> {
     let media = parse_media_request(request)?;
-
-    #[cfg(target_os = "android")]
-    {
-        copy_clipboard_android(app, media).await
-    }
-
-    #[cfg(not(target_os = "android"))]
-    {
-        copy_clipboard_desktop(media).await
-    }
+    copy_clipboard_android(app, media).await
 }
 
-/// Shares a rendered Flex Card PNG via native OS share sheet on Android
-/// (`Intent.ACTION_SEND` + `FileProvider`), falling back to native clipboard handoff on desktop.
+/// Shares a rendered Flex Card PNG via the Android share sheet (`Intent.ACTION_SEND` + `FileProvider`).
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] if the payload is invalid or native share/clipboard handoff fails.
+/// Returns [`AppError`] if the payload is invalid or native share handoff fails.
 pub(crate) async fn share_flex_card_media(
-    #[cfg_attr(
-        not(target_os = "android"),
-        expect(
-            unused_variables,
-            reason = "desktop fallback writes RGBA directly to clipboard"
-        )
-    )]
     app: &AppHandle,
     request: &Request<'_>,
 ) -> Result<FlexCardShareResult, AppError> {
     let media = parse_media_request(request)?;
-
-    #[cfg(target_os = "android")]
-    {
-        share_media_android(app, media).await
-    }
-
-    #[cfg(not(target_os = "android"))]
-    {
-        let clip = copy_clipboard_desktop(media).await?;
-        Ok(FlexCardShareResult {
-            shared: clip.copied,
-            mime_type: clip.mime_type,
-            mode: "desktop_clipboard".to_owned(),
-            bytes: clip.bytes,
-        })
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn write_file_atomically(dest: &Path, ext: &str, bytes: &[u8]) -> Result<(), AppError> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| AppError::Internal {
-            message: format!("failed to prepare destination folder: {err}"),
-        })?;
-    }
-    let nonce: u64 = rand::random();
-    let tmp = dest.with_extension(format!("{ext}.tmp.{nonce:08x}"));
-    if let Err(err) = std::fs::write(&tmp, bytes) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(AppError::Internal {
-            message: format!("failed to write Flex Card file: {err}"),
-        });
-    }
-    if let Err(err) = std::fs::rename(&tmp, dest) {
-        if dest.exists() {
-            let _ = std::fs::remove_file(dest);
-            if let Err(retry_err) = std::fs::rename(&tmp, dest) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(AppError::Internal {
-                    message: format!("failed to replace destination file: {retry_err}"),
-                });
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(AppError::Internal {
-                message: format!("failed to finalize Flex Card file: {err}"),
-            });
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "android"))]
-async fn save_media_desktop(
-    app: &AppHandle,
-    media: FlexMediaInput,
-) -> Result<FlexCardMediaSaveResult, AppError> {
-    use tauri_plugin_dialog::DialogExt;
-
-    let default_name = media.file_name.clone();
-    let filter_label = match media.kind {
-        FlexMediaKind::Png => "PNG Image",
-    };
-    let ext = media.kind.extension();
-
-    let default_dir = app.path().picture_dir().ok().map(|p| p.join("RtMaga"));
-    if let Some(ref dir) = default_dir {
-        let _ = std::fs::create_dir_all(dir);
-    }
-
-    let app_clone = app.clone();
-    let chosen = tokio::task::spawn_blocking(move || {
-        let mut dialog = app_clone
-            .dialog()
-            .file()
-            .set_file_name(&default_name)
-            .add_filter(filter_label, &[ext]);
-        if let Some(ref dir) = default_dir
-            && dir.is_dir()
-        {
-            dialog = dialog.set_directory(dir);
-        }
-        dialog.blocking_save_file()
-    })
-    .await
-    .map_err(|err| AppError::Internal {
-        message: format!("save file dialog task failed: {err}"),
-    })?;
-
-    let Some(file_path_enum) = chosen else {
-        return Ok(FlexCardMediaSaveResult {
-            saved: false,
-            cancelled: true,
-            file_name: media.file_name,
-            saved_path: None,
-            uri: None,
-            bytes: 0,
-        });
-    };
-
-    let dest_path = file_path_enum
-        .into_path()
-        .map_err(|err| AppError::Internal {
-            message: format!("failed to resolve chosen save destination: {err}"),
-        })?;
-
-    let byte_len = media.bytes.len();
-    let dest_for_write = dest_path.clone();
-    let final_ext = media.kind.extension().to_owned();
-    tokio::task::spawn_blocking(move || {
-        write_file_atomically(&dest_for_write, &final_ext, &media.bytes)
-    })
-    .await
-    .map_err(|err| AppError::Internal {
-        message: format!("Flex Card save worker failed: {err}"),
-    })??;
-
-    let display_path = dest_path
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_owned();
-    let saved_file_name = dest_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map_or(media.file_name, str::to_owned);
-
-    Ok(FlexCardMediaSaveResult {
-        saved: true,
-        cancelled: false,
-        file_name: saved_file_name,
-        saved_path: Some(display_path),
-        uri: None,
-        bytes: byte_len,
-    })
-}
-
-#[cfg(not(target_os = "android"))]
-fn set_rgba_clipboard(
-    clipboard: &mut arboard::Clipboard,
-    bytes: Vec<u8>,
-    format: image::ImageFormat,
-) -> Result<String, AppError> {
-    let decoded = image::load_from_memory_with_format(&bytes, format)
-        .map_err(|err| AppError::InvalidImageFormat {
-            message: format!("failed to decode Flex Card image for clipboard: {err}"),
-        })?
-        .into_rgba8();
-    // Free compressed PNG/GIF buffer immediately before allocating OS clipboard bitmap memory.
-    drop(bytes);
-
-    let width = usize::try_from(decoded.width()).map_err(|_| AppError::Internal {
-        message: "clipboard image width overflow".to_owned(),
-    })?;
-    let height = usize::try_from(decoded.height()).map_err(|_| AppError::Internal {
-        message: "clipboard image height overflow".to_owned(),
-    })?;
-    clipboard
-        .set_image(arboard::ImageData {
-            width,
-            height,
-            bytes: Cow::Owned(decoded.into_raw()),
-        })
-        .map_err(|err| AppError::Internal {
-            message: format!("failed to write image to clipboard: {err}"),
-        })?;
-    Ok("image_rgba".to_owned())
-}
-
-#[cfg(not(target_os = "android"))]
-async fn copy_clipboard_desktop(
-    media: FlexMediaInput,
-) -> Result<FlexCardClipboardResult, AppError> {
-    let byte_len = media.bytes.len();
-    let mime_type = media.kind.mime_type().to_owned();
-
-    let mode = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
-        let mut clipboard = arboard::Clipboard::new().map_err(|err| AppError::Internal {
-            message: format!("failed to access OS clipboard: {err}"),
-        })?;
-
-        match media.kind {
-            FlexMediaKind::Png => {
-                set_rgba_clipboard(&mut clipboard, media.bytes, image::ImageFormat::Png)
-            }
-        }
-    })
-    .await
-    .map_err(|err| AppError::Internal {
-        message: format!("clipboard worker failed: {err}"),
-    })??;
-
-    Ok(FlexCardClipboardResult {
-        copied: true,
-        mime_type,
-        mode,
-        bytes: byte_len,
-    })
+    share_media_android(app, media).await
 }
 
 /// Keeps `cache/flex_share/` bounded by removing staged clipboard exports older than 10 minutes.
-#[cfg(target_os = "android")]
 fn sweep_old_flex_share_files(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -637,7 +393,6 @@ fn sweep_old_flex_share_files(dir: &Path) {
     }
 }
 
-#[cfg(target_os = "android")]
 mod android_bridge {
     use tauri::plugin::{Builder as PluginBuilder, PluginHandle, TauriPlugin};
     use tauri::{AppHandle, Manager, Runtime};
@@ -883,9 +638,7 @@ mod android_bridge {
     }
 }
 
-#[cfg(target_os = "android")]
 pub(crate) use android_bridge::init_plugin;
-#[cfg(target_os = "android")]
 use android_bridge::{copy_clipboard_android, save_media_android, share_media_android};
 
 #[cfg(test)]

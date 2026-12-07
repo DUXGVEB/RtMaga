@@ -456,11 +456,6 @@
     cursor: pointer;
   }
 
-  .setting-icon-btn:hover:not(:disabled) {
-    color: var(--text);
-    background-color: var(--surface-hover);
-  }
-
   .setting-icon-btn:disabled {
     opacity: 0.4;
     cursor: default;

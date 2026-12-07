@@ -1,31 +1,20 @@
 //! Android native `DexClassLoader` extension runtime bridge (`ExtensionRuntimePlugin.kt`).
 //!
-//! On Android (`target_os = "android"`), delegates APK / DEX / `.cs3` loading, isolated method
-//! invocation, and explicit cache teardown to `com.rtmaga.reader.ExtensionRuntimePlugin`.
-//! On Windows and all other non-Android hosts, returns [`ExtensionError::UnsupportedHostOs`]
-//! immediately without bundling any JVM or native Dalvik dependencies.
+//! Delegates APK / DEX / `.cs3` loading, isolated method invocation, and explicit cache teardown
+//! to `com.rtmaga.reader.ExtensionRuntimePlugin`.
 
-#[cfg(target_os = "android")]
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-#[cfg(target_os = "android")]
 use tauri::AppHandle;
 
 use crate::services::extension_runtime::provider::{
     ExtensionCatalogPage, ExtensionChapterEntry, ExtensionMangaDetails, ExtensionPageItem,
-    SourceProvider,
+    SourceProvider, normalize_catalog_page, normalize_chapters, normalize_manga_details,
+    normalize_pages,
 };
-#[cfg(not(target_os = "android"))]
-use crate::services::extensions::current_host_os;
 use crate::services::extensions::{ExtensionError, RUNTIME_ANDROID_APK_DEX};
 
-#[cfg(target_os = "android")]
-use crate::services::extension_runtime::provider::{
-    normalize_catalog_page, normalize_chapters, normalize_manga_details, normalize_pages,
-};
-
-#[cfg(target_os = "android")]
 mod android_plugin {
     use std::path::Path;
 
@@ -149,44 +138,24 @@ mod android_plugin {
     }
 }
 
-#[cfg(target_os = "android")]
 pub(crate) use android_plugin::init_plugin;
 
-/// Unloads a specific Android DEX extension from `ExtensionRuntimePlugin` (no-op on non-Android).
-#[cfg(target_os = "android")]
+/// Unloads a specific Android DEX extension from `ExtensionRuntimePlugin`.
 pub(crate) fn unload_native_extension(app: &AppHandle, extension_id: i64) {
     let _ = android_plugin::unload_extension(app, extension_id);
 }
 
-/// Unloads all Android DEX extensions and wipes `codeCacheDir/ext-dex` (no-op on non-Android).
-#[cfg(target_os = "android")]
+/// Unloads all Android DEX extensions and wipes `codeCacheDir/ext-dex`.
 pub(crate) fn unload_all_native_extensions(app: &AppHandle) {
     let _ = android_plugin::unload_all(app);
 }
 
-/// Returns the canonical brand-agnostic [`ExtensionError::UnsupportedHostOs`] error for DEX/APK
-/// extensions on non-Android hosts.
-#[cfg(not(target_os = "android"))]
-#[must_use]
-pub(crate) fn unsupported_host_os_error() -> ExtensionError {
-    ExtensionError::UnsupportedHostOs {
-        host_os: current_host_os().to_owned(),
-        required_runtime: RUNTIME_ANDROID_APK_DEX.to_owned(),
-        message: "This extension is not supported on this operating system.".to_owned(),
-    }
-}
-
-/// Android native `DexClassLoader` [`SourceProvider`] (explicit `UnsupportedHostOs` on non-Android).
+/// Android native `DexClassLoader` [`SourceProvider`].
 #[derive(Debug)]
 pub(crate) struct JvmDexSourceProvider {
-    #[cfg(target_os = "android")]
     extension_id: i64,
-    #[cfg(target_os = "android")]
     package_path: PathBuf,
-    #[cfg(target_os = "android")]
     app: AppHandle,
-    #[cfg(not(target_os = "android"))]
-    _private: (),
 }
 
 impl JvmDexSourceProvider {
@@ -194,10 +163,8 @@ impl JvmDexSourceProvider {
     ///
     /// # Errors
     ///
-    /// Always returns [`ExtensionError::UnsupportedHostOs`] on non-Android platforms. On Android,
-    /// returns [`ExtensionError::InvalidOrUnsupported`] or [`ExtensionError::Internal`] if the
+    /// Returns [`ExtensionError::InvalidOrUnsupported`] or [`ExtensionError::Internal`] if the
     /// package is missing or fails DEX verification.
-    #[cfg(target_os = "android")]
     pub(crate) fn new(
         extension_id: i64,
         package_path: PathBuf,
@@ -235,22 +202,6 @@ impl JvmDexSourceProvider {
         })
     }
 
-    /// Returns [`ExtensionError::UnsupportedHostOs`] cleanly on non-Android platforms without
-    /// bundling any JVM.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`ExtensionError::UnsupportedHostOs`].
-    #[cfg(not(target_os = "android"))]
-    pub(crate) fn new(
-        _extension_id: i64,
-        _package_path: std::path::PathBuf,
-        _app: Option<&tauri::AppHandle>,
-    ) -> Result<Self, ExtensionError> {
-        Err(unsupported_host_os_error())
-    }
-
-    #[cfg(target_os = "android")]
     async fn invoke_bridge(
         &self,
         action: &'static str,
@@ -294,7 +245,6 @@ impl SourceProvider for JvmDexSourceProvider {
         RUNTIME_ANDROID_APK_DEX
     }
 
-    #[cfg(target_os = "android")]
     async fn catalog(&self, page: u32) -> Result<ExtensionCatalogPage, ExtensionError> {
         let safe_page = page.max(1);
         let val = self
@@ -303,12 +253,6 @@ impl SourceProvider for JvmDexSourceProvider {
         normalize_catalog_page(&val, safe_page, None)
     }
 
-    #[cfg(not(target_os = "android"))]
-    async fn catalog(&self, _page: u32) -> Result<ExtensionCatalogPage, ExtensionError> {
-        Err(unsupported_host_os_error())
-    }
-
-    #[cfg(target_os = "android")]
     async fn search(&self, query: &str, page: u32) -> Result<ExtensionCatalogPage, ExtensionError> {
         let safe_page = page.max(1);
         let val = self
@@ -320,16 +264,6 @@ impl SourceProvider for JvmDexSourceProvider {
         normalize_catalog_page(&val, safe_page, None)
     }
 
-    #[cfg(not(target_os = "android"))]
-    async fn search(
-        &self,
-        _query: &str,
-        _page: u32,
-    ) -> Result<ExtensionCatalogPage, ExtensionError> {
-        Err(unsupported_host_os_error())
-    }
-
-    #[cfg(target_os = "android")]
     async fn manga_details(
         &self,
         manga_id_or_url: &str,
@@ -343,15 +277,6 @@ impl SourceProvider for JvmDexSourceProvider {
         normalize_manga_details(&val, manga_id_or_url, None)
     }
 
-    #[cfg(not(target_os = "android"))]
-    async fn manga_details(
-        &self,
-        _manga_id_or_url: &str,
-    ) -> Result<ExtensionMangaDetails, ExtensionError> {
-        Err(unsupported_host_os_error())
-    }
-
-    #[cfg(target_os = "android")]
     async fn chapters(
         &self,
         manga_id_or_url: &str,
@@ -362,15 +287,6 @@ impl SourceProvider for JvmDexSourceProvider {
         normalize_chapters(&val, None)
     }
 
-    #[cfg(not(target_os = "android"))]
-    async fn chapters(
-        &self,
-        _manga_id_or_url: &str,
-    ) -> Result<Vec<ExtensionChapterEntry>, ExtensionError> {
-        Err(unsupported_host_os_error())
-    }
-
-    #[cfg(target_os = "android")]
     async fn pages(
         &self,
         chapter_id_or_url: &str,
@@ -381,20 +297,9 @@ impl SourceProvider for JvmDexSourceProvider {
         normalize_pages(&val, None)
     }
 
-    #[cfg(not(target_os = "android"))]
-    async fn pages(
-        &self,
-        _chapter_id_or_url: &str,
-    ) -> Result<Vec<ExtensionPageItem>, ExtensionError> {
-        Err(unsupported_host_os_error())
-    }
-
     async fn unload(&self) -> Result<(), ExtensionError> {
-        #[cfg(target_os = "android")]
-        {
-            let _ = &self.package_path;
-            unload_native_extension(&self.app, self.extension_id);
-        }
+        let _ = &self.package_path;
+        unload_native_extension(&self.app, self.extension_id);
         Ok(())
     }
 }

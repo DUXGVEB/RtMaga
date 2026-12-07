@@ -11,17 +11,8 @@ use tauri::AppHandle;
 
 use crate::cache::ImageCache;
 use crate::error::AppError;
-use crate::settings::{
-    DEFAULT_READING_NOTIF_TIMEOUT_MINS, READING_NOTIF_TIMEOUT_PRESETS,
-    ReadingNotificationPrivacyMode, ReadingNotificationSettings,
-};
+use crate::settings::{ReadingNotificationPrivacyMode, ReadingNotificationSettings};
 use crate::state::AppState;
-
-/// Allowed auto-dismiss inactivity timeout presets in minutes (`0` = Off).
-pub(crate) const ALLOWED_TIMEOUT_MINUTES: [u16; 5] = READING_NOTIF_TIMEOUT_PRESETS;
-
-/// Default auto-dismiss inactivity timeout in minutes (`30m`).
-pub(crate) const DEFAULT_TIMEOUT_MINUTES: u16 = DEFAULT_READING_NOTIF_TIMEOUT_MINS;
 
 /// Chapter reading progress threshold (`> 0.95`, strictly above `95%`) at which the primary
 /// notification quick action switches from `Continue Reading` to `Next Chapter`.
@@ -245,7 +236,8 @@ pub(crate) struct ReadingNotificationPayload {
     pub target_scroll_ratio: f64,
     /// Localized label for Action 2 (`Open Pop-up`).
     pub open_popup_label: String,
-    /// Auto-dismiss inactivity timeout in milliseconds (`0` = disabled).
+    /// Always `0`: auto-dismiss was removed (sent explicitly because the native plugin
+    /// otherwise falls back to its own default timeout).
     pub timeout_ms: u64,
     /// `true` while actively reading in foreground; `false` post-exit.
     pub is_active_reading: bool,
@@ -281,21 +273,6 @@ pub(crate) struct ReadingNotificationDeepLink {
     pub action_kind: PrimaryActionKind,
     /// `true` when triggered via the `Open Pop-up` quick action.
     pub opened_in_popup: bool,
-}
-
-/// Validates an auto-dismiss timeout against the allowed presets (`0 | 15 | 30 | 60 | 120` minutes),
-/// falling back to [`DEFAULT_TIMEOUT_MINUTES`] (`30`) for any unrecognized value.
-pub(crate) fn validate_timeout_minutes(minutes: u16) -> u16 {
-    if ALLOWED_TIMEOUT_MINUTES.contains(&minutes) {
-        minutes
-    } else {
-        DEFAULT_TIMEOUT_MINUTES
-    }
-}
-
-/// Converts a validated auto-dismiss timeout preset (minutes) into milliseconds (`0` = disabled).
-pub(crate) fn timeout_millis(minutes: u16) -> u64 {
-    u64::from(validate_timeout_minutes(minutes)) * 60_000
 }
 
 /// Returns `true` when the chapter reading progress is strictly above `95%` AND a non-empty next
@@ -604,7 +581,7 @@ pub(crate) fn build_notification_payload(
         target_page_index,
         target_scroll_ratio,
         open_popup_label: input.labels.open_popup_action.clone(),
-        timeout_ms: timeout_millis(prefs.auto_dismiss_minutes),
+        timeout_ms: 0,
         is_active_reading: input.is_active_reading,
     }
 }
@@ -648,7 +625,8 @@ pub(crate) async fn handle_update_reading_progress_notification(
 ) -> Result<ReadingNotificationShowResult, AppError> {
     let prefs = state.current_settings().await.reading_notification;
     if !prefs.enabled {
-        let _ = dismiss_reading_progress(app);
+        let handle = app.clone();
+        let _ = tokio::task::spawn_blocking(move || dismiss_reading_progress(&handle)).await;
         return Ok(ReadingNotificationShowResult {
             shown: false,
             popup_action_included: false,
@@ -669,7 +647,12 @@ pub(crate) async fn handle_update_reading_progress_notification(
     };
 
     let payload = build_notification_payload(&input, &prefs, cover_path);
-    show_reading_progress(app, &payload)
+    let handle = app.clone();
+    tokio::task::spawn_blocking(move || show_reading_progress(&handle, &payload))
+        .await
+        .map_err(|e| AppError::Internal {
+            message: format!("reading notification worker failed: {e}"),
+        })?
 }
 
 /// Handles the `dismiss_reading_progress_notification` IPC command.
@@ -695,7 +678,6 @@ pub(crate) fn handle_take_pending_reading_notification_action(
     take_pending_deep_link(app)
 }
 
-#[cfg(target_os = "android")]
 mod imp {
     use serde::Deserialize;
     use tauri::plugin::{Builder as PluginBuilder, PluginHandle, TauriPlugin};
@@ -770,54 +752,16 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "android")]
 pub(crate) use imp::{
     dismiss_reading_progress, init_plugin, show_reading_progress, take_pending_deep_link,
 };
 
-#[cfg(not(target_os = "android"))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches fallible Android plugin bridge signature"
-)]
-pub(crate) fn show_reading_progress(
-    _app: &AppHandle,
-    _payload: &ReadingNotificationPayload,
-) -> Result<ReadingNotificationShowResult, AppError> {
-    Ok(ReadingNotificationShowResult {
-        shown: false,
-        popup_action_included: false,
-        strategy: "desktop_noop".to_owned(),
-    })
-}
-
-#[cfg(not(target_os = "android"))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches fallible Android plugin bridge signature"
-)]
-pub(crate) fn dismiss_reading_progress(_app: &AppHandle) -> Result<(), AppError> {
-    Ok(())
-}
-
-#[cfg(not(target_os = "android"))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches fallible Android plugin bridge signature"
-)]
-pub(crate) fn take_pending_deep_link(
-    _app: &AppHandle,
-) -> Result<Option<ReadingNotificationDeepLink>, AppError> {
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        ALLOWED_TIMEOUT_MINUTES, DEFAULT_TIMEOUT_MINUTES, NotificationPrivacy, PrimaryActionKind,
-        ReadingNotificationLabels, ReadingProgressInput, build_notification_payload,
-        format_compact_pill, format_progress_line, is_privacy_active, is_sensitive_manga,
-        ratio_to_percent, should_switch_to_next_chapter, timeout_millis, validate_timeout_minutes,
+        NotificationPrivacy, PrimaryActionKind, ReadingNotificationLabels, ReadingProgressInput,
+        build_notification_payload, format_compact_pill, format_progress_line, is_privacy_active,
+        is_sensitive_manga, ratio_to_percent, should_switch_to_next_chapter,
     };
     use crate::settings::{ReadingNotificationPrivacyMode, ReadingNotificationSettings};
 
@@ -983,47 +927,6 @@ mod tests {
     }
 
     #[test]
-    fn timeout_validation_enforces_allowed_presets() {
-        for preset in ALLOWED_TIMEOUT_MINUTES {
-            assert_eq!(
-                validate_timeout_minutes(preset),
-                preset,
-                "allowed preset {preset} must validate unchanged"
-            );
-        }
-        assert_eq!(
-            validate_timeout_minutes(5),
-            DEFAULT_TIMEOUT_MINUTES,
-            "unsupported 5m timeout must fall back to 30m default"
-        );
-        assert_eq!(
-            validate_timeout_minutes(45),
-            DEFAULT_TIMEOUT_MINUTES,
-            "unsupported 45m timeout must fall back to 30m default"
-        );
-        assert_eq!(
-            validate_timeout_minutes(999),
-            DEFAULT_TIMEOUT_MINUTES,
-            "out-of-range timeout must fall back to 30m default"
-        );
-        assert_eq!(
-            timeout_millis(0),
-            0,
-            "Off (0m) preset must yield 0ms timeout"
-        );
-        assert_eq!(
-            timeout_millis(30),
-            1_800_000,
-            "30m preset must convert to 1,800,000ms"
-        );
-        assert_eq!(
-            timeout_millis(120),
-            7_200_000,
-            "2h preset must convert to 7,200,000ms"
-        );
-    }
-
-    #[test]
     fn privacy_mode_detects_sensitive_metadata_without_false_positives() {
         let benign_tags = vec![
             "Action".to_owned(),
@@ -1096,7 +999,6 @@ mod tests {
         input.labels.privacy_placeholder_title = "Đang đọc truyện".to_owned();
         let prefs = ReadingNotificationSettings {
             enabled: true,
-            auto_dismiss_minutes: 60,
             privacy_mode: ReadingNotificationPrivacyMode::Auto,
         };
 
@@ -1118,8 +1020,8 @@ mod tests {
             "private notification must omit unblurred cover thumbnail path"
         );
         assert_eq!(
-            private_payload.timeout_ms, 3_600_000,
-            "60m timeout must map to 3,600,000ms"
+            private_payload.timeout_ms, 0,
+            "auto-dismiss is removed, so timeout must always be 0"
         );
 
         // Clean manga in Auto mode preserves real title and cover thumbnail path.

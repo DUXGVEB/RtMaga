@@ -54,7 +54,7 @@ export function computeFloatingBounds(
   return {
     width: Math.max(240, width),
     height: Math.max(240, height),
-    topInsetPx: Math.max(insets.cutoutTop + 12, topToolbar + 8),
+    topInsetPx: insets.cutoutTop + topToolbar + 8,
     bottomInsetPx: Math.max(insets.cutoutBottom + bottomNav, insets.imeBottom + 16, bottomNav),
     leftInsetPx: Math.max(insets.cutoutLeft, insets.gestureLeft, 8),
     rightInsetPx: Math.max(insets.cutoutRight, insets.gestureRight, 8),

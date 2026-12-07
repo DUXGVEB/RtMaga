@@ -23,7 +23,6 @@ export type SettingsExpandKey =
 export interface SettingsCategoryMeta {
   id: SettingsTabKey;
   label: string;
-  summary: string;
 }
 
 export interface SettingsSearchEntry {

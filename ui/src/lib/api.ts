@@ -2,8 +2,6 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getDict } from "./i18n";
 import type {
-  AiDownloadProgressEvent,
-  AiStatusView,
   AppError,
   AppReleaseInfo,
   BackupBlockSelection,
@@ -26,6 +24,7 @@ import type {
   CrashRecoverySession,
   DeviceEnvInfo,
   DiagnosticLogEntry,
+  DirectUrlImportOutcome,
   DohConfig,
   DohTestResult,
   ExtensionCatalogPage,
@@ -41,7 +40,6 @@ import type {
   FormattedAppError,
   FormattedFeedbackReport,
   FoundUpdate,
-  GlossaryEntryView,
   HiddenMangaView,
   HideAction,
   HistoryItemView,
@@ -59,11 +57,7 @@ import type {
   NotificationPermissionInfo,
   OrientationLockMode,
   OrientationLockReply,
-  PageAiResultView,
   ProxyEndpoint,
-  ReadingLayoutMode,
-  SeriesContextView,
-  TranslationEngine,
   ProxyTestResult,
   ReaderModeOverride,
   ReaderSettings,
@@ -86,7 +80,6 @@ import type {
   TachibkBackupPreview,
   TachibkImportReport,
   TachibkImportRequest,
-  TranslationModelTier,
   UpdateDownloadProgress,
   UpdateProgress,
   UpdateSummary,
@@ -104,9 +97,8 @@ export interface ImgProxyOptions {
 }
 
 /**
- * Determines whether the current WebView maps Tauri custom schemes (`img://`) to
- * `http://img.localhost/` (Windows WebView2 and Android WebView), even when the
- * Android WebView is configured with a spoofed Desktop User-Agent.
+ * Determines whether the current Android WebView maps Tauri custom schemes (`img://`) to
+ * `http://img.localhost/`, even when the WebView uses a spoofed User-Agent.
  */
 export function usesHttpLocalhostScheme(env?: {
   platformDataset?: string | null;
@@ -120,7 +112,7 @@ export function usesHttpLocalhostScheme(env?: {
       : typeof document !== "undefined"
         ? document.documentElement?.dataset?.platform ?? null
         : null;
-  if (platform === "windows" || platform === "android") return true;
+  if (platform === "android") return true;
 
   const hostname =
     env?.locationHostname !== undefined
@@ -148,12 +140,12 @@ export function usesHttpLocalhostScheme(env?: {
       : typeof navigator !== "undefined"
         ? navigator.userAgent ?? ""
         : "";
-  return /windows|android/i.test(ua);
+  return /android/i.test(ua);
 }
 
 /**
  * Converts a backend-signed image token into the Tauri custom protocol URL.
- * On Windows WebView2 and Android WebView, custom schemes map to `http://<scheme>.localhost/`.
+ * On Android WebView, custom schemes map to `http://<scheme>.localhost/`.
  */
 export function imgProxyUrl(
   token: string,
@@ -181,13 +173,13 @@ export function formatAppError(
     const normalizedKind = typeof e.kind === "string" ? e.kind.trim().toLowerCase() : "";
     if (normalizedKind === "cancelled") {
       return {
-        title: t.cancel,
+        title: isVi ? "Tải chương bị gián đoạn" : "Chapter load interrupted",
         detail: isVi
-          ? "Yêu cầu đã được hủy do chuyển trang."
-          : "Request was cancelled.",
+          ? "Yêu cầu tải đã bị hủy trước khi hoàn tất. Nhấn Thử lại để tải tiếp."
+          : "Request was cancelled before finishing. Tap Retry to reload.",
         code: "REQUEST_CANCELLED",
         failureGroup: "network",
-        retryable: false,
+        retryable: true,
       };
     }
     switch (e.kind) {
@@ -260,6 +252,7 @@ export function formatAppError(
         return {
           title: t.errDnsFailureTitle(e.host),
           detail: e.message,
+          code: "DNS_RESOLUTION_FAILED",
           failureGroup: "network",
           retryable: true,
         };
@@ -267,6 +260,7 @@ export function formatAppError(
         return {
           title: t.errTlsFailureTitle(e.host),
           detail: e.message,
+          code: "TLS_CONNECTION_FAILED",
           failureGroup: "network",
           retryable: true,
         };
@@ -474,7 +468,8 @@ export const api = {
     url: string,
     mangaId?: number | null,
     onEvent?: (ev: ChapterLoadEvent) => void,
-    priority?: ChapterLoadPriority
+    priority?: ChapterLoadPriority,
+    requestId?: number | null
   ) => {
     const channel = new Channel<ChapterLoadEvent>();
     if (onEvent) {
@@ -484,10 +479,12 @@ export const api = {
       url,
       mangaId: mangaId ?? null,
       priority: priority ?? "primary",
+      requestId: requestId ?? null,
       onEvent: channel,
     });
   },
-  cancelChapterFetch: () => invoke<void>("cancel_chapter_fetch"),
+  cancelChapterFetch: (requestId?: number | null) =>
+    invoke<void>("cancel_chapter_fetch", { requestId: requestId ?? null }),
   saveProgress: (
     mangaId: number,
     chapterUrl: string,
@@ -540,7 +537,7 @@ export const api = {
   resetSettingsSection: (section: SettingsSection) =>
     invoke<Settings>("reset_settings_section", { section }),
   resetAllSettings: () => invoke<Settings>("reset_all_settings"),
-  getPlatform: () => invoke<"windows" | "android" | "other">("get_platform"),
+  getPlatform: () => invoke<"android">("get_platform"),
   getDeviceEnv: () => invoke<DeviceEnvInfo>("get_device_env"),
   setOrientationLock: (mode: OrientationLockMode) =>
     invoke<OrientationLockReply>("set_orientation_lock", { mode }),
@@ -690,10 +687,6 @@ export const api = {
     });
   },
 
-  pickAndImportCbz: (targetMangaId?: number | null) =>
-    invoke<MangaView | null>("pick_and_import_cbz", {
-      targetMangaId: targetMangaId ?? null,
-    }),
   importCbzPaths: (paths: string[], targetMangaId?: number | null) =>
     invoke<MangaView>("import_cbz_paths", {
       paths,
@@ -826,95 +819,6 @@ export const api = {
   detectChapterLayout: (mangaId: number, pageTokens: string[]) =>
     invoke<LayoutDetectionResult>("detect_chapter_layout", { mangaId, pageTokens }),
 
-  aiGetStatus: () => invoke<AiStatusView>("ai_get_status"),
-  aiSetTier: (tier: TranslationModelTier) => invoke<AiStatusView>("ai_set_tier", { tier }),
-  aiDownloadTier2: (onProgress?: (ev: AiDownloadProgressEvent) => void) => {
-    const channel = new Channel<AiDownloadProgressEvent>();
-    if (onProgress) {
-      channel.onmessage = onProgress;
-    }
-    return invoke<AiStatusView>("ai_download_tier2", { onProgress: channel });
-  },
-  aiDownloadNmtPacks: (packIds: string[], onProgress?: (ev: AiDownloadProgressEvent) => void) => {
-    const channel = new Channel<AiDownloadProgressEvent>();
-    if (onProgress) {
-      channel.onmessage = onProgress;
-    }
-    return invoke<AiStatusView>("ai_download_nmt_packs", { packIds, onProgress: channel });
-  },
-  aiDeleteNmtPack: (packId: string) => invoke<AiStatusView>("ai_delete_nmt_pack", { packId }),
-  aiPauseDownload: () => invoke<AiStatusView>("ai_pause_download"),
-  aiCancelDownload: () => invoke<AiStatusView>("ai_cancel_download"),
-  aiDeleteTier2: () => invoke<AiStatusView>("ai_delete_tier2"),
-  aiTranslatePage: (
-    params: {
-      pageToken: string;
-      targetLang: string;
-      detectOnly?: boolean | null;
-      generation?: number | null;
-      focusY?: number | null;
-      seriesId?: number | null;
-      chapterId?: string | null;
-      pageIndex?: number | null;
-      layout?: ReadingLayoutMode | null;
-      engineOverride?: TranslationEngine | null;
-      forceRefresh?: boolean | null;
-    },
-    onProgress?: (partial: PageAiResultView) => void
-  ) => {
-    const channel = new Channel<PageAiResultView>();
-    if (onProgress) {
-      channel.onmessage = onProgress;
-    }
-    return invoke<PageAiResultView>("ai_translate_page", {
-      pageToken: params.pageToken,
-      targetLang: params.targetLang,
-      detectOnly: params.detectOnly ?? null,
-      generation: params.generation ?? null,
-      focusY: params.focusY ?? null,
-      seriesId: params.seriesId ?? null,
-      chapterId: params.chapterId ?? null,
-      pageIndex: params.pageIndex ?? null,
-      layout: params.layout ?? null,
-      engineOverride: params.engineOverride ?? null,
-      forceRefresh: params.forceRefresh ?? null,
-      onProgress: channel,
-    });
-  },
-  aiCancelJobs: () => invoke<number>("ai_cancel_jobs"),
-  aiHardUnloadAndPurge: () => invoke<AiStatusView>("ai_hard_unload_and_purge"),
-  aiSetEngine: (engine: TranslationEngine) => invoke<AiStatusView>("ai_set_engine", { engine }),
-  aiGetSeriesContext: (seriesId: number) =>
-    invoke<SeriesContextView | null>("ai_get_series_context", { seriesId }),
-  aiSaveSeriesContext: (seriesId: number, mainContext: string, contextLocked?: boolean | null) =>
-    invoke<SeriesContextView>("ai_save_series_context", {
-      seriesId,
-      mainContext,
-      contextLocked: contextLocked ?? null,
-    }),
-  aiRescanSeriesContext: (seriesId: number, rawDescription?: string | null) =>
-    invoke<SeriesContextView>("ai_rescan_series_context", {
-      seriesId,
-      rawDescription: rawDescription ?? null,
-    }),
-  aiListGlossary: (seriesId: number, approvedOnly?: boolean | null) =>
-    invoke<GlossaryEntryView[]>("ai_list_glossary", {
-      seriesId,
-      approvedOnly: approvedOnly ?? null,
-    }),
-  aiUpsertGlossaryEntry: (params: {
-    seriesId: number;
-    chapId: string;
-    charId: string;
-    rawName: string;
-    translatedName: string;
-    pronouns: string;
-    note: string;
-    approved: boolean;
-  }) => invoke<GlossaryEntryView>("ai_upsert_glossary_entry", params),
-  aiDeleteGlossaryEntry: (seriesId: number, id: number) =>
-    invoke<boolean>("ai_delete_glossary_entry", { seriesId, id }),
-
   listExtensionRepos: () => invoke<ExtensionRepoView[]>("list_extension_repos"),
   addExtensionRepo: (url: string, name?: string | null) =>
     invoke<ExtensionRepoView>("add_extension_repo", { url, name: name ?? null }),
@@ -927,6 +831,8 @@ export const api = {
       url,
       repoId: repoId ?? null,
     }),
+  importDirectUrlOrSource: (url: string) =>
+    invoke<DirectUrlImportOutcome>("import_direct_url_or_source", { url }),
   importExtensionFromFile: (params: {
     path?: string | null;
     fileName?: string | null;
@@ -979,9 +885,6 @@ export const api = {
     invoke<FlexCardClipboardResult>("copy_flex_card_to_clipboard", packedEnvelope),
   shareFlexCardMedia: (packedEnvelope: Uint8Array | ArrayBuffer) =>
     invoke<FlexCardShareResult>("share_flex_card_media", packedEnvelope),
-
-  onAiDownloadProgress: (cb: (ev: AiDownloadProgressEvent) => void): Promise<UnlistenFn> =>
-    listen<AiDownloadProgressEvent>("ai://download-progress", (e) => cb(e.payload)),
 
   onUpdatesFound: (cb: (found: FoundUpdate[]) => void): Promise<UnlistenFn> =>
     listen<FoundUpdate[]>("updates://found", (e) => cb(e.payload)),

@@ -4,11 +4,7 @@
     Camera,
     CheckCircle2,
     Clock,
-    Copy,
     ImageUp,
-    Laptop,
-    Loader2,
-    QrCode,
     Smartphone,
     Wifi,
     XCircle,
@@ -25,20 +21,13 @@
   const s = $derived(settingsStore.value);
   const t = $derived(settingsStore.t);
 
-  let platform = $state<"windows" | "android" | "other">("windows");
   let activeTab = $state<"primary" | "secondary">("primary");
   let status = $state<SyncStatusView | null>(null);
   let busy = $state(false);
   let errorMsg = $state<string | null>(null);
   let nowSec = $state(Math.floor(Date.now() / 1000));
-  let copiedCode = $state(false);
 
-  // PC receive (PIN) inputs
-  let pinInput = $state("");
-  let showManualAddr = $state(false);
-  let manualAddr = $state("");
-
-  // Phone receive (QR camera / image / paste) inputs
+  // Android receive (QR camera / image / paste) inputs
   let qrPasteInput = $state("");
   let cameraActive = $state(false);
   let cameraError = $state<string | null>(null);
@@ -48,14 +37,6 @@
   let mediaStream: MediaStream | null = null;
   let scanRafId: number | null = null;
   let lastScanMs = 0;
-
-  const isPhone = $derived(platform === "android");
-
-  const qrDataUrl = $derived.by(() => {
-    const svg = status?.qrSvg;
-    if (!svg) return null;
-    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-  });
 
   const remainingSec = $derived.by(() => {
     const exp = status?.expiresAtUnix;
@@ -84,15 +65,6 @@
   onMount(() => {
     let unlisten: (() => void) | null = null;
     let alive = true;
-
-    void api
-      .getPlatform()
-      .then((p) => {
-        if (alive) platform = p;
-      })
-      .catch(() => {
-        if (alive) platform = /android/i.test(navigator.userAgent) ? "android" : "windows";
-      });
 
     void api
       .syncGetStatus()
@@ -256,7 +228,7 @@
     busy = true;
     errorMsg = null;
     try {
-      status = await api.syncStartSender(isPhone ? "phone_pin" : "pc_qr");
+      status = await api.syncStartSender("phone_pin");
     } catch (err) {
       errorMsg = formatAppError(err, s.language).detail;
     } finally {
@@ -292,21 +264,6 @@
     }
   }
 
-  async function connectWithPin() {
-    const pin = pinInput.replace(/\D/g, "");
-    if (pin.length !== 6) return;
-    busy = true;
-    errorMsg = null;
-    try {
-      status = await api.syncConnectPin(pin, showManualAddr ? manualAddr.trim() || null : null);
-      pinInput = "";
-    } catch (err) {
-      errorMsg = formatAppError(err, s.language).detail;
-    } finally {
-      busy = false;
-    }
-  }
-
   async function respondHost(decision: SyncDecision) {
     busy = true;
     errorMsg = null;
@@ -331,18 +288,6 @@
     }
   }
 
-  async function copyFallbackCode() {
-    const code = status?.compactCode;
-    if (!code) return;
-    try {
-      await navigator.clipboard.writeText(code);
-      copiedCode = true;
-      window.setTimeout(() => (copiedCode = false), 1800);
-    } catch {
-      // Ignore clipboard failures.
-    }
-  }
-
   function formatPinSpaced(pin: string): string {
     return pin.length === 6 ? `${pin.slice(0, 3)} ${pin.slice(3)}` : pin;
   }
@@ -361,12 +306,8 @@
       class="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium"
       style="border-color: var(--border); background-color: var(--surface-subtle); color: var(--text-muted);"
     >
-      {#if isPhone}
-        <Smartphone size={12} />
-      {:else}
-        <Laptop size={12} />
-      {/if}
-      <span>{t.syncDeviceLabel(status?.localDeviceName ?? (isPhone ? t.syncDevicePhoneFallback : t.syncDevicePcFallback))}</span>
+      <Smartphone size={12} />
+      <span>{t.syncDeviceLabel(status?.localDeviceName ?? t.syncDevicePhoneFallback)}</span>
     </span>
   </div>
 
@@ -534,22 +475,7 @@
         </span>
       </div>
 
-      {#if status.mode === "pc_qr" && qrDataUrl}
-        <div in:popoverPop|local={{ duration: 180, y: 6 }} class="rounded-2xl bg-white p-3 shadow-sm">
-          <img src={qrDataUrl} alt={t.syncQrAlt} class="h-52 w-52" />
-        </div>
-        {#if status.compactCode}
-          <button
-            type="button"
-            onclick={copyFallbackCode}
-            class="gpu-press inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
-            style="border-color: var(--border); background-color: var(--surface);"
-          >
-            <Copy size={12} />
-            <span>{copiedCode ? t.syncCopied : t.syncCopyCode}</span>
-          </button>
-        {/if}
-      {:else if status.pairingCode}
+      {#if status.pairingCode}
         <div
           in:popoverPop|local={{ duration: 180, y: 6 }}
           class="rounded-2xl border px-7 py-4 font-mono text-3xl font-bold tracking-[0.25em]"
@@ -595,7 +521,7 @@
       </div>
     {/if}
 
-    <!-- Platform-Specific Sync Tabs (PC UI differs from Android Phone UI) -->
+    <!-- Android LAN Sync Tabs -->
     <div class="grid grid-cols-2 gap-1.5">
       <button
         type="button"
@@ -607,7 +533,7 @@
         class="pill gpu-press text-center"
         class:pill-active={activeTab === "primary"}
       >
-        {isPhone ? t.syncPhoneReceiveTab : t.syncPcSendTab}
+        {t.syncPhoneReceiveTab}
       </button>
       <button
         type="button"
@@ -619,90 +545,15 @@
         class="pill gpu-press text-center"
         class:pill-active={activeTab === "secondary"}
       >
-        {isPhone ? t.syncPhoneSendTab : t.syncPcReceiveTab}
+        {t.syncPhoneSendTab}
       </button>
     </div>
 
-    {#key `${isPhone}:${activeTab}`}
+    {#key activeTab}
       <div in:viewReveal|local={{ duration: 150, y: 4 }}>
-        {#if !isPhone}
-          <!-- PC INTERFACE -->
-          {#if activeTab === "primary"}
-            <!-- PC -> Phone via QR -->
-            <div
-              class="flex flex-col items-start gap-3 rounded-xl border p-4"
-              style="border-color: var(--border); background-color: var(--surface-subtle);"
-            >
-              <button
-                type="button"
-                disabled={busy || isActiveFlow}
-                onclick={startSender}
-                class="btn-3d btn-3d-accent gpu-press inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-45"
-                style="background-color: var(--accent); color: var(--accent-fg);"
-              >
-                <QrCode size={15} />
-                <span>{t.syncStartQrBtn}</span>
-              </button>
-            </div>
-          {:else}
-            <!-- Phone -> PC via 6-digit Pairing Code + LAN -->
-            <div
-              class="flex flex-col gap-3 rounded-xl border p-4"
-              style="border-color: var(--border); background-color: var(--surface-subtle);"
-            >
-              <label class="flex flex-col gap-1">
-                <span class="text-xs font-medium">{t.syncEnterPinLabel}</span>
-                <div class="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    inputmode="numeric"
-                    maxlength="7"
-                    bind:value={pinInput}
-                    placeholder={t.syncEnterPinPlaceholder}
-                    class="field w-44 font-mono text-sm tracking-widest"
-                  />
-                  <button
-                    type="button"
-                    disabled={busy || pinInput.replace(/\D/g, "").length !== 6}
-                    onclick={connectWithPin}
-                    class="gpu-press inline-flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-xs font-semibold disabled:opacity-45"
-                    style="background-color: var(--accent); color: var(--accent-fg);"
-                  >
-                    {#if busy}
-                      <Loader2 size={13} class="animate-spin" />
-                      <span>{t.syncConnecting}</span>
-                    {:else}
-                      <span>{t.syncConnectBtn}</span>
-                    {/if}
-                  </button>
-                </div>
-              </label>
-
-              <button
-                type="button"
-                onclick={() => (showManualAddr = !showManualAddr)}
-                class="gpu-press self-start text-[11px] underline opacity-80 hover:opacity-100"
-              >
-                {t.syncManualAddrToggle}
-              </button>
-
-              {#if showManualAddr}
-                <div transition:collapseReveal|local>
-                  <input
-                    type="text"
-                    bind:value={manualAddr}
-                    placeholder={t.syncManualAddrPlaceholder}
-                    class="field w-64 font-mono"
-                  />
-                </div>
-              {/if}
-            </div>
-          {/if}
-        {:else}
-          <!-- ANDROID PHONE INTERFACE -->
-          {#if activeTab === "primary"}
-            <!-- PC -> Phone: Scan QR via Camera / Image / Paste -->
-            <div
+        {#if activeTab === "primary"}
+          <!-- Receive: Scan QR via Camera / Image / Paste -->
+          <div
               class="flex flex-col gap-3 rounded-xl border p-4"
               style="border-color: var(--border); background-color: var(--surface-subtle);"
             >
@@ -798,7 +649,6 @@
               </div>
             </div>
           {:else}
-            <!-- Phone -> PC: Display 6-digit Pairing Code -->
             <div
               class="flex flex-col items-start gap-3 rounded-xl border p-4"
               style="border-color: var(--border); background-color: var(--surface-subtle);"
@@ -815,7 +665,6 @@
               </button>
             </div>
           {/if}
-        {/if}
       </div>
     {/key}
   {/if}

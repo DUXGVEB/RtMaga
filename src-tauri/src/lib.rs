@@ -1,7 +1,7 @@
 // Copyright (c) 2025-2026 RtMaga (DUXGVEB). Source-available, not Open Source.
 // See LICENSE and COPYRIGHT.md in the repository root for permitted uses and restrictions.
 
-//! `RtMaga` application library shared by desktop (Windows) and mobile (Android) entry points.
+//! `RtMaga` Android application library entry point.
 
 mod android_env;
 mod android_installer;
@@ -15,8 +15,6 @@ mod repo;
 mod services;
 mod settings;
 mod state;
-#[cfg(desktop)]
-mod window_bounds;
 
 use std::sync::Arc;
 
@@ -34,7 +32,7 @@ use crate::state::AppState;
 /// Number of days to keep non-history manga records before automatic cleanup.
 const STALE_MANGA_RETENTION_DAYS: i64 = 30;
 
-/// Launches the `RtMaga` Tauri application on desktop or Android.
+/// Launches the `RtMaga` Tauri Android application.
 ///
 /// # Panics
 ///
@@ -50,13 +48,9 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_opener::init());
-
-    #[cfg(target_os = "android")]
-    let builder = builder
+        .plugin(tauri_plugin_opener::init())
         .plugin(android_installer::init_plugin())
         .plugin(android_env::init_plugin())
-        .plugin(android_env::init_ai_plugin())
         .plugin(android_notifications::init_plugin())
         .plugin(android_webview::init_plugin())
         .plugin(services::flex_card::init_plugin())
@@ -158,7 +152,6 @@ pub fn run() {
             commands::get_web_filter_schema,
             commands::search_saved_sources,
             commands::search_saved_sources_stream,
-            commands::pick_and_import_cbz,
             commands::import_cbz_paths,
             commands::begin_cbz_upload,
             commands::append_cbz_chunk,
@@ -176,24 +169,6 @@ pub fn run() {
             commands::download_reader_image,
             commands::set_manga_cover_from_page,
             commands::detect_chapter_layout,
-            commands::ai_get_status,
-            commands::ai_set_tier,
-            commands::ai_download_tier2,
-            commands::ai_download_nmt_packs,
-            commands::ai_delete_nmt_pack,
-            commands::ai_pause_download,
-            commands::ai_cancel_download,
-            commands::ai_delete_tier2,
-            commands::ai_translate_page,
-            commands::ai_set_engine,
-            commands::ai_get_series_context,
-            commands::ai_save_series_context,
-            commands::ai_rescan_series_context,
-            commands::ai_list_glossary,
-            commands::ai_upsert_glossary_entry,
-            commands::ai_delete_glossary_entry,
-            commands::ai_cancel_jobs,
-            commands::ai_hard_unload_and_purge,
             commands::build_feedback_report,
             commands::save_feedback_report_file,
             commands::list_extension_repos,
@@ -202,6 +177,7 @@ pub fn run() {
             commands::remove_extension_repo,
             commands::list_installed_extensions,
             commands::import_extension_from_url,
+            commands::import_direct_url_or_source,
             commands::import_extension_from_file,
             commands::set_extension_enabled,
             commands::remove_installed_extension,
@@ -223,8 +199,6 @@ pub fn run() {
         Ok(app) => app.run(|handle, event| handle_run_event(handle, &event)),
         Err(err) => {
             tracing::error!(%err, "error while building RtMaga application");
-            #[cfg(all(target_os = "windows", not(test)))]
-            show_windows_startup_error(&err.to_string());
         }
     }
 }
@@ -249,10 +223,6 @@ fn handle_run_event(handle: &tauri::AppHandle, event: &tauri::RunEvent) {
         let state_ref = Arc::clone(&state);
         let handle_clone = handle.clone();
         let _ = tauri::async_runtime::block_on(async move {
-            let _ = state_ref
-                .ai
-                .hard_unload_and_purge(Some(&handle_clone))
-                .await;
             let _ = state_ref.ext_runtime.unload_all(Some(&handle_clone)).await;
             state_ref.registry.shutdown_tier3().await;
             chapters.invalidate_all();
@@ -409,14 +379,6 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     services::extension_runtime::spawn_idle_reaper(handle_for_ext_reaper, state_for_ext_reaper);
     app_release::spawn_startup_check(handle_for_release, state_for_release);
 
-    #[cfg(desktop)]
-    if let Some(window) = app.get_webview_window("main") {
-        window_bounds::attach_resize_guard(&window);
-        if let Err(err) = window.set_fullscreen(true) {
-            warn!(%err, "failed to enter default desktop fullscreen mode on startup");
-        }
-    }
-
     Ok(())
 }
 
@@ -451,60 +413,16 @@ async fn init_app_state(
 
     let profiles = SqliteProfileStore::new(db.clone());
     profiles.warm_cache().await;
-    let tier3: Arc<dyn mangacore::Tier3BrowserBackend> = {
-        #[cfg(target_os = "android")]
-        {
-            let staging_dir = data_dir.join("cache").join("tier3_tmp");
-            Arc::new(android_webview::AndroidWebViewBackend::new(
-                app_handle,
-                staging_dir,
-            ))
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = app_handle;
-            mangacore::default_tier3_backend()
-        }
-    };
+    let staging_dir = data_dir.join("cache").join("tier3_tmp");
+    let tier3: Arc<dyn mangacore::Tier3BrowserBackend> = Arc::new(
+        android_webview::AndroidWebViewBackend::new(app_handle, staging_dir),
+    );
     let registry = Registry::with_adaptive(http, Arc::new(profiles.clone()), tier3);
     let images = ImageCache::new(cache_dir, db.clone()).await?;
 
     Ok(AppState::new(
         data_dir, db, profiles, registry, images, settings, proxy_key,
     ))
-}
-
-#[cfg(all(target_os = "windows", not(test)))]
-fn show_windows_startup_error(detail: &str) {
-    use std::ffi::c_void;
-
-    const MB_ICONERROR: u32 = 0x0000_0010;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, utype: u32)
-        -> i32;
-    }
-
-    let safe_detail =
-        repo::diagnostics::scrub_personal_paths(&repo::diagnostics::redact_sensitive(detail));
-    let body: Vec<u16> = format!(
-        "RtMaga could not open its local data store and cannot start.\n\nDetails: {safe_detail}\n"
-    )
-    .encode_utf16()
-    .chain(std::iter::once(0))
-    .collect();
-    let caption: Vec<u16> = "RtMaga — Startup Error\0".encode_utf16().collect();
-
-    // SAFETY: Both UTF-16 slices are NUL-terminated and outlive the synchronous modal call; a null HWND creates a top-level dialog.
-    unsafe {
-        let _ = MessageBoxW(
-            std::ptr::null_mut(),
-            body.as_ptr(),
-            caption.as_ptr(),
-            MB_ICONERROR,
-        );
-    }
 }
 
 fn install_panic_hook(crash_file: std::path::PathBuf) {

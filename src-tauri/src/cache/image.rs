@@ -196,7 +196,25 @@ fn canonicalize_url_for_key(raw: &str) -> Cow<'_, str> {
     }
 }
 
+fn validate_cached_image_payload(bytes: &[u8], content_type: &str) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let ct_lower = content_type.to_ascii_lowercase();
+    if ct_lower == "image/svg+xml"
+        || ct_lower == "image/x-icon"
+        || ct_lower == "image/vnd.microsoft.icon"
+    {
+        return Some(content_type.to_owned());
+    }
+    let info = mangacore::inspect_image_bytes(bytes).ok()?;
+    Some(info.format.mime_type().to_owned())
+}
+
 fn infer_content_type_from_bytes(bytes: &[u8]) -> String {
+    if let Ok(info) = mangacore::inspect_image_bytes(bytes) {
+        return info.format.mime_type().to_owned();
+    }
     infer::get(bytes)
         .map(|kind| kind.mime_type().to_owned())
         .filter(|mime| mime.starts_with("image/"))
@@ -208,10 +226,7 @@ fn infer_content_type_from_bytes(bytes: &[u8]) -> String {
 const COVER_RAM_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Maximum byte budget for the hot in-RAM active chapter page cache.
-#[cfg(target_os = "android")]
 const PAGE_RAM_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
-#[cfg(not(target_os = "android"))]
-const PAGE_RAM_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Bounded short-lived RAM cache for original full-resolution covers opened in the lightbox.
 const FULL_COVER_RAM_CACHE_MAX_BYTES: u64 = 12 * 1024 * 1024;
@@ -653,16 +668,29 @@ impl ImageCache {
             return None;
         };
         let (effective_key, data) = resolved_key;
+        let existing_entry = self.load_or_fetch_index_entry(&effective_key).await;
+        let declared_ct = existing_entry
+            .as_ref()
+            .map_or("image/jpeg", |e| e.content_type.as_str());
+        let Some(canonical_ct) = validate_cached_image_payload(&data, declared_ct) else {
+            self.index_mem.remove(&effective_key);
+            let _ = tokio::fs::remove_file(self.cover_file_path(&effective_key)).await;
+            let _ = sqlx::query("DELETE FROM image_cache WHERE key = ?")
+                .bind(&effective_key)
+                .execute(self.db.pool())
+                .await;
+            return None;
+        };
         if let Some(series_id) = meta.manga_id {
             self.cover_series_index
                 .insert(series_id, effective_key.clone());
         }
         let now = now_unix_secs();
 
-        if let Some(mut entry) = self.load_or_fetch_index_entry(&effective_key).await {
+        if let Some(mut entry) = existing_entry {
             let cached = CachedImage {
                 bytes: Bytes::from(data),
-                content_type: entry.content_type.clone(),
+                content_type: canonical_ct,
             };
             self.cover_ram
                 .insert(effective_key.clone(), cached.clone())
@@ -673,16 +701,15 @@ impl ImageCache {
         }
 
         // Disk-hit recovery: file exists in persistent `<data_dir>/covers/` without an index row.
-        let content_type = infer_content_type_from_bytes(&data);
         let size = i64::try_from(data.len()).unwrap_or(i64::MAX);
         let cached = CachedImage {
             bytes: Bytes::from(data),
-            content_type: content_type.clone(),
+            content_type: canonical_ct.clone(),
         };
         self.cover_ram
             .insert(effective_key.clone(), cached.clone())
             .await;
-        self.upsert_index_row(&effective_key, &content_type, size, now, &meta)
+        self.upsert_index_row(&effective_key, &canonical_ct, size, now, &meta)
             .await;
 
         Some(cached)
@@ -899,9 +926,20 @@ impl ImageCache {
             return None;
         };
 
+        let Some(canonical_ct) = validate_cached_image_payload(&data, &entry.content_type) else {
+            warn!(key, "evicting truncated or corrupted page from disk cache");
+            self.index_mem.remove(key);
+            let _ = tokio::fs::remove_file(self.page_file_path(key)).await;
+            let _ = sqlx::query("DELETE FROM image_cache WHERE key = ? AND is_cover = 0")
+                .bind(key)
+                .execute(self.db.pool())
+                .await;
+            return None;
+        };
+
         let cached = CachedImage {
             bytes: Bytes::from(data),
-            content_type: entry.content_type.clone(),
+            content_type: canonical_ct,
         };
         self.page_ram.insert(key.to_owned(), cached.clone()).await;
 
@@ -926,6 +964,10 @@ impl ImageCache {
                 .await;
             return;
         }
+        let Some(content_type) = validate_cached_image_payload(&bytes, &content_type) else {
+            warn!(key, "refusing to cache truncated or invalid page bytes");
+            return;
+        };
 
         self.page_ram
             .insert(
@@ -1881,7 +1923,15 @@ async fn write_file_atomically(path: &Path, bytes: &[u8]) -> bool {
 
     let nonce: u64 = rand::random();
     let tmp_path = path.with_extension(format!("tmp.{nonce:016x}"));
-    if let Err(err) = tokio::fs::write(&tmp_path, bytes).await {
+    let write_res: std::io::Result<()> = async {
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
+        file.write_all(bytes).await?;
+        file.sync_all().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = write_res {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         warn!(%err, "failed to write temp image file");
         return false;

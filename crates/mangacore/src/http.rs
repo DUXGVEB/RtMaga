@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -434,6 +434,10 @@ pub struct FetchedPage {
     pub content_type: Option<String>,
     /// Measured payload byte size read from the upstream body.
     pub response_bytes: usize,
+    /// Raw HTTP `Link` response headers (used by L2 preload image discovery).
+    pub link_headers: Vec<String>,
+    /// Canonical `encoding_rs` label detected when decoding the response body.
+    pub detected_encoding: Option<String>,
 }
 
 /// Raw binary response downloaded for an image resource.
@@ -891,6 +895,8 @@ fn headers_slice_to_map(headers: &[(&str, &str)]) -> BTreeMap<String, String> {
 #[derive(Debug)]
 struct HttpClientInner {
     direct_client: RwLock<Result<Client, String>>,
+    direct_http1_client: RwLock<Result<Client, String>>,
+    force_http1: AtomicBool,
     jar: Arc<Jar>,
     session_domains: DashMap<String, usize>,
     user_agent: String,
@@ -968,12 +974,26 @@ impl HttpClient {
             Err(other) => return Err(other),
         };
 
+        let direct_http1_client = match build_direct_client_with_protocol(
+            &policy.user_agent,
+            policy.timeout,
+            Arc::clone(&jar),
+            &clean_doh,
+            HttpProtocol::Http1Only,
+        ) {
+            Ok(client) => Ok(client),
+            Err(ScrapeError::Proxy(reason)) => Err(reason),
+            Err(other) => return Err(other),
+        };
+
         let nav_cap = policy.max_conn_per_host.max(1);
         let img_cap = nav_cap.min(DEFAULT_MAX_CONCURRENT_PER_HOST);
 
         Ok(Self {
             inner: Arc::new(HttpClientInner {
                 direct_client: RwLock::new(direct_client),
+                direct_http1_client: RwLock::new(direct_http1_client),
+                force_http1: AtomicBool::new(false),
                 jar,
                 session_domains: DashMap::new(),
                 user_agent: policy.user_agent,
@@ -1104,14 +1124,54 @@ impl HttpClient {
                 Err(err.to_string())
             }
         };
+        let next_http1_state = match build_direct_client_with_protocol(
+            &self.inner.user_agent,
+            self.inner.timeout,
+            Arc::clone(&self.inner.jar),
+            &clean,
+            HttpProtocol::Http1Only,
+        ) {
+            Ok(next_client) => Ok(next_client),
+            Err(err) => Err(err.to_string()),
+        };
         match self.inner.direct_client.write() {
             Ok(mut g) => *g = next_state,
             Err(p) => *p.into_inner() = next_state,
         }
+        match self.inner.direct_http1_client.write() {
+            Ok(mut g) => *g = next_http1_state,
+            Err(p) => *p.into_inner() = next_http1_state,
+        }
+    }
+
+    /// Forces HTTP/1.1 ALPN for direct connections (helps bypass middleboxes that reset HTTP/2 TLS).
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "boolean toggle is a single clear flag matching HttpClient setter ergonomics"
+    )]
+    pub fn set_force_http1(&self, enabled: bool) {
+        self.inner.force_http1.store(enabled, Ordering::Release);
+    }
+
+    /// Returns `true` when HTTP/1.1-only direct transport is forced.
+    #[must_use]
+    pub fn force_http1(&self) -> bool {
+        self.inner.force_http1.load(Ordering::Acquire)
     }
 
     fn direct_client(&self) -> Result<Client, ScrapeError> {
+        if self.force_http1() {
+            return self.direct_http1_client();
+        }
         let state = match self.inner.direct_client.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        };
+        state.map_err(ScrapeError::Proxy)
+    }
+
+    fn direct_http1_client(&self) -> Result<Client, ScrapeError> {
+        let state = match self.inner.direct_http1_client.read() {
             Ok(g) => g.clone(),
             Err(p) => p.into_inner().clone(),
         };
@@ -1306,6 +1366,29 @@ impl HttpClient {
     /// enforcing SSRF checks, per-host concurrency limits, and active proxy routing.
     ///
     /// # Errors
+    async fn with_direct_http1_fallback<T, F, Fut>(&self, op: F) -> Result<T, ScrapeError>
+    where
+        F: Fn(Client) -> Fut,
+        Fut: std::future::Future<Output = Result<T, ScrapeError>>,
+    {
+        let direct = self.direct_client()?;
+        match op(direct).await {
+            Ok(val) => Ok(val),
+            Err(err) if matches!(err, ScrapeError::TlsFailure { .. }) && !self.force_http1() => {
+                if let Ok(h1) = self.direct_http1_client() {
+                    warn!(%err, "TLS/peer reset on default client; retrying via HTTP/1.1 fallback");
+                    op(h1).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Sends an HTTP POST form request with SSRF protection, proxy routing, and fallback retries.
+    ///
+    /// # Errors
     ///
     /// Returns [`ScrapeError`] on disallowed host, proxy misconfiguration, transport, or HTTP error.
     pub async fn post_form(
@@ -1324,8 +1407,11 @@ impl HttpClient {
                     Ok(c) => c,
                     Err(err) if allow_fallback => {
                         warn!(%err, "proxy unavailable for form POST; falling back to direct mode");
-                        let direct = self.direct_client()?;
-                        return post_form_with_client(&direct, url, form, referer, None, ctx).await;
+                        return self
+                            .with_direct_http1_fallback(|c| async move {
+                                post_form_with_client(&c, url, form, referer, None, ctx).await
+                            })
+                            .await;
                     }
                     Err(err) => return Err(err),
                 };
@@ -1336,15 +1422,20 @@ impl HttpClient {
                     Ok(page) => return Ok(page),
                     Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
                         warn!(%err, "proxied form POST failed; falling back to direct mode");
-                        let direct = self.direct_client()?;
-                        return post_form_with_client(&direct, url, form, referer, None, ctx).await;
+                        return self
+                            .with_direct_http1_fallback(|c| async move {
+                                post_form_with_client(&c, url, form, referer, None, ctx).await
+                            })
+                            .await;
                     }
                     Err(err) => return Err(err),
                 }
             }
 
-            let direct = self.direct_client()?;
-            post_form_with_client(&direct, url, form, referer, None, ctx).await
+            self.with_direct_http1_fallback(|c| async move {
+                post_form_with_client(&c, url, form, referer, None, ctx).await
+            })
+            .await
         })
         .await
     }
@@ -1411,8 +1502,11 @@ impl HttpClient {
                 Ok(c) => c,
                 Err(err) if allow_fallback => {
                     warn!(%err, "proxy unavailable; falling back to direct mode (user-enabled)");
-                    let direct = self.direct_client()?;
-                    return fetch_html_with_client(&direct, url, None, ctx).await;
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_html_with_client(&c, url, None, ctx).await
+                        })
+                        .await;
                 }
                 Err(err) => return Err(err),
             };
@@ -1421,15 +1515,20 @@ impl HttpClient {
                 Ok(page) => return Ok(page),
                 Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
                     warn!(%err, "proxy request failed; falling back to direct mode (user-enabled)");
-                    let direct = self.direct_client()?;
-                    return fetch_html_with_client(&direct, url, None, ctx).await;
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_html_with_client(&c, url, None, ctx).await
+                        })
+                        .await;
                 }
                 Err(err) => return Err(err),
             }
         }
 
-        let direct = self.direct_client()?;
-        fetch_html_with_client(&direct, url, None, ctx).await
+        self.with_direct_http1_fallback(|c| async move {
+            fetch_html_with_client(&c, url, None, ctx).await
+        })
+        .await
     }
 
     /// Fetches a JSON API endpoint at [`RequestPriority::Foreground`] priority while enforcing
@@ -1493,16 +1592,12 @@ impl HttpClient {
                 Ok(c) => c,
                 Err(err) if allow_fallback => {
                     warn!(%err, "proxy unavailable for API request; falling back to direct mode");
-                    let direct = self.direct_client()?;
-                    return fetch_json_with_client(
-                        &direct,
-                        url,
-                        service,
-                        user_agent_override,
-                        None,
-                        ctx,
-                    )
-                    .await;
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_json_with_client(&c, url, service, user_agent_override, None, ctx)
+                                .await
+                        })
+                        .await;
                 }
                 Err(err) => return Err(err),
             };
@@ -1520,23 +1615,21 @@ impl HttpClient {
                 Ok(page) => return Ok(page),
                 Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
                     warn!(%err, "proxied API request failed; falling back to direct mode");
-                    let direct = self.direct_client()?;
-                    return fetch_json_with_client(
-                        &direct,
-                        url,
-                        service,
-                        user_agent_override,
-                        None,
-                        ctx,
-                    )
-                    .await;
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_json_with_client(&c, url, service, user_agent_override, None, ctx)
+                                .await
+                        })
+                        .await;
                 }
                 Err(err) => return Err(err),
             }
         }
 
-        let direct = self.direct_client()?;
-        fetch_json_with_client(&direct, url, service, user_agent_override, None, ctx).await
+        self.with_direct_http1_fallback(|c| async move {
+            fetch_json_with_client(&c, url, service, user_agent_override, None, ctx).await
+        })
+        .await
     }
 
     /// Fetches a text/JSON/XML API endpoint with explicit extra HTTP headers (such as `Referer`,
@@ -1621,11 +1714,12 @@ impl HttpClient {
                 Ok(c) => c,
                 Err(err) if allow_fallback => {
                     warn!(%err, "proxy unavailable for custom-header request; falling back to direct mode");
-                    let direct = self.direct_client()?;
-                    return fetch_text_headers_with_client(
-                        &direct, url, headers, service, None, ctx,
-                    )
-                    .await;
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_text_headers_with_client(&c, url, headers, service, None, ctx)
+                                .await
+                        })
+                        .await;
                 }
                 Err(err) => return Err(err),
             };
@@ -1642,18 +1736,21 @@ impl HttpClient {
                 Ok(page) => return Ok(page),
                 Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
                     warn!(%err, "proxied custom-header request failed; falling back to direct mode");
-                    let direct = self.direct_client()?;
-                    return fetch_text_headers_with_client(
-                        &direct, url, headers, service, None, ctx,
-                    )
-                    .await;
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_text_headers_with_client(&c, url, headers, service, None, ctx)
+                                .await
+                        })
+                        .await;
                 }
                 Err(err) => return Err(err),
             }
         }
 
-        let direct = self.direct_client()?;
-        fetch_text_headers_with_client(&direct, url, headers, service, None, ctx).await
+        self.with_direct_http1_fallback(|c| async move {
+            fetch_text_headers_with_client(&c, url, headers, service, None, ctx).await
+        })
+        .await
     }
 
     /// Fetches raw binary bytes from an API endpoint (such as protobuf responses) with optional
@@ -1696,8 +1793,10 @@ impl HttpClient {
                 Ok(c) => c,
                 Err(err) if allow_fallback => {
                     warn!(%err, "proxy unavailable for binary API request; falling back to direct mode");
-                    let direct = self.direct_client()?;
-                    return fetch_api_bytes_with_client(&direct, url, headers, service, None, ctx)
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_api_bytes_with_client(&c, url, headers, service, None, ctx).await
+                        })
                         .await;
                 }
                 Err(err) => return Err(err),
@@ -1714,16 +1813,20 @@ impl HttpClient {
             {
                 Ok(bytes) => return Ok(bytes),
                 Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
-                    let direct = self.direct_client()?;
-                    return fetch_api_bytes_with_client(&direct, url, headers, service, None, ctx)
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_api_bytes_with_client(&c, url, headers, service, None, ctx).await
+                        })
                         .await;
                 }
                 Err(err) => return Err(err),
             }
         }
 
-        let direct = self.direct_client()?;
-        fetch_api_bytes_with_client(&direct, url, headers, service, None, ctx).await
+        self.with_direct_http1_fallback(|c| async move {
+            fetch_api_bytes_with_client(&c, url, headers, service, None, ctx).await
+        })
+        .await
     }
 
     /// Downloads raw image bytes with an explicit `Referer` header and active proxy routing at
@@ -1794,8 +1897,10 @@ impl HttpClient {
                 Ok(c) => c,
                 Err(err) if allow_fallback => {
                     warn!(%err, "proxy unavailable for image; falling back to direct mode");
-                    let direct = self.direct_client()?;
-                    return fetch_image_with_client(&direct, url, referer, None, ctx, options)
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_image_with_client(&c, url, referer, None, ctx, options).await
+                        })
                         .await;
                 }
                 Err(err) => return Err(err),
@@ -1814,16 +1919,20 @@ impl HttpClient {
                 Ok(bytes) => return Ok(bytes),
                 Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
                     warn!(%err, "proxied image fetch failed; falling back to direct mode");
-                    let direct = self.direct_client()?;
-                    return fetch_image_with_client(&direct, url, referer, None, ctx, options)
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_image_with_client(&c, url, referer, None, ctx, options).await
+                        })
                         .await;
                 }
                 Err(err) => return Err(err),
             }
         }
 
-        let direct = self.direct_client()?;
-        fetch_image_with_client(&direct, url, referer, None, ctx, options).await
+        self.with_direct_http1_fallback(|c| async move {
+            fetch_image_with_client(&c, url, referer, None, ctx, options).await
+        })
+        .await
     }
 
     /// Downloads image bytes with explicit custom HTTP headers and an [`ImageValidationMode`].
@@ -1880,11 +1989,14 @@ impl HttpClient {
                 Ok(c) => c,
                 Err(err) if allow_fallback => {
                     warn!(%err, "proxy unavailable for custom-header image; falling back to direct mode");
-                    let direct = self.direct_client()?;
-                    return fetch_image_headers_with_client(
-                        &direct, url, referer, headers, validation, None, ctx, options,
-                    )
-                    .await;
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_image_headers_with_client(
+                                &c, url, referer, headers, validation, None, ctx, options,
+                            )
+                            .await
+                        })
+                        .await;
                 }
                 Err(err) => return Err(err),
             };
@@ -1904,20 +2016,25 @@ impl HttpClient {
                 Ok(bytes) => return Ok(bytes),
                 Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
                     warn!(%err, "proxied custom-header image fetch failed; falling back to direct mode");
-                    let direct = self.direct_client()?;
-                    return fetch_image_headers_with_client(
-                        &direct, url, referer, headers, validation, None, ctx, options,
-                    )
-                    .await;
+                    return self
+                        .with_direct_http1_fallback(|c| async move {
+                            fetch_image_headers_with_client(
+                                &c, url, referer, headers, validation, None, ctx, options,
+                            )
+                            .await
+                        })
+                        .await;
                 }
                 Err(err) => return Err(err),
             }
         }
 
-        let direct = self.direct_client()?;
-        fetch_image_headers_with_client(
-            &direct, url, referer, headers, validation, None, ctx, options,
-        )
+        self.with_direct_http1_fallback(|c| async move {
+            fetch_image_headers_with_client(
+                &c, url, referer, headers, validation, None, ctx, options,
+            )
+            .await
+        })
         .await
     }
 
@@ -1959,7 +2076,7 @@ impl HttpClient {
                 .headers(resolved_headers)
                 .header(
                     reqwest::header::ACCEPT,
-                    "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                    "image/webp,image/png,image/jpeg,image/apng,image/*;q=0.9,*/*;q=0.8",
                 )
                 .header(reqwest::header::RANGE, format!("bytes=0-{}", cap - 1));
 
@@ -2300,6 +2417,21 @@ fn session_state_for(session_domains: &DashMap<String, usize>, url: &Url) -> Ses
     }
 }
 
+fn extract_raw_content_type(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+fn extract_link_headers(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(reqwest::header::LINK)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_owned))
+        .collect()
+}
+
 fn extract_media_type(headers: &HeaderMap) -> Option<String> {
     headers
         .get(CONTENT_TYPE)
@@ -2522,11 +2654,27 @@ async fn wait_for_host_cooldown(cooldowns: &DashMap<String, Instant>, url: &Url)
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum HttpProtocol {
+    Auto,
+    Http1Only,
+}
+
 fn build_direct_client(
     user_agent: &str,
     timeout: Duration,
     jar: Arc<Jar>,
     doh: &DohConfig,
+) -> Result<Client, ScrapeError> {
+    build_direct_client_with_protocol(user_agent, timeout, jar, doh, HttpProtocol::Auto)
+}
+
+fn build_direct_client_with_protocol(
+    user_agent: &str,
+    timeout: Duration,
+    jar: Arc<Jar>,
+    doh: &DohConfig,
+    protocol: HttpProtocol,
 ) -> Result<Client, ScrapeError> {
     let resolver: Option<Arc<DohResolver>> = if doh.enabled {
         let fallback = if doh.allow_system_fallback {
@@ -2553,7 +2701,7 @@ fn build_direct_client(
         None
     };
 
-    build_reqwest_client(user_agent, timeout, Some(jar), None, resolver)
+    build_reqwest_client_with_protocol(user_agent, timeout, Some(jar), None, resolver, protocol)
 }
 
 fn build_reqwest_client(
@@ -2562,6 +2710,24 @@ fn build_reqwest_client(
     jar: Option<Arc<Jar>>,
     proxy: Option<reqwest::Proxy>,
     dns_resolver: Option<Arc<DohResolver>>,
+) -> Result<Client, ScrapeError> {
+    build_reqwest_client_with_protocol(
+        user_agent,
+        timeout,
+        jar,
+        proxy,
+        dns_resolver,
+        HttpProtocol::Auto,
+    )
+}
+
+fn build_reqwest_client_with_protocol(
+    user_agent: &str,
+    timeout: Duration,
+    jar: Option<Arc<Jar>>,
+    proxy: Option<reqwest::Proxy>,
+    dns_resolver: Option<Arc<DohResolver>>,
+    protocol: HttpProtocol,
 ) -> Result<Client, ScrapeError> {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -2576,8 +2742,6 @@ fn build_reqwest_client(
         .tcp_keepalive(Duration::from_secs(30))
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(8)
-        .http2_adaptive_window(true)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
@@ -2588,6 +2752,17 @@ fn build_reqwest_client(
             }
             attempt.follow()
         }));
+
+    match protocol {
+        HttpProtocol::Http1Only => {
+            builder = builder.http1_only().pool_max_idle_per_host(0);
+        }
+        HttpProtocol::Auto => {
+            builder = builder
+                .pool_max_idle_per_host(8)
+                .http2_adaptive_window(true);
+        }
+    }
 
     if let Some(cookie_jar) = jar {
         builder = builder.cookie_provider(cookie_jar);
@@ -2636,12 +2811,26 @@ async fn fetch_html_with_client(
                     ));
                 }
                 let retry_after = parse_retry_after_secs(response.headers());
+                let raw_ct = extract_raw_content_type(response.headers());
+                let link_headers = extract_link_headers(response.headers());
                 let content_type = extract_media_type(response.headers());
                 let final_url = response.url().clone();
-                let raw_bytes =
-                    read_bounded_bytes(response, MAX_HTML_BYTES, &final_url, ctx.limiter).await?;
+                let raw_bytes = read_bounded_bytes(
+                    response,
+                    MAX_HTML_BYTES,
+                    &final_url,
+                    ctx.limiter,
+                    proxy_ep,
+                    ctx.timeout_secs,
+                )
+                .await?;
                 let response_bytes = raw_bytes.len();
-                let body = String::from_utf8_lossy(&raw_bytes).into_owned();
+                let decoded = crate::encoding::decode_html_bytes(
+                    &raw_bytes,
+                    raw_ct.as_deref(),
+                    final_url.host_str(),
+                );
+                let body = decoded.text;
 
                 if looks_like_challenge(status, &body) {
                     let host = final_url.host_str().unwrap_or("unknown").to_owned();
@@ -2659,6 +2848,8 @@ async fn fetch_html_with_client(
                         status: status.as_u16(),
                         content_type,
                         response_bytes,
+                        link_headers,
+                        detected_encoding: Some(decoded.encoding_label.to_owned()),
                     });
                 }
 
@@ -2681,7 +2872,7 @@ async fn fetch_html_with_client(
                 return Err(err);
             }
             Err(err) => {
-                let retryable = err.is_timeout() || err.is_connect();
+                let retryable = is_retryable_transport(&err);
                 let mapped = map_transport_err(err, proxy_ep, url, ctx.timeout_secs);
                 if retryable && attempt < MAX_RETRIES {
                     let seed = next_jitter_seed(url, attempt);
@@ -2729,11 +2920,23 @@ async fn post_form_with_client(
         ));
     }
     let retry_after = parse_retry_after_secs(resp.headers());
+    let raw_ct = extract_raw_content_type(resp.headers());
+    let link_headers = extract_link_headers(resp.headers());
     let content_type = extract_media_type(resp.headers());
     let final_url = resp.url().clone();
-    let raw_bytes = read_bounded_bytes(resp, MAX_HTML_BYTES, &final_url, ctx.limiter).await?;
+    let raw_bytes = read_bounded_bytes(
+        resp,
+        MAX_HTML_BYTES,
+        &final_url,
+        ctx.limiter,
+        proxy_ep,
+        ctx.timeout_secs,
+    )
+    .await?;
     let response_bytes = raw_bytes.len();
-    let body = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let decoded =
+        crate::encoding::decode_html_bytes(&raw_bytes, raw_ct.as_deref(), final_url.host_str());
+    let body = decoded.text;
     if status.is_success() {
         return Ok(FetchedPage {
             final_url,
@@ -2741,6 +2944,8 @@ async fn post_form_with_client(
             status: status.as_u16(),
             content_type,
             response_bytes,
+            link_headers,
+            detected_encoding: Some(decoded.encoding_label.to_owned()),
         });
     }
     let sess = session_state_for(ctx.session_domains, &final_url);
@@ -2862,8 +3067,15 @@ async fn fetch_json_with_client(
                 let retry_after = parse_retry_after_secs(response.headers());
                 let content_type = extract_media_type(response.headers());
                 let final_url = response.url().clone();
-                let raw_bytes =
-                    read_bounded_bytes(response, MAX_HTML_BYTES, &final_url, ctx.limiter).await?;
+                let raw_bytes = read_bounded_bytes(
+                    response,
+                    MAX_HTML_BYTES,
+                    &final_url,
+                    ctx.limiter,
+                    proxy_ep,
+                    ctx.timeout_secs,
+                )
+                .await?;
                 let response_bytes = raw_bytes.len();
                 let body = String::from_utf8_lossy(&raw_bytes).into_owned();
 
@@ -2875,6 +3087,8 @@ async fn fetch_json_with_client(
                         status: status.as_u16(),
                         content_type,
                         response_bytes,
+                        link_headers: Vec::new(),
+                        detected_encoding: Some("UTF-8".to_owned()),
                     });
                 }
 
@@ -2896,7 +3110,7 @@ async fn fetch_json_with_client(
                 return Err(err);
             }
             Err(err) => {
-                let retryable = err.is_timeout() || err.is_connect();
+                let retryable = is_retryable_transport(&err);
                 let mapped = map_transport_err(err, proxy_ep, url, ctx.timeout_secs);
                 if retryable && attempt < MAX_RETRIES {
                     let seed = next_jitter_seed(url, attempt);
@@ -3082,10 +3296,10 @@ async fn fetch_image_with_client(
 
         let resolved_headers =
             resolve_request_headers(url, referer, &empty_headers, ctx.user_agent);
-        let mut req = client
-            .get(url.as_str())
-            .headers(resolved_headers)
-            .header(ACCEPT, "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+        let mut req = client.get(url.as_str()).headers(resolved_headers).header(
+            ACCEPT,
+            "image/webp,image/png,image/jpeg,image/apng,image/*;q=0.9,*/*;q=0.8",
+        );
         if let Some(custom_timeout) = options.timeout {
             req = req.timeout(custom_timeout);
         }
@@ -3101,7 +3315,25 @@ async fn fetch_image_with_client(
                 let retry_after = parse_retry_after_secs(response.headers());
                 let final_url = response.url().clone();
                 if status.is_success() {
-                    return read_and_validate_image(response, url, ctx.limiter).await;
+                    match read_and_validate_image(
+                        response,
+                        url,
+                        ctx.limiter,
+                        proxy_ep,
+                        effective_timeout_secs,
+                    )
+                    .await
+                    {
+                        Ok(fetched) => return Ok(fetched),
+                        Err(err) if attempt < max_retries && is_retryable_image_body_err(&err) => {
+                            let seed = next_jitter_seed(url, attempt);
+                            next_delay =
+                                Some(compute_backoff_with_jitter(None, attempt, 350, seed));
+                            last_err = Some(err);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
                 let err = map_image_status_err(status, url, &final_url, retry_after);
                 if should_retry_http_status(
@@ -3121,7 +3353,7 @@ async fn fetch_image_with_client(
                 return Err(err);
             }
             Err(err) => {
-                let retryable = err.is_timeout() || err.is_connect();
+                let retryable = is_retryable_transport(&err);
                 let mapped = map_transport_err(err, proxy_ep, url, effective_timeout_secs);
                 if retryable && attempt < max_retries {
                     let seed = next_jitter_seed(url, attempt);
@@ -3178,8 +3410,15 @@ async fn fetch_text_headers_with_client(
                 let retry_after = parse_retry_after_secs(response.headers());
                 let content_type = extract_media_type(response.headers());
                 let final_url = response.url().clone();
-                let raw_bytes =
-                    read_bounded_bytes(response, MAX_HTML_BYTES, &final_url, ctx.limiter).await?;
+                let raw_bytes = read_bounded_bytes(
+                    response,
+                    MAX_HTML_BYTES,
+                    &final_url,
+                    ctx.limiter,
+                    proxy_ep,
+                    ctx.timeout_secs,
+                )
+                .await?;
                 let response_bytes = raw_bytes.len();
                 let body = String::from_utf8_lossy(&raw_bytes).into_owned();
 
@@ -3190,6 +3429,8 @@ async fn fetch_text_headers_with_client(
                         status: status.as_u16(),
                         content_type,
                         response_bytes,
+                        link_headers: Vec::new(),
+                        detected_encoding: Some("UTF-8".to_owned()),
                     });
                 }
 
@@ -3211,7 +3452,7 @@ async fn fetch_text_headers_with_client(
                 return Err(err);
             }
             Err(err) => {
-                let retryable = err.is_timeout() || err.is_connect();
+                let retryable = is_retryable_transport(&err);
                 let mapped = map_transport_err(err, proxy_ep, url, ctx.timeout_secs);
                 if retryable && attempt < MAX_RETRIES {
                     let seed = next_jitter_seed(url, attempt);
@@ -3262,8 +3503,15 @@ async fn fetch_api_bytes_with_client(
                 let content_type = extract_media_type(response.headers())
                     .unwrap_or_else(|| "application/octet-stream".to_owned());
                 let final_url = response.url().clone();
-                let bytes =
-                    read_bounded_bytes(response, MAX_HTML_BYTES, &final_url, ctx.limiter).await?;
+                let bytes = read_bounded_bytes(
+                    response,
+                    MAX_HTML_BYTES,
+                    &final_url,
+                    ctx.limiter,
+                    proxy_ep,
+                    ctx.timeout_secs,
+                )
+                .await?;
                 if status.is_success() {
                     return Ok(FetchedBytes {
                         bytes,
@@ -3289,7 +3537,7 @@ async fn fetch_api_bytes_with_client(
                 return Err(err);
             }
             Err(err) => {
-                let retryable = err.is_timeout() || err.is_connect();
+                let retryable = is_retryable_transport(&err);
                 let mapped = map_transport_err(err, proxy_ep, url, ctx.timeout_secs);
                 if retryable && attempt < MAX_RETRIES {
                     let seed = next_jitter_seed(url, attempt);
@@ -3337,7 +3585,9 @@ async fn fetch_image_headers_with_client(
         if !resolved_headers.contains_key(ACCEPT) {
             resolved_headers.insert(
                 ACCEPT,
-                HeaderValue::from_static("image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
+                HeaderValue::from_static(
+                    "image/webp,image/png,image/jpeg,image/apng,image/*;q=0.9,*/*;q=0.8",
+                ),
             );
         }
         let mut req = client.get(url.as_str()).headers(resolved_headers);
@@ -3356,16 +3606,26 @@ async fn fetch_image_headers_with_client(
                 let retry_after = parse_retry_after_secs(response.headers());
                 let final_url = response.url().clone();
                 if status.is_success() {
-                    if validation == ImageValidationMode::StrictMagicBytes {
-                        return read_and_validate_image(response, url, ctx.limiter).await;
+                    let result = read_image_response_with_mode(
+                        response,
+                        url,
+                        validation,
+                        ctx.limiter,
+                        proxy_ep,
+                        effective_timeout_secs,
+                    )
+                    .await;
+                    match result {
+                        Ok(fetched) => return Ok(fetched),
+                        Err(err) if attempt < max_retries && is_retryable_image_body_err(&err) => {
+                            let seed = next_jitter_seed(url, attempt);
+                            next_delay =
+                                Some(compute_backoff_with_jitter(None, attempt, 350, seed));
+                            last_err = Some(err);
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     }
-                    let content_type = extract_image_content_type(response.headers(), url);
-                    let bytes =
-                        read_bounded_bytes(response, MAX_IMAGE_BYTES, url, ctx.limiter).await?;
-                    return Ok(FetchedBytes {
-                        bytes,
-                        content_type,
-                    });
                 }
                 let err = map_image_status_err(status, url, &final_url, retry_after);
                 if should_retry_http_status(
@@ -3385,7 +3645,7 @@ async fn fetch_image_headers_with_client(
                 return Err(err);
             }
             Err(err) => {
-                let retryable = err.is_timeout() || err.is_connect();
+                let retryable = is_retryable_transport(&err);
                 let mapped = map_transport_err(err, proxy_ep, url, effective_timeout_secs);
                 if retryable && attempt < max_retries {
                     let seed = next_jitter_seed(url, attempt);
@@ -3404,10 +3664,54 @@ async fn fetch_image_headers_with_client(
     }))
 }
 
+async fn read_image_response_with_mode(
+    response: reqwest::Response,
+    url: &Url,
+    validation: ImageValidationMode,
+    limiter: &BandwidthLimiter,
+    proxy_ep: Option<&ProxyEndpoint>,
+    timeout_secs: u64,
+) -> Result<FetchedBytes, ScrapeError> {
+    if validation == ImageValidationMode::StrictMagicBytes {
+        return read_and_validate_image(response, url, limiter, proxy_ep, timeout_secs).await;
+    }
+    let content_type = extract_image_content_type(response.headers(), url);
+    let ct_lower = content_type.to_ascii_lowercase();
+    if ct_lower.starts_with("text/html") || ct_lower.starts_with("application/xhtml") {
+        return Err(ScrapeError::InvalidImageFormat {
+            url: url.clone(),
+            detail: format!("non-image MIME type '{content_type}'"),
+        });
+    }
+    read_bounded_bytes(
+        response,
+        MAX_IMAGE_BYTES,
+        url,
+        limiter,
+        proxy_ep,
+        timeout_secs,
+    )
+    .await
+    .map(|bytes| FetchedBytes {
+        bytes,
+        content_type,
+    })
+}
+
+fn is_retryable_image_body_err(err: &ScrapeError) -> bool {
+    match err {
+        ScrapeError::Timeout { .. } | ScrapeError::Network(_) => true,
+        ScrapeError::Classified(detail) => detail.code == SourceErrorCode::ImageDecodeFailed,
+        _ => false,
+    }
+}
+
 async fn read_and_validate_image(
     response: reqwest::Response,
     url: &Url,
     limiter: &BandwidthLimiter,
+    proxy_ep: Option<&ProxyEndpoint>,
+    timeout_secs: u64,
 ) -> Result<FetchedBytes, ScrapeError> {
     let content_type = extract_image_content_type(response.headers(), url);
     if !is_acceptable_image_mime(&content_type) {
@@ -3416,7 +3720,50 @@ async fn read_and_validate_image(
             detail: format!("non-image MIME type '{content_type}'"),
         });
     }
-    let bytes = read_bounded_bytes(response, MAX_IMAGE_BYTES, url, limiter).await?;
+    let has_identity_encoding = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|enc| enc.trim().eq_ignore_ascii_case("identity"));
+    let expected_content_length = if has_identity_encoding {
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    } else {
+        None
+    };
+    let bytes = read_bounded_bytes(
+        response,
+        MAX_IMAGE_BYTES,
+        url,
+        limiter,
+        proxy_ep,
+        timeout_secs,
+    )
+    .await?;
+    if let Some(expected_len) = expected_content_length
+        && expected_len > 0
+        && u64::try_from(bytes.len()).unwrap_or(u64::MAX) < expected_len
+    {
+        return Err(ScrapeError::classified(ClassifiedFailureDetail {
+            code: SourceErrorCode::ImageDecodeFailed,
+            url: url.as_str().to_owned(),
+            host: url.host_str().map(str::to_owned),
+            status: Some(200),
+            stage: "image_validation".to_owned(),
+            detail: format!(
+                "truncated image download: received {} of {} bytes",
+                bytes.len(),
+                expected_len
+            ),
+            evidence: vec![
+                format!("received={}", bytes.len()),
+                format!("expected={expected_len}"),
+            ],
+        }));
+    }
     let info = inspect_image_bytes(&bytes).map_err(|verr| match verr {
         ImageValidationError::EmptyPayload => ScrapeError::classified(ClassifiedFailureDetail {
             code: SourceErrorCode::ImageDecodeFailed,
@@ -3459,12 +3806,9 @@ async fn read_and_validate_image(
             detail: hint,
         },
     })?;
-    let canonical_ct =
-        if content_type == "application/octet-stream" || content_type == "binary/octet-stream" {
-            info.format.mime_type().to_owned()
-        } else {
-            content_type
-        };
+    // Always trust verified magic-byte codec over CDN Content-Type headers to prevent
+    // MIME-vs-payload mismatches (e.g. WebP bytes served with `Content-Type: image/jpeg`).
+    let canonical_ct = info.format.mime_type().to_owned();
     Ok(FetchedBytes {
         bytes,
         content_type: canonical_ct,
@@ -3508,6 +3852,35 @@ fn map_image_status_err(
     })
 }
 
+fn looks_like_tls_or_peer_reset(lower: &str) -> bool {
+    lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake")
+        || lower.contains("certificate")
+        || lower.contains("schannel")
+        || lower.contains("rustls")
+        || lower.contains("connection reset")
+        || lower.contains("forcibly closed")
+        || lower.contains("unexpected eof")
+        || lower.contains("os error 104")
+        || lower.contains("os error 10054")
+        || lower.contains("broken pipe")
+        || lower.contains("connection aborted")
+        || lower.contains("closed before message")
+        || lower.contains("incomplete message")
+        || lower.contains("http2")
+        || lower.contains("goaway")
+        || lower.contains("protocol error")
+}
+
+fn is_retryable_transport(err: &reqwest::Error) -> bool {
+    if err.is_timeout() || err.is_connect() || err.is_body() {
+        return true;
+    }
+    let lower = collect_error_chain(err).to_ascii_lowercase();
+    looks_like_tls_or_peer_reset(&lower)
+}
+
 fn map_transport_err(
     err: reqwest::Error,
     proxy_ep: Option<&ProxyEndpoint>,
@@ -3539,16 +3912,7 @@ fn map_transport_err(
             detail: chain,
         };
     }
-    if lower.contains("tls")
-        || lower.contains("ssl")
-        || lower.contains("handshake")
-        || lower.contains("certificate")
-        || lower.contains("schannel")
-        || lower.contains("rustls")
-        || lower.contains("connection reset")
-        || lower.contains("forcibly closed")
-        || lower.contains("unexpected eof")
-    {
+    if looks_like_tls_or_peer_reset(&lower) {
         return ScrapeError::TlsFailure {
             host,
             url: url.as_str().to_owned(),
@@ -3634,7 +3998,23 @@ fn domain_matches(host: &str, rule_domain: &str) -> bool {
 /// Returns [`ScrapeError::InvalidUrl`] if the string cannot be parsed into an HTTP(S) URL, or
 /// [`ScrapeError::DisallowedHost`] if the host is local or private.
 pub fn normalize_url(raw: &str) -> Result<Url, ScrapeError> {
-    let trimmed = raw.trim();
+    let stripped_zw: String = raw
+        .chars()
+        .filter(|c| !matches!(*c, '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{2060}'))
+        .collect();
+    let mut trimmed = stripped_zw.trim();
+    for (open, close) in [('<', '>'), ('"', '"'), ('\'', '\''), ('(', ')'), ('[', ']')] {
+        if let Some(inner) = trimmed
+            .strip_prefix(open)
+            .and_then(|s| s.strip_suffix(close))
+        {
+            trimmed = inner.trim();
+        }
+    }
+    trimmed = trimmed.trim_end_matches([',', ';']);
+    if !trimmed.contains('/') {
+        trimmed = trimmed.trim_end_matches('.');
+    }
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return Err(ScrapeError::InvalidUrl(
             "empty or whitespace-containing url".to_owned(),
@@ -3756,8 +4136,19 @@ async fn read_bounded_bytes(
     max_bytes: usize,
     url: &Url,
     limiter: &BandwidthLimiter,
+    proxy_ep: Option<&ProxyEndpoint>,
+    timeout_secs: u64,
 ) -> Result<Bytes, ScrapeError> {
-    if let Some(len) = response.content_length()
+    let declared_len = if response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .is_none()
+    {
+        response.content_length()
+    } else {
+        None
+    };
+    if let Some(len) = declared_len
         && u64::try_from(max_bytes).is_ok_and(|cap| len > cap)
     {
         return Err(ScrapeError::HttpStatus {
@@ -3766,13 +4157,16 @@ async fn read_bounded_bytes(
         });
     }
 
-    let initial_cap = response
-        .content_length()
+    let initial_cap = declared_len
         .and_then(|n| usize::try_from(n).ok())
         .map_or(0, |n| n.min(max_bytes).min(256 * 1024));
     let mut buf = Vec::with_capacity(initial_cap);
 
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| map_transport_err(err, proxy_ep, url, timeout_secs))?
+    {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
             return Err(ScrapeError::HttpStatus {
                 status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
@@ -3781,6 +4175,26 @@ async fn read_bounded_bytes(
         }
         limiter.acquire(chunk.len()).await;
         buf.extend_from_slice(&chunk);
+    }
+
+    if let Some(expected) = declared_len
+        && u64::try_from(buf.len()).unwrap_or(0) < expected
+    {
+        return Err(ScrapeError::classified(ClassifiedFailureDetail {
+            code: SourceErrorCode::ImageDecodeFailed,
+            url: url.as_str().to_owned(),
+            host: url.host_str().map(str::to_owned),
+            status: Some(200),
+            stage: "image_transfer".to_owned(),
+            detail: format!(
+                "truncated HTTP body transfer (received {} of {expected} bytes)",
+                buf.len()
+            ),
+            evidence: vec![
+                format!("received={}", buf.len()),
+                format!("content_length={expected}"),
+            ],
+        }));
     }
 
     Ok(Bytes::from(buf))
@@ -4091,7 +4505,7 @@ mod tests {
                         let n = sock.read(&mut buf).await.unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..n]);
                         let resp: &[u8] = if req.contains("/img/") {
-                            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 33\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\x20\x00\x00\x04\xb0\x08\x02\x00\x00\x00\x00\x00\x00\x00"
+                            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 45\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\x20\x00\x00\x04\xb0\x08\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00IEND\xaeB`\x82"
                         } else {
                             b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 19\r\nConnection: close\r\n\r\n<h1>Proxied OK</h1>"
                         };
@@ -4131,7 +4545,7 @@ mod tests {
 
         assert_eq!(page.unwrap().html, "<h1>Proxied OK</h1>");
         assert_eq!(img1.unwrap().content_type, "image/png");
-        assert_eq!(img2.unwrap().bytes.len(), 33);
+        assert_eq!(img2.unwrap().bytes.len(), 45);
 
         server.abort();
     }
@@ -4311,7 +4725,7 @@ mod tests {
                     let resp: &[u8] = if idx == 0 {
                         b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     } else {
-                        b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 33\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\x20\x00\x00\x04\xb0\x08\x02\x00\x00\x00\x00\x00\x00\x00"
+                        b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 45\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\x20\x00\x00\x04\xb0\x08\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00IEND\xaeB`\x82"
                     };
                     let _ = sock.write_all(resp).await;
                 }
@@ -4540,7 +4954,7 @@ mod tests {
                         let _ = sock.read(&mut buf).await;
                         hits.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(60)).await;
-                        let resp = b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 33\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\x20\x00\x00\x04\xb0\x08\x02\x00\x00\x00\x00\x00\x00\x00";
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 45\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\x20\x00\x00\x04\xb0\x08\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00IEND\xaeB`\x82";
                         let _ = sock.write_all(resp).await;
                     });
                 }

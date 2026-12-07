@@ -10,6 +10,7 @@
     Search,
   } from "lucide-svelte";
   import { api, formatAppError, imgProxyUrl } from "../lib/api";
+  import { isChapterCancellation } from "../lib/chapterLoadRace";
   import LatticeLoader from "../lib/components/LatticeLoader.svelte";
   import SourceDiagnosticCard from "../lib/components/SourceDiagnosticCard.svelte";
   import WebFilterBar from "../lib/components/WebFilterBar.svelte";
@@ -117,10 +118,9 @@
   function normalizeTagSlug(raw: string): string {
     return raw
       .trim()
+      .normalize("NFC")
       .toLowerCase()
-      .normalize("NFKD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .replace(/[^a-z0-9\p{L}]+/gu, "-")
+      .replace(/[^a-z0-9\p{L}\p{N}\p{M}]+/gu, "-")
       .replace(/^-+|-+$/g, "");
   }
 
@@ -151,7 +151,13 @@
         if (tag.url) {
           const cleaned = tag.url.replace(/[?#].*$/, "").replace(/\/+$/, "");
           const tail = cleaned.split("/").pop() ?? "";
-          if (tail && normalizeTagSlug(decodeURIComponent(tail)) === targetSlug) {
+          let decodedTail = tail;
+          try {
+            decodedTail = decodeURIComponent(tail);
+          } catch {
+            decodedTail = tail;
+          }
+          if (decodedTail && normalizeTagSlug(decodedTail) === targetSlug) {
             return tag;
           }
         }
@@ -302,7 +308,7 @@
       searchQuery = cat.query ?? mergedFilters.query ?? "";
       return cat;
     } catch (err) {
-      if (isStaleCatalogLoad(seq, signal)) return null;
+      if (isStaleCatalogLoad(seq, signal) || isChapterCancellation(err)) return null;
       errorState = formatAppError(err, settingsStore.value.language);
       return null;
     } finally {
@@ -362,7 +368,7 @@
       searchQuery = cat.query ?? activeF.query ?? "";
       return cat;
     } catch (err) {
-      if (isStaleCatalogLoad(seq, signal)) return null;
+      if (isStaleCatalogLoad(seq, signal) || isChapterCancellation(err)) return null;
       errorState = formatAppError(err, settingsStore.value.language);
       return null;
     } finally {
@@ -406,9 +412,15 @@
         loading = false;
         failedCovers = {};
       } else if (sid !== undefined) {
+        if (catalog && catalog.sourceId !== sid) {
+          catalog = null;
+        }
         const savedFilters = webFilterStore.getQuery(filterKeyFor(sid, target));
         void loadFromSavedSource(sid, savedFilters.query ?? null, 1, savedFilters, false);
       } else if (target) {
+        if (catalog && catalog.url !== target) {
+          catalog = null;
+        }
         void loadCatalogUrl(target, 1, null, false);
       }
     });
@@ -529,7 +541,22 @@
       }
       return;
     }
-    void loadCatalogUrl(catalog?.url ?? url, currentPage, activeFilters, forceRefresh);
+    if (errorState && effectiveSourceId !== undefined) {
+      void loadFromSavedSource(
+        effectiveSourceId,
+        activeFilters.query ?? activeQuery,
+        currentPage,
+        activeFilters,
+        forceRefresh
+      );
+      return;
+    }
+    void loadCatalogUrl(
+      errorState ? url : (catalog?.url ?? url),
+      currentPage,
+      activeFilters,
+      forceRefresh
+    );
   }
 
   function goToPage(targetPage: number) {
@@ -621,29 +648,31 @@
   async function handleManualVerify(targetUrl?: string) {
     const target = targetUrl || errorState?.blockedUrl || url;
     if (!target || verifying) return;
+    const seq = loadSeq;
     verifying = true;
     try {
       toasts.push(t.toastOpeningVerify, "info", 4500);
       await api.openManualVerification(target);
-      if (isDestroyed) return;
+      if (isDestroyed || seq !== loadSeq) return;
       toasts.push(t.toastVerifyDone, "success");
       await loadCatalogUrl(target, currentPage, activeFilters, true);
     } catch (err) {
-      if (isDestroyed) return;
+      if (isDestroyed || seq !== loadSeq) return;
       errorState = formatAppError(err, settingsStore.value.language);
     } finally {
-      if (!isDestroyed) verifying = false;
+      if (!isDestroyed && seq === loadSeq) verifying = false;
     }
   }
 
   async function handleBrowserLogin(targetUrl: string) {
     const target = targetUrl || url;
     if (!target || loggingIn) return;
+    const seq = loadSeq;
     loggingIn = true;
     try {
       toasts.push(t.errActionOpeningLogin, "info", 4500);
       const outcome = await api.openBrowserLoginSession(target);
-      if (isDestroyed) return;
+      if (isDestroyed || seq !== loadSeq) return;
       if (outcome.cookiesSynced) {
         toasts.push(t.toastLoginSynced, "success");
         await loadCatalogUrl(target, currentPage, activeFilters, true);
@@ -651,10 +680,10 @@
         toasts.push(t.toastLoginExternalOpened, "info", 4500);
       }
     } catch (err) {
-      if (isDestroyed) return;
+      if (isDestroyed || seq !== loadSeq) return;
       errorState = formatAppError(err, settingsStore.value.language);
     } finally {
-      if (!isDestroyed) loggingIn = false;
+      if (!isDestroyed && seq === loadSeq) loggingIn = false;
     }
   }
 

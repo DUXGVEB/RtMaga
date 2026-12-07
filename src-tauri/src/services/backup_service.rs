@@ -23,7 +23,6 @@ use crate::cache::image::CoverHydrationTarget;
 use crate::error::AppError;
 use crate::repo::{Database, now_unix_secs};
 use crate::services::app_release::CURRENT_APP_VERSION;
-#[cfg(target_os = "android")]
 use crate::services::rtmaga_codec::RTMAGA_MIME_TYPE;
 use crate::services::rtmaga_codec::{
     BLOCK_MANGA, BLOCK_PREFS, BLOCK_TRACKERS, BackupBlockSelection, BackupHistoryPointer,
@@ -1269,18 +1268,9 @@ pub(crate) async fn export_rtmaga_interactive(
     let payload =
         build_payload_from_db(&state.db, &device_name, selection, Some(&progress)).await?;
 
-    #[cfg(target_os = "android")]
-    {
-        export_rtmaga_android(app, state, payload, progress).await
-    }
-
-    #[cfg(not(target_os = "android"))]
-    {
-        export_rtmaga_desktop(app, payload, progress).await
-    }
+    export_rtmaga_android(app, state, payload, progress).await
 }
 
-#[cfg(target_os = "android")]
 async fn export_rtmaga_android(
     app: &AppHandle,
     state: &AppState,
@@ -1340,8 +1330,21 @@ async fn export_rtmaga_android(
         100,
         "Opening Android file saver",
     );
-    let reply =
-        crate::android_env::export_backup_saf(app, &tmp_path, &file_name, RTMAGA_MIME_TYPE)?;
+    let app_handle = app.clone();
+    let tmp_path_arg = tmp_path.clone();
+    let file_name_arg = file_name.clone();
+    let reply = tokio::task::spawn_blocking(move || {
+        crate::android_env::export_backup_saf(
+            &app_handle,
+            &tmp_path_arg,
+            &file_name_arg,
+            RTMAGA_MIME_TYPE,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal {
+        message: format!("Android SAF export worker failed: {e}"),
+    })??;
 
     if reply.cancelled {
         return Ok(BackupExportResult {
@@ -1375,7 +1378,7 @@ async fn export_rtmaga_android(
     })
 }
 
-#[cfg(any(not(target_os = "android"), test))]
+#[cfg(test)]
 fn write_backup_atomically_to_path(
     dest_path: &Path,
     payload: &RtmagaPayload,
@@ -1408,116 +1411,9 @@ fn write_backup_atomically_to_path(
     Ok((comp, uncomp, size))
 }
 
-#[cfg(not(target_os = "android"))]
-async fn export_rtmaga_desktop(
-    app: &AppHandle,
-    payload: RtmagaPayload,
-    progress: Channel<BackupProgressEvent>,
-) -> Result<BackupExportResult, AppError> {
-    use tauri_plugin_dialog::DialogExt;
-
-    let file_name = format_backup_filename(payload.meta.exported_at_ms);
-    let manga_count = payload.manga.len();
-    let tracker_count = payload.trackers.len();
-    let included_prefs = payload.prefs.is_some();
-    let timestamp_ms = payload.meta.exported_at_ms;
-
-    emit_progress(
-        Some(&progress),
-        "saving",
-        70,
-        70,
-        100,
-        "Choose destination file",
-    );
-    let app_clone = app.clone();
-    let default_name = file_name.clone();
-    let chosen = tokio::task::spawn_blocking(move || {
-        app_clone
-            .dialog()
-            .file()
-            .set_file_name(&default_name)
-            .add_filter("RtMaga Backup", &["rtmaga"])
-            .blocking_save_file()
-    })
-    .await
-    .map_err(|e| AppError::Internal {
-        message: format!("save dialog task failed: {e}"),
-    })?;
-
-    let Some(file_path_enum) = chosen else {
-        return Ok(BackupExportResult {
-            saved: false,
-            cancelled: true,
-            file_name,
-            display_path: None,
-            file_size_bytes: 0,
-            compressed_bytes: 0,
-            uncompressed_bytes: 0,
-            manga_count,
-            tracker_count,
-            included_prefs,
-            timestamp_ms,
-        });
-    };
-
-    let mut dest_path = file_path_enum.into_path().map_err(|e| AppError::Internal {
-        message: format!("selected destination is not a local filesystem path: {e}"),
-    })?;
-    if dest_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_none_or(|ext| !ext.eq_ignore_ascii_case("rtmaga"))
-    {
-        dest_path.set_extension("rtmaga");
-    }
-
-    emit_progress(
-        Some(&progress),
-        "writing",
-        85,
-        85,
-        100,
-        "Streaming backup to disk",
-    );
-    let dest_for_write = dest_path.clone();
-    let (compressed_bytes, uncompressed_bytes, file_size_bytes) =
-        tokio::task::spawn_blocking(move || {
-            write_backup_atomically_to_path(&dest_for_write, &payload)
-        })
-        .await
-        .map_err(|e| AppError::Internal {
-            message: format!("backup stream write worker failed: {e}"),
-        })??;
-
-    let display_path = dest_path
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .to_owned();
-    let saved_name = dest_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map_or(file_name, str::to_owned);
-
-    emit_progress(Some(&progress), "done", 100, 100, 100, "Backup exported");
-    Ok(BackupExportResult {
-        saved: true,
-        cancelled: false,
-        file_name: saved_name,
-        display_path: Some(display_path),
-        file_size_bytes,
-        compressed_bytes,
-        uncompressed_bytes,
-        manga_count,
-        tracker_count,
-        included_prefs,
-        timestamp_ms,
-    })
-}
-
-/// Interactive platform-aware `.rtmaga` file picker + 3-stage pre-flight validation preview.
+/// Interactive Android SAF `.rtmaga` file picker + 3-stage pre-flight validation preview.
 ///
-/// Returns `Ok(None)` if the user cancelled the OS file picker.
+/// Returns `Ok(None)` if the user cancelled the picker.
 ///
 /// # Errors
 ///
@@ -1525,57 +1421,32 @@ async fn export_rtmaga_desktop(
 pub(crate) async fn pick_and_preview_rtmaga(
     app: &AppHandle,
 ) -> Result<Option<BackupPreviewView>, AppError> {
-    #[cfg(target_os = "android")]
-    {
-        let picked = crate::android_env::pick_backup_saf(app)?;
-        if picked.cancelled {
-            return Ok(None);
-        }
-        let Some(temp_path) = picked.path else {
-            return Ok(None);
-        };
-        let path_buf = PathBuf::from(&temp_path);
-        match preview_rtmaga_file(
-            path_buf.clone(),
-            picked.display_name,
-            BackupFileOrigin::TempStaging,
-        )
-        .await
-        {
-            Ok(view) => Ok(Some(view)),
-            Err(err) => {
-                let _ = tokio::fs::remove_file(&path_buf).await;
-                Err(err)
-            }
-        }
+    let app_handle = app.clone();
+    let picked =
+        tokio::task::spawn_blocking(move || crate::android_env::pick_backup_saf(&app_handle))
+            .await
+            .map_err(|e| AppError::Internal {
+                message: format!("Android SAF picker worker failed: {e}"),
+            })??;
+    if picked.cancelled {
+        return Ok(None);
     }
-
-    #[cfg(not(target_os = "android"))]
+    let Some(temp_path) = picked.path else {
+        return Ok(None);
+    };
+    let path_buf = PathBuf::from(&temp_path);
+    match preview_rtmaga_file(
+        path_buf.clone(),
+        picked.display_name,
+        BackupFileOrigin::TempStaging,
+    )
+    .await
     {
-        use tauri_plugin_dialog::DialogExt;
-
-        let app_clone = app.clone();
-        let picked = tokio::task::spawn_blocking(move || {
-            app_clone
-                .dialog()
-                .file()
-                .add_filter("RtMaga Backup", &["rtmaga"])
-                .blocking_pick_file()
-        })
-        .await
-        .map_err(|e| AppError::Internal {
-            message: format!("open dialog task failed: {e}"),
-        })?;
-
-        let Some(file_path_enum) = picked else {
-            return Ok(None);
-        };
-        let path_buf = file_path_enum.into_path().map_err(|e| AppError::Internal {
-            message: format!("selected backup is not a local path: {e}"),
-        })?;
-
-        let preview = preview_rtmaga_file(path_buf, None, BackupFileOrigin::UserFile).await?;
-        Ok(Some(preview))
+        Ok(view) => Ok(Some(view)),
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&path_buf).await;
+            Err(err)
+        }
     }
 }
 

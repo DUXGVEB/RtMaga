@@ -15,25 +15,40 @@ import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.ActivityResult
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 class MainActivity : TauriActivity() {
   override val handleBackNavigation: Boolean = false
 
   private val mainHandler = Handler(Looper.getMainLooper())
-  private val aiBackgroundUnloadRunnable = Runnable {
-    AiRuntimePlugin.hardUnloadActiveInstance()
+  private val bgExecutor = Executors.newSingleThreadExecutor { runnable ->
+    Thread(runnable, "rtmaga-main-bg").apply { isDaemon = true }
   }
+  private var pendingSafOpenCallback: ((ActivityResult) -> Unit)? = null
+  private var pendingSafCreateCallback: ((ActivityResult) -> Unit)? = null
+  private lateinit var safOpenDocumentLauncher: ActivityResultLauncher<Intent>
+  private lateinit var safCreateDocumentLauncher: ActivityResultLauncher<Intent>
   private var pendingLayoutReassert: Runnable? = null
   private var webViewRef: WebView? = null
   private var immersiveEnabled: Boolean = true
   private var imeVisible: Boolean = false
   private var currentOrientationLock: String = "auto"
+
+  @Volatile
+  private var cachedRealDeviceName: String = (Build.MODEL ?: "Android Device").trim().ifBlank { "Android Device" }
+  @Volatile
+  private var cachedAndroidSkin: String = "aosp"
+  @Volatile
+  private var lastPushedEnvSignature: String? = null
 
   @Volatile
   var lastCutoutTopDp: Int = 0
@@ -50,18 +65,73 @@ class MainActivity : TauriActivity() {
   @Volatile
   var lastImeBottomDp: Int = 0
 
+  private fun ensureIntentExtrasNonNull(target: Intent?) {
+    if (target == null) return
+    runCatching {
+      if (target.extras == null) {
+        target.putExtra("com.rtmaga.reader.EXTRA_GUARD", "")
+      }
+    }
+  }
+
+  override fun setIntent(newIntent: Intent?) {
+    ensureIntentExtrasNonNull(newIntent)
+    super.setIntent(newIntent)
+  }
+
+  fun launchSafOpenDocument(intent: Intent, callback: (ActivityResult) -> Unit) {
+    pendingSafOpenCallback = callback
+    safOpenDocumentLauncher.launch(intent)
+  }
+
+  fun launchSafCreateDocument(intent: Intent, callback: (ActivityResult) -> Unit) {
+    pendingSafCreateCallback = callback
+    safCreateDocumentLauncher.launch(intent)
+  }
+
+  private fun sanitizeResultIntent(result: ActivityResult): ActivityResult {
+    runCatching {
+      val data = result.data
+      if (data != null && data.extras == null) {
+        data.replaceExtras(Bundle())
+      }
+    }
+    return result
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
+    ensureIntentExtrasNonNull(intent)
+    super.setIntent(intent)
+    safOpenDocumentLauncher = registerForActivityResult(
+      ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+      val cb = pendingSafOpenCallback
+      pendingSafOpenCallback = null
+      cb?.invoke(sanitizeResultIntent(result))
+    }
+    safCreateDocumentLauncher = registerForActivityResult(
+      ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+      val cb = pendingSafCreateCallback
+      pendingSafCreateCallback = null
+      cb?.invoke(sanitizeResultIntent(result))
+    }
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
       navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
     )
     super.onCreate(savedInstanceState)
     ReadingProgressPlugin.captureIntent(intent)
+    ensureIntentExtrasNonNull(intent)
 
     configureCutoutAndWindow()
     attachInsetsListener()
     registerBackHandler()
     applyImmersiveMode()
+    bgExecutor.execute {
+      cachedAndroidSkin = computeAndroidSkin()
+      cachedRealDeviceName = computeRealDeviceName()
+    }
   }
 
   private fun scheduleLayoutReassert(
@@ -98,37 +168,47 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onNewIntent(intent: Intent) {
+    ensureIntentExtrasNonNull(intent)
     super.onNewIntent(intent)
     setIntent(intent)
-    ReadingProgressPlugin.handleIncomingIntent(this, intent, webViewRef)
+    runCatching {
+      ReadingProgressPlugin.handleIncomingIntent(this, intent, webViewRef)
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    runCatching {
+      if (data != null && data.extras == null) {
+        data.replaceExtras(Bundle())
+      }
+    }
+    try {
+      super.onActivityResult(requestCode, resultCode, data)
+    } catch (ex: NullPointerException) {
+      android.util.Log.w("RtMagaMain", "Suppressed null Bundle/Intent NPE in onActivityResult(rc=$requestCode): ${ex.message}")
+    }
   }
 
   override fun onStart() {
+    ensureIntentExtrasNonNull(intent)
     super.onStart()
-    // Cancel deferred background AI unload if the user returns within the grace window.
-    mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
   }
 
   override fun onStop() {
     super.onStop()
-    AiRuntimePlugin.cancelActiveInstanceJobs()
     if (isFinishing) {
-      mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
-      AiRuntimePlugin.hardUnloadActiveInstance()
       OffscreenWebViewPlugin.abortActiveSession()
-      StorageCleaner.purgeTransientPageCache(applicationContext)
+      val appCtx = applicationContext
+      bgExecutor.execute { StorageCleaner.purgeTransientPageCache(appCtx) }
     } else if (!isChangingConfigurations) {
-      // Abort ephemeral offscreen WebView when backgrounded; keep AI weights warm across brief switches.
       OffscreenWebViewPlugin.abortActiveSession()
-      mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
-      mainHandler.postDelayed(aiBackgroundUnloadRunnable, AI_BACKGROUND_UNLOAD_DELAY_MS)
     }
   }
 
   override fun onResume() {
+    ensureIntentExtrasNonNull(intent)
     super.onResume()
-    mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
-    applyImmersiveMode()
     scheduleLayoutReassert(delayMs = 120L, orientationChanged = false, relayout = false)
   }
 
@@ -152,10 +232,12 @@ class MainActivity : TauriActivity() {
 
   override fun onDestroy() {
     pendingLayoutReassert = null
+    pendingSafOpenCallback = null
+    pendingSafCreateCallback = null
     mainHandler.removeCallbacksAndMessages(null)
-    AiRuntimePlugin.hardUnloadActiveInstance()
     OffscreenWebViewPlugin.abortActiveSession()
-    StorageCleaner.purgeTransientPageCache(applicationContext)
+    val appCtx = applicationContext
+    bgExecutor.execute { StorageCleaner.purgeTransientPageCache(appCtx) }
     restoreSystemBars()
     super.onDestroy()
   }
@@ -163,22 +245,17 @@ class MainActivity : TauriActivity() {
   override fun onTrimMemory(level: Int) {
     super.onTrimMemory(level)
     @Suppress("DEPRECATION")
-    val severeMemoryPressure =
-      level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-        level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
-    if (severeMemoryPressure) {
-      mainHandler.removeCallbacks(aiBackgroundUnloadRunnable)
-      AiRuntimePlugin.hardUnloadActiveInstance()
+    if (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
       OffscreenWebViewPlugin.abortActiveSession()
-      if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
-        webViewRef?.clearCache(false)
-      }
+    }
+    @Suppress("DEPRECATION")
+    if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+      webViewRef?.clearCache(false)
     }
   }
 
   override fun onLowMemory() {
     super.onLowMemory()
-    AiRuntimePlugin.hardUnloadActiveInstance()
     OffscreenWebViewPlugin.abortActiveSession()
   }
 
@@ -198,6 +275,13 @@ class MainActivity : TauriActivity() {
   }
 
   fun setImmersiveEnabled(enabled: Boolean) {
+    if (immersiveEnabled == enabled && !imeVisible) {
+      val rootInsets = ViewCompat.getRootWindowInsets(window.decorView)
+      val barsVisible = rootInsets?.isVisible(WindowInsetsCompat.Type.systemBars())
+      if (barsVisible != null && barsVisible == !enabled) {
+        return
+      }
+    }
     immersiveEnabled = enabled
     runOnUiThread {
       if (enabled) {
@@ -210,6 +294,10 @@ class MainActivity : TauriActivity() {
 
   fun applyImmersiveMode() {
     if (!immersiveEnabled || imeVisible) return
+    val rootInsets = ViewCompat.getRootWindowInsets(window.decorView)
+    if (rootInsets != null && !rootInsets.isVisible(WindowInsetsCompat.Type.systemBars())) {
+      return
+    }
     val controller = WindowCompat.getInsetsController(window, window.decorView)
     controller.systemBarsBehavior =
       WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -307,7 +395,9 @@ class MainActivity : TauriActivity() {
     )
   }
 
-  fun detectRealDeviceName(): String {
+  fun detectRealDeviceName(): String = cachedRealDeviceName
+
+  private fun computeRealDeviceName(): String {
     val fromGlobal = try {
       Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
     } catch (_: Exception) {
@@ -343,7 +433,9 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  fun detectAndroidSkin(): String {
+  fun detectAndroidSkin(): String = cachedAndroidSkin
+
+  private fun computeAndroidSkin(): String {
     val manu = (Build.MANUFACTURER ?: "").lowercase()
     val brand = (Build.BRAND ?: "").lowercase()
     val miuiOs = getSystemProperty("ro.mi.os.version.name")
@@ -412,6 +504,11 @@ class MainActivity : TauriActivity() {
   private fun pushEnvToWebView(orientationChanged: Boolean) {
     val wv = webViewRef ?: return
     val json = buildDeviceEnvJson().toString()
+    val sig = "$orientationChanged|$json"
+    if (!orientationChanged && sig == lastPushedEnvSignature) {
+      return
+    }
+    lastPushedEnvSignature = sig
     val eventName = if (orientationChanged) "rtmaga:orientation-changed" else "rtmaga:env-changed"
     val js = """
       (function(){
@@ -433,9 +530,5 @@ class MainActivity : TauriActivity() {
     runOnUiThread {
       wv.evaluateJavascript(js, null)
     }
-  }
-
-  companion object {
-    private const val AI_BACKGROUND_UNLOAD_DELAY_MS = 50_000L
   }
 }
