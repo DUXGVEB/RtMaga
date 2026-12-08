@@ -16,7 +16,7 @@
     X,
   } from "lucide-svelte";
   import { onMount } from "svelte";
-  import { api } from "./lib/api";
+  import { api, formatAppError } from "./lib/api";
   import FloatingControls from "./lib/components/FloatingControls.svelte";
   import HeroTransitionLayer from "./lib/components/HeroTransitionLayer.svelte";
   import NotificationDrawer from "./lib/components/NotificationDrawer.svelte";
@@ -37,15 +37,18 @@
   import { appReleaseStore } from "./lib/stores/appRelease.svelte";
   import { deviceEnv } from "./lib/stores/deviceEnv.svelte";
   import { heroTransitionStore } from "./lib/stores/heroTransition.svelte";
+  import { libraryCache } from "./lib/stores/libraryCache.svelte";
   import { notificationsStore } from "./lib/stores/notifications.svelte";
   import { randomMangaStore } from "./lib/stores/randomManga.svelte";
   import { readingNotificationStore } from "./lib/stores/readingNotification.svelte";
   import { router } from "./lib/stores/router.svelte";
   import { settingsStore } from "./lib/stores/settings.svelte";
   import { splashTransitionStore } from "./lib/stores/splashTransition.svelte";
+  import { toasts } from "./lib/stores/toast.svelte";
   import { updatesStore } from "./lib/stores/updates.svelte";
   import { normalizeNavOrder } from "./lib/themeAccent";
   import { installGlobalTouchClickGuard } from "./lib/touchGuard";
+  import { classifyUrlInput } from "./lib/urlInput";
   import type { FloatingScreenKey } from "./lib/types";
   import Bookmarks from "./pages/Bookmarks.svelte";
   import Browse from "./pages/Browse.svelte";
@@ -131,6 +134,57 @@
       forwardClientError("ui_rejection", msg, detail);
     };
 
+    let incomingUrlSeq = 0;
+    const handleIncomingUrl = async (raw: string) => {
+      const classified = classifyUrlInput(raw);
+      if (classified.kind !== "direct_link") {
+        if (classified.kind === "keyword" && classified.query) {
+          router.goSources(classified.query);
+        }
+        return;
+      }
+      const seq = ++incomingUrlSeq;
+      await bootReadyPromise;
+      if (seq !== incomingUrlSeq) return;
+      try {
+        const res = await api.resolveUrl(classified.url);
+        if (seq !== incomingUrlSeq) return;
+        if (res.kind === "catalog" && res.catalog) {
+          libraryCache.invalidateSources();
+          router.goBrowse(res.catalog.url, res.catalog, false, res.catalog.sourceId ?? undefined);
+        } else if (res.manga) {
+          libraryCache.setMangaDetail(res.manga);
+          libraryCache.invalidateSources();
+          if (res.startAt) {
+            router.goReader(res.manga.id, res.startAt.url);
+          } else {
+            router.goManga(res.manga.id);
+          }
+        }
+      } catch (err) {
+        if (seq !== incomingUrlSeq) return;
+        toasts.push(formatAppError(err, settingsStore.value.language).detail, "error", 4500);
+      }
+    };
+
+    const onIncomingUrlEvent = (event: Event) => {
+      const detail = (event as CustomEvent<{ url?: string }>).detail;
+      if (detail?.url) {
+        (window as unknown as { __rtmagaPendingIncomingUrl?: string | null }).__rtmagaPendingIncomingUrl =
+          null;
+        void handleIncomingUrl(detail.url);
+      }
+    };
+    window.addEventListener("rtmaga:incoming-url", onIncomingUrlEvent);
+    const pendingIncoming = (
+      window as unknown as { __rtmagaPendingIncomingUrl?: string | null }
+    ).__rtmagaPendingIncomingUrl;
+    if (pendingIncoming) {
+      (window as unknown as { __rtmagaPendingIncomingUrl?: string | null }).__rtmagaPendingIncomingUrl =
+        null;
+      void handleIncomingUrl(pendingIncoming);
+    }
+
     const syncVisibility = () => {
       document.documentElement.dataset.pageHidden = document.hidden ? "true" : "false";
     };
@@ -143,6 +197,7 @@
       resolveBootReady?.();
       resolveBootReady = null;
       stopReadingNotifDeepLinks();
+      window.removeEventListener("rtmaga:incoming-url", onIncomingUrlEvent);
       document.removeEventListener("visibilitychange", syncVisibility);
       window.removeEventListener("error", onWindowError);
       window.removeEventListener("unhandledrejection", onUnhandledRejection);

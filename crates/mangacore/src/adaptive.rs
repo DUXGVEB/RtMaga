@@ -269,16 +269,39 @@ impl AdaptiveSourceEngine {
     /// # Errors
     ///
     /// Returns `Box<(ScrapeError, RecognitionDiagnostic)>` with structured failure diagnostics.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "coordinates Tier 0-3 cascade, mirror inheritance, and self-healing cooldowns"
-    )]
     pub async fn resolve_with_diagnostics_full(
         &self,
         raw_url: &str,
         headless_policy: HeadlessPolicy,
         priority: RequestPriority,
     ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
+        Box::pin(self.resolve_with_diagnostics_full_and_cancel(
+            raw_url,
+            headless_policy,
+            priority,
+            None,
+        ))
+        .await
+    }
+
+    /// Resolves any user-submitted URL with cooperative cancellation through the Tier 0–3
+    /// early-exit cascade while persisting learned [`SiteProfile`] metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Box<(ScrapeError, RecognitionDiagnostic)>` on failure or cancellation.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates Tier 0-3 cascade, L2-L7 fallback, mirror inheritance, and self-healing cooldowns"
+    )]
+    pub async fn resolve_with_diagnostics_full_and_cancel(
+        &self,
+        raw_url: &str,
+        headless_policy: HeadlessPolicy,
+        priority: RequestPriority,
+        cancel: Option<CancellationToken>,
+    ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
+        let cancel_tok = cancel.unwrap_or_default();
         let pre = match classify_url_pre_fetch(raw_url) {
             Ok(p) => p,
             Err(diag) => {
@@ -294,11 +317,25 @@ impl AdaptiveSourceEngine {
 
         let host = normalize_host_key(url.host_str().unwrap_or("unknown"));
         let now = current_profile_ts();
-        let scoped_http = self.http.with_default_priority(priority);
+        let scoped_http = self
+            .http
+            .with_default_priority(priority)
+            .with_cancellation(cancel_tok.clone());
         let mut report =
             SourceDiagnosticReport::start(raw_url.trim(), pre.url_kind, Some(host.clone()));
         report.final_url = Some(redact_url_for_diagnostics(url.as_str()));
         report.detection_confidence = 0.72;
+
+        if cancel_tok.is_cancelled() {
+            return Err(finalize_resolve_failure(
+                ScrapeError::Cancelled,
+                raw_url,
+                &url,
+                &pre,
+                "cancelled",
+                report,
+            ));
+        }
 
         // Tier 0A: Load existing profile & honor active 429 cooldowns before ANY adapter runs.
         let mut profile = self.profiles.get_by_host(&host).await.ok().flatten();
@@ -436,14 +473,11 @@ impl AdaptiveSourceEngine {
                     });
                 }
                 Ok(_) => {
-                    let _ = self
-                        .profiles
-                        .mark_stale(&host, "tier0_detail_api_empty", now)
-                        .await;
-                    if let Some(ref mut prof) = profile {
-                        prof.stale = true;
-                        prof.stale_reason = Some("tier0_detail_api_empty".to_owned());
-                    }
+                    // Do not mark the host profile stale yet: the pasted URL may be a 0-chapter
+                    // preview or an unrecognized catalog/ranking path rather than a broken schema.
+                    report
+                        .evidence
+                        .push("tier0_detail_api_empty_fallback".to_owned());
                 }
                 Err(ScrapeError::RateLimited {
                     retry_after_secs, ..
@@ -489,13 +523,12 @@ impl AdaptiveSourceEngine {
                 }
                 report.http_status = status_from_scrape_error(&err);
                 report.evidence.push(err.to_string());
-                // Auto-escalate TLS peer reset (`os error 104`) or anti-bot blocks to Tier 3
-                // background WebView/browser using the OS TLS stack when enabled.
-                if matches!(
-                    err,
-                    ScrapeError::TlsFailure { .. } | ScrapeError::Blocked { .. }
-                ) && headless_policy == HeadlessPolicy::Enabled
+                // Auto-escalate TLS peer reset (`os error 104`), anti-bot blocks, or WAF HTTP 403
+                // responses to Tier 3 background WebView/browser using the OS TLS stack when enabled.
+                if is_tier3_escalatable_http_error(&err)
+                    && headless_policy == HeadlessPolicy::Enabled
                     && self.tier3.is_available()
+                    && !cancel_tok.is_cancelled()
                 {
                     let fallback_analysis = PageAnalysis {
                         page_kind: pre.url_kind,
@@ -519,6 +552,7 @@ impl AdaptiveSourceEngine {
                             &fallback_analysis,
                             profile.as_ref(),
                             false,
+                            cancel_tok,
                             report,
                         )
                         .await;
@@ -570,7 +604,15 @@ impl AdaptiveSourceEngine {
                     if p.stale {
                         None
                     } else {
-                        try_tier0_cached_resolve(&page, &doc, p, &mut report, fetch_start)
+                        try_tier0_cached_resolve(
+                            &page,
+                            &doc,
+                            p,
+                            pre.url_kind,
+                            &analysis,
+                            &mut report,
+                            fetch_start,
+                        )
                     }
                 });
                 if hit.is_none()
@@ -728,7 +770,15 @@ impl AdaptiveSourceEngine {
                 if p.stale {
                     None
                 } else {
-                    try_tier0_cached_resolve(&page, &doc, p, &mut report, fetch_start)
+                    try_tier0_cached_resolve(
+                        &page,
+                        &doc,
+                        p,
+                        pre.url_kind,
+                        &analysis,
+                        &mut report,
+                        fetch_start,
+                    )
                 }
             });
             if hit.is_none() {
@@ -739,8 +789,14 @@ impl AdaptiveSourceEngine {
 
         // Handle Tier 0/1/2 static hit.
         if let Some(static_hit) = tier0_or_1_or_2 {
-            let (resolved, strategy, parsed_chapter) =
-                finish_sync_resolve(&scoped_http, static_hit.outcome, &mut report).await;
+            let (resolved, strategy, parsed_chapter) = finish_sync_resolve(
+                &scoped_http,
+                static_hit.outcome,
+                profile.as_ref(),
+                &url,
+                &mut report,
+            )
+            .await;
             persist_learned_resolve_profile(
                 &self.profiles,
                 profile.as_ref(),
@@ -759,6 +815,41 @@ impl AdaptiveSourceEngine {
                 resolved,
                 diagnostic: diag,
                 parsed_chapter,
+            });
+        }
+
+        // Extended pure-HTTP chapter layers (L2 variants, L4 external JS, L5 light JS, L7 pagination)
+        // when the pasted URL is a direct chapter link that missed static Tiers 0–2.
+        if !cancel_tok.is_cancelled()
+            && (pre.url_kind == UrlKind::ChapterPage || analysis.page_kind == UrlKind::ChapterPage)
+            && let Some(mut ch) =
+                try_extended_http_layers_l2_to_l7(&scoped_http, &page, &mut report).await
+        {
+            if let Some(ref p) = profile {
+                apply_profile_headers_to_chapter(&mut ch, p);
+            }
+            let cached_chapter = ch.clone();
+            let resolved = resolve_chapter_with_parent(
+                &scoped_http,
+                ch,
+                &effective_host,
+                profile.as_ref(),
+                &url,
+                &mut report,
+            )
+            .await;
+            report.extraction_confidence = 0.84;
+            let diag = build_success_diagnostic(
+                raw_url,
+                &resolved,
+                &pre,
+                "adaptive_extended_http",
+                report,
+            );
+            return Ok(ResolveFullOutput {
+                resolved,
+                diagnostic: diag,
+                parsed_chapter: Some(cached_chapter),
             });
         }
 
@@ -802,9 +893,38 @@ impl AdaptiveSourceEngine {
             }
         }
 
+        // Check static NotAComicPage terminal outcome BEFORE marking an otherwise healthy host
+        // profile stale (a random non-comic page on the same domain must never invalidate the host).
+        if analysis.page_kind == UrlKind::NotAComicPage
+            && !analysis.js_shell_detected
+            && !analysis.canvas_or_scramble_detected
+            && let Some(early_err) = check_static_terminal_outcome(
+                &page,
+                &analysis,
+                headless_policy,
+                raw_url,
+                &pre,
+                report.clone(),
+            )
+        {
+            return Err(early_err);
+        }
+
         // Mark existing profile stale if it previously succeeded on this host and check max-1 re-learn guard.
+        // Skip marking stale on catalog/home/search pages or non-2xx responses where detail/chapter
+        // selectors are not expected to match.
+        let is_catalog_request = matches!(
+            pre.url_kind,
+            UrlKind::WebsiteHome | UrlKind::CatalogPage | UrlKind::SearchPage
+        ) || matches!(
+            analysis.page_kind,
+            UrlKind::WebsiteHome | UrlKind::CatalogPage | UrlKind::SearchPage
+        );
         let mut is_relearn = false;
-        if let Some(ref p) = profile {
+        if !is_catalog_request
+            && page.status < 400
+            && let Some(ref p) = profile
+        {
             if !p.stale {
                 let _ = self
                     .profiles
@@ -852,7 +972,18 @@ impl AdaptiveSourceEngine {
             return Err(early_err);
         }
 
-        // Tier 3: Ephemeral Browser Fallback (PC CDP or Android Offscreen WebView).
+        if cancel_tok.is_cancelled() {
+            return Err(finalize_resolve_failure(
+                ScrapeError::Cancelled,
+                raw_url,
+                &page.final_url,
+                &pre,
+                "cancelled",
+                report,
+            ));
+        }
+
+        // Tier 3: Ephemeral Browser Fallback (Android Offscreen WebView).
         self.try_tier3_resolve(
             &scoped_http,
             raw_url,
@@ -864,6 +995,7 @@ impl AdaptiveSourceEngine {
             &analysis,
             profile.as_ref(),
             is_relearn,
+            cancel_tok,
             report,
         )
         .await
@@ -1094,11 +1226,10 @@ impl AdaptiveSourceEngine {
                         .record_failure_cooldown(&host, Some(429), *retry_after_secs, false, now)
                         .await;
                 }
-                if matches!(
-                    err,
-                    ScrapeError::TlsFailure { .. } | ScrapeError::Blocked { .. }
-                ) && headless_policy == HeadlessPolicy::Enabled
+                if is_tier3_escalatable_http_error(&err)
+                    && headless_policy == HeadlessPolicy::Enabled
                     && self.tier3.is_available()
+                    && !cancel_tok.is_cancelled()
                 {
                     report
                         .evidence
@@ -1422,6 +1553,7 @@ impl AdaptiveSourceEngine {
         prior_analysis: &PageAnalysis,
         existing_profile: Option<&SiteProfile>,
         is_relearn: bool,
+        cancel: CancellationToken,
         mut report: SourceDiagnosticReport,
     ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
         let t0 = Instant::now();
@@ -1441,7 +1573,7 @@ impl AdaptiveSourceEngine {
 
         let output = match self
             .tier3
-            .extract(req, http, Arc::new(NullPageSink), CancellationToken::new())
+            .extract(req, http, Arc::new(NullPageSink), cancel)
             .await
         {
             Ok(out) => {
@@ -1455,6 +1587,16 @@ impl AdaptiveSourceEngine {
                     t0,
                 );
                 out
+            }
+            Err(ScrapeError::Cancelled) => {
+                return Err(finalize_resolve_failure(
+                    ScrapeError::Cancelled,
+                    raw_url,
+                    target_url,
+                    pre,
+                    "tier3_browser",
+                    report,
+                ));
             }
             Err(err) => {
                 if is_relearn {
@@ -1482,13 +1624,96 @@ impl AdaptiveSourceEngine {
             }
         };
 
-        // 3A: Learn detail API template from intercepted JSON XHR/Fetch payloads first
-        // (skip on WebsiteHome/CatalogPage/SearchPage so SPA catalog XHRs are not misclassified
-        // as a single Manga detail).
-        let allow_xhr_manga = !matches!(
-            pre.url_kind,
-            UrlKind::WebsiteHome | UrlKind::CatalogPage | UrlKind::SearchPage
-        );
+        let final_host = normalize_host_key(output.final_url.host_str().unwrap_or(host));
+        let (_, _, final_url_kind) = classify_normalized_url(&output.final_url, &final_host);
+        let is_chapter_hint = pre.url_kind == UrlKind::ChapterPage
+            || prior_analysis.page_kind == UrlKind::ChapterPage
+            || final_url_kind == UrlKind::ChapterPage;
+
+        // 3A-Chapter: When resolving a direct chapter URL, extract chapter pages from XHR first
+        // so reader chapter-dropdown XHRs never misclassify the chapter URL as a Manga detail or
+        // poison `api_template.detail` with a chapter URL regex.
+        if is_chapter_hint
+            && let Some((mut ch, api_tmpl_opt, safe_headers)) =
+                try_extract_chapter_from_captured_xhr(&output.captured_xhr, &output.final_url)
+        {
+            if !output.rendered_html.is_empty() {
+                let doc = Html::parse_document(&output.rendered_html);
+                let base = effective_base_url(&doc, &output.final_url);
+                if ch.prev.is_none() && ch.next.is_none() {
+                    let nav = extract_prev_next(&doc, &output.final_url, &base);
+                    ch.prev = nav.prev;
+                    ch.next = nav.next;
+                }
+                if ch.manga_url.is_none() {
+                    ch.manga_url = extract_manga_url_from_chapter(&doc, &output.final_url, &base);
+                }
+            }
+            let has_api = api_tmpl_opt.is_some();
+            let learned = LearnedChapterMeta {
+                strategy: if has_api {
+                    ProfileStrategy::Api
+                } else {
+                    existing_profile.map_or(ProfileStrategy::Html, |p| p.strategy)
+                },
+                confidence: if has_api { 0.94 } else { 0.86 },
+                container_selector: None,
+                canvas_selector: None,
+                lazy_attrs: Vec::new(),
+                api_template: api_tmpl_opt,
+                extra_headers: safe_headers,
+            };
+            persist_learned_chapter_profile(
+                &self.profiles,
+                existing_profile,
+                &final_host,
+                initial_skeleton_hash,
+                &learned,
+                now,
+            )
+            .await;
+            let cached_chapter = ch.clone();
+            let resolved = resolve_chapter_with_parent(
+                http,
+                ch,
+                &final_host,
+                existing_profile,
+                submitted_url,
+                &mut report,
+            )
+            .await;
+            report.selected_strategy = Some(ExtractionStrategyKind::StructuredDataAndApi);
+            report.extraction_confidence = learned.confidence;
+            let diag = build_success_diagnostic(
+                raw_url,
+                &resolved,
+                pre,
+                "adaptive_tier3_xhr_chapter",
+                report,
+            );
+            return Ok(ResolveFullOutput {
+                resolved,
+                diagnostic: diag,
+                parsed_chapter: Some(cached_chapter),
+            });
+        }
+
+        // 3A-Manga: Learn detail API template from intercepted JSON XHR/Fetch payloads
+        // (skip on ChapterPage/WebsiteHome/CatalogPage/SearchPage so dropdown or catalog XHRs
+        // are never misclassified as a single Manga detail).
+        let allow_xhr_manga = !is_chapter_hint
+            && !matches!(
+                pre.url_kind,
+                UrlKind::WebsiteHome | UrlKind::CatalogPage | UrlKind::SearchPage
+            )
+            && !matches!(
+                final_url_kind,
+                UrlKind::WebsiteHome | UrlKind::CatalogPage | UrlKind::SearchPage
+            )
+            && !matches!(
+                prior_analysis.page_kind,
+                UrlKind::WebsiteHome | UrlKind::CatalogPage | UrlKind::SearchPage
+            );
         if allow_xhr_manga
             && let Some((manga, api_tmpl_opt)) = try_extract_manga_from_captured_xhr(
                 &output.captured_xhr,
@@ -1518,7 +1743,7 @@ impl AdaptiveSourceEngine {
             persist_learned_resolve_profile(
                 &self.profiles,
                 existing_profile,
-                host,
+                &final_host,
                 initial_skeleton_hash,
                 &resolved,
                 &learned,
@@ -1582,12 +1807,18 @@ impl AdaptiveSourceEngine {
         }
 
         if let Some(hit) = outcome_opt {
-            let (resolved, _, parsed_chapter) =
-                finish_sync_resolve(http, hit.outcome, &mut report).await;
+            let (resolved, _, parsed_chapter) = finish_sync_resolve(
+                http,
+                hit.outcome,
+                existing_profile,
+                submitted_url,
+                &mut report,
+            )
+            .await;
             persist_learned_resolve_profile(
                 &self.profiles,
                 existing_profile,
-                host,
+                &final_host,
                 &skeleton_hash,
                 &resolved,
                 &hit.learned,
@@ -1956,17 +2187,47 @@ fn has_any_detail_selector(p: &SiteProfile) -> bool {
         || p.selectors.chapter_image_container.is_some()
 }
 
+fn is_tier3_escalatable_http_error(err: &ScrapeError) -> bool {
+    match err {
+        ScrapeError::TlsFailure { .. }
+        | ScrapeError::Blocked { .. }
+        | ScrapeError::AccessRestricted { status: 403, .. } => true,
+        ScrapeError::Classified(detail) => {
+            detail.code == SourceErrorCode::AccessDenied && detail.status == Some(403)
+        }
+        _ => false,
+    }
+}
+
 fn try_tier0_cached_resolve(
     page: &FetchedPage,
     doc: &Html,
     profile: &SiteProfile,
+    pre_url_kind: UrlKind,
+    analysis: &PageAnalysis,
     report: &mut SourceDiagnosticReport,
     timer: Instant,
 ) -> Option<StaticResolveHit> {
     let base = effective_base_url(doc, &page.final_url);
     let host = normalize_host_key(page.final_url.host_str().unwrap_or("unknown"));
+    let (_, _, final_url_kind) = classify_normalized_url(&page.final_url, &host);
 
-    if let Some(ch_sel) = profile.selectors.chapter_link.as_deref() {
+    let is_catalog_page = matches!(
+        final_url_kind,
+        UrlKind::WebsiteHome | UrlKind::CatalogPage | UrlKind::SearchPage
+    ) || matches!(
+        analysis.page_kind,
+        UrlKind::WebsiteHome | UrlKind::CatalogPage | UrlKind::SearchPage
+    );
+    if is_catalog_page {
+        return None;
+    }
+
+    let is_chapter_page = pre_url_kind == UrlKind::ChapterPage
+        || final_url_kind == UrlKind::ChapterPage
+        || analysis.page_kind == UrlKind::ChapterPage;
+
+    if !is_chapter_page && let Some(ch_sel) = profile.selectors.chapter_link.as_deref() {
         let chapters = extract_chapters_with_selector(doc, &base, ch_sel);
         if !chapters.is_empty() {
             let title = extract_title(doc).unwrap_or_else(|| host.clone());
@@ -2012,7 +2273,9 @@ fn try_tier0_cached_resolve(
         }
     }
 
-    if let Some(hit) = try_tier0_cached_chapter(page, doc, profile, report) {
+    if analysis.page_kind != UrlKind::MangaDetail
+        && let Some(hit) = try_tier0_cached_chapter(page, doc, profile, report)
+    {
         return Some(StaticResolveHit {
             outcome: SyncResolveOutcome::Chapter {
                 chapter: Box::new(hit.chapter),
@@ -3233,9 +3496,15 @@ fn check_static_terminal_outcome(
     None
 }
 
+fn url_eq_ignore_trailing_slash(a: &Url, b: &Url) -> bool {
+    a.as_str().trim_end_matches('/') == b.as_str().trim_end_matches('/')
+}
+
 async fn finish_sync_resolve(
     http: &HttpClient,
     outcome: SyncResolveOutcome,
+    profile: Option<&SiteProfile>,
+    submitted_url: &Url,
     report: &mut SourceDiagnosticReport,
 ) -> (Resolved, ExtractionStrategyKind, Option<Chapter>) {
     match outcome {
@@ -3246,9 +3515,32 @@ async fn finish_sync_resolve(
             strategy,
         } => {
             let cached_chapter = (*chapter).clone();
-            let resolved = resolve_chapter_with_parent(http, *chapter, &host, report).await;
+            let resolved =
+                resolve_chapter_with_parent(http, *chapter, &host, profile, submitted_url, report)
+                    .await;
             (resolved, strategy, Some(cached_chapter))
         }
+    }
+}
+
+fn match_chapter_in_parent(
+    manga: Manga,
+    chapter_url: &Url,
+    submitted_url: &Url,
+    fallback: ChapterRef,
+) -> Resolved {
+    let matched = manga
+        .chapters
+        .iter()
+        .find(|c| {
+            url_eq_ignore_trailing_slash(&c.url, chapter_url)
+                || url_eq_ignore_trailing_slash(&c.url, submitted_url)
+        })
+        .cloned()
+        .unwrap_or(fallback);
+    Resolved::Chapter {
+        manga: Box::new(manga),
+        at: Box::new(matched),
     }
 }
 
@@ -3256,6 +3548,8 @@ async fn resolve_chapter_with_parent(
     http: &HttpClient,
     chapter: Chapter,
     host: &str,
+    profile: Option<&SiteProfile>,
+    submitted_url: &Url,
     report: &mut SourceDiagnosticReport,
 ) -> Resolved {
     let ch_ref = ChapterRef::simple(
@@ -3264,23 +3558,59 @@ async fn resolve_chapter_with_parent(
         extract_chapter_number(&chapter.name)
             .or_else(|| extract_chapter_number(chapter.url.path())),
     );
+    let mut parent_meta_fallback: Option<Manga> = None;
+
     if let Some(manga_url) = chapter.manga_url.as_ref() {
+        if let Some(p) = profile
+            && !p.stale
+            && let Some(detail_api) = p.api_template.as_ref().and_then(|a| a.detail.as_ref())
+            && let Ok(manga) = execute_detail_api_template(http, manga_url, detail_api, p).await
+            && !manga.chapters.is_empty()
+        {
+            return match_chapter_in_parent(manga, &chapter.url, submitted_url, ch_ref);
+        }
+
         match http.fetch_html(manga_url).await {
             Ok(parent_page) => {
-                if let Ok(manga) =
-                    GenericSource::parse_manga_html(&parent_page.html, &parent_page.final_url)
+                let mut resolved_parent =
+                    GenericSource::parse_manga_html(&parent_page.html, &parent_page.final_url).ok();
+
+                if resolved_parent.is_none()
+                    && let Some(p) = profile
+                    && !p.stale
+                    && let Some(ch_sel) = p.selectors.chapter_link.as_deref()
                 {
-                    let matched = manga
-                        .chapters
-                        .iter()
-                        .find(|c| c.url == chapter.url)
-                        .cloned()
-                        .unwrap_or(ch_ref);
-                    return Resolved::Chapter {
-                        manga: Box::new(manga),
-                        at: Box::new(matched),
-                    };
+                    let doc = Html::parse_document(&parent_page.html);
+                    let base = effective_base_url(&doc, &parent_page.final_url);
+                    let chapters = extract_chapters_with_selector(&doc, &base, ch_sel);
+                    if !chapters.is_empty() {
+                        resolved_parent = Some(build_manga_from_ajax(&parent_page, host, chapters));
+                    }
                 }
+
+                if resolved_parent.is_none()
+                    && (parent_page.html.contains("wp-manga")
+                        || parent_page.html.contains("wp-content/themes/madara"))
+                {
+                    let ajax_chaps =
+                        fetch_madara_chapters_ajax(http, &parent_page.final_url, &parent_page.html)
+                            .await;
+                    if !ajax_chaps.is_empty() {
+                        resolved_parent =
+                            Some(build_manga_from_ajax(&parent_page, host, ajax_chaps));
+                    }
+                }
+
+                if let Some(manga) = resolved_parent {
+                    return match_chapter_in_parent(manga, &chapter.url, submitted_url, ch_ref);
+                }
+
+                // Preserve parent page title, cover, and metadata even when chapter list failed to parse.
+                parent_meta_fallback = Some(build_manga_from_ajax(
+                    &parent_page,
+                    host,
+                    vec![ch_ref.clone()],
+                ));
                 report
                     .evidence
                     .push("parent_series_page_lacked_chapter_list".to_owned());
@@ -3292,13 +3622,16 @@ async fn resolve_chapter_with_parent(
             }
         }
     }
-    let fallback_manga = Manga::minimal(
-        chapter.manga_url.unwrap_or_else(|| chapter.url.clone()),
-        SiteId::generic(host),
-        chapter.name.clone(),
-        None,
-        vec![ch_ref.clone()],
-    );
+
+    let fallback_manga = parent_meta_fallback.unwrap_or_else(|| {
+        Manga::minimal(
+            chapter.manga_url.unwrap_or_else(|| chapter.url.clone()),
+            SiteId::generic(host),
+            chapter.name.clone(),
+            None,
+            vec![ch_ref.clone()],
+        )
+    });
     Resolved::Chapter {
         manga: Box::new(fallback_manga),
         at: Box::new(ch_ref),

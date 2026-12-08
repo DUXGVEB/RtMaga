@@ -69,6 +69,7 @@ pub fn run() {
         .setup(setup_app)
         .invoke_handler(tauri::generate_handler![
             commands::resolve_url,
+            commands::cancel_resolve_url,
             commands::lookup_manga_by_url,
             commands::get_manga,
             commands::refresh_manga,

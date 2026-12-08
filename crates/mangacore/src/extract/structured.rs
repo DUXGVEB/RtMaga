@@ -358,6 +358,9 @@ fn find_best_image_array(val: &Value, page_url: &Url, depth: u8) -> Option<Vec<R
         }
         Value::Object(map) => {
             for (k, v) in map {
+                if is_non_image_collection_key(k) {
+                    continue;
+                }
                 let lower = k.to_ascii_lowercase();
                 if matches!(
                     lower.as_str(),
@@ -406,19 +409,24 @@ fn collect_image_candidates_from_value(
             }
             Value::Object(map) => {
                 let primary = [
-                    "url",
-                    "src",
                     "image",
                     "imageUrl",
+                    "image_url",
+                    "img",
+                    "imgUrl",
+                    "img_url",
+                    "src",
                     "contentUrl",
                     "primaryUrl",
-                    "path",
                     "file",
+                    "url",
+                    "path",
                 ]
                 .iter()
-                .find_map(|key| map.get(*key).and_then(Value::as_str));
-                if let Some(p) = primary
+                .find_map(|key| map.get(*key).and_then(Value::as_str).map(|v| (*key, v)));
+                if let Some((key, p)) = primary
                     && looks_like_candidate_url_or_path(p)
+                    && (!matches!(key, "url" | "path") || !looks_like_non_image_route(p))
                 {
                     let mut fallbacks = Vec::new();
                     for fb_key in ["fallback", "fallbackUrl", "backup", "cdn"] {
@@ -443,12 +451,107 @@ fn collect_image_candidates_from_value(
     if out.is_empty() { None } else { Some(out) }
 }
 
+fn is_non_image_collection_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "chapters"
+            | "chapterlist"
+            | "chapter_list"
+            | "chapterrefs"
+            | "chapter_refs"
+            | "episodes"
+            | "episodelist"
+            | "episode_list"
+            | "related"
+            | "recommendations"
+            | "similar"
+            | "comments"
+            | "genres"
+            | "tags"
+            | "authors"
+            | "artists"
+            | "breadcrumbs"
+            | "links"
+            | "navigation"
+            | "nav"
+            | "menu"
+            | "mangas"
+            | "series"
+            | "comics"
+            | "books"
+            | "titles"
+    )
+}
+
+fn has_image_extension(raw: &str) -> bool {
+    let path_part = raw.trim().split(['?', '#']).next().unwrap_or("");
+    std::path::Path::new(path_part)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "avif" | "gif" | "bmp" | "heic" | "heif" | "jxl"
+            )
+        })
+}
+
+fn looks_like_non_image_route(raw: &str) -> bool {
+    if has_image_extension(raw) {
+        return false;
+    }
+    let path_part = raw.trim().split(['?', '#']).next().unwrap_or("");
+    let lower = path_part.to_ascii_lowercase();
+    [
+        "/chapter-",
+        "/chapter/",
+        "/chapters/",
+        "/ch-",
+        "/episode-",
+        "/episode/",
+        "/manga/",
+        "/comic/",
+        "/series/",
+        "/genre/",
+        "/tag/",
+        "/author/",
+        "/artist/",
+        "/search",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn looks_like_candidate_url_or_path(raw: &str) -> bool {
     let t = raw.trim();
-    let is_js_ext = std::path::Path::new(t)
+    let path_part = t.split(['?', '#']).next().unwrap_or(t);
+    let is_non_image_ext = std::path::Path::new(path_part)
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("js"));
-    if t.is_empty() || t.starts_with("data:") || t.starts_with("javascript:") || is_js_ext {
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "js" | "mjs"
+                    | "cjs"
+                    | "css"
+                    | "html"
+                    | "htm"
+                    | "xml"
+                    | "json"
+                    | "txt"
+                    | "php"
+                    | "asp"
+                    | "aspx"
+                    | "jsp"
+                    | "map"
+                    | "woff"
+                    | "woff2"
+                    | "ttf"
+                    | "otf"
+                    | "ico"
+            )
+        });
+    if t.is_empty() || t.starts_with("data:") || t.starts_with("javascript:") || is_non_image_ext {
         return false;
     }
     t.starts_with("http://")
@@ -685,6 +788,9 @@ fn walk_json_for_images(
         }
         Value::Object(map) => {
             for (k, v) in map {
+                if is_non_image_collection_key(k) {
+                    continue;
+                }
                 let escaped = k.replace('~', "~0").replace('/', "~1");
                 let child_path = format!("{path}/{escaped}");
                 walk_json_for_images(v, child_path, page_url, depth + 1, best);
@@ -729,21 +835,25 @@ fn collect_image_candidates_with_field(
                 }
                 if primary.is_none() {
                     primary = [
-                        "url",
-                        "src",
                         "image",
                         "imageUrl",
                         "image_url",
+                        "img",
+                        "imgUrl",
+                        "img_url",
+                        "src",
                         "contentUrl",
                         "primaryUrl",
-                        "path",
                         "file",
+                        "url",
+                        "path",
                     ]
                     .iter()
                     .find_map(|key| map.get(*key).and_then(Value::as_str).map(|v| (*key, v)));
                 }
                 if let Some((key, p)) = primary
                     && looks_like_candidate_url_or_path(p)
+                    && (!matches!(key, "url" | "path") || !looks_like_non_image_route(p))
                 {
                     if detected_field.is_none() {
                         detected_field = Some(key.to_owned());

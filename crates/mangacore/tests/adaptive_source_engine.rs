@@ -1067,3 +1067,398 @@ async fn canvas_redirect_keys_cache_uris_off_submitted_url_and_post_xhr_still_re
 
     server.abort();
 }
+
+#[derive(Debug)]
+struct MockChapterAndDropdownTier3Backend {
+    dropdown_xhr_url: String,
+    dropdown_xhr_body: String,
+    pages_xhr_url: String,
+    pages_xhr_body: String,
+    rendered_html: String,
+}
+
+#[async_trait]
+impl Tier3BrowserBackend for MockChapterAndDropdownTier3Backend {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    async fn extract(
+        &self,
+        req: Tier3Request,
+        _http: &HttpClient,
+        _sink: Arc<dyn Tier3PageSink>,
+        _cancel: CancellationToken,
+    ) -> Result<Tier3Output, ScrapeError> {
+        Ok(Tier3Output {
+            final_url: req.url,
+            rendered_html: self.rendered_html.clone(),
+            captured_xhr: vec![
+                CapturedXhrJson {
+                    url: Url::parse(&self.dropdown_xhr_url).expect("dropdown xhr url"),
+                    method: "GET".to_owned(),
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: self.dropdown_xhr_body.clone(),
+                },
+                CapturedXhrJson {
+                    url: Url::parse(&self.pages_xhr_url).expect("pages xhr url"),
+                    method: "GET".to_owned(),
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: self.pages_xhr_body.clone(),
+                },
+            ],
+            canvas_pages_streamed: 0,
+            partial: false,
+            canvas_selector_detected: None,
+            captured_image_urls: Vec::new(),
+            layout_dom_images: Vec::new(),
+            harvested_user_agent: None,
+            access_gate_detected: None,
+        })
+    }
+
+    async fn open_interactive(
+        &self,
+        _url: &Url,
+        _mode: InteractiveSessionMode,
+        _http: &HttpClient,
+    ) -> Result<(), ScrapeError> {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct MockHtmlTier3Backend {
+    calls: Arc<AtomicUsize>,
+    rendered_html: String,
+}
+
+#[async_trait]
+impl Tier3BrowserBackend for MockHtmlTier3Backend {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    async fn extract(
+        &self,
+        req: Tier3Request,
+        _http: &HttpClient,
+        _sink: Arc<dyn Tier3PageSink>,
+        _cancel: CancellationToken,
+    ) -> Result<Tier3Output, ScrapeError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Tier3Output {
+            final_url: req.url,
+            rendered_html: self.rendered_html.clone(),
+            captured_xhr: Vec::new(),
+            canvas_pages_streamed: 0,
+            partial: false,
+            canvas_selector_detected: None,
+            captured_image_urls: Vec::new(),
+            layout_dom_images: Vec::new(),
+            harvested_user_agent: None,
+            access_gate_detected: None,
+        })
+    }
+
+    async fn open_interactive(
+        &self,
+        _url: &Url,
+        _mode: InteractiveSessionMode,
+        _http: &HttpClient,
+    ) -> Result<(), ScrapeError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers warm Tier 0 page_kind guard, Tier 3 chapter XHR isolation, L5 resolve, parent fallback metadata, WAF 403 escalation, and cancellation"
+)]
+async fn url_adaptation_guards_tier0_tier3_xhr_extended_layers_stale_and_403_escalation() {
+    // 1. Catalog homepage containing latest-chapter `.ch-link` elements inside cards.
+    let home_catalog_html = r#"<!doctype html><html><head><title>Hub Example</title></head><body>
+      <main class="grid">
+        <div class="card"><a href="/manga/alpha"><img src="https://cdn.example/c1.jpg" alt="Alpha" /></a><a class="ch-link" href="/manga/alpha/chapter-10">Chapter 10</a></div>
+        <div class="card"><a href="/manga/beta"><img src="https://cdn.example/c2.jpg" alt="Beta" /></a><a class="ch-link" href="/manga/beta/chapter-20">Chapter 20</a></div>
+        <div class="card"><a href="/manga/gamma"><img src="https://cdn.example/c3.jpg" alt="Gamma" /></a><a class="ch-link" href="/manga/gamma/chapter-30">Chapter 30</a></div>
+        <div class="card"><a href="/manga/delta"><img src="https://cdn.example/c4.jpg" alt="Delta" /></a><a class="ch-link" href="/manga/delta/chapter-40">Chapter 40</a></div>
+      </main>
+    </body></html>"#;
+
+    // 2. Direct chapter page with chapter-selector dropdown links matching `.ch-link` and parent link.
+    let chapter_with_dropdown_html = r#"<!doctype html><html><head><title>Chapter 5</title></head><body>
+      <nav class="breadcrumb"><a href="/manga/alpha">Alpha Series</a></nav>
+      <div class="dropdown">
+        <a class="ch-link" href="/manga/alpha/chapter-4">Chapter 4</a>
+        <a class="ch-link" href="/manga/alpha/chapter-5">Chapter 5</a>
+        <a class="ch-link" href="/manga/alpha/chapter-6">Chapter 6</a>
+      </div>
+      <main class="reading-content">
+        <img src="https://cdn.example/a/5/01.webp" />
+        <img src="https://cdn.example/a/5/02.webp" />
+        <img src="https://cdn.example/a/5/03.webp" />
+      </main>
+    </body></html>"#;
+
+    // Parent page with title & cover but no static chapter list (tests parent fallback metadata preservation).
+    let parent_no_chapters_html = r#"<!doctype html><html><head>
+      <title>Alpha Real Title</title>
+      <meta property="og:image" content="https://cdn.example/alpha-cover.webp" />
+    </head><body><h1>Alpha Real Title</h1><p>Synopsis text.</p></body></html>"#;
+
+    // 3. Non-comic article page on the same warm host (must NOT mark host profile stale).
+    let non_comic_html = "<!doctype html><html><head><title>Privacy Policy</title></head><body>
+      <article>
+        <p>This privacy policy explains how our website collects standard server logs and handles inquiries from visitors worldwide over long periods of operation.</p>
+        <p>We do not sell personal data to third parties and you may contact our support desk at any time to request deletion of submitted correspondence or cookies.</p>
+        <p>Additional legal disclosures, regional compliance notices, and administrative contact information remain published on this documentation page for reference.</p>
+      </article>
+    </body></html>";
+
+    // 4. Direct chapter URL whose images are encoded in an L5 `atob(...)` JS payload (no static <img>).
+    // Base64 of `["https://cdn.example/l5/1.webp","https://cdn.example/l5/2.webp","https://cdn.example/l5/3.webp"]`
+    let l5_chapter_html = r#"<!doctype html><html><head><title>Encoded Chapter 7</title></head><body>
+      <div class="reader-shell"></div>
+      <script>
+        var pages = JSON.parse(atob("WyJodHRwczovL2Nkbi5leGFtcGxlL2w1LzEud2VicCIsImh0dHBzOi8vY2RuLmV4YW1wbGUvbDUvMi53ZWJwIiwiaHR0cHM6Ly9jZG4uZXhhbXBsZS9sNS8zLndlYnAiXQ=="));
+      </script>
+    </body></html>"#;
+
+    // 5. Empty SPA shell for Tier 3 chapter XHR isolation test.
+    let spa_chapter_shell = r#"<!doctype html><html><body><div id="app"></div><script src="/bundle.js"></script></body></html>"#;
+
+    let (client, server, _hits) = spawn_mock_http_proxy(vec![
+        (
+            "warm.example/manga/alpha/chapter-5",
+            "200 OK",
+            "text/html; charset=utf-8",
+            chapter_with_dropdown_html,
+            Vec::new(),
+        ),
+        (
+            "warm.example/manga/alpha",
+            "200 OK",
+            "text/html; charset=utf-8",
+            parent_no_chapters_html,
+            Vec::new(),
+        ),
+        (
+            "warm.example/privacy",
+            "200 OK",
+            "text/html; charset=utf-8",
+            non_comic_html,
+            Vec::new(),
+        ),
+        (
+            "warm.example/ ",
+            "200 OK",
+            "text/html; charset=utf-8",
+            home_catalog_html,
+            Vec::new(),
+        ),
+        (
+            "l5-direct.example/manga/demo/chapter-7",
+            "200 OK",
+            "text/html; charset=utf-8",
+            l5_chapter_html,
+            Vec::new(),
+        ),
+        (
+            "xhr-ch.example/manga/star/chapter-99",
+            "200 OK",
+            "text/html; charset=utf-8",
+            spa_chapter_shell,
+            Vec::new(),
+        ),
+        (
+            "waf403.example/manga/shielded",
+            "403 Forbidden",
+            "text/plain",
+            "Forbidden",
+            Vec::new(),
+        ),
+    ])
+    .await;
+
+    // Seed a warm profile with `.ch-link` selector on `warm.example`.
+    let profiles: Arc<dyn ProfileStore> = Arc::new(InMemoryProfileStore::new());
+    let mut warm_prof = SiteProfile::new("warm.example", current_profile_ts());
+    warm_prof.strategy = ProfileStrategy::Html;
+    warm_prof.selectors.chapter_link = Some(".ch-link".to_owned());
+    warm_prof.confidence = 0.90;
+    profiles
+        .upsert(&warm_prof)
+        .await
+        .expect("seed warm profile");
+
+    let registry = Registry::with_adaptive(
+        client.clone(),
+        Arc::clone(&profiles),
+        Arc::new(NoopTier3Backend),
+    );
+
+    // Bug 10a: Homepage catalog must resolve as Catalog, NOT Manga from `.ch-link` card links.
+    let res_home = registry
+        .resolve("http://warm.example/", HeadlessPolicy::Disabled)
+        .await
+        .expect("homepage must resolve as catalog");
+    assert!(
+        matches!(res_home, Resolved::Catalog(_)),
+        "warm chapter_link selector must not misclassify homepage catalog as Manga, got {res_home:?}"
+    );
+
+    // Bug 10b + Bug 14: Direct chapter URL must resolve as Chapter (not Manga from dropdown `.ch-link`)
+    // and preserve parent title/cover even when parent lacks a static chapter list.
+    let res_ch = registry
+        .resolve(
+            "http://warm.example/manga/alpha/chapter-5",
+            HeadlessPolicy::Disabled,
+        )
+        .await
+        .expect("chapter with dropdown must resolve as Chapter");
+    match res_ch {
+        Resolved::Chapter { manga, at } => {
+            assert_eq!(
+                manga.title, "Alpha Real Title",
+                "parent fallback must preserve real series title from parent page"
+            );
+            assert_eq!(
+                manga.cover.as_ref().map(Url::as_str),
+                Some("https://cdn.example/alpha-cover.webp"),
+                "parent fallback must preserve real cover URL from parent page"
+            );
+            assert!(at.url.as_str().ends_with("/chapter-5"));
+        }
+        other => panic!("expected Resolved::Chapter, got {other:?}"),
+    }
+
+    // Bug 13b: Non-comic page on the warm host must NOT mark the healthy host profile stale.
+    let _ = registry
+        .resolve("http://warm.example/privacy", HeadlessPolicy::Disabled)
+        .await
+        .expect_err("privacy article must fail as non-comic");
+    let after_non_comic = profiles
+        .get_by_host("warm.example")
+        .await
+        .expect("lookup")
+        .expect("profile must still exist");
+    assert!(
+        !after_non_comic.stale,
+        "NotAComicPage must never mark a working host SiteProfile stale"
+    );
+
+    // Bug 12: Direct chapter URL resolved via `resolve_with_diagnostics_full` must execute L5
+    // extended HTTP layer without Tier 3.
+    let l5_out = registry
+        .resolve_with_diagnostics_full(
+            "http://l5-direct.example/manga/demo/chapter-7",
+            HeadlessPolicy::Disabled,
+            RequestPriority::Foreground,
+        )
+        .await
+        .expect("direct chapter resolve must run extended L2-L7 HTTP layers");
+    assert!(matches!(l5_out.resolved, Resolved::Chapter { .. }));
+    assert_eq!(
+        l5_out.parsed_chapter.as_ref().map(|c| c.images.len()),
+        Some(3),
+        "L5 direct chapter resolve must pre-populate 3 chapter pages"
+    );
+
+    // Bug 11: Tier 3 resolve on a Chapter URL with both chapter-dropdown XHR and chapter-pages XHR
+    // must resolve as Chapter and learn `api_template.chapter_pages` without poisoning `detail`.
+    let profiles_xhr: Arc<dyn ProfileStore> = Arc::new(InMemoryProfileStore::new());
+    let xhr_backend = Arc::new(MockChapterAndDropdownTier3Backend {
+        dropdown_xhr_url: "http://xhr-ch.example/api/series/star/chapters".to_owned(),
+        dropdown_xhr_body: r#"{"title":"Star","chapters":[{"url":"/manga/star/chapter-98","name":"Chapter 98"},{"url":"/manga/star/chapter-99","name":"Chapter 99"}]}"#.to_owned(),
+        pages_xhr_url: "http://xhr-ch.example/api/chapters/chapter-99/pages".to_owned(),
+        pages_xhr_body: r#"{"pages":["https://cdn.example/s/99/1.webp","https://cdn.example/s/99/2.webp"]}"#.to_owned(),
+        rendered_html: "<html><body><div id='app'></div></body></html>".to_owned(),
+    });
+    let reg_xhr = Registry::with_adaptive(client.clone(), Arc::clone(&profiles_xhr), xhr_backend);
+    let xhr_out = reg_xhr
+        .resolve_with_diagnostics_full(
+            "http://xhr-ch.example/manga/star/chapter-99",
+            HeadlessPolicy::Enabled,
+            RequestPriority::Foreground,
+        )
+        .await
+        .expect("Tier 3 chapter XHR resolve must succeed");
+    assert!(
+        matches!(xhr_out.resolved, Resolved::Chapter { .. }),
+        "chapter URL must resolve as Chapter even when dropdown XHR is present, got {:?}",
+        xhr_out.resolved
+    );
+    let learned_xhr = profiles_xhr
+        .get_by_host("xhr-ch.example")
+        .await
+        .expect("lookup")
+        .expect("profile learned");
+    assert!(
+        learned_xhr
+            .api_template
+            .as_ref()
+            .and_then(|a| a.chapter_pages.as_ref())
+            .is_some(),
+        "chapter pages XHR must populate api_template.chapter_pages"
+    );
+    assert!(
+        learned_xhr
+            .api_template
+            .as_ref()
+            .and_then(|a| a.detail.as_ref())
+            .is_none(),
+        "chapter URL must NOT poison api_template.detail"
+    );
+
+    // Bug 15: Plain HTTP 403 WAF block must escalate to Tier 3 WebView when enabled.
+    let waf_calls = Arc::new(AtomicUsize::new(0));
+    let waf_backend = Arc::new(MockHtmlTier3Backend {
+        calls: Arc::clone(&waf_calls),
+        rendered_html: r#"<!doctype html><html><head><title>Shielded Hero</title></head><body>
+          <h1>Shielded Hero</h1>
+          <div class="chapters">
+            <a href="/manga/shielded/chapter-1">Chapter 1</a>
+            <a href="/manga/shielded/chapter-2">Chapter 2</a>
+          </div>
+        </body></html>"#
+            .to_owned(),
+    });
+    let reg_waf = Registry::with_adaptive(
+        client.clone(),
+        Arc::new(InMemoryProfileStore::new()),
+        waf_backend,
+    );
+    let waf_res = reg_waf
+        .resolve(
+            "http://waf403.example/manga/shielded",
+            HeadlessPolicy::Enabled,
+        )
+        .await
+        .expect("HTTP 403 WAF block must escalate to Tier 3 WebView");
+    assert!(matches!(waf_res, Resolved::Manga(_)));
+    assert_eq!(waf_calls.load(Ordering::Relaxed), 1);
+
+    // Bug 3: Pre-cancelled CancellationToken must abort resolve_with_diagnostics_full_and_cancel immediately.
+    let cancel_tok = CancellationToken::new();
+    cancel_tok.cancel();
+    let cancel_err = registry
+        .resolve_with_diagnostics_full_and_cancel(
+            "http://warm.example/",
+            HeadlessPolicy::Disabled,
+            RequestPriority::Foreground,
+            Some(cancel_tok),
+        )
+        .await
+        .expect_err("cancelled token must fail with ScrapeError::Cancelled");
+    assert!(
+        matches!(cancel_err.0, ScrapeError::Cancelled),
+        "expected ScrapeError::Cancelled, got {:?}",
+        cancel_err.0
+    );
+
+    server.abort();
+}

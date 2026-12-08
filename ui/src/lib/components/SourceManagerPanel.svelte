@@ -55,6 +55,7 @@
     resolveUnfilteredBaseUrl,
     webFilterStore,
   } from "../stores/webFilter.svelte";
+  import { classifyUrlInput, isLikelyDirectContentUrl } from "../urlInput";
   import type {
     CatalogEntryView,
     CatalogFilterQuery,
@@ -202,17 +203,14 @@
     }
   }
 
-  function isLikelyDirectLink(raw: string): boolean {
-    const trimmed = raw.trim();
-    if (!trimmed || /\s/.test(trimmed)) return false;
-    const lower = trimmed.toLowerCase();
-    if (lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("rtmaga://")) {
-      return true;
-    }
-    return /^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(trimmed);
-  }
-
-  const typedLink = $derived(isLikelyDirectLink(searchQuery) ? searchQuery.trim() : null);
+  const typedLink = $derived.by(() => {
+    const classified = classifyUrlInput(searchQuery);
+    if (classified.kind !== "direct_link") return null;
+    // Direct manga detail / chapter / deep-link URLs should resolve straight to the content
+    // instead of opening the catalog filter bar or probing site-wide tag schemas.
+    if (isLikelyDirectContentUrl(classified.url)) return null;
+    return classified.url;
+  });
 
   const activeFilterKey = $derived.by(() => {
     if (typedLink) return filterKeyFor(null, typedLink);
@@ -479,21 +477,27 @@
     searchController = controller;
     const seq = ++searchSeq;
 
-    if (isLikelyDirectLink(q)) {
+    const classified = classifyUrlInput(q);
+    if (classified.kind === "direct_link" || classified.kind === "malformed_url") {
+      const targetLink = classified.kind === "direct_link" ? classified.url : classified.raw;
       searching = true;
       searchProgress = null;
       try {
-        const key = filterKeyFor(null, q);
+        const directContent =
+          classified.kind === "direct_link" && isLikelyDirectContentUrl(targetLink);
+        const key = filterKeyFor(null, targetLink);
         const existingFilters = webFilterStore.getQuery(key);
         const hasFilters =
-          existingFilters.includeTags.length > 0 ||
-          existingFilters.excludeTags.length > 0 ||
-          (existingFilters.minChapters ?? 0) > 0 ||
-          (existingFilters.updatedWithin && existingFilters.updatedWithin !== "any") ||
-          Object.keys(existingFilters.extra).length > 0;
+          !directContent &&
+          classified.kind === "direct_link" &&
+          (existingFilters.includeTags.length > 0 ||
+            existingFilters.excludeTags.length > 0 ||
+            (existingFilters.minChapters ?? 0) > 0 ||
+            (existingFilters.updatedWithin && existingFilters.updatedWithin !== "any") ||
+            Object.keys(existingFilters.extra).length > 0);
 
         if (hasFilters) {
-          const baseForLink = resolveUnfilteredBaseUrl(q);
+          const baseForLink = resolveUnfilteredBaseUrl(targetLink);
           const cat = await api.browseCatalogUrl(baseForLink, 1, existingFilters, false);
           if (isDestroyed || controller.signal.aborted || seq !== searchSeq) return;
           const targetKey = filterKeyFor(cat.sourceId ?? undefined, cat.url);
@@ -506,7 +510,7 @@
           return;
         }
 
-        const res = await api.resolveUrl(q);
+        const res = await api.resolveUrl(targetLink);
         if (isDestroyed || controller.signal.aborted || seq !== searchSeq) return;
         await loadSources();
         if (isDestroyed || controller.signal.aborted || seq !== searchSeq) return;

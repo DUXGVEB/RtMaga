@@ -612,6 +612,7 @@
     } catch (err) {
       if (seq !== loadSeq) return;
       const f = formatAppError(err, settingsStore.value.language);
+      if (f.code === "REQUEST_CANCELLED") return;
       if (manga) refreshErrorState = f;
       else errorState = f;
       toasts.push(f.detail || f.title, "error");
@@ -644,6 +645,7 @@
     } catch (err) {
       if (seq !== loadSeq) return;
       const f = formatAppError(err, settingsStore.value.language);
+      if (f.code === "REQUEST_CANCELLED") return;
       if (manga) refreshErrorState = f;
       else errorState = f;
       toasts.push(f.detail || f.title, "error");

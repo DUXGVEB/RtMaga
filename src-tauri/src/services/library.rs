@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use mangacore::{
-    CatalogFilterQuery, CatalogPage, ChapterAccessState, CmsKind, RecognitionDiagnostic,
-    RecognitionStatus, RequestPriority, Resolved, ScrapeError, SiteFilterSchema, UrlKind,
-    UserQueryKind, apply_page_to_template, browse_or_filter_cms, classify_user_input,
-    merge_filter_schemas, normalize_url, resolve_exact_from_source, rewrite_domain_override,
+    CancellationToken, CatalogFilterQuery, CatalogPage, ChapterAccessState, CmsKind,
+    RecognitionDiagnostic, RecognitionStatus, RequestPriority, Resolved, ScrapeError,
+    SiteFilterSchema, UrlKind, UserQueryKind, apply_page_to_template, browse_or_filter_cms,
+    classify_user_input, merge_filter_schemas, normalize_host_key, normalize_url,
+    redact_url_for_diagnostics, resolve_exact_from_source, rewrite_domain_override,
 };
 use serde::Serialize;
 use url::Url;
@@ -312,17 +313,81 @@ pub(crate) async fn lookup_manga_by_url(
     }))
 }
 
+struct ResolveAbortGuard {
+    state: Arc<AppState>,
+    request_id: u64,
+}
+
+impl Drop for ResolveAbortGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.active_resolve_abort.lock()
+            && guard.as_ref().is_some_and(|(id, _)| *id == self.request_id)
+        {
+            *guard = None;
+        }
+    }
+}
+
+/// Cancels any active in-flight URL resolution (or only the specific `request_id` when provided).
+pub(crate) fn cancel_resolve_url(state: &AppState, request_id: Option<u64>) {
+    if let Ok(mut guard) = state.active_resolve_abort.lock() {
+        let should_cancel = match (request_id, guard.as_ref()) {
+            (None, Some(_)) => true,
+            (Some(target), Some((active_id, _))) => *active_id == target,
+            _ => false,
+        };
+        if should_cancel && let Some((_, tok)) = guard.take() {
+            tok.cancel();
+        }
+    }
+}
+
+async fn cache_resolved_chapter(
+    state: &AppState,
+    parsed_chapter: Option<mangacore::Chapter>,
+    resolved: &Resolved,
+) {
+    let Some(ch) = parsed_chapter else {
+        return;
+    };
+    let primary_url = ch.url.clone();
+    let shared = Arc::new(ch);
+    state
+        .chapters
+        .insert(primary_url.clone(), Arc::clone(&shared))
+        .await;
+    if let Resolved::Chapter { at, .. } = resolved
+        && at.url != primary_url
+    {
+        state.chapters.insert(at.url.clone(), shared).await;
+    }
+}
+
 /// Resolves an arbitrary pasted link (web URL or `rtmaga://` deep link), persists manga/filter
 /// metadata in SQLite, auto-records discovered sources, and returns the UI view.
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] on invalid URL, network/scrape failure, or database error.
+/// Returns [`AppError`] on invalid URL, cancellation, network/scrape failure, or database error.
 pub(crate) async fn resolve_url(
     state: &Arc<AppState>,
     raw_url: &str,
+    request_id: Option<u64>,
 ) -> Result<ResolveResponse, AppError> {
     let policy = state.current_settings().await.headless_policy();
+    let cancel_tok = CancellationToken::new();
+    let _abort_guard = request_id.map(|req_id| {
+        if let Ok(mut guard) = state.active_resolve_abort.lock() {
+            if let Some((_, prev_tok)) = guard.take() {
+                prev_tok.cancel();
+            }
+            *guard = Some((req_id, cancel_tok.clone()));
+        }
+        ResolveAbortGuard {
+            state: Arc::clone(state),
+            request_id: req_id,
+        }
+    });
 
     if let UserQueryKind::AppDeepLink {
         manga_id,
@@ -331,20 +396,25 @@ pub(crate) async fn resolve_url(
         title,
     } = classify_user_input(raw_url)
     {
-        return resolve_app_deep_link(state, raw_url, manga_id, source_key, url, title, policy)
-            .await;
+        return resolve_app_deep_link(
+            state, raw_url, manga_id, source_key, url, title, policy, cancel_tok,
+        )
+        .await;
     }
 
     let effective_input = rewrite_raw_url_if_mirrored(state, raw_url).await;
     match state
         .registry
-        .resolve_with_diagnostics_full(&effective_input, policy, RequestPriority::Foreground)
+        .resolve_with_diagnostics_full_and_cancel(
+            &effective_input,
+            policy,
+            RequestPriority::Foreground,
+            Some(cancel_tok),
+        )
         .await
     {
         Ok(out) => {
-            if let Some(ch) = out.parsed_chapter {
-                state.chapters.insert(ch.url.clone(), Arc::new(ch)).await;
-            }
+            cache_resolved_chapter(state, out.parsed_chapter, &out.resolved).await;
             let parsed_target = Url::parse(
                 out.diagnostic
                     .resolved_url
@@ -611,13 +681,63 @@ pub(crate) async fn rewrite_raw_url_if_mirrored(state: &AppState, raw_url: &str)
     };
     if mirror_base
         .host_str()
-        .is_some_and(|mh| !mh.eq_ignore_ascii_case(host))
+        .is_some_and(|mh| normalize_host_key(mh) != normalize_host_key(host))
     {
         return rewrite_domain_override(&parsed, &mirror_base).into();
     }
     raw_url.to_owned()
 }
 
+fn build_deep_link_diagnostic(
+    raw_url: &str,
+    effective_target: &Url,
+    mirror_base: &Url,
+    source_kind: String,
+    resolved: &Resolved,
+) -> RecognitionDiagnostic {
+    let (status, url_kind, resolved_entity_url) = match resolved {
+        Resolved::Manga(m) => (
+            RecognitionStatus::MangaIdentified,
+            UrlKind::MangaDetail,
+            m.url.as_str(),
+        ),
+        Resolved::Chapter { at, .. } => (
+            RecognitionStatus::ChapterIdentified,
+            UrlKind::ChapterPage,
+            at.url.as_str(),
+        ),
+        Resolved::Catalog(c) => (
+            RecognitionStatus::CatalogIdentified,
+            c.url_kind,
+            c.url.as_str(),
+        ),
+        _ => (
+            RecognitionStatus::MangaIdentified,
+            UrlKind::UnsupportedUrl,
+            effective_target.as_str(),
+        ),
+    };
+    RecognitionDiagnostic {
+        status,
+        url_kind,
+        website: mirror_base.host_str().map(str::to_owned),
+        adapter: Some(source_kind),
+        submitted_url: redact_url_for_diagnostics(raw_url),
+        resolved_url: Some(redact_url_for_diagnostics(resolved_entity_url)),
+        stage: "deep_link_two_phase".to_owned(),
+        http_status: None,
+        detail: "Resolved via saved source two-phase lookup".to_owned(),
+        suggested_action: None,
+        confidence: 0.9,
+        report: None,
+        timestamp_unix: crate::repo::now_unix_secs(),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal deep-link resolver receiving parsed rtmaga:// fields and cancellation token"
+)]
 async fn resolve_app_deep_link(
     state: &Arc<AppState>,
     raw_url: &str,
@@ -626,6 +746,7 @@ async fn resolve_app_deep_link(
     target_url: Option<String>,
     title: Option<String>,
     policy: mangacore::HeadlessPolicy,
+    cancel_tok: CancellationToken,
 ) -> Result<ResolveResponse, AppError> {
     if let Some(id) = manga_id
         && let Ok(view) = build_manga_view(state, id).await
@@ -646,52 +767,61 @@ async fn resolve_app_deep_link(
         });
     };
     let parsed = normalize_url(&url_str).map_err(AppError::from)?;
+    let mut effective_target = parsed.clone();
+
     if let Ok(Some(saved)) = state
         .db
         .find_matching_saved_source(source_key.as_deref(), parsed.host_str())
         .await
         && let Ok(mirror_base) = Url::parse(&saved.base_url)
     {
-        let kind = CmsKind::from_storage_str(&saved.source_kind);
-        if let Ok(resolved) = resolve_exact_from_source(
-            state.registry.http(),
-            kind,
-            &mirror_base,
-            saved.parser_ref.as_deref(),
-            saved.search_template.as_deref(),
-            &parsed,
-            title.as_deref(),
-        )
-        .await
+        if let (Some(mh), Some(ph)) = (mirror_base.host_str(), parsed.host_str())
+            && normalize_host_key(mh) != normalize_host_key(ph)
         {
-            let diag = RecognitionDiagnostic {
-                status: RecognitionStatus::MangaIdentified,
-                url_kind: UrlKind::MangaDetail,
-                website: mirror_base.host_str().map(str::to_owned),
-                adapter: Some(saved.source_kind),
-                submitted_url: raw_url.to_owned(),
-                resolved_url: Some(mirror_base.as_str().to_owned()),
-                stage: "deep_link_two_phase".to_owned(),
-                http_status: None,
-                detail: "Resolved via saved source two-phase lookup".to_owned(),
-                suggested_action: None,
-                confidence: 0.9,
-                report: None,
-                timestamp_unix: crate::repo::now_unix_secs(),
-            };
-            return finish_resolved_response(state, Some(parsed), resolved, diag).await;
+            effective_target = rewrite_domain_override(&parsed, &mirror_base);
+        }
+        let has_title_hint = title.as_deref().is_some_and(|t| !t.trim().is_empty());
+        if has_title_hint {
+            let kind = CmsKind::from_storage_str(&saved.source_kind);
+            if let Ok(resolved) = resolve_exact_from_source(
+                state.registry.http(),
+                kind,
+                &mirror_base,
+                saved.parser_ref.as_deref(),
+                saved.search_template.as_deref(),
+                &effective_target,
+                title.as_deref(),
+            )
+            .await
+            {
+                let diag = build_deep_link_diagnostic(
+                    raw_url,
+                    &effective_target,
+                    &mirror_base,
+                    saved.source_kind,
+                    &resolved,
+                );
+                return finish_resolved_response(state, Some(effective_target), resolved, diag)
+                    .await;
+            }
         }
     }
 
-    let (resolved, diag) = match state
+    let out = match state
         .registry
-        .resolve_with_diagnostics(&url_str, policy)
+        .resolve_with_diagnostics_full_and_cancel(
+            effective_target.as_str(),
+            policy,
+            RequestPriority::Foreground,
+            Some(cancel_tok),
+        )
         .await
     {
-        Ok(pair) => pair,
+        Ok(out) => out,
         Err(boxed) => return record_and_return_resolve_error(state, boxed.0, boxed.1).await,
     };
-    finish_resolved_response(state, Some(parsed), resolved, diag).await
+    cache_resolved_chapter(state, out.parsed_chapter, &out.resolved).await;
+    finish_resolved_response(state, Some(effective_target), out.resolved, out.diagnostic).await
 }
 
 async fn finish_resolved_response(

@@ -39,6 +39,8 @@ class MainActivity : TauriActivity() {
   private lateinit var safCreateDocumentLauncher: ActivityResultLauncher<Intent>
   private var pendingLayoutReassert: Runnable? = null
   private var webViewRef: WebView? = null
+  @Volatile
+  private var pendingIncomingUrl: String? = null
   private var immersiveEnabled: Boolean = true
   private var imeVisible: Boolean = false
   private var currentOrientationLock: String = "auto"
@@ -122,6 +124,7 @@ class MainActivity : TauriActivity() {
     )
     super.onCreate(savedInstanceState)
     ReadingProgressPlugin.captureIntent(intent)
+    captureIncomingUrlIntent(intent)
     ensureIntentExtrasNonNull(intent)
 
     configureCutoutAndWindow()
@@ -159,6 +162,7 @@ class MainActivity : TauriActivity() {
     super.onWebViewCreate(webView)
     webViewRef = webView
     ReadingProgressPlugin.attachWebView(webView)
+    flushPendingIncomingUrl(webView)
     webView.isVerticalScrollBarEnabled = false
     webView.isHorizontalScrollBarEnabled = false
     // Preserve WebView HTTP disk cache across launches: chapter pages already send
@@ -174,6 +178,63 @@ class MainActivity : TauriActivity() {
     runCatching {
       ReadingProgressPlugin.handleIncomingIntent(this, intent, webViewRef)
     }
+    captureIncomingUrlIntent(intent)
+    webViewRef?.let { flushPendingIncomingUrl(it) }
+  }
+
+  private fun extractIncomingUrlFromIntent(target: Intent?): String? {
+    if (target == null) return null
+    val action = target.action ?: return null
+    return when (action) {
+      Intent.ACTION_VIEW -> {
+        val data = target.dataString?.trim().orEmpty()
+        if (data.startsWith("rtmaga://", ignoreCase = true) ||
+          data.startsWith("http://", ignoreCase = true) ||
+          data.startsWith("https://", ignoreCase = true)
+        ) {
+          data
+        } else {
+          null
+        }
+      }
+      Intent.ACTION_SEND -> {
+        val shared = target.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+        shared.takeIf { it.isNotEmpty() }
+      }
+      else -> null
+    }
+  }
+
+  private fun captureIncomingUrlIntent(target: Intent?) {
+    val raw = extractIncomingUrlFromIntent(target) ?: return
+    pendingIncomingUrl = raw
+    runCatching {
+      if (target?.action == Intent.ACTION_SEND) {
+        target.removeExtra(Intent.EXTRA_TEXT)
+      } else if (target?.action == Intent.ACTION_VIEW) {
+        target.data = null
+      }
+    }
+  }
+
+  private fun flushPendingIncomingUrl(webView: WebView) {
+    val raw = pendingIncomingUrl ?: return
+    val quoted = JSONObject.quote(raw)
+    val js = """
+      (function(){
+        try {
+          var url = $quoted;
+          window.__rtmagaPendingIncomingUrl = url;
+          window.dispatchEvent(new CustomEvent('rtmaga:incoming-url', { detail: { url: url } }));
+        } catch (e) {}
+      })();
+    """.trimIndent()
+    mainHandler.postDelayed({
+      runCatching {
+        webView.evaluateJavascript(js, null)
+        pendingIncomingUrl = null
+      }
+    }, 240L)
   }
 
   @Suppress("DEPRECATION")
@@ -198,11 +259,11 @@ class MainActivity : TauriActivity() {
   override fun onStop() {
     super.onStop()
     if (isFinishing) {
-      OffscreenWebViewPlugin.abortActiveSession()
+      OffscreenWebViewPlugin.abortActiveSession(includeInteractive = true)
       val appCtx = applicationContext
       bgExecutor.execute { StorageCleaner.purgeTransientPageCache(appCtx) }
     } else if (!isChangingConfigurations) {
-      OffscreenWebViewPlugin.abortActiveSession()
+      OffscreenWebViewPlugin.abortActiveSession(includeInteractive = false)
     }
   }
 
@@ -235,7 +296,7 @@ class MainActivity : TauriActivity() {
     pendingSafOpenCallback = null
     pendingSafCreateCallback = null
     mainHandler.removeCallbacksAndMessages(null)
-    OffscreenWebViewPlugin.abortActiveSession()
+    OffscreenWebViewPlugin.abortActiveSession(includeInteractive = true)
     val appCtx = applicationContext
     bgExecutor.execute { StorageCleaner.purgeTransientPageCache(appCtx) }
     restoreSystemBars()

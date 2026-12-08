@@ -242,7 +242,20 @@ fn is_direct_image_url(url: &Url) -> bool {
 }
 
 fn classify_generic_url_kind(url: &Url) -> UrlKind {
-    let path = url.path().trim_matches('/').to_ascii_lowercase();
+    let raw_path = url.path().trim_matches('/').to_ascii_lowercase();
+    let hash_route_path = if raw_path.is_empty() {
+        url.fragment()
+            .and_then(|frag| {
+                frag.strip_prefix("!/")
+                    .or_else(|| frag.strip_prefix('/'))
+                    .map(|route| route.split('?').next().unwrap_or(route))
+            })
+            .map(|r| r.trim_matches('/').to_ascii_lowercase())
+            .filter(|r| !r.is_empty())
+    } else {
+        None
+    };
+    let path = hash_route_path.as_deref().unwrap_or(raw_path.as_str());
     let has_search_query = url.query_pairs().any(|(k, v)| {
         let key = k.to_ascii_lowercase();
         !v.trim().is_empty() && matches!(key.as_str(), "q" | "s" | "search" | "keyword" | "query")
@@ -310,19 +323,43 @@ fn is_catalog_segments(segments: &[&str]) -> bool {
             segments[0],
             "manga"
                 | "mangas"
+                | "comic"
                 | "comics"
+                | "series"
+                | "titles"
+                | "books"
                 | "webtoon"
                 | "manhwa"
                 | "manhua"
                 | "truyen-tranh"
                 | "truyen"
+                | "truyen-moi"
+                | "truyen-full"
+                | "truyen-hot"
+                | "xep-hang"
                 | "latest"
+                | "latest-updates"
+                | "updates"
                 | "popular"
+                | "trending"
+                | "ranking"
+                | "rankings"
+                | "browse"
                 | "catalog"
                 | "directory"
                 | "genres"
                 | "the-loai"
                 | "danh-sach"
+                | "new"
+                | "newest"
+                | "recent"
+                | "completed"
+                | "ongoing"
+                | "hot"
+                | "top"
+                | "top-manga"
+                | "list"
+                | "all"
         )
     {
         return true;
@@ -338,6 +375,24 @@ fn is_catalog_segments(segments: &[&str]) -> bool {
                 | "tags"
                 | "the-loai"
                 | "danh-sach"
+                | "danh-muc"
+                | "author"
+                | "authors"
+                | "artist"
+                | "artists"
+                | "tac-gia"
+                | "nhom-dich"
+                | "group"
+                | "scanlator"
+                | "ranking"
+                | "rankings"
+                | "xep-hang"
+                | "browse"
+                | "list"
+                | "status"
+                | "year"
+                | "type"
+                | "sort"
         )
     })
 }
@@ -590,6 +645,39 @@ fn status_for_error_code(code: SourceErrorCode, adapter: Option<&str>) -> Recogn
         SourceErrorCode::RequestCancelled => RecognitionStatus::Cancelled,
         SourceErrorCode::NetworkTimeout | SourceErrorCode::UnknownSourceError => {
             RecognitionStatus::NetworkFailure
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_spa_hash_routes_and_expanded_catalog_paths() {
+        let ch = classify_url_pre_fetch("https://spa.example/#/manga/sky-blade/chapter-2")
+            .expect("valid spa chapter url");
+        assert_eq!(ch.url_kind, UrlKind::ChapterPage);
+
+        let detail = classify_url_pre_fetch("https://spa.example/#/manga/sky-blade")
+            .expect("valid spa detail url");
+        assert_eq!(detail.url_kind, UrlKind::MangaDetail);
+
+        for catalog_url in [
+            "https://spa.example/#/browse",
+            "https://site.example/browse",
+            "https://site.example/ranking/weekly",
+            "https://site.example/trending",
+            "https://site.example/updates",
+            "https://site.example/completed",
+            "https://site.example/author/creator-a",
+        ] {
+            let pre = classify_url_pre_fetch(catalog_url).expect("valid catalog url");
+            assert_eq!(
+                pre.url_kind,
+                UrlKind::CatalogPage,
+                "expected CatalogPage for {catalog_url}"
+            );
         }
     }
 }

@@ -118,10 +118,29 @@ impl Registry {
         headless_policy: HeadlessPolicy,
         priority: RequestPriority,
     ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
-        Box::pin(
-            self.engine
-                .resolve_with_diagnostics_full(raw_url, headless_policy, priority),
-        )
+        self.resolve_with_diagnostics_full_and_cancel(raw_url, headless_policy, priority, None)
+            .await
+    }
+
+    /// Resolves any link with explicit [`RequestPriority`] and cooperative [`CancellationToken`],
+    /// returning any pre-parsed [`Chapter`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Box<(ScrapeError, RecognitionDiagnostic)>` on failure or cancellation.
+    pub async fn resolve_with_diagnostics_full_and_cancel(
+        &self,
+        raw_url: &str,
+        headless_policy: HeadlessPolicy,
+        priority: RequestPriority,
+        cancel: Option<CancellationToken>,
+    ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
+        Box::pin(self.engine.resolve_with_diagnostics_full_and_cancel(
+            raw_url,
+            headless_policy,
+            priority,
+            cancel,
+        ))
         .await
     }
 

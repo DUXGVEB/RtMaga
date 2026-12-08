@@ -59,6 +59,8 @@ pub(crate) struct AppState {
     pub chapter_cancel_tx: watch::Sender<u64>,
     /// Active request-scoped primary chapter abort handle `(client_request_id, cancel_token)`.
     pub active_chapter_abort: std::sync::Mutex<Option<(u64, CancellationToken)>>,
+    /// Active request-scoped URL resolve abort handle `(client_request_id, cancel_token)`.
+    pub active_resolve_abort: std::sync::Mutex<Option<(u64, CancellationToken)>>,
     /// Lazy-loading multi-runtime pool for installed third-party extensions.
     pub ext_runtime: ExtensionRuntimePool,
 }
@@ -101,6 +103,7 @@ impl AppState {
             chapter_load_seq: AtomicU64::new(0),
             chapter_cancel_tx,
             active_chapter_abort: std::sync::Mutex::new(None),
+            active_resolve_abort: std::sync::Mutex::new(None),
             ext_runtime,
         })
     }

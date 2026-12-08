@@ -453,7 +453,10 @@ export function formatExtensionError(err: unknown, lang: Language = "en"): Forma
 }
 
 export const api = {
-  resolveUrl: (url: string) => invoke<ResolveResponse>("resolve_url", { url }),
+  resolveUrl: (url: string, requestId?: number | null) =>
+    invoke<ResolveResponse>("resolve_url", { url, requestId: requestId ?? null }),
+  cancelResolveUrl: (requestId?: number | null) =>
+    invoke<void>("cancel_resolve_url", { requestId: requestId ?? null }),
   lookupMangaByUrl: (url: string) =>
     invoke<LocalMangaLookup | null>("lookup_manga_by_url", { url }),
   getManga: (id: number) => invoke<MangaView>("get_manga", { id }),

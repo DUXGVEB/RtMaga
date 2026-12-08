@@ -4056,25 +4056,47 @@ pub fn normalize_url(raw: &str) -> Result<Url, ScrapeError> {
         )));
     }
 
-    url.set_fragment(None);
+    let keep_fragment = url.fragment().is_some_and(|frag| {
+        frag.starts_with('/') || frag.starts_with("!/") || frag == "rtmaga-gallery"
+    });
+    if !keep_fragment {
+        url.set_fragment(None);
+    }
 
-    let kept_pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(k, _)| {
-            let lower = k.to_ascii_lowercase();
-            !lower.starts_with("utm_") && lower != "fbclid" && lower != "gclid"
-        })
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-
-    if kept_pairs.is_empty() {
-        url.set_query(None);
-    } else {
-        url.query_pairs_mut().clear().extend_pairs(kept_pairs);
+    if let Some(raw_query) = url.query() {
+        let has_tracking = url.query_pairs().any(|(k, _)| is_tracking_query_key(&k));
+        if has_tracking {
+            let kept: Vec<&str> = raw_query
+                .split('&')
+                .filter(|seg| {
+                    if seg.is_empty() {
+                        return false;
+                    }
+                    let raw_key = seg.split_once('=').map_or(*seg, |(k, _)| k);
+                    !is_tracking_query_key(raw_key)
+                })
+                .collect();
+            if kept.is_empty() {
+                url.set_query(None);
+            } else {
+                let rebuilt = kept.join("&");
+                url.set_query(Some(&rebuilt));
+            }
+        }
     }
 
     validate_public_http_url(&url)?;
     Ok(url)
+}
+
+fn is_tracking_query_key(raw_key: &str) -> bool {
+    let lower = raw_key.to_ascii_lowercase();
+    let normalized = if lower.contains("%5f") {
+        lower.replace("%5f", "_")
+    } else {
+        lower
+    };
+    normalized.starts_with("utm_") || normalized == "fbclid" || normalized == "gclid"
 }
 
 /// Rejects non-HTTP(S) schemes and loopback/private/link-local IP addresses to prevent SSRF.
@@ -4265,6 +4287,51 @@ mod tests {
             got.as_str(),
             "https://example.com/series/demo?page=2",
             "should normalize scheme, fragment, and tracking params"
+        );
+    }
+
+    #[test]
+    fn normalize_preserves_spa_hash_routes_and_non_tracking_query_syntax() {
+        let spa = normalize_url("https://spa.example/#/manga/sky-blade/chapter-2")
+            .expect("spa hash route must be valid");
+        assert_eq!(
+            spa.as_str(),
+            "https://spa.example/#/manga/sky-blade/chapter-2",
+            "SPA hash-router fragments must be preserved"
+        );
+
+        let hashbang = normalize_url("https://spa.example/#!/read/42").expect("hashbang valid");
+        assert_eq!(
+            hashbang.as_str(),
+            "https://spa.example/#!/read/42",
+            "hashbang fragments must be preserved"
+        );
+
+        let gallery = normalize_url("https://gal.example/work/99#rtmaga-gallery")
+            .expect("gallery marker valid");
+        assert_eq!(
+            gallery.fragment(),
+            Some("rtmaga-gallery"),
+            "internal rtmaga-gallery fragment must be preserved"
+        );
+
+        let raw_query =
+            normalize_url("https://cat.example/titles?includedTags[]=action&all&sig=a+b/c")
+                .expect("raw query valid");
+        assert_eq!(
+            raw_query.as_str(),
+            "https://cat.example/titles?includedTags[]=action&all&sig=a+b/c",
+            "non-tracking query parameters must not be re-encoded or mutated"
+        );
+
+        let mixed = normalize_url(
+            "https://cat.example/titles?includedTags[]=action&utm_medium=share&all&fbclid=xyz",
+        )
+        .expect("mixed query valid");
+        assert_eq!(
+            mixed.as_str(),
+            "https://cat.example/titles?includedTags[]=action&all",
+            "stripping tracking params must preserve surviving raw query syntax"
         );
     }
 

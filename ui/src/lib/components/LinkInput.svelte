@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import {
     ArrowRight,
     ClipboardPaste,
@@ -7,13 +8,16 @@
   } from "lucide-svelte";
   import { api, formatAppError } from "../api";
   import { collapseReveal, pressable } from "../motion";
+  import { libraryCache } from "../stores/libraryCache.svelte";
   import { router } from "../stores/router.svelte";
   import { settingsStore } from "../stores/settings.svelte";
   import { toasts } from "../stores/toast.svelte";
   import type { FormattedAppError } from "../types";
+  import { classifyUrlInput, extractSharedUrl } from "../urlInput";
   import LatticeLoader from "./LatticeLoader.svelte";
   import SourceDiagnosticCard from "./SourceDiagnosticCard.svelte";
 
+  let nextResolveRequestId = 1;
   let urlInput = $state("");
   let inputEl = $state<HTMLInputElement | null>(null);
   let loading = $state(false);
@@ -22,50 +26,89 @@
   let pasting = $state(false);
   let lastSubmittedUrl = $state("");
   let errorState = $state<FormattedAppError | null>(null);
+  let isDestroyed = false;
+  let submitSeq = 0;
+  let activeRequestId: number | null = null;
 
   const t = $derived(settingsStore.t);
 
-  function isLikelyDirectLink(raw: string): boolean {
-    const clean = raw.trim();
-    if (!clean || /\s/.test(clean)) return false;
-    const low = clean.toLowerCase();
-    if (low.startsWith("http://") || low.startsWith("https://") || low.startsWith("rtmaga://")) {
-      return true;
+  function isCancelledError(err: unknown): boolean {
+    if (typeof err === "object" && err !== null && "kind" in err) {
+      const k = (err as { kind?: unknown }).kind;
+      return typeof k === "string" && k.trim().toLowerCase() === "cancelled";
     }
-    return /^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(clean);
+    return false;
   }
+
+  function cancelSubmit() {
+    submitSeq += 1;
+    const reqId = activeRequestId;
+    activeRequestId = null;
+    loading = false;
+    if (reqId !== null) {
+      void api.cancelResolveUrl(reqId).catch(() => {});
+    }
+  }
+
+  onDestroy(() => {
+    isDestroyed = true;
+    if (loading || activeRequestId !== null) {
+      cancelSubmit();
+    }
+  });
 
   async function submit(raw?: string) {
     const target = (raw ?? urlInput).trim();
     if (!target || loading) return;
 
-    if (!isLikelyDirectLink(target)) {
+    const classified = classifyUrlInput(target);
+    if (classified.kind === "keyword") {
       urlInput = "";
       errorState = null;
-      router.goSources(target);
+      router.goSources(classified.query);
       return;
     }
 
+    const resolveTarget = classified.kind === "direct_link" ? classified.url : classified.raw;
+    const seq = ++submitSeq;
+    const reqId = nextResolveRequestId++;
+    activeRequestId = reqId;
     loading = true;
-    lastSubmittedUrl = target;
+    lastSubmittedUrl = resolveTarget;
     errorState = null;
 
     try {
-      const res = await api.resolveUrl(target);
-      urlInput = "";
+      const res = await api.resolveUrl(resolveTarget, reqId);
+      if (isDestroyed || seq !== submitSeq) return;
       if (res.kind === "catalog" && res.catalog) {
+        urlInput = "";
+        libraryCache.invalidateSources();
         router.goBrowse(res.catalog.url, res.catalog, false, res.catalog.sourceId ?? undefined);
       } else if (res.manga) {
+        urlInput = "";
+        libraryCache.setMangaDetail(res.manga);
+        libraryCache.invalidateSources();
         if (res.startAt) {
           router.goReader(res.manga.id, res.startAt.url);
         } else {
           router.goManga(res.manga.id);
         }
+      } else {
+        errorState = formatAppError(
+          new Error(t.errMangaDetailsLoadFailed),
+          settingsStore.value.language
+        );
       }
     } catch (err) {
-      errorState = formatAppError(err, settingsStore.value.language);
+      if (isDestroyed || seq !== submitSeq) return;
+      if (!isCancelledError(err)) {
+        errorState = formatAppError(err, settingsStore.value.language);
+      }
     } finally {
-      loading = false;
+      if (!isDestroyed && seq === submitSeq) {
+        loading = false;
+        activeRequestId = null;
+      }
     }
   }
 
@@ -88,7 +131,7 @@
         const nativeText = await api.readClipboardText();
         nativeReadSucceeded = true;
         if (nativeText && nativeText.trim().length > 0) {
-          urlInput = nativeText.trim();
+          urlInput = extractSharedUrl(nativeText) ?? nativeText.trim();
           inputEl?.focus();
           return;
         }
@@ -102,9 +145,9 @@
         typeof navigator.clipboard.readText === "function"
       ) {
         try {
-          const text = (await navigator.clipboard.readText()).trim();
-          if (text) {
-            urlInput = text;
+          const rawText = (await navigator.clipboard.readText()).trim();
+          if (rawText) {
+            urlInput = extractSharedUrl(rawText) ?? rawText;
             inputEl?.focus();
             return;
           }
@@ -151,9 +194,11 @@
 
   function handlePaste(e: ClipboardEvent) {
     const pasted = e.clipboardData?.getData("text")?.trim();
-    if (pasted && /^https?:\/\//i.test(pasted)) {
+    if (!pasted) return;
+    const extracted = extractSharedUrl(pasted);
+    if (extracted) {
       e.preventDefault();
-      urlInput = pasted;
+      urlInput = extracted;
       errorState = null;
     }
   }
@@ -165,12 +210,18 @@
     try {
       toasts.push(t.toastOpeningVerify, "info", 4500);
       await api.openManualVerification(target);
+      if (isDestroyed) return;
       toasts.push(t.toastVerifyDone, "success");
       await submit(target);
     } catch (err) {
-      errorState = formatAppError(err, settingsStore.value.language);
+      if (isDestroyed) return;
+      if (!isCancelledError(err)) {
+        errorState = formatAppError(err, settingsStore.value.language);
+      }
     } finally {
-      verifying = false;
+      if (!isDestroyed) {
+        verifying = false;
+      }
     }
   }
 
@@ -181,6 +232,7 @@
     try {
       toasts.push(t.errActionOpeningLogin, "info", 4500);
       const outcome = await api.openBrowserLoginSession(target);
+      if (isDestroyed) return;
       if (outcome.cookiesSynced) {
         toasts.push(t.toastLoginSynced, "success");
         await submit(target);
@@ -188,9 +240,14 @@
         toasts.push(t.toastLoginExternalOpened, "info", 4500);
       }
     } catch (err) {
-      errorState = formatAppError(err, settingsStore.value.language);
+      if (isDestroyed) return;
+      if (!isCancelledError(err)) {
+        errorState = formatAppError(err, settingsStore.value.language);
+      }
     } finally {
-      loggingIn = false;
+      if (!isDestroyed) {
+        loggingIn = false;
+      }
     }
   }
 </script>
@@ -243,18 +300,18 @@
         <span>{t.pasteUrlBtn}</span>
       </button>
 
-      <!-- Clear URL Button: positioned immediately left of Open Manga -->
+      <!-- Clear / Cancel URL Button: positioned immediately left of Open Manga -->
       <button
         type="button"
-        onclick={clearUrlInput}
-        disabled={loading || (!urlInput && !errorState)}
+        onclick={() => (loading ? cancelSubmit() : clearUrlInput())}
+        disabled={!loading && !urlInput && !errorState}
         class="btn-3d btn-3d-surface gpu-press inline-flex min-h-[42px] min-w-[42px] shrink-0 items-center justify-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium hover:opacity-85 disabled:opacity-35 sm:min-h-[38px] sm:min-w-0"
-        style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text-muted);"
-        title={t.clearUrlBtn}
-        aria-label={t.clearUrlBtn}
+        style="background-color: var(--surface-subtle); border-color: var(--border); color: {loading ? 'var(--danger)' : 'var(--text-muted)'};"
+        title={loading ? t.cancel : t.clearUrlBtn}
+        aria-label={loading ? t.cancel : t.clearUrlBtn}
       >
         <X size={14} />
-        <span class="hidden sm:inline">{t.clearUrlBtn}</span>
+        <span class="hidden sm:inline">{loading ? t.cancel : t.clearUrlBtn}</span>
       </button>
 
       <!-- Primary Open Manga Button -->

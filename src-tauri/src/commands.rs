@@ -59,8 +59,19 @@ use crate::state::AppState;
 pub(crate) async fn resolve_url(
     state: State<'_, Arc<AppState>>,
     url: String,
+    request_id: Option<u64>,
 ) -> Result<ResolveResponse, AppError> {
-    library::resolve_url(&state, &url).await
+    library::resolve_url(&state, &url, request_id).await
+}
+
+/// Cancels any in-flight URL resolution triggered from the link input bar.
+#[tauri::command]
+pub(crate) async fn cancel_resolve_url(
+    state: State<'_, Arc<AppState>>,
+    request_id: Option<u64>,
+) -> Result<(), AppError> {
+    library::cancel_resolve_url(&state, request_id);
+    Ok(())
 }
 
 /// Checks SQLite locally for a manga by URL so Browse/Search cards open instantaneously when known.
@@ -133,11 +144,13 @@ pub(crate) async fn open_browser_login_session(
                     || lower.contains("disabled")
             } =>
         {
-            app.opener()
-                .open_url(normalized.as_str(), None::<&str>)
-                .map_err(|e| AppError::Internal {
-                    message: format!("failed to open external login URL: {e}"),
-                })?;
+            if crate::android_env::open_external_url_android(&app, normalized.as_str()).is_err() {
+                app.opener()
+                    .open_url(normalized.as_str(), None::<&str>)
+                    .map_err(|e| AppError::Internal {
+                        message: format!("failed to open external login URL: {e}"),
+                    })?;
+            }
             Ok(BrowserAuthOutcome {
                 mode: "external_browser",
                 cookies_synced: false,

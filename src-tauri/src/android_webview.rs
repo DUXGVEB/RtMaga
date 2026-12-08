@@ -56,6 +56,19 @@ mod imp {
         done: bool,
     }
 
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct InteractiveReply {
+        #[serde(default)]
+        completed: bool,
+        #[serde(default)]
+        cancelled: bool,
+        #[serde(default)]
+        final_url: String,
+        #[serde(default)]
+        cookies_header: String,
+    }
+
     /// Rust implementation of [`Tier3BrowserBackend`] backed by Android `OffscreenWebViewPlugin`.
     #[derive(Debug)]
     pub(crate) struct AndroidWebViewBackend {
@@ -434,14 +447,82 @@ mod imp {
 
         async fn open_interactive(
             &self,
-            _url: &Url,
-            _mode: InteractiveSessionMode,
-            _http: &HttpClient,
+            url: &Url,
+            mode: InteractiveSessionMode,
+            http: &HttpClient,
         ) -> Result<(), ScrapeError> {
-            Err(ScrapeError::Headless(
-                "interactive browser window unavailable on Android; open in external browser"
-                    .to_owned(),
-            ))
+            mangacore::http::validate_public_http_url(url)?;
+
+            let proxy_url = http
+                .chromium_proxy_args_for_url(url)?
+                .map(|(arg, _)| arg.trim_start_matches("--proxy-server=").to_owned());
+
+            let mode_str = match mode {
+                InteractiveSessionMode::UserAuthentication => "login",
+                _ => "verification",
+            };
+            let payload = serde_json::json!({
+                "url": url.as_str(),
+                "mode": mode_str,
+                "userAgent": mangacore::http::DEFAULT_USER_AGENT,
+                "cookies": http.cookie_header_for(url),
+                "proxyUrl": proxy_url,
+            });
+
+            let app = self.app.clone();
+            let reply = tokio::task::spawn_blocking(move || {
+                let state = app
+                    .try_state::<OffscreenWebViewState<tauri::Wry>>()
+                    .ok_or_else(|| {
+                        ScrapeError::Headless(
+                            "Android OffscreenWebViewPlugin unavailable".to_owned(),
+                        )
+                    })?;
+                state
+                    .0
+                    .run_mobile_plugin::<InteractiveReply>("openInteractiveSession", payload)
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        if msg.contains("proxy_fail_closed") {
+                            ScrapeError::Proxy(msg)
+                        } else {
+                            ScrapeError::Headless(format!("openInteractiveSession failed: {msg}"))
+                        }
+                    })
+            })
+            .await
+            .map_err(|e| {
+                ScrapeError::Headless(format!("interactive session task failed: {e}"))
+            })??;
+
+            if reply.cancelled && !reply.completed {
+                return Err(ScrapeError::Cancelled);
+            }
+
+            let target_final = Url::parse(&reply.final_url)
+                .ok()
+                .filter(|u| mangacore::http::validate_public_http_url(u).is_ok());
+
+            if !reply.cookies_header.trim().is_empty() {
+                for part in reply.cookies_header.split(';') {
+                    let clean = part.trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    http.add_cookie(clean, url);
+                    if let Some(ref fu) = target_final
+                        && fu.host_str() != url.host_str()
+                    {
+                        http.add_cookie(clean, fu);
+                    }
+                }
+            }
+
+            if reply.completed {
+                Ok(())
+            } else {
+                Err(ScrapeError::Cancelled)
+            }
         }
 
         async fn shutdown(&self) {

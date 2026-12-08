@@ -60,7 +60,7 @@ async fn resolve_mirrored_chapter_url(state: &AppState, url: &url::Url) -> url::
     };
     if mirror_base
         .host_str()
-        .is_some_and(|mh| !mh.eq_ignore_ascii_case(host))
+        .is_some_and(|mh| mangacore::normalize_host_key(mh) != mangacore::normalize_host_key(host))
     {
         return mangacore::rewrite_domain_override(url, &mirror_base);
     }
