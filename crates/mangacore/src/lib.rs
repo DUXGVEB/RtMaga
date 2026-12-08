@@ -81,7 +81,8 @@ pub use profile::{
     InMemoryProfileStore, LearnedApiTemplates, MAX_PROFILE_COOLDOWN_SECS,
     MAX_RELEARN_ATTEMPTS_PER_CYCLE, ProfileStore, ProfileStrategy, RefererPolicy, SiteProfile,
     SiteSelectors, SkeletonRole, compute_cooldown_secs, compute_dom_skeleton_hash,
-    current_profile_ts, normalize_host_key, sanitize_safe_headers,
+    current_profile_ts, filter_profile_headers_for_image, normalize_host_key,
+    sanitize_safe_headers,
 };
 pub use recognize::{
     PreFetchClassification, RecognitionDiagnostic, RecognitionStatus, UrlKind,

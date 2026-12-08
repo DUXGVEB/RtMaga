@@ -462,6 +462,13 @@ fn is_non_image_collection_key(key: &str) -> bool {
             | "episodes"
             | "episodelist"
             | "episode_list"
+            | "stories"
+            | "storylist"
+            | "story_list"
+            | "works"
+            | "worklist"
+            | "work_list"
+            | "magazines"
             | "related"
             | "recommendations"
             | "similar"
@@ -470,6 +477,14 @@ fn is_non_image_collection_key(key: &str) -> bool {
             | "tags"
             | "authors"
             | "artists"
+            | "users"
+            | "creators"
+            | "publishers"
+            | "rankings"
+            | "banners"
+            | "ads"
+            | "notices"
+            | "announcements"
             | "breadcrumbs"
             | "links"
             | "navigation"
@@ -480,6 +495,24 @@ fn is_non_image_collection_key(key: &str) -> bool {
             | "comics"
             | "books"
             | "titles"
+    )
+}
+
+fn is_likely_page_collection_pointer(pointer: &str) -> bool {
+    let last_seg = pointer.rsplit('/').next().unwrap_or("");
+    matches!(
+        last_seg.to_ascii_lowercase().as_str(),
+        "pages"
+            | "page_list"
+            | "pagelist"
+            | "images"
+            | "image_list"
+            | "imagelist"
+            | "imgs"
+            | "pictures"
+            | "pics"
+            | "frames"
+            | "slides"
     )
 }
 
@@ -496,6 +529,62 @@ fn has_image_extension(raw: &str) -> bool {
         })
 }
 
+fn has_media_path_signal(raw: &str) -> bool {
+    if has_image_extension(raw) {
+        return true;
+    }
+    let path_part = raw.trim().split(['?', '#']).next().unwrap_or("");
+    let lower = path_part.to_ascii_lowercase();
+    [
+        "/images/",
+        "/image/",
+        "/img/",
+        "/imgs/",
+        "/pages/",
+        "/page/",
+        "/media/",
+        "/uploads/",
+        "/cdn/",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn url_indicates_client_scramble(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("gridshuffle") || lower.contains("scrambled")
+}
+
+fn object_indicates_client_scramble(map: &serde_json::Map<String, Value>) -> bool {
+    let mut has_grid_or_scramble = false;
+    let mut has_cipher_key = false;
+    for k in map.keys() {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "gridsize"
+                | "grid_size"
+                | "scramble"
+                | "scramble_key"
+                | "scramble_seed"
+                | "drm_key"
+                | "cipher"
+                | "encryption_key"
+        ) {
+            has_grid_or_scramble = true;
+        }
+        if matches!(lower.as_str(), "key" | "seed" | "hash")
+            && map.get(k).is_some_and(|v| {
+                v.as_str().is_some_and(|s| !s.trim().is_empty()) || v.as_u64().is_some()
+            })
+        {
+            has_cipher_key = true;
+        }
+    }
+    has_grid_or_scramble
+        || (has_cipher_key && (map.contains_key("width") && map.contains_key("height")))
+}
+
 fn looks_like_non_image_route(raw: &str) -> bool {
     if has_image_extension(raw) {
         return false;
@@ -509,13 +598,39 @@ fn looks_like_non_image_route(raw: &str) -> bool {
         "/ch-",
         "/episode-",
         "/episode/",
+        "/episodes/",
+        "/stories/",
+        "/story/",
+        "/works/",
+        "/work/",
+        "/viewer/",
+        "/view/",
+        "/read/",
+        "/reader/",
         "/manga/",
+        "/mangas/",
         "/comic/",
+        "/comics/",
         "/series/",
+        "/books/",
+        "/book/",
+        "/titles/",
+        "/title/",
+        "/novels/",
+        "/novel/",
+        "/magazines/",
+        "/magazine/",
         "/genre/",
+        "/genres/",
         "/tag/",
+        "/tags/",
         "/author/",
+        "/authors/",
         "/artist/",
+        "/artists/",
+        "/users/",
+        "/user/",
+        "/api/",
         "/search",
     ]
     .iter()
@@ -708,6 +823,18 @@ pub struct JsonImageDiscovery {
     pub url_field: Option<String>,
     /// Resolved, validated chapter page images preserving order.
     pub pages: Vec<crate::model::PageImage>,
+    /// `true` when items carry client-side tile/cipher metadata indicating raw URLs are scrambled
+    /// and require browser `<canvas>` rendering rather than direct pure-HTTP image replay.
+    pub requires_canvas_render: bool,
+}
+
+#[derive(Debug, Clone)]
+struct JsonCandidateArray {
+    pointer: String,
+    url_field: Option<String>,
+    candidates: Vec<RawImageCandidate>,
+    requires_canvas_render: bool,
+    quality_rank: u8,
 }
 
 /// Discovers the richest image array inside an arbitrary JSON value along with its RFC 6901
@@ -722,8 +849,8 @@ pub fn discover_images_in_json(
 ) -> Option<JsonImageDiscovery> {
     if let Some(ptr) = explicit_pointer
         && let Some(target) = val.pointer(ptr)
-        && let Some((cands, field)) =
-            collect_image_candidates_with_field(target, page_url, explicit_url_field, 0)
+        && let Some((cands, field, scrambled)) =
+            collect_image_candidates_with_field(target, ptr, page_url, explicit_url_field, 0)
     {
         let resolved = resolve_page_images(cands, base);
         if !resolved.pages.is_empty() {
@@ -731,21 +858,23 @@ pub fn discover_images_in_json(
                 pointer: ptr.to_owned(),
                 url_field: field,
                 pages: resolved.pages,
+                requires_canvas_render: scrambled,
             });
         }
     }
 
-    let mut best: Option<(String, Option<String>, Vec<RawImageCandidate>)> = None;
+    let mut best: Option<JsonCandidateArray> = None;
     walk_json_for_images(val, String::new(), page_url, 0, &mut best);
-    let (pointer, url_field, cands) = best?;
-    let resolved = resolve_page_images(cands, base);
+    let winner = best?;
+    let resolved = resolve_page_images(winner.candidates, base);
     if resolved.pages.is_empty() {
         return None;
     }
     Some(JsonImageDiscovery {
-        pointer,
-        url_field,
+        pointer: winner.pointer,
+        url_field: winner.url_field,
         pages: resolved.pages,
+        requires_canvas_render: winner.requires_canvas_render,
     })
 }
 
@@ -772,18 +901,43 @@ fn walk_json_for_images(
     path: String,
     page_url: &Url,
     depth: u8,
-    best: &mut Option<(String, Option<String>, Vec<RawImageCandidate>)>,
+    best: &mut Option<JsonCandidateArray>,
 ) {
     if depth > 10 {
         return;
     }
     match val {
         Value::Array(_) => {
-            if let Some((cands, field)) =
-                collect_image_candidates_with_field(val, page_url, None, depth)
-                && best.as_ref().is_none_or(|b| cands.len() > b.2.len())
+            if let Some((cands, field, scrambled)) =
+                collect_image_candidates_with_field(val, &path, page_url, None, depth)
             {
-                *best = Some((path, field, cands));
+                let page_ptr = is_likely_page_collection_pointer(&path);
+                let media_hits = cands
+                    .iter()
+                    .filter(|c| has_media_path_signal(&c.raw_url))
+                    .count();
+                let explicit_img_field = field
+                    .as_deref()
+                    .is_some_and(|f| !matches!(f, "url" | "path"));
+                let quality_rank = if page_ptr && (media_hits > 0 || explicit_img_field) {
+                    3
+                } else if media_hits * 2 >= cands.len() || explicit_img_field || page_ptr {
+                    2
+                } else {
+                    1
+                };
+                let dominates = best.as_ref().is_none_or(|b| {
+                    (quality_rank, cands.len()) > (b.quality_rank, b.candidates.len())
+                });
+                if dominates {
+                    *best = Some(JsonCandidateArray {
+                        pointer: path,
+                        url_field: field,
+                        candidates: cands,
+                        requires_canvas_render: scrambled,
+                        quality_rank,
+                    });
+                }
             }
         }
         Value::Object(map) => {
@@ -802,10 +956,11 @@ fn walk_json_for_images(
 
 fn collect_image_candidates_with_field(
     val: &Value,
+    pointer: &str,
     page_url: &Url,
     explicit_url_field: Option<&str>,
     depth: u8,
-) -> Option<(Vec<RawImageCandidate>, Option<String>)> {
+) -> Option<(Vec<RawImageCandidate>, Option<String>, bool)> {
     if depth > 12 {
         return None;
     }
@@ -816,9 +971,13 @@ fn collect_image_candidates_with_field(
 
     let mut out = Vec::with_capacity(arr.len());
     let mut detected_field: Option<String> = explicit_url_field.map(str::to_owned);
+    let mut requires_canvas_render = false;
     for item in arr {
         match item {
             Value::String(s) if looks_like_candidate_url_or_path(s) => {
+                if url_indicates_client_scramble(s) {
+                    requires_canvas_render = true;
+                }
                 out.push(RawImageCandidate {
                     raw_url: s.clone(),
                     fallbacks: Vec::new(),
@@ -858,6 +1017,9 @@ fn collect_image_candidates_with_field(
                     if detected_field.is_none() {
                         detected_field = Some(key.to_owned());
                     }
+                    if url_indicates_client_scramble(p) || object_indicates_client_scramble(map) {
+                        requires_canvas_render = true;
+                    }
                     let mut fallbacks = Vec::new();
                     for fb_key in ["fallback", "fallbackUrl", "backup", "cdn"] {
                         if let Some(fb) = map.get(fb_key).and_then(Value::as_str)
@@ -879,10 +1041,20 @@ fn collect_image_candidates_with_field(
     }
 
     if out.is_empty() {
-        None
-    } else {
-        Some((out, detected_field))
+        return None;
     }
+
+    // Guard against incidental link arrays where every item only matched generic `"url"` / `"path"`
+    // without an image/page collection key, explicit image field, or media path/extension signal.
+    if explicit_url_field.is_none()
+        && matches!(detected_field.as_deref(), Some("url" | "path"))
+        && !is_likely_page_collection_pointer(pointer)
+        && !out.iter().any(|c| has_media_path_signal(&c.raw_url))
+    {
+        return None;
+    }
+
+    Some((out, detected_field, requires_canvas_render))
 }
 
 fn parse_chapter_array_items(arr: &[Value], base: &Url) -> Vec<ChapterRef> {

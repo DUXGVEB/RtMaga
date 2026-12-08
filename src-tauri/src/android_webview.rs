@@ -238,6 +238,7 @@ mod imp {
             let mut final_url = req.url.clone();
             let mut partial = false;
             let mut canvas_selector_detected: Option<String> = None;
+            let mut harvested_user_agent: Option<String> = None;
             let mut terminal_err: Option<ScrapeError> = None;
 
             let deadline = tokio::time::Instant::now() + req.timeout.min(Duration::from_secs(50));
@@ -374,6 +375,33 @@ mod imp {
                                     }
                                 }
                             }
+                            if let Some(domain_map) = ev
+                                .get("domainCookies")
+                                .and_then(serde_json::Value::as_object)
+                            {
+                                for (origin_str, val) in domain_map {
+                                    if let Some(cookie_str) = val.as_str()
+                                        && let Ok(origin_url) = Url::parse(origin_str)
+                                        && mangacore::http::validate_public_http_url(&origin_url)
+                                            .is_ok()
+                                    {
+                                        for part in cookie_str.split(';') {
+                                            let trimmed = part.trim();
+                                            if !trimmed.is_empty() {
+                                                http.add_cookie(trimmed, &origin_url);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ua) = ev
+                                .get("userAgent")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                harvested_user_agent = Some(ua.to_owned());
+                            }
                             if let Some(sel) = ev
                                 .get("canvasSelector")
                                 .and_then(serde_json::Value::as_str)
@@ -440,7 +468,7 @@ mod imp {
                 canvas_selector_detected,
                 captured_image_urls: Vec::new(),
                 layout_dom_images: Vec::new(),
-                harvested_user_agent: None,
+                harvested_user_agent,
                 access_gate_detected: None,
             })
         }

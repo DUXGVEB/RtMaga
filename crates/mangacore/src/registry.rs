@@ -144,6 +144,30 @@ impl Registry {
         .await
     }
 
+    /// Resolves any link with cooperative cancellation and a [`Tier3PageSink`] so direct chapter
+    /// links resolved via Tier 3 `<canvas>` extraction persist streamed pages to local cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Box<(ScrapeError, RecognitionDiagnostic)>` on failure or cancellation.
+    pub async fn resolve_with_diagnostics_full_cancel_and_sink(
+        &self,
+        raw_url: &str,
+        headless_policy: HeadlessPolicy,
+        priority: RequestPriority,
+        cancel: Option<CancellationToken>,
+        page_sink: Arc<dyn Tier3PageSink>,
+    ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
+        Box::pin(self.engine.resolve_with_diagnostics_full_cancel_and_sink(
+            raw_url,
+            headless_policy,
+            priority,
+            cancel,
+            page_sink,
+        ))
+        .await
+    }
+
     /// Resolves any user-pasted series, chapter, or catalog link.
     ///
     /// # Errors

@@ -1462,3 +1462,241 @@ async fn url_adaptation_guards_tier0_tier3_xhr_extended_layers_stale_and_403_esc
 
     server.abort();
 }
+
+#[derive(Debug)]
+struct MockScrambledXhrAndCanvasBackend {
+    xhr_entries: Vec<CapturedXhrJson>,
+    canvas_pages: usize,
+    rendered_html: String,
+    user_agent: String,
+}
+
+#[async_trait]
+impl Tier3BrowserBackend for MockScrambledXhrAndCanvasBackend {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    async fn extract(
+        &self,
+        req: Tier3Request,
+        _http: &HttpClient,
+        sink: Arc<dyn Tier3PageSink>,
+        _cancel: CancellationToken,
+    ) -> Result<Tier3Output, ScrapeError> {
+        for idx in 0..self.canvas_pages {
+            sink.on_canvas_page(StreamedCanvasPage {
+                page_index: idx,
+                total_hint: Some(self.canvas_pages),
+                webp_bytes: Bytes::from_static(b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00fake"),
+                mime_type: "image/webp".to_owned(),
+                capture_kind: mangacore::PageCaptureKind::CanvasWebp,
+            })
+            .await?;
+        }
+        Ok(Tier3Output {
+            final_url: req.url,
+            rendered_html: self.rendered_html.clone(),
+            captured_xhr: self.xhr_entries.clone(),
+            canvas_pages_streamed: self.canvas_pages,
+            partial: false,
+            canvas_selector_detected: Some("canvas.viewer-canvas".to_owned()),
+            captured_image_urls: Vec::new(),
+            layout_dom_images: Vec::new(),
+            harvested_user_agent: Some(self.user_agent.clone()),
+            access_gate_detected: None,
+        })
+    }
+
+    async fn open_interactive(
+        &self,
+        _url: &Url,
+        _mode: InteractiveSessionMode,
+        _http: &HttpClient,
+    ) -> Result<(), ScrapeError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies end-to-end story viewer JSON link filtering, canvas preference over scrambled XHR, title extraction, and CDN header isolation"
+)]
+async fn direct_story_viewer_resolve_streams_canvas_over_scrambled_xhr_and_isolates_api_headers() {
+    let spa_shell = r#"<!doctype html>
+    <html><head><title>Episode 14: Dawn</title></head><body>
+      <div id="__next"></div>
+      <script src="/bundle.js"></script>
+    </body></html>"#;
+
+    let (client, server, _hits) = spawn_mock_http_proxy(vec![
+        (
+            "story-viewer.example/viewer/stories/250568",
+            "200 OK",
+            "text/html; charset=utf-8",
+            spa_shell,
+            Vec::new(),
+        ),
+        (
+            "plain-viewer.example/viewer/stories/300100",
+            "200 OK",
+            "text/html; charset=utf-8",
+            spa_shell,
+            Vec::new(),
+        ),
+    ])
+    .await;
+
+    let mut api_headers = BTreeMap::new();
+    api_headers.insert("Accept".to_owned(), "application/json".to_owned());
+    api_headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+    api_headers.insert("X-Requested-With".to_owned(), "storyviewer".to_owned());
+    api_headers.insert("X-Client-Hash".to_owned(), "abcdef012345".to_owned());
+
+    // XHR 1: larger 4-item metadata array of non-image story/work HTML routes (must be ignored).
+    let related_xhr = CapturedXhrJson {
+        url: Url::parse("http://story-viewer.example/api/v1/recommendations").expect("url"),
+        method: "GET".to_owned(),
+        status: 200,
+        headers: api_headers.clone(),
+        body: r#"{"data":{"featured":[
+            {"url":"http://story-viewer.example/viewer/stories/101","title":"S1"},
+            {"url":"http://story-viewer.example/viewer/stories/102","title":"S2"},
+            {"url":"http://story-viewer.example/works/201","title":"W1"},
+            {"url":"http://story-viewer.example/entry/301","title":"E1"}
+        ]}}"#
+            .to_owned(),
+    };
+
+    // XHR 2: client-scrambled tile grid payload (`gridshuffle` + `gridsize` + `key`).
+    let scrambled_read_xhr = CapturedXhrJson {
+        url: Url::parse("http://story-viewer.example/api/app/episodes/250568/read_v4")
+            .expect("url"),
+        method: "GET".to_owned(),
+        status: 200,
+        headers: api_headers.clone(),
+        body: r#"{"data":{"reading_episode":{
+            "title":"Episode 14: Dawn",
+            "pages":[
+                {"url":"https://cdn.story-media.example/c!/q=90,f=webp:jpeg/gridshuffle32:32/images/page/01.jpg","gridsize":32,"key":"k1","width":800,"height":1136},
+                {"url":"https://cdn.story-media.example/c!/q=90,f=webp:jpeg/gridshuffle32:32/images/page/02.jpg","gridsize":32,"key":"k2","width":800,"height":1136}
+            ]
+        }}}"#
+        .to_owned(),
+    };
+
+    let profiles_canvas: Arc<dyn ProfileStore> = Arc::new(InMemoryProfileStore::new());
+    let backend_canvas = Arc::new(MockScrambledXhrAndCanvasBackend {
+        xhr_entries: vec![related_xhr.clone(), scrambled_read_xhr],
+        canvas_pages: 2,
+        rendered_html: r#"<!doctype html><html><head><title>Fallback Doc Title</title></head><body><a href="/works/99">Series</a></body></html>"#.to_owned(),
+        user_agent: "AndroidWebView/131.0".to_owned(),
+    });
+    let reg_canvas =
+        Registry::with_adaptive(client.clone(), Arc::clone(&profiles_canvas), backend_canvas);
+
+    let sink = Arc::new(RecordingPageSink::default());
+    let sink_cloned = Arc::clone(&sink);
+    let sink_dyn: Arc<dyn Tier3PageSink> = sink_cloned;
+    let out = reg_canvas
+        .resolve_with_diagnostics_full_cancel_and_sink(
+            "http://story-viewer.example/viewer/stories/250568",
+            HeadlessPolicy::Enabled,
+            RequestPriority::Foreground,
+            Some(CancellationToken::new()),
+            sink_dyn,
+        )
+        .await
+        .expect("direct story viewer link must resolve cleanly");
+
+    assert_eq!(
+        *sink.pages.lock().await,
+        vec![0, 1],
+        "resolve sink must receive streamed canvas pages"
+    );
+    let parsed_ch = out.parsed_chapter.expect("pre-parsed chapter returned");
+    assert_eq!(
+        parsed_ch.name, "Episode 14: Dawn",
+        "episode title from JSON must be used instead of generic 'Chapter'"
+    );
+    assert!(
+        parsed_ch
+            .images
+            .iter()
+            .all(|img| img.url.as_str().starts_with(CANVAS_CACHE_SCHEME_PREFIX)),
+        "streamed canvas URIs must win over raw scrambled tile URLs"
+    );
+
+    let saved_canvas_prof = profiles_canvas
+        .get_by_host("story-viewer.example")
+        .await
+        .expect("lookup")
+        .expect("profile persisted");
+    assert_eq!(saved_canvas_prof.strategy, ProfileStrategy::Tier3Canvas);
+    assert!(
+        saved_canvas_prof.api_template.is_none(),
+        "scrambled tile API must never be saved as a pure-HTTP Tier 0 api_template"
+    );
+    assert_eq!(
+        saved_canvas_prof
+            .headers
+            .get("User-Agent")
+            .map(String::as_str),
+        Some("AndroidWebView/131.0"),
+        "harvested WebView User-Agent must be saved on learned profile"
+    );
+
+    // Case 2: Unscrambled XHR chapter on cross-domain CDN must isolate RPC headers while keeping UA.
+    let unscrambled_xhr = CapturedXhrJson {
+        url: Url::parse("http://plain-viewer.example/api/app/episodes/300100/read").expect("url"),
+        method: "GET".to_owned(),
+        status: 200,
+        headers: api_headers,
+        body: r#"{"data":{"reading_episode":{
+            "title":"Episode 1: Start",
+            "pages":[
+                {"url":"https://cdn.plain-media.example/c!/q=90,f=webp:jpeg/images/page/01.jpg"},
+                {"url":"https://cdn.plain-media.example/c!/q=90,f=webp:jpeg/images/page/02.jpg"}
+            ]
+        }}}"#
+            .to_owned(),
+    };
+    let profiles_plain: Arc<dyn ProfileStore> = Arc::new(InMemoryProfileStore::new());
+    let backend_plain = Arc::new(MockScrambledXhrAndCanvasBackend {
+        xhr_entries: vec![related_xhr, unscrambled_xhr],
+        canvas_pages: 0,
+        rendered_html: String::new(),
+        user_agent: "AndroidWebView/131.0".to_owned(),
+    });
+    let reg_plain =
+        Registry::with_adaptive(client.clone(), Arc::clone(&profiles_plain), backend_plain);
+    let plain_out = reg_plain
+        .resolve_with_diagnostics_full(
+            "http://plain-viewer.example/viewer/stories/300100",
+            HeadlessPolicy::Enabled,
+            RequestPriority::Foreground,
+        )
+        .await
+        .expect("unscrambled XHR story link must resolve");
+    let plain_ch = plain_out.parsed_chapter.expect("parsed chapter");
+    assert_eq!(plain_ch.name, "Episode 1: Start");
+    assert_eq!(plain_ch.images.len(), 2);
+    for img in &plain_ch.images {
+        assert_eq!(
+            img.headers.get("User-Agent").map(String::as_str),
+            Some("AndroidWebView/131.0"),
+            "harvested WebView User-Agent must be attached to CDN PageImage"
+        );
+        assert!(
+            !img.headers.contains_key("Accept")
+                && !img.headers.contains_key("Content-Type")
+                && !img.headers.contains_key("X-Requested-With")
+                && !img.headers.contains_key("X-Client-Hash"),
+            "API-only headers must not pollute cross-domain CDN PageImage: {:?}",
+            img.headers
+        );
+    }
+
+    server.abort();
+}

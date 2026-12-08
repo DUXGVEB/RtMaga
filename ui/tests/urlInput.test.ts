@@ -44,6 +44,46 @@ test("extractSharedUrl and classifyUrlInput extract URLs from Android share-shee
     kind: "direct_link",
     url: "https://reader.example/manga/sky-blade?page=2",
   });
+
+  const leadingWrappedWithProse = "(https://reader.example/manga/sky-blade) check it out";
+  assert.equal(extractSharedUrl(leadingWrappedWithProse), "https://reader.example/manga/sky-blade");
+  assert.deepEqual(classifyUrlInput(leadingWrappedWithProse), {
+    kind: "direct_link",
+    url: "https://reader.example/manga/sky-blade",
+  });
+
+  const leadingAnglesWithProse = "<https://reader.example/manga/sky-blade> check it out";
+  assert.equal(extractSharedUrl(leadingAnglesWithProse), "https://reader.example/manga/sky-blade");
+});
+
+test("classifyUrlInput and extractSharedUrl never truncate URLs containing whitespace", () => {
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ["https://reader.example/manga/sky blade", "https://reader.example/manga/sky blade"],
+    ["http://reader.example/manga/sky blade", "http://reader.example/manga/sky blade"],
+    ["rtmaga://manga?title=sky blade", "rtmaga://manga?title=sky blade"],
+    ["https://reader.example/manga/sky\nblade", "https://reader.example/manga/sky\nblade"],
+    ["<https://reader.example/manga/sky blade>", "https://reader.example/manga/sky blade"],
+    ["(https://reader.example/manga/sky blade).", "https://reader.example/manga/sky blade"],
+    ["//reader.example/manga/sky blade", "//reader.example/manga/sky blade"],
+    ["reader.example/manga/sky blade", "reader.example/manga/sky blade"],
+    ["https://", "https://"],
+  ];
+
+  for (const [raw, expectedRaw] of cases) {
+    assert.equal(extractSharedUrl(raw), null, `extractSharedUrl must not truncate ${raw}`);
+    assert.deepEqual(
+      classifyUrlInput(raw),
+      { kind: "malformed_url", raw: expectedRaw },
+      `classifyUrlInput(${raw})`
+    );
+    assert.equal(isLikelyDirectLink(raw), false, `isLikelyDirectLink(${raw})`);
+  }
+
+  assert.equal(
+    extractSharedUrl("(https://reader.example/manga/sky blade) check it out"),
+    null,
+    "unclosed leading delimiter around whitespace URL must not truncate"
+  );
 });
 
 test("classifyUrlInput flags typoed or unsupported schemes as malformed_url instead of keyword search", () => {
@@ -52,13 +92,69 @@ test("classifyUrlInput flags typoed or unsupported schemes as malformed_url inst
     "https//site.example/manga/1",
     "https:/site.example/manga/1",
     "ftp://site.example/manga/1",
+    "htps://reader.example/manga/one piece",
+    "ftp://reader.example/manga/one piece",
+    "https//reader.example/manga/one piece",
+    "https:/reader.example/manga/one piece",
+    "https:reader.example/manga/one piece",
   ]) {
+    assert.equal(extractSharedUrl(raw), null, `extractSharedUrl(${raw})`);
     assert.deepEqual(classifyUrlInput(raw), { kind: "malformed_url", raw }, `input ${raw}`);
   }
 });
 
+test("classifyUrlInput cleans trailing prose punctuation on direct URLs while preserving valid URL punctuation", () => {
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ["https://reader.example/manga/sky-blade.", "https://reader.example/manga/sky-blade"],
+    ["https://reader.example/manga/sky-blade)", "https://reader.example/manga/sky-blade"],
+    ["https://reader.example/manga/sky-blade]!", "https://reader.example/manga/sky-blade"],
+    ["https://reader.example/manga/sky-blade}?", "https://reader.example/manga/sky-blade"],
+    ["(https://reader.example/manga/sky-blade).", "https://reader.example/manga/sky-blade"],
+    ["reader.example/manga/sky-blade.", "reader.example/manga/sky-blade"],
+    ["reader.example/manga/sky-blade)", "reader.example/manga/sky-blade"],
+    ["//reader.example/manga/sky-blade.", "//reader.example/manga/sky-blade"],
+    [
+      "https://reader.example/manga/sky-blade_(2026)",
+      "https://reader.example/manga/sky-blade_(2026)",
+    ],
+    [
+      "https://reader.example/manga/sky-blade_(2026)).",
+      "https://reader.example/manga/sky-blade_(2026)",
+    ],
+    ["https://reader.example/manga/ch-1.5", "https://reader.example/manga/ch-1.5"],
+    ["https://reader.example/manga/ch-1.5.", "https://reader.example/manga/ch-1.5"],
+    [
+      "https://reader.example/titles?includedTags[]=action",
+      "https://reader.example/titles?includedTags[]=action",
+    ],
+    [
+      "https://reader.example/titles?includedTags[]=action]",
+      "https://reader.example/titles?includedTags[]=action",
+    ],
+    ["https://reader.example/search?q=what?", "https://reader.example/search?q=what?"],
+    ["https://spa.example/#!/read/42", "https://spa.example/#!/read/42"],
+  ];
+
+  for (const [raw, expectedUrl] of cases) {
+    assert.deepEqual(
+      classifyUrlInput(raw),
+      { kind: "direct_link", url: expectedUrl },
+      `classifyUrlInput(${raw})`
+    );
+  }
+});
+
 test("classifyUrlInput keeps normal search queries as keyword", () => {
-  for (const query of ["Sky Blade", "solo adventure", "truyện hành động", "manga"]) {
+  for (const query of [
+    "Sky Blade",
+    "solo adventure",
+    "truyện hành động",
+    "manga",
+    "Re:Zero",
+    "Steins.Gate 0",
+    "Dr. Stone",
+    "manga!",
+  ]) {
     assert.deepEqual(classifyUrlInput(query), { kind: "keyword", query }, `input ${query}`);
   }
 });

@@ -45,8 +45,8 @@ use crate::parse::meta::{
 use crate::parse::nav::{extract_manga_url_from_chapter, extract_prev_next};
 use crate::profile::{
     ApiEndpointTemplate, LearnedApiTemplates, ProfileStore, ProfileStrategy, SiteProfile,
-    SkeletonRole, compute_dom_skeleton_hash, current_profile_ts, normalize_host_key,
-    sanitize_safe_headers,
+    SkeletonRole, compute_dom_skeleton_hash, current_profile_ts, filter_profile_headers_for_image,
+    normalize_host_key, sanitize_safe_headers,
 };
 use crate::recognize::{
     PreFetchClassification, RecognitionDiagnostic, RecognitionStatus, UrlKind,
@@ -290,16 +290,41 @@ impl AdaptiveSourceEngine {
     /// # Errors
     ///
     /// Returns `Box<(ScrapeError, RecognitionDiagnostic)>` on failure or cancellation.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "coordinates Tier 0-3 cascade, L2-L7 fallback, mirror inheritance, and self-healing cooldowns"
-    )]
     pub async fn resolve_with_diagnostics_full_and_cancel(
         &self,
         raw_url: &str,
         headless_policy: HeadlessPolicy,
         priority: RequestPriority,
         cancel: Option<CancellationToken>,
+    ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
+        Box::pin(self.resolve_with_diagnostics_full_cancel_and_sink(
+            raw_url,
+            headless_policy,
+            priority,
+            cancel,
+            Arc::new(NullPageSink),
+        ))
+        .await
+    }
+
+    /// Resolves any user-submitted URL with cooperative cancellation and a [`Tier3PageSink`]
+    /// so direct chapter links resolved via Tier 3 `<canvas>` extraction persist their streamed
+    /// WebP pages straight into local cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Box<(ScrapeError, RecognitionDiagnostic)>` on failure or cancellation.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates Tier 0-3 cascade, L2-L7 fallback, mirror inheritance, and self-healing cooldowns"
+    )]
+    pub async fn resolve_with_diagnostics_full_cancel_and_sink(
+        &self,
+        raw_url: &str,
+        headless_policy: HeadlessPolicy,
+        priority: RequestPriority,
+        cancel: Option<CancellationToken>,
+        page_sink: Arc<dyn Tier3PageSink>,
     ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
         let cancel_tok = cancel.unwrap_or_default();
         let pre = match classify_url_pre_fetch(raw_url) {
@@ -552,6 +577,7 @@ impl AdaptiveSourceEngine {
                             &fallback_analysis,
                             profile.as_ref(),
                             false,
+                            page_sink,
                             cancel_tok,
                             report,
                         )
@@ -995,6 +1021,7 @@ impl AdaptiveSourceEngine {
             &analysis,
             profile.as_ref(),
             is_relearn,
+            page_sink,
             cancel_tok,
             report,
         )
@@ -1539,7 +1566,7 @@ impl AdaptiveSourceEngine {
         clippy::too_many_arguments,
         clippy::too_many_lines,
         clippy::fn_params_excessive_bools,
-        reason = "coordinates Tier 3 ephemeral browser fallback for resolve, XHR API learning, and profile persistence"
+        reason = "coordinates Tier 3 ephemeral browser fallback for resolve, canvas streaming, XHR API learning, and profile persistence"
     )]
     async fn try_tier3_resolve(
         &self,
@@ -1553,6 +1580,7 @@ impl AdaptiveSourceEngine {
         prior_analysis: &PageAnalysis,
         existing_profile: Option<&SiteProfile>,
         is_relearn: bool,
+        page_sink: Arc<dyn Tier3PageSink>,
         cancel: CancellationToken,
         mut report: SourceDiagnosticReport,
     ) -> Result<ResolveFullOutput, Box<(ScrapeError, RecognitionDiagnostic)>> {
@@ -1564,26 +1592,37 @@ impl AdaptiveSourceEngine {
             ExtractionStrategyKind::BrowserRendering
         };
 
-        let mut req = Tier3Request::new(target_url.clone(), Tier3Mode::XhrOrDom);
+        let prefer_canvas_mode = (pre.url_kind == UrlKind::ChapterPage
+            || prior_analysis.page_kind == UrlKind::ChapterPage
+            || prior_analysis.canvas_or_scramble_detected)
+            && existing_profile.is_some_and(|p| p.strategy == ProfileStrategy::Tier3Canvas);
+        let mode = if prefer_canvas_mode {
+            Tier3Mode::CanvasStream
+        } else {
+            Tier3Mode::XhrOrDom
+        };
+        let mut req = Tier3Request::new(target_url.clone(), mode);
         req.timeout = Duration::from_secs(35);
         if let Some(p) = existing_profile {
             req.headers.clone_from(&p.headers);
             req.referer = p.resolve_referer(target_url);
+            req.canvas_selector
+                .clone_from(&p.selectors.chapter_canvas_selector);
         }
 
-        let output = match self
-            .tier3
-            .extract(req, http, Arc::new(NullPageSink), cancel)
-            .await
-        {
+        let output = match self.tier3.extract(req, http, page_sink, cancel).await {
             Ok(out) => {
                 record_trace(
                     &mut report,
                     strategy_kind,
                     Some("tier3_browser"),
-                    "rendered",
-                    out.captured_xhr.len(),
-                    0,
+                    if out.canvas_pages_streamed > 0 {
+                        "canvas_streamed"
+                    } else {
+                        "rendered"
+                    },
+                    out.captured_xhr.len() + out.canvas_pages_streamed,
+                    out.canvas_pages_streamed,
                     t0,
                 );
                 out
@@ -1630,16 +1669,155 @@ impl AdaptiveSourceEngine {
             || prior_analysis.page_kind == UrlKind::ChapterPage
             || final_url_kind == UrlKind::ChapterPage;
 
+        let xhr_chapter_hit = if is_chapter_hint {
+            try_extract_chapter_from_captured_xhr(&output.captured_xhr, &output.final_url)
+        } else {
+            None
+        };
+
+        // 3A-Canvas: Prefer streamed `<canvas>` WebP pages when XHR extraction missed or flagged
+        // client-side tile scrambling, so direct chapter links render unscrambled pages immediately.
+        let prefer_streamed_canvas = output.canvas_pages_streamed > 0
+            && (is_chapter_hint || xhr_chapter_hit.is_none())
+            && xhr_chapter_hit
+                .as_ref()
+                .is_none_or(|hit| hit.requires_canvas_render);
+        if prefer_streamed_canvas {
+            let mut images = Vec::with_capacity(output.canvas_pages_streamed);
+            for idx in 0..output.canvas_pages_streamed {
+                let uri_str = canvas_page_cache_uri(submitted_url, idx);
+                if let Ok(u) = Url::parse(&uri_str) {
+                    images.push(PageImage::simple(u, Vec::new(), output.final_url.clone()));
+                }
+            }
+            let (nav_prev, nav_next, manga_url, title) = if output.rendered_html.is_empty() {
+                let json_title = xhr_chapter_hit
+                    .as_ref()
+                    .filter(|h| h.has_json_title)
+                    .map(|h| h.chapter.name.clone());
+                (
+                    None,
+                    None,
+                    xhr_chapter_hit
+                        .as_ref()
+                        .and_then(|h| h.chapter.manga_url.clone()),
+                    json_title.unwrap_or_else(|| fallback_chapter_title(&output.final_url)),
+                )
+            } else {
+                let doc = Html::parse_document(&output.rendered_html);
+                let base = effective_base_url(&doc, &output.final_url);
+                let nav = extract_prev_next(&doc, &output.final_url, &base);
+                let m_url = xhr_chapter_hit
+                    .as_ref()
+                    .and_then(|h| h.chapter.manga_url.clone())
+                    .or_else(|| extract_manga_url_from_chapter(&doc, &output.final_url, &base));
+                let t = xhr_chapter_hit
+                    .as_ref()
+                    .filter(|h| h.has_json_title)
+                    .map_or_else(
+                        || derive_chapter_title_from_doc(&doc, &output.final_url),
+                        |h| h.chapter.name.clone(),
+                    );
+                (nav.prev, nav.next, m_url, t)
+            };
+            let mut extra_headers = BTreeMap::new();
+            if let Some(ua) = output
+                .harvested_user_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                extra_headers.insert("User-Agent".to_owned(), ua.to_owned());
+            }
+            let learned = LearnedChapterMeta {
+                strategy: ProfileStrategy::Tier3Canvas,
+                confidence: 0.92,
+                container_selector: None,
+                canvas_selector: output.canvas_selector_detected.clone(),
+                lazy_attrs: Vec::new(),
+                api_template: None,
+                extra_headers,
+            };
+            persist_learned_chapter_profile(
+                &self.profiles,
+                existing_profile,
+                &final_host,
+                initial_skeleton_hash,
+                &learned,
+                now,
+            )
+            .await;
+            if output.partial {
+                report
+                    .evidence
+                    .push(format!("canvas_partial_pages={}", images.len()));
+            }
+            report.image_candidates_count = images.len();
+            report.validated_images_count = images.len();
+            let ch = Chapter {
+                url: output.final_url.clone(),
+                name: title,
+                images,
+                prev: nav_prev,
+                next: nav_next,
+                manga_url,
+                is_partial: output.partial,
+                has_signed_urls: false,
+            };
+            let cached_chapter = ch.clone();
+            let resolved = resolve_chapter_with_parent(
+                http,
+                ch,
+                &final_host,
+                existing_profile,
+                submitted_url,
+                &mut report,
+            )
+            .await;
+            report.selected_strategy = Some(strategy_kind);
+            report.extraction_confidence = learned.confidence;
+            let diag = build_success_diagnostic(
+                raw_url,
+                &resolved,
+                pre,
+                "adaptive_tier3_canvas_chapter",
+                report,
+            );
+            return Ok(ResolveFullOutput {
+                resolved,
+                diagnostic: diag,
+                parsed_chapter: Some(cached_chapter),
+            });
+        }
+
         // 3A-Chapter: When resolving a direct chapter URL, extract chapter pages from XHR first
         // so reader chapter-dropdown XHRs never misclassify the chapter URL as a Manga detail or
         // poison `api_template.detail` with a chapter URL regex.
-        if is_chapter_hint
-            && let Some((mut ch, api_tmpl_opt, safe_headers)) =
-                try_extract_chapter_from_captured_xhr(&output.captured_xhr, &output.final_url)
-        {
+        if let Some(hit) = xhr_chapter_hit {
+            let mut ch = hit.chapter;
+            let api_tmpl_opt = hit.api_template;
+            let mut safe_headers = hit.safe_headers;
+            if let Some(ua) = output
+                .harvested_user_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                safe_headers
+                    .entry("User-Agent".to_owned())
+                    .or_insert_with(|| ua.to_owned());
+                for img in &mut ch.images {
+                    img.headers
+                        .entry("User-Agent".to_owned())
+                        .or_insert_with(|| ua.to_owned());
+                }
+            }
             if !output.rendered_html.is_empty() {
                 let doc = Html::parse_document(&output.rendered_html);
                 let base = effective_base_url(&doc, &output.final_url);
+                if !hit.has_json_title {
+                    ch.name = derive_chapter_title_from_doc(&doc, &output.final_url);
+                }
                 if ch.prev.is_none() && ch.next.is_none() {
                     let nav = extract_prev_next(&doc, &output.final_url, &base);
                     ch.prev = nav.prev;
@@ -1951,17 +2129,42 @@ impl AdaptiveSourceEngine {
             }
         };
 
-        // 3A: If XHR/Fetch JSON carried the chapter pages, return them immediately and persist an
-        // `api_template` whenever the endpoint URL can be parameterized for Tier 0 pure-HTTP replay.
-        if let Some((mut ch, api_tmpl_opt, safe_headers)) =
-            try_extract_chapter_from_captured_xhr(&output.captured_xhr, &output.final_url)
+        // 3A: If XHR/Fetch JSON carried unscrambled chapter pages (or no canvas pages were streamed),
+        // return them and persist an `api_template` whenever pure-HTTP replay is viable.
+        let xhr_hit =
+            try_extract_chapter_from_captured_xhr(&output.captured_xhr, &output.final_url);
+        if let Some(hit) = xhr_hit
+            && !(hit.requires_canvas_render && output.canvas_pages_streamed > 0)
         {
-            if ch.prev.is_none() && ch.next.is_none() && !output.rendered_html.is_empty() {
+            let mut ch = hit.chapter;
+            let api_tmpl_opt = hit.api_template;
+            let mut safe_headers = hit.safe_headers;
+            if let Some(ua) = output
+                .harvested_user_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                safe_headers
+                    .entry("User-Agent".to_owned())
+                    .or_insert_with(|| ua.to_owned());
+                for img in &mut ch.images {
+                    img.headers
+                        .entry("User-Agent".to_owned())
+                        .or_insert_with(|| ua.to_owned());
+                }
+            }
+            if !output.rendered_html.is_empty() {
                 let doc = Html::parse_document(&output.rendered_html);
                 let base = effective_base_url(&doc, &output.final_url);
-                let nav = extract_prev_next(&doc, &output.final_url, &base);
-                ch.prev = nav.prev;
-                ch.next = nav.next;
+                if !hit.has_json_title {
+                    ch.name = derive_chapter_title_from_doc(&doc, &output.final_url);
+                }
+                if ch.prev.is_none() && ch.next.is_none() {
+                    let nav = extract_prev_next(&doc, &output.final_url, &base);
+                    ch.prev = nav.prev;
+                    ch.next = nav.next;
+                }
                 if ch.manga_url.is_none() {
                     ch.manga_url = extract_manga_url_from_chapter(&doc, &output.final_url, &base);
                 }
@@ -2017,6 +2220,15 @@ impl AdaptiveSourceEngine {
                 (nav.prev, nav.next, m_url, t)
             };
 
+            let mut extra_headers = BTreeMap::new();
+            if let Some(ua) = output
+                .harvested_user_agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                extra_headers.insert("User-Agent".to_owned(), ua.to_owned());
+            }
             let learned = LearnedChapterMeta {
                 strategy: ProfileStrategy::Tier3Canvas,
                 confidence: 0.90,
@@ -2024,7 +2236,7 @@ impl AdaptiveSourceEngine {
                 canvas_selector: output.canvas_selector_detected.clone(),
                 lazy_attrs: Vec::new(),
                 api_template: None,
-                extra_headers: BTreeMap::new(),
+                extra_headers,
             };
             persist_learned_chapter_profile(
                 &self.profiles,
@@ -2796,33 +3008,142 @@ fn instantiate_api_template(
     Url::parse(&rendered).map_err(|e| ScrapeError::InvalidUrl(e.to_string()))
 }
 
+struct XhrChapterExtraction {
+    chapter: Chapter,
+    api_template: Option<ApiEndpointTemplate>,
+    safe_headers: BTreeMap<String, String>,
+    requires_canvas_render: bool,
+    has_json_title: bool,
+}
+
+fn extract_chapter_title_from_json(val: &Value) -> Option<String> {
+    const WRAPPER_KEYS: &[&str] = &[
+        "data",
+        "episode",
+        "reading_episode",
+        "readingEpisode",
+        "chapter",
+        "story",
+        "result",
+        "attributes",
+    ];
+    const TITLE_KEYS: &[&str] = &[
+        "episode_title",
+        "episodeTitle",
+        "chapter_title",
+        "chapterTitle",
+        "sub_title",
+        "subTitle",
+        "title",
+        "name",
+    ];
+
+    let mut nodes = vec![val];
+    if let Some(obj) = val.as_object() {
+        for key in WRAPPER_KEYS {
+            if let Some(inner) = obj.get(*key) {
+                nodes.push(inner);
+                if let Some(inner_obj) = inner.as_object() {
+                    for sub in WRAPPER_KEYS {
+                        if let Some(sub_node) = inner_obj.get(*sub) {
+                            nodes.push(sub_node);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Prefer nested episode/chapter wrapper titles over top-level response envelopes.
+    for node in nodes.into_iter().rev() {
+        let Some(obj) = node.as_object() else {
+            continue;
+        };
+        for key in TITLE_KEYS {
+            if let Some(raw) = obj.get(*key).and_then(Value::as_str) {
+                let cleaned = clean_text(raw);
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_parent_url_from_json(val: &Value, page_url: &Url) -> Option<Url> {
+    const WRAPPER_KEYS: &[&str] = &[
+        "data",
+        "episode",
+        "reading_episode",
+        "readingEpisode",
+        "chapter",
+        "story",
+        "result",
+    ];
+    const URL_KEYS: &[&str] = &[
+        "series_url",
+        "seriesUrl",
+        "manga_url",
+        "mangaUrl",
+        "work_url",
+        "workUrl",
+        "comic_url",
+        "comicUrl",
+    ];
+
+    let mut nodes = vec![val];
+    if let Some(obj) = val.as_object() {
+        for key in WRAPPER_KEYS {
+            if let Some(inner) = obj.get(*key) {
+                nodes.push(inner);
+            }
+        }
+    }
+
+    for node in nodes {
+        let Some(obj) = node.as_object() else {
+            continue;
+        };
+        for key in URL_KEYS {
+            if let Some(raw) = obj.get(*key).and_then(Value::as_str)
+                && let Some(u) = abs_url(page_url, raw)
+                && u != *page_url
+            {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
 /// Extracts chapter pages from a captured Tier 3 XHR JSON response and opportunistically
 /// synthesizes a replayable [`ApiEndpointTemplate`] when a GET endpoint shares an identifying
-/// path/query token with `page_url`.
+/// path/query token with `page_url` and does not require client-side `<canvas>` descrambling.
 fn try_extract_chapter_from_captured_xhr(
     captured: &[CapturedXhrJson],
     page_url: &Url,
-) -> Option<(
-    Chapter,
-    Option<ApiEndpointTemplate>,
-    BTreeMap<String, String>,
-)> {
-    let mut best: Option<(&CapturedXhrJson, crate::extract::JsonImageDiscovery)> = None;
+) -> Option<XhrChapterExtraction> {
+    let mut best: Option<(&CapturedXhrJson, Value, crate::extract::JsonImageDiscovery)> = None;
     for item in captured {
         let Ok(val) = serde_json::from_str::<Value>(&item.body) else {
             continue;
         };
-        if let Some(disc) = discover_images_in_json(&val, page_url, &item.url, None, None)
-            && best
-                .as_ref()
-                .is_none_or(|b| disc.pages.len() > b.1.pages.len())
-        {
-            best = Some((item, disc));
+        if let Some(disc) = discover_images_in_json(&val, page_url, &item.url, None, None) {
+            let better = best.as_ref().is_none_or(|b| {
+                // Prefer unscrambled direct-HTTP arrays over scrambled arrays when both exist;
+                // otherwise prefer richer page count.
+                (!disc.requires_canvas_render, disc.pages.len())
+                    > (!b.2.requires_canvas_render, b.2.pages.len())
+            });
+            if better {
+                best = Some((item, val, disc));
+            }
         }
     }
 
-    let (winner, disc) = best?;
-    let api_tmpl = if winner.method.eq_ignore_ascii_case("GET") {
+    let (winner, val, disc) = best?;
+    let api_tmpl = if !disc.requires_canvas_render && winner.method.eq_ignore_ascii_case("GET") {
         synthesize_url_template(page_url, &winner.url).map(|(url_template, url_param_regex)| {
             ApiEndpointTemplate {
                 method: "GET".to_owned(),
@@ -2837,22 +3158,32 @@ fn try_extract_chapter_from_captured_xhr(
         None
     };
     let safe_headers = sanitize_safe_headers(&winner.headers);
+    let json_title = extract_chapter_title_from_json(&val);
+    let has_json_title = json_title.is_some();
     let mut ch = Chapter {
         url: page_url.clone(),
-        name: fallback_chapter_title(page_url),
+        name: json_title.unwrap_or_else(|| fallback_chapter_title(page_url)),
         images: disc.pages,
         prev: None,
         next: None,
-        manga_url: None,
+        manga_url: extract_parent_url_from_json(&val, page_url),
         is_partial: false,
         has_signed_urls: false,
     };
     for img in &mut ch.images {
-        for (k, v) in &safe_headers {
-            img.headers.entry(k.clone()).or_insert_with(|| v.clone());
+        let image_safe =
+            filter_profile_headers_for_image(&safe_headers, &img.url, Some(&img.referer));
+        for (k, v) in image_safe {
+            img.headers.entry(k).or_insert(v);
         }
     }
-    Some((ch, api_tmpl, safe_headers))
+    Some(XhrChapterExtraction {
+        chapter: ch,
+        api_template: api_tmpl,
+        safe_headers,
+        requires_canvas_render: disc.requires_canvas_render,
+        has_json_title,
+    })
 }
 
 fn try_extract_manga_from_captured_xhr(
@@ -3166,8 +3497,10 @@ fn apply_profile_headers_to_chapter(chapter: &mut Chapter, profile: &SiteProfile
         if let Some(ref r) = custom_ref {
             img.referer = r.clone();
         }
-        for (k, v) in &profile.headers {
-            img.headers.entry(k.clone()).or_insert_with(|| v.clone());
+        let image_safe =
+            filter_profile_headers_for_image(&profile.headers, &img.url, Some(&img.referer));
+        for (k, v) in image_safe {
+            img.headers.entry(k).or_insert(v);
         }
     }
 }
@@ -3859,9 +4192,13 @@ mod tests {
             body: r#"{"data":{"pages":[{"url":"https://cdn.example.org/p1.webp"},{"url":"https://cdn.example.org/p2.webp"}]}}"#.to_owned(),
         }];
 
-        let (chapter, tmpl_opt, safe_headers) =
-            try_extract_chapter_from_captured_xhr(&captured, &page_url)
-                .expect("must synthesize replayable chapter API template from XHR JSON");
+        let XhrChapterExtraction {
+            chapter,
+            api_template: tmpl_opt,
+            safe_headers,
+            ..
+        } = try_extract_chapter_from_captured_xhr(&captured, &page_url)
+            .expect("must synthesize replayable chapter API template from XHR JSON");
         let tmpl = tmpl_opt.expect("GET endpoint with shared chapter token must yield template");
         assert_eq!(chapter.images.len(), 2, "must extract both pages");
         assert_eq!(

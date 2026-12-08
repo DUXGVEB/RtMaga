@@ -379,9 +379,6 @@ fn proxy_request_headers(
     let mut merged = BTreeMap::new();
     let mut effective_referer = referer.cloned();
     if let Some(p) = profile {
-        for (k, v) in &p.headers {
-            merged.insert(k.clone(), v.clone());
-        }
         match p.referer_policy {
             mangacore::RefererPolicy::None => {
                 effective_referer = None;
@@ -402,6 +399,11 @@ fn proxy_request_headers(
                 }
             }
             _ => {}
+        }
+        for (k, v) in
+            mangacore::filter_profile_headers_for_image(&p.headers, url, effective_referer.as_ref())
+        {
+            merged.insert(k, v);
         }
     }
     for (k, v) in headers {

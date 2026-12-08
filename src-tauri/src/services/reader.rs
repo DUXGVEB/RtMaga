@@ -178,6 +178,24 @@ impl Tier3PageSink for ImageCachePageSink {
     }
 }
 
+/// Builds a background [`Tier3PageSink`] for `resolve_url` so direct chapter links resolved via
+/// Tier 3 `<canvas>` extraction persist their streamed WebP pages straight into [`ImageCache`].
+pub(crate) fn silent_canvas_page_sink(
+    state: Arc<AppState>,
+    chapter_url: url::Url,
+) -> Arc<dyn Tier3PageSink> {
+    let site_for_cache = chapter_url
+        .host_str()
+        .map(|h| h.trim_start_matches("www.").to_ascii_lowercase());
+    Arc::new(ImageCachePageSink {
+        state,
+        chapter_url,
+        manga_id: None,
+        site_for_cache,
+        on_event: None,
+    })
+}
+
 /// Resolved chapter payload delivered to the Svelte vertical reader.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

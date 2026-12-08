@@ -133,6 +133,7 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
     @Volatile var pendingDriverTask: Runnable? = null,
     @Volatile var extractionStarted: Boolean = false,
     val corsProxyHosts: ConcurrentHashMap.KeySetView<String, Boolean> = ConcurrentHashMap.newKeySet(),
+    val observedOrigins: ConcurrentHashMap.KeySetView<String, Boolean> = ConcurrentHashMap.newKeySet(),
     val capturedImageUrls: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf()),
   )
 
@@ -251,6 +252,9 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
           mode = args.mode,
           canvasSelector = args.canvasSelector?.takeIf { it.isNotBlank() },
         )
+        if (parsedUri.host?.isNotBlank() == true) {
+          session.observedOrigins.add("$origin/")
+        }
         sessions[session.sessionId] = session
         activeSession.set(session)
 
@@ -642,6 +646,11 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
             ByteArrayInputStream(ByteArray(0)),
           )
         }
+        val scheme = reqUri.scheme?.lowercase()
+        val host = reqUri.host?.lowercase()
+        if ((scheme == "https" || scheme == "http") && !host.isNullOrBlank() && session.observedOrigins.size < 16) {
+          session.observedOrigins.add("$scheme://$host/")
+        }
         return null
       }
 
@@ -758,9 +767,28 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
             return { list, used };
           };
 
-          const imgsCount = document.querySelectorAll('img').length;
+          const countLargeImgs = () => Array.from(document.querySelectorAll('img')).filter((img) => {
+            const r = img.getBoundingClientRect();
+            const w = Math.max(img.naturalWidth || 0, img.width || 0, r.width || 0);
+            const h = Math.max(img.naturalHeight || 0, img.height || 0, r.height || 0);
+            return w >= 200 && h >= 200;
+          }).length;
+
           let probe = findCanvases();
-          const shouldCanvas = (mode === 'canvas_stream' || (probe.list.length >= 1 && imgsCount < 3));
+          let largeImgsCount = countLargeImgs();
+          if (probe.list.length === 0 && largeImgsCount === 0) {
+            for (let waitStep = 0; waitStep < 6; waitStep++) {
+              if (window.__rtmagaCancel) break;
+              await new Promise(r => setTimeout(r, 280));
+              probe = findCanvases();
+              largeImgsCount = countLargeImgs();
+              if (probe.list.length > 0 || largeImgsCount >= 3) break;
+            }
+          }
+          const shouldCanvas = (
+            mode === 'canvas_stream' ||
+            (probe.list.length >= 1 && (largeImgsCount < 3 || probe.list.length >= largeImgsCount))
+          );
 
           if (shouldCanvas && probe.list.length > 0) {
             const total = Math.min(probe.list.length, 250);
@@ -778,9 +806,15 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
                 continue;
               }
               try {
-                let blob = await new Promise((resolve, reject) => {
-                  try { c.toBlob(b => resolve(b), 'image/webp', 0.92); } catch (e) { reject(e); }
-                });
+                let blob = null;
+                for (let paintTry = 0; paintTry < 5; paintTry++) {
+                  blob = await new Promise((resolve, reject) => {
+                    try { c.toBlob(b => resolve(b), 'image/webp', 0.92); } catch (e) { reject(e); }
+                  });
+                  if (blob && blob.size >= 1800) break;
+                  if (window.__rtmagaCancel || paintTry === 4) break;
+                  await new Promise(r => setTimeout(r, 200));
+                }
                 if (!blob || blob.size < 64) {
                   window.$JS_BRIDGE_NAME.onCanvasTainted(sid, idx, total);
                   continue;
@@ -1087,15 +1121,25 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
     val teardownWork = Runnable {
       var finalUrl = ""
       var cookiesHeader = ""
+      var effectiveUserAgent = ""
+      val domainCookies = JSONObject()
       val wv = session.webView
       session.webView = null
       try {
         if (wv != null) {
           finalUrl = wv.url ?: ""
+          effectiveUserAgent = runCatching { wv.settings.userAgentString ?: "" }.getOrDefault("")
+          val cm = CookieManager.getInstance()
+          runCatching { cm.flush() }
           if (finalUrl.isNotEmpty()) {
-            cookiesHeader = runCatching {
-              CookieManager.getInstance().getCookie(finalUrl) ?: ""
-            }.getOrDefault("")
+            cookiesHeader = runCatching { cm.getCookie(finalUrl) ?: "" }.getOrDefault("")
+            session.observedOrigins.add(finalUrl)
+          }
+          for (originUrl in session.observedOrigins.take(16)) {
+            val rawCookie = runCatching { cm.getCookie(originUrl) ?: "" }.getOrDefault("").trim()
+            if (rawCookie.isNotEmpty()) {
+              runCatching { domainCookies.put(originUrl, rawCookie) }
+            }
           }
           runCatching { wv.evaluateJavascript("window.__rtmagaCancel = true;", null) }
           runCatching { wv.stopLoading() }
@@ -1121,6 +1165,8 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
           put("sessionId", session.sessionId)
           put("finalUrl", finalUrl)
           put("cookiesHeader", cookiesHeader)
+          if (effectiveUserAgent.isNotBlank()) put("userAgent", effectiveUserAgent)
+          if (domainCookies.length() > 0) put("domainCookies", domainCookies)
           put("partial", partial)
           put("pageCount", session.canvasStreamed.get())
           if (htmlPath != null) put("htmlPath", htmlPath)

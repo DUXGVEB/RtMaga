@@ -7,8 +7,9 @@ const INVISIBLE_CHARS_RE = /[\u200B-\u200D\uFEFF\u2060]/g;
 const EMBEDDED_URL_RE = /(?:https?|rtmaga):\/\/[^\s<>"'`]+/i;
 const VALID_SCHEME_RE = /^(?:https?|rtmaga):\/\//i;
 const PROTOCOL_RELATIVE_RE = /^\/\/[^\s/]+\.[^\s]+$/i;
+const PROTOCOL_RELATIVE_PREFIX_RE = /^\/\/[^\s/]+\.[^\s/]*/i;
 const MALFORMED_SCHEME_RE =
-  /^(?:[a-z][a-z0-9+.-]*:\/\/|https?\/\/[^\s]+|https?:\/[^/\s])/i;
+  /^(?:[a-z][a-z0-9+.-]*:\/\/|https?\/\/[^\s]+|https?:(?:\/(?!\/)|[^\s/]))/i;
 const HOST_LABEL_RE = /^[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?$/u;
 const PUNYCODE_TLD_RE = /^xn--[a-z0-9-]{2,}$/i;
 const ALPHA_TLD_RE = /^[\p{L}]{2,}$/u;
@@ -122,19 +123,28 @@ function unwrapPairedDelimiters(raw: string): string {
       }
     }
   }
-  return out.replace(/[,;]+$/, "").trim();
+  return out;
+}
+
+function unwrapForPrefixCheck(raw: string): string {
+  const direct = unwrapPairedDelimiters(raw);
+  if (direct !== raw) return direct;
+  const trimmedEnd = raw.replace(/[,;.!?]+$/, "").trim();
+  const afterPunct = unwrapPairedDelimiters(trimmedEnd);
+  return afterPunct !== trimmedEnd ? afterPunct : direct;
 }
 
 function trimTrailingProsePunctuation(url: string): string {
   let out = url.trim();
   while (out.length > 0) {
     const last = out[out.length - 1];
-    if (last === "," || last === ";" || last === "." || last === "!" || last === "?" && out.endsWith("?")) {
-      if (last === "?" && out.indexOf("?") === out.length - 1) {
-        out = out.slice(0, -1);
-        continue;
-      }
-      if (last === "," || last === ";" || last === "." || last === "!") {
+    if (last === "," || last === ";" || last === "." || last === "!") {
+      out = out.slice(0, -1);
+      continue;
+    }
+    if (last === "?") {
+      const firstQ = out.indexOf("?");
+      if (firstQ !== -1 && /^\?+$/.test(out.slice(firstQ))) {
         out = out.slice(0, -1);
         continue;
       }
@@ -156,6 +166,17 @@ function trimTrailingProsePunctuation(url: string): string {
   return out;
 }
 
+function cleanDirectUrl(raw: string): string {
+  let out = raw.trim();
+  while (out.length > 0) {
+    const before = out;
+    out = unwrapPairedDelimiters(out);
+    out = trimTrailingProsePunctuation(out);
+    if (out === before) break;
+  }
+  return out;
+}
+
 function countChar(str: string, ch: string): number {
   let count = 0;
   for (let i = 0; i < str.length; i += 1) {
@@ -164,19 +185,94 @@ function countChar(str: string, ch: string): number {
   return count;
 }
 
+function hasValidSchemeWithHost(candidate: string): boolean {
+  const match = VALID_SCHEME_RE.exec(candidate);
+  if (!match) return false;
+  const rest = candidate.slice(match[0].length);
+  if (!rest) return false;
+  let splitIdx = rest.length;
+  for (const sep of ["/", "?", "#"]) {
+    const idx = rest.indexOf(sep);
+    if (idx !== -1 && idx < splitIdx) {
+      splitIdx = idx;
+    }
+  }
+  const authority = rest.slice(0, splitIdx);
+  return authority.length > 0 && !/\s/.test(authority);
+}
+
+function closingDelimiterFor(open: string): string | null {
+  switch (open) {
+    case "<":
+      return ">";
+    case "(":
+      return ")";
+    case "[":
+      return "]";
+    case '"':
+      return '"';
+    case "'":
+      return "'";
+    default:
+      return null;
+  }
+}
+
+function startsWithUrlLikePrefix(candidate: string): boolean {
+  if (
+    VALID_SCHEME_RE.test(candidate) ||
+    MALFORMED_SCHEME_RE.test(candidate) ||
+    PROTOCOL_RELATIVE_PREFIX_RE.test(candidate)
+  ) {
+    return true;
+  }
+  const firstToken = candidate.split(/\s/, 1)[0] ?? "";
+  return firstToken.includes("/") && isValidBareDomainUrl(firstToken);
+}
+
 /**
  * Extracts a direct `http://`, `https://`, or `rtmaga://` URL from raw clipboard or Android
  * Share Sheet text (for example `"One Piece - https://example.com/manga/one-piece"`).
+ * Never truncates an input that begins with a URL and contains internal whitespace.
  */
 export function extractSharedUrl(raw: string): string | null {
   const cleaned = stripInvisibleChars(raw).trim();
   if (!cleaned) return null;
-  const match = EMBEDDED_URL_RE.exec(cleaned);
-  if (match?.[0]) {
-    const candidate = trimTrailingProsePunctuation(match[0]);
-    if (candidate.length > 0 && VALID_SCHEME_RE.test(candidate)) {
-      return candidate;
+
+  const unwrapped = unwrapForPrefixCheck(cleaned);
+  if (!unwrapped) return null;
+
+  const hasWhitespace = /\s/.test(unwrapped);
+  if (hasWhitespace && startsWithUrlLikePrefix(unwrapped)) {
+    return null;
+  }
+
+  const match = EMBEDDED_URL_RE.exec(unwrapped);
+  if (!match?.[0]) return null;
+
+  if (hasWhitespace) {
+    if (match.index === 0) {
+      return null;
     }
+    const prefix = unwrapped.slice(0, match.index).trim();
+    if (/^[<("'[]+$/.test(prefix)) {
+      const open = prefix[prefix.length - 1];
+      const expectedClose = closingDelimiterFor(open);
+      const afterMatch = unwrapped.slice(match.index + match[0].length);
+      const closedByMatch =
+        expectedClose !== null &&
+        (expectedClose === ")" || expectedClose === "]"
+          ? countChar(match[0], expectedClose) > countChar(match[0], open)
+          : afterMatch.startsWith(expectedClose));
+      if (!closedByMatch) {
+        return null;
+      }
+    }
+  }
+
+  const candidate = cleanDirectUrl(match[0]);
+  if (candidate.length > 0 && hasValidSchemeWithHost(candidate)) {
+    return candidate;
   }
   return null;
 }
@@ -231,28 +327,35 @@ export function classifyUrlInput(raw: string): ClassifiedUrlInput {
     return { kind: "keyword", query: "" };
   }
 
-  if (/\s/.test(cleaned)) {
-    const embedded = extractSharedUrl(cleaned);
+  const unwrapped = unwrapForPrefixCheck(cleaned);
+
+  if (/\s/.test(unwrapped)) {
+    if (startsWithUrlLikePrefix(unwrapped)) {
+      return { kind: "malformed_url", raw: unwrapped };
+    }
+    const embedded = extractSharedUrl(unwrapped);
     if (embedded) {
       return { kind: "direct_link", url: embedded };
     }
     return { kind: "keyword", query: cleaned };
   }
 
-  const unwrapped = unwrapPairedDelimiters(cleaned);
-  const withoutTrailingDot = unwrapped.includes("/") ? unwrapped : unwrapped.replace(/\.+$/, "");
+  const candidate = cleanDirectUrl(unwrapped);
 
-  if (VALID_SCHEME_RE.test(withoutTrailingDot)) {
-    return { kind: "direct_link", url: withoutTrailingDot };
+  if (VALID_SCHEME_RE.test(candidate)) {
+    if (hasValidSchemeWithHost(candidate)) {
+      return { kind: "direct_link", url: candidate };
+    }
+    return { kind: "malformed_url", raw: unwrapped };
   }
-  if (PROTOCOL_RELATIVE_RE.test(withoutTrailingDot)) {
-    return { kind: "direct_link", url: withoutTrailingDot };
+  if (PROTOCOL_RELATIVE_RE.test(candidate)) {
+    return { kind: "direct_link", url: candidate };
   }
-  if (MALFORMED_SCHEME_RE.test(withoutTrailingDot)) {
-    return { kind: "malformed_url", raw: withoutTrailingDot };
+  if (MALFORMED_SCHEME_RE.test(candidate) || PROTOCOL_RELATIVE_PREFIX_RE.test(candidate)) {
+    return { kind: "malformed_url", raw: candidate };
   }
-  if (isValidBareDomainUrl(withoutTrailingDot)) {
-    return { kind: "direct_link", url: withoutTrailingDot };
+  if (isValidBareDomainUrl(candidate)) {
+    return { kind: "direct_link", url: candidate };
   }
 
   return { kind: "keyword", query: cleaned };

@@ -8,7 +8,8 @@
     "android:build": "tauri android build --target aarch64 --apk",
     "ui:dev": "npm --prefix ui run dev",
     "ui:build": "npm --prefix ui run build",
-    "ui:check": "npm --prefix ui run check"
+    "ui:check": "npm --prefix ui run check",
+    "ui:test": "npm --prefix ui run test"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.5.0"

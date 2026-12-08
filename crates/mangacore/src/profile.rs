@@ -604,6 +604,60 @@ pub fn sanitize_safe_headers(raw: &BTreeMap<String, String>) -> BTreeMap<String,
     clean
 }
 
+/// Filters learned [`SiteProfile`] or XHR request headers down to headers that are safe and
+/// valid to attach to an outbound `<img src>` / CDN image `GET` request.
+///
+/// Drops JSON/RPC-only headers (`Accept: application/json`, `Content-Type`, `X-Requested-With`,
+/// CSRF/client-signature headers) and prevents leaking first-party custom `X-*` headers to
+/// cross-domain image CDNs while preserving `User-Agent` and `Referer`.
+#[must_use]
+pub fn filter_profile_headers_for_image(
+    raw: &BTreeMap<String, String>,
+    image_url: &Url,
+    referer: Option<&Url>,
+) -> BTreeMap<String, String> {
+    let safe = sanitize_safe_headers(raw);
+    let same_host = match (image_url.host_str(), referer.and_then(Url::host_str)) {
+        (Some(ih), Some(rh)) => normalize_host_key(ih) == normalize_host_key(rh),
+        _ => false,
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in safe {
+        let lower = k.to_ascii_lowercase();
+        if lower == "content-type" {
+            continue;
+        }
+        if lower == "accept" && !v.to_ascii_lowercase().contains("image/") {
+            continue;
+        }
+        let is_ajax_or_rpc_only = matches!(
+            lower.as_str(),
+            "x-requested-with"
+                | "x-csrf-token"
+                | "x-xsrf-token"
+                | "sec-fetch-mode"
+                | "sec-fetch-dest"
+                | "sec-fetch-site"
+        ) || lower.starts_with("x-client-")
+            || lower.starts_with("x-apollo-")
+            || lower.starts_with("apollo-")
+            || lower.starts_with("graphql-");
+        if is_ajax_or_rpc_only {
+            continue;
+        }
+        if !same_host
+            && !matches!(
+                lower.as_str(),
+                "user-agent" | "referer" | "origin" | "accept"
+            )
+        {
+            continue;
+        }
+        out.insert(k, v);
+    }
+    out
+}
+
 /// Computes exponential backoff + jitter combined with any upstream `Retry-After` hint.
 #[must_use]
 pub fn compute_cooldown_secs(consecutive_failures: u32, retry_after_secs: Option<u64>) -> i64 {
@@ -1131,6 +1185,40 @@ mod tests {
                 .map(|c| c.url_template.as_str()),
             Some("https://api.mirror.example/v1/ch/{id}"),
             "mirror clone must rewrite API subdomain hosts accurately"
+        );
+    }
+
+    #[test]
+    fn filter_profile_headers_for_image_strips_rpc_headers_from_cdn_fetches() {
+        let mut raw = BTreeMap::new();
+        raw.insert("Accept".to_owned(), "application/json".to_owned());
+        raw.insert("Content-Type".to_owned(), "application/json".to_owned());
+        raw.insert("X-Requested-With".to_owned(), "viewer-client".to_owned());
+        raw.insert("X-Client-Hash".to_owned(), "deadbeef".to_owned());
+        raw.insert(
+            "X-Client-Time".to_owned(),
+            "2026-12-08T00:00:00Z".to_owned(),
+        );
+        raw.insert("User-Agent".to_owned(), "MobileWebView/1.0".to_owned());
+
+        let page_ref = Url::parse("https://viewer.example/viewer/stories/250001").expect("url");
+        let cdn_img =
+            Url::parse("https://cdn.media-host.example/c!/q=90,f=webp:jpeg/images/page/001.jpg")
+                .expect("url");
+
+        let filtered = filter_profile_headers_for_image(&raw, &cdn_img, Some(&page_ref));
+        assert_eq!(
+            filtered.get("User-Agent").map(String::as_str),
+            Some("MobileWebView/1.0"),
+            "User-Agent must be preserved across CDN image requests"
+        );
+        assert!(
+            !filtered.contains_key("Accept")
+                && !filtered.contains_key("Content-Type")
+                && !filtered.contains_key("X-Requested-With")
+                && !filtered.contains_key("X-Client-Hash")
+                && !filtered.contains_key("X-Client-Time"),
+            "JSON/RPC headers must never leak onto cross-domain image CDN requests: {filtered:?}"
         );
     }
 }

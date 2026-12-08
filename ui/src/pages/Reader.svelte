@@ -3197,7 +3197,7 @@
           <span class="truncate">
             {activeChapter?.name ?? activeChapterRef?.name ?? ""}
             {#if totalPages > 0}
-              Â· {focusedPageIdx + 1} / {totalPages}
+              · {focusedPageIdx + 1} / {totalPages}
             {/if}
           </span>
           <ChapterAccessBadge

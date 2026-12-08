@@ -3276,6 +3276,47 @@ fn extract_image_content_type(headers: &HeaderMap, url: &Url) -> String {
         )
 }
 
+fn origin_referer_fallback_url(
+    referer: Option<&Url>,
+    explicit_headers: &BTreeMap<String, String>,
+) -> Option<Url> {
+    if explicit_headers
+        .keys()
+        .any(|k| k.trim().eq_ignore_ascii_case("referer"))
+    {
+        return None;
+    }
+    let ref_url = referer?;
+    let origin_str = origin_referer_for_url(ref_url)?;
+    if origin_str == ref_url.as_str() {
+        return None;
+    }
+    Url::parse(&origin_str).ok()
+}
+
+fn build_image_request_headers(
+    url: &Url,
+    referer: Option<&Url>,
+    headers: &BTreeMap<String, String>,
+    default_user_agent: &str,
+) -> HeaderMap {
+    let mut resolved = resolve_request_headers(url, referer, headers, default_user_agent);
+    resolved.remove(CONTENT_TYPE);
+    let has_image_accept = resolved
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("image/"));
+    if !has_image_accept {
+        resolved.insert(
+            ACCEPT,
+            HeaderValue::from_static(
+                "image/webp,image/png,image/jpeg,image/apng,image/*;q=0.9,*/*;q=0.8",
+            ),
+        );
+    }
+    resolved
+}
+
 async fn fetch_image_with_client(
     client: &Client,
     url: &Url,
@@ -3284,92 +3325,18 @@ async fn fetch_image_with_client(
     ctx: FetchCtx<'_>,
     options: ImageFetchOptions,
 ) -> Result<FetchedBytes, ScrapeError> {
-    let max_retries = options.max_retries.unwrap_or(MAX_RETRIES);
-    let effective_timeout_secs = options
-        .timeout
-        .map_or(ctx.timeout_secs, |d| d.as_secs().max(1));
-    let mut last_err: Option<ScrapeError> = None;
-    let mut next_delay: Option<Duration> = None;
     let empty_headers = BTreeMap::new();
-    for attempt in 0..=max_retries {
-        sleep_before_attempt(attempt, &mut next_delay, url, ctx).await;
-
-        let resolved_headers =
-            resolve_request_headers(url, referer, &empty_headers, ctx.user_agent);
-        let mut req = client.get(url.as_str()).headers(resolved_headers).header(
-            ACCEPT,
-            "image/webp,image/png,image/jpeg,image/apng,image/*;q=0.9,*/*;q=0.8",
-        );
-        if let Some(custom_timeout) = options.timeout {
-            req = req.timeout(custom_timeout);
-        }
-
-        match req.send().await {
-            Ok(response) => {
-                let status = response.status();
-                if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-                    return Err(ScrapeError::Proxy(
-                        "proxy authentication failed (HTTP 407)".to_owned(),
-                    ));
-                }
-                let retry_after = parse_retry_after_secs(response.headers());
-                let final_url = response.url().clone();
-                if status.is_success() {
-                    match read_and_validate_image(
-                        response,
-                        url,
-                        ctx.limiter,
-                        proxy_ep,
-                        effective_timeout_secs,
-                    )
-                    .await
-                    {
-                        Ok(fetched) => return Ok(fetched),
-                        Err(err) if attempt < max_retries && is_retryable_image_body_err(&err) => {
-                            let seed = next_jitter_seed(url, attempt);
-                            next_delay =
-                                Some(compute_backoff_with_jitter(None, attempt, 350, seed));
-                            last_err = Some(err);
-                            continue;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-                let err = map_image_status_err(status, url, &final_url, retry_after);
-                if should_retry_http_status(
-                    status,
-                    retry_after,
-                    attempt,
-                    max_retries,
-                    url,
-                    &final_url,
-                    &ctx,
-                    &mut next_delay,
-                    &err,
-                ) {
-                    last_err = Some(err);
-                    continue;
-                }
-                return Err(err);
-            }
-            Err(err) => {
-                let retryable = is_retryable_transport(&err);
-                let mapped = map_transport_err(err, proxy_ep, url, effective_timeout_secs);
-                if retryable && attempt < max_retries {
-                    let seed = next_jitter_seed(url, attempt);
-                    next_delay = Some(compute_backoff_with_jitter(None, attempt, 350, seed));
-                    last_err = Some(mapped);
-                    continue;
-                }
-                return Err(mapped);
-            }
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| ScrapeError::HttpStatus {
-        status: 500,
-        url: url.clone(),
-    }))
+    fetch_image_headers_with_client(
+        client,
+        url,
+        referer,
+        &empty_headers,
+        ImageValidationMode::StrictMagicBytes,
+        proxy_ep,
+        ctx,
+        options,
+    )
+    .await
 }
 
 fn is_safe_custom_header(name: &str) -> bool {
@@ -3578,18 +3545,19 @@ async fn fetch_image_headers_with_client(
         .map_or(ctx.timeout_secs, |d| d.as_secs().max(1));
     let mut last_err: Option<ScrapeError> = None;
     let mut next_delay: Option<Duration> = None;
-    for attempt in 0..=max_retries {
+    let origin_fallback = origin_referer_fallback_url(referer, headers);
+    let mut use_origin_referer = false;
+    let mut attempt = 0_u8;
+    while attempt <= max_retries {
         sleep_before_attempt(attempt, &mut next_delay, url, ctx).await;
 
-        let mut resolved_headers = resolve_request_headers(url, referer, headers, ctx.user_agent);
-        if !resolved_headers.contains_key(ACCEPT) {
-            resolved_headers.insert(
-                ACCEPT,
-                HeaderValue::from_static(
-                    "image/webp,image/png,image/jpeg,image/apng,image/*;q=0.9,*/*;q=0.8",
-                ),
-            );
-        }
+        let active_referer = if use_origin_referer {
+            origin_fallback.as_ref().or(referer)
+        } else {
+            referer
+        };
+        let resolved_headers =
+            build_image_request_headers(url, active_referer, headers, ctx.user_agent);
         let mut req = client.get(url.as_str()).headers(resolved_headers);
         if let Some(custom_timeout) = options.timeout {
             req = req.timeout(custom_timeout);
@@ -3622,10 +3590,18 @@ async fn fetch_image_headers_with_client(
                             next_delay =
                                 Some(compute_backoff_with_jitter(None, attempt, 350, seed));
                             last_err = Some(err);
+                            attempt += 1;
                             continue;
                         }
                         Err(err) => return Err(err),
                     }
+                }
+                if status == StatusCode::FORBIDDEN
+                    && !use_origin_referer
+                    && origin_fallback.is_some()
+                {
+                    use_origin_referer = true;
+                    continue;
                 }
                 let err = map_image_status_err(status, url, &final_url, retry_after);
                 if should_retry_http_status(
@@ -3640,6 +3616,7 @@ async fn fetch_image_headers_with_client(
                     &err,
                 ) {
                     last_err = Some(err);
+                    attempt += 1;
                     continue;
                 }
                 return Err(err);
@@ -3651,6 +3628,7 @@ async fn fetch_image_headers_with_client(
                     let seed = next_jitter_seed(url, attempt);
                     next_delay = Some(compute_backoff_with_jitter(None, attempt, 350, seed));
                     last_err = Some(mapped);
+                    attempt += 1;
                     continue;
                 }
                 return Err(mapped);
@@ -3990,8 +3968,59 @@ fn domain_matches(host: &str, rule_domain: &str) -> bool {
             && host.as_bytes()[host.len() - rule_domain.len() - 1] == b'.')
 }
 
-/// Normalizes a user-pasted link: trims whitespace, adds `https://` if missing, strips fragments
-/// and common tracking parameters (`utm_*`, `fbclid`, `gclid`).
+fn trim_trailing_prose_punctuation(mut input: &str) -> &str {
+    input = input.trim();
+    while let Some(last) = input.chars().next_back() {
+        let should_trim = match last {
+            ',' | ';' | '.' | '!' => true,
+            '?' => input
+                .find('?')
+                .is_some_and(|first| input[first..].bytes().all(|b| b == b'?')),
+            ')' => {
+                input.bytes().filter(|&b| b == b')').count()
+                    > input.bytes().filter(|&b| b == b'(').count()
+            }
+            ']' => {
+                input.bytes().filter(|&b| b == b']').count()
+                    > input.bytes().filter(|&b| b == b'[').count()
+            }
+            '}' => {
+                input.bytes().filter(|&b| b == b'}').count()
+                    > input.bytes().filter(|&b| b == b'{').count()
+            }
+            _ => false,
+        };
+        if should_trim && let Some(stripped) = input.strip_suffix(last) {
+            input = stripped;
+        } else {
+            break;
+        }
+    }
+    input
+}
+
+fn clean_url_delimiters_and_prose_punctuation(raw: &str) -> &str {
+    let mut out = raw.trim();
+    loop {
+        let before = out;
+        for (open, close) in [('<', '>'), ('"', '"'), ('\'', '\''), ('(', ')'), ('[', ']')] {
+            if out.len() > 2
+                && let Some(inner) = out.strip_prefix(open).and_then(|s| s.strip_suffix(close))
+            {
+                out = inner.trim();
+            }
+        }
+        out = trim_trailing_prose_punctuation(out);
+        if out == before {
+            break;
+        }
+    }
+    out
+}
+
+/// Normalizes a user-pasted link: trims whitespace and surrounding prose punctuation, adds
+/// `https://` if missing, strips fragments and common tracking parameters (`utm_*`, `fbclid`,
+/// `gclid`).
 ///
 /// # Errors
 ///
@@ -4002,19 +4031,7 @@ pub fn normalize_url(raw: &str) -> Result<Url, ScrapeError> {
         .chars()
         .filter(|c| !matches!(*c, '\u{200B}'..='\u{200D}' | '\u{FEFF}' | '\u{2060}'))
         .collect();
-    let mut trimmed = stripped_zw.trim();
-    for (open, close) in [('<', '>'), ('"', '"'), ('\'', '\''), ('(', ')'), ('[', ']')] {
-        if let Some(inner) = trimmed
-            .strip_prefix(open)
-            .and_then(|s| s.strip_suffix(close))
-        {
-            trimmed = inner.trim();
-        }
-    }
-    trimmed = trimmed.trim_end_matches([',', ';']);
-    if !trimmed.contains('/') {
-        trimmed = trimmed.trim_end_matches('.');
-    }
+    let trimmed = clean_url_delimiters_and_prose_punctuation(&stripped_zw);
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return Err(ScrapeError::InvalidUrl(
             "empty or whitespace-containing url".to_owned(),
@@ -4333,6 +4350,69 @@ mod tests {
             "https://cat.example/titles?includedTags[]=action&all",
             "stripping tracking params must preserve surviving raw query syntax"
         );
+    }
+
+    #[test]
+    fn normalize_trims_trailing_prose_punctuation_and_rejects_whitespace_urls() {
+        let cases = [
+            (
+                "https://reader.example/manga/sky-blade.",
+                "https://reader.example/manga/sky-blade",
+            ),
+            (
+                "https://reader.example/manga/sky-blade)",
+                "https://reader.example/manga/sky-blade",
+            ),
+            (
+                "https://reader.example/manga/sky-blade]!",
+                "https://reader.example/manga/sky-blade",
+            ),
+            (
+                "https://reader.example/manga/sky-blade}?",
+                "https://reader.example/manga/sky-blade",
+            ),
+            (
+                "(https://reader.example/manga/sky-blade).",
+                "https://reader.example/manga/sky-blade",
+            ),
+            (
+                "https://reader.example/manga/sky-blade_(2026)",
+                "https://reader.example/manga/sky-blade_(2026)",
+            ),
+            (
+                "https://reader.example/manga/sky-blade_(2026)).",
+                "https://reader.example/manga/sky-blade_(2026)",
+            ),
+            (
+                "https://reader.example/manga/ch-1.5.",
+                "https://reader.example/manga/ch-1.5",
+            ),
+            (
+                "https://reader.example/titles?includedTags[]=action]",
+                "https://reader.example/titles?includedTags[]=action",
+            ),
+            (
+                "https://reader.example/search?q=what?",
+                "https://reader.example/search?q=what?",
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let got = normalize_url(raw).unwrap_or_else(|e| panic!("input {raw:?} failed: {e}"));
+            assert_eq!(got.as_str(), expected, "input {raw:?}");
+        }
+
+        for invalid in [
+            "https://reader.example/manga/sky blade",
+            "htps://reader.example/manga/one piece",
+            "htps://reader.example/manga/one-piece",
+            "ftp://reader.example/manga/one-piece",
+        ] {
+            assert!(
+                matches!(normalize_url(invalid), Err(ScrapeError::InvalidUrl(_))),
+                "invalid input {invalid:?} must return InvalidUrl"
+            );
+        }
     }
 
     #[test]
@@ -5351,5 +5431,100 @@ mod tests {
             Some("https://reader.example.invalid"),
             "explicit headers must be preserved verbatim"
         );
+    }
+
+    #[tokio::test]
+    async fn image_fetch_enforces_image_accept_and_retries_origin_referer_on_403() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Valid 320x320 minimal PNG header + IEND produced via `image` crate so strict validation passes.
+        let png_bytes: Vec<u8> = {
+            let img = image::RgbaImage::from_pixel(320, 320, image::Rgba([240, 240, 240, 255]));
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut cursor, image::ImageFormat::Png)
+                .expect("encode test png");
+            cursor.into_inner()
+        };
+
+        let server = tokio::spawn(async move {
+            let mut seen_requests = Vec::new();
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0_u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let lower = req_text.to_ascii_lowercase();
+                    let has_origin_only_ref = lower.contains("referer: http://viewer.example/\r\n");
+                    seen_requests.push(req_text);
+                    if has_origin_only_ref {
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png_bytes.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&png_bytes).await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden",
+                            )
+                            .await;
+                    }
+                }
+            }
+            seen_requests
+        });
+
+        let ep = ProxyEndpoint {
+            protocol: ProxyProtocol::Http,
+            host: "127.0.0.1".to_owned(),
+            port: addr.port(),
+            username: None,
+            password: None,
+        };
+        let client = HttpClient::with_policy(HttpPolicy {
+            proxy: ProxyConfig {
+                enabled: true,
+                default_proxy: ep,
+                allow_direct_fallback: false,
+                domain_rules: Vec::new(),
+            },
+            ..HttpPolicy::default()
+        })
+        .expect("construct test client");
+
+        let img_url = Url::parse("http://cdn.media.example/images/page/01.png").expect("img url");
+        let full_ref =
+            Url::parse("http://viewer.example/viewer/stories/250001").expect("story referer");
+        let mut bad_api_headers = BTreeMap::new();
+        bad_api_headers.insert("Accept".to_owned(), "application/json".to_owned());
+        bad_api_headers.insert("Content-Type".to_owned(), "application/json".to_owned());
+
+        let fetched = client
+            .fetch_image_with_headers(
+                &img_url,
+                Some(&full_ref),
+                &bad_api_headers,
+                ImageValidationMode::StrictMagicBytes,
+                ImageFetchOptions::default(),
+            )
+            .await
+            .expect("image fetch must recover via origin Referer fallback on HTTP 403");
+        assert_eq!(fetched.content_type, "image/png");
+
+        let reqs = server.await.expect("join mock server");
+        assert_eq!(reqs.len(), 2, "must retry once with bare origin Referer");
+        for r in &reqs {
+            let lower = r.to_ascii_lowercase();
+            assert!(
+                lower.contains("accept: image/webp"),
+                "non-image Accept must be replaced with image/* Accept: {r}"
+            );
+            assert!(
+                !lower.contains("content-type:"),
+                "Content-Type must be stripped from GET image requests: {r}"
+            );
+        }
     }
 }

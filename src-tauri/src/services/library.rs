@@ -403,13 +403,20 @@ pub(crate) async fn resolve_url(
     }
 
     let effective_input = rewrite_raw_url_if_mirrored(state, raw_url).await;
+    let page_sink: Arc<dyn mangacore::Tier3PageSink> = match normalize_url(&effective_input) {
+        Ok(norm_url) => {
+            crate::services::reader::silent_canvas_page_sink(Arc::clone(state), norm_url)
+        }
+        Err(_) => Arc::new(mangacore::NullPageSink),
+    };
     match state
         .registry
-        .resolve_with_diagnostics_full_and_cancel(
+        .resolve_with_diagnostics_full_cancel_and_sink(
             &effective_input,
             policy,
             RequestPriority::Foreground,
             Some(cancel_tok),
+            page_sink,
         )
         .await
     {
@@ -807,13 +814,18 @@ async fn resolve_app_deep_link(
         }
     }
 
+    let page_sink = crate::services::reader::silent_canvas_page_sink(
+        Arc::clone(state),
+        effective_target.clone(),
+    );
     let out = match state
         .registry
-        .resolve_with_diagnostics_full_and_cancel(
+        .resolve_with_diagnostics_full_cancel_and_sink(
             effective_target.as_str(),
             policy,
             RequestPriority::Foreground,
             Some(cancel_tok),
+            page_sink,
         )
         .await
     {
