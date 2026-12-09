@@ -2,6 +2,11 @@
 
 All notable changes to **RtMaga** are documented in this file.
 
+## [4.1.2-beta.4] - 2026-12-09
+
+### Fixed
+- **Flex Share Modal Flicker & Motion Smoothness:** fixed single-frame backdrop opacity jumps and 3D flip snaps at open/close handoff in `flexCardMotion.ts`, replaced WebGL2 silhouette rendering with atomic GPU-composited DOM layers, aligned Pass 1/Pass 2 card bounds, kept blurred backdrop and editor chrome stable across morphs, deferred full-res palette sampling with caching, and removed expensive per-frame `filter: blur()` and inline bottom-sheet `backdrop-filter` passes on Android WebView.
+
 ## [4.1.2-beta.3] - 2026-12-05
 
 ### Changed & Removed
