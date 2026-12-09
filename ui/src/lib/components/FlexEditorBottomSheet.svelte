@@ -262,12 +262,11 @@
     onclick={(e) => e.stopPropagation()}
     class="fixed inset-x-0 bottom-0 z-[50] mx-auto flex max-h-[42dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-[26px]"
     style="
-      background: linear-gradient(180deg, rgba(24, 28, 42, 0.78), rgba(13, 16, 24, 0.90));
-      backdrop-filter: blur(28px) saturate(1.45) brightness(1.08);
-      -webkit-backdrop-filter: blur(28px) saturate(1.45) brightness(1.08);
+      background: linear-gradient(180deg, rgba(22, 26, 38, 0.94), rgba(12, 15, 22, 0.97));
       border-top: 1px solid rgba(255, 255, 255, 0.24);
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30), 0 -14px 36px rgba(0, 0, 0, 0.45);
       color: #f8fafc;
+      will-change: transform;
       transform: {sheetVisible ? `translate3d(0px, ${(dragOffsetY - keyboardInsetPx).toFixed(1)}px, 0)` : 'translate3d(0px, 100%, 0)'};
       transition: {isDragging || reducedMotion ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'};
       padding-bottom: max(0.75rem, var(--safe-bottom));

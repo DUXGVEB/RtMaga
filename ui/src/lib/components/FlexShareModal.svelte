@@ -1,3 +1,10 @@
+<script module lang="ts">
+  import type { FlexCardSurfacePalette } from "../flexCard";
+
+  const coverPaletteCache = new Map<string, FlexCardSurfacePalette>();
+  const MAX_COVER_PALETTE_CACHE = 32;
+</script>
+
 <script lang="ts">
   import { Check, Download, X } from "lucide-svelte";
   import { onDestroy, onMount, untrack } from "svelte";
@@ -28,7 +35,6 @@
     type FlexCardInfoBgMode,
     type FlexCardRenderPayload,
     type FlexCardStaticPreset,
-    type FlexCardSurfacePalette,
   } from "../flexCard";
   import {
     createDynamicIslandState,
@@ -213,6 +219,29 @@
   const isMorphing = $derived(!islandFrame.state.settled);
   const isCardInteractive = $derived(effectiveOpen && !isExporting && islandFrame.state.settled);
 
+  const proxyCardSurfaceRect = $derived.by<RectLike>(() => {
+    const r = islandFrame.pass1.proxyCardRect;
+    const ow = Math.max(1, previewDims.width);
+    const oh = Math.max(1, previewDims.height);
+    return {
+      left: r.left + r.width * (previewLayout.shadow.padLeft / ow),
+      top: r.top + r.height * (previewLayout.shadow.padTop / oh),
+      width: r.width * (previewLayout.cardRect.width / ow),
+      height: r.height * (previewLayout.cardRect.height / oh),
+    };
+  });
+
+  const proxyCardSurfaceRadiusPx = $derived(
+    Math.max(
+      4,
+      previewLayout.cardRect.radius *
+        Math.min(
+          proxyCardSurfaceRect.width / Math.max(1, previewLayout.cardRect.width),
+          proxyCardSurfaceRect.height / Math.max(1, previewLayout.cardRect.height)
+        )
+    )
+  );
+
   const previewFit = $derived(() => {
     const occupiedBottom = sheetMetrics.heightPx + sheetMetrics.keyboardInsetPx;
     if (occupiedBottom <= 0) return { liftY: 0, scale: 1 };
@@ -255,7 +284,7 @@
     }
   }
 
-  async function sampleCoverSurfaceTint(blob: Blob) {
+  async function sampleCoverSurfaceTint(blob: Blob, token?: string) {
     let bitmap: ImageBitmap | null = null;
     let scratch: HTMLCanvasElement | null = null;
     try {
@@ -270,7 +299,20 @@
       ctx.drawImage(bitmap, 0, 0, sampleSize, sampleSize);
       const data = ctx.getImageData(0, 0, sampleSize, sampleSize).data;
       if (destroyed) return;
-      surfacePalette = extractDarkSurfacePaletteFromRgba(data, sampleSize, sampleSize, activeAccentHex);
+      const nextPalette = extractDarkSurfacePaletteFromRgba(
+        data,
+        sampleSize,
+        sampleSize,
+        activeAccentHex
+      );
+      surfacePalette = nextPalette;
+      if (token) {
+        if (coverPaletteCache.size >= MAX_COVER_PALETTE_CACHE) {
+          const oldest = coverPaletteCache.keys().next().value;
+          if (oldest !== undefined) coverPaletteCache.delete(oldest);
+        }
+        coverPaletteCache.set(token, { ...nextPalette });
+      }
     } catch {
       // Keep default dark obsidian surface on decode failure.
     } finally {
@@ -350,7 +392,7 @@
       originalCoverBlob = blob;
       originalCoverBlobUrl = URL.createObjectURL(blob);
       coverError = false;
-      await sampleCoverSurfaceTint(blob);
+      await sampleCoverSurfaceTint(blob, token);
     } finally {
       if (coverFetchAbort === controller) coverFetchAbort = null;
       if (!destroyed) coverLoading = false;
@@ -359,8 +401,11 @@
 
   $effect(() => {
     const tok = coverToken;
+    const settledOpen = islandFrame.state.settled && effectiveOpen;
     untrack(() => {
-      if (tok && tok !== loadedCoverToken && !destroyed) void loadOriginalCover(tok);
+      if (tok && settledOpen && tok !== loadedCoverToken && !destroyed) {
+        void loadOriginalCover(tok);
+      }
     });
   });
 
@@ -710,7 +755,7 @@
   function tickIsland(now: number) {
     animRafId = null;
     if (destroyed) return;
-    const dt = animLastTime > 0 ? Math.max(0, (now - animLastTime) / 1000) : 1 / 60;
+    const dt = animLastTime > 0 ? Math.min(0.05, Math.max(0, (now - animLastTime) / 1000)) : 1 / 60;
     animLastTime = now;
 
     const target = effectiveOpen;
@@ -751,7 +796,7 @@
       return;
     }
     if (animRafId === null) {
-      animLastTime = performance.now();
+      animLastTime = 0;
       animRafId = requestAnimationFrame(tickIsland);
     }
   }
@@ -792,7 +837,9 @@
     } catch {
       // Ignore storage read errors.
     }
-    if (coverToken && coverToken !== loadedCoverToken) void loadOriginalCover(coverToken);
+    if (coverToken && coverPaletteCache.has(coverToken)) {
+      surfacePalette = { ...coverPaletteCache.get(coverToken)! };
+    }
 
     reducedMotion = prefersReducedMotion();
     animMounted = true;
@@ -872,9 +919,9 @@
     pillOpacity={islandFrame.pass1.pillOpacity}
     silhouetteOpacity={islandFrame.pass1.silhouetteOpacity}
     pillRect={islandFrame.pass1.pillRect}
-    proxyCardRect={islandFrame.pass1.proxyCardRect}
+    proxyCardRect={proxyCardSurfaceRect}
     sminKPx={islandFrame.pass1.sminKPx}
-    squircleRadiusPx={islandFrame.pass1.squircleRadiusPx}
+    squircleRadiusPx={proxyCardSurfaceRadiusPx}
     cardTiltZDeg={islandFrame.pass1.cardTiltZDeg}
     {viewportWidth}
     {viewportHeight}
@@ -916,7 +963,7 @@
           aria-label={ft.flexCardSaveImageBtn}
           class="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-full border px-6 text-xs font-bold shadow-lg transition-colors disabled:opacity-55 {saveSuccess
             ? 'border-emerald-500 bg-emerald-500 text-white'
-            : `border-white/20 bg-black/75 text-white ${isMorphing ? '' : 'backdrop-blur-md'}`}"
+            : 'border-white/20 bg-black/80 text-white'}"
         >
           {#if isExporting}
             <LatticeLoader size="xs" tone="inherit" inline />
@@ -975,8 +1022,11 @@
         disabled={isExporting}
         onclick={handleRequestClose}
         aria-label={ft.flexCardClose}
-        class="pointer-events-auto absolute -top-10 right-0 inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/55 text-white/90 transition-opacity disabled:opacity-45 {isMorphing ? '' : 'backdrop-blur-md'}"
-        style="opacity: {islandFrame.pass3.saveBarOpacity.toFixed(3)};"
+        class="pointer-events-auto absolute -top-10 right-0 inline-flex h-8 w-8 items-center justify-center rounded-full border border-white/20 bg-black/70 text-white/90 disabled:opacity-45"
+        style="
+          pointer-events: {islandFrame.pass3.saveSlideProgress > 0.7 && effectiveOpen ? 'auto' : 'none'};
+          opacity: {islandFrame.pass3.saveBarOpacity.toFixed(3)};
+        "
       >
         <X size={15} />
       </button>
@@ -989,8 +1039,8 @@
           transform-style: preserve-3d;
           visibility: {islandFrame.pass2.visible ? 'visible' : 'hidden'};
           transform-origin: {islandFrame.pass2.transformOriginCss};
-          transform: {islandFrame.pass2.transformCss || 'none'};
-          will-change: {isMorphing ? 'transform' : 'auto'};
+          transform: {islandFrame.pass2.transformCss || 'translate3d(0px, 0px, 0)'};
+          will-change: transform;
         "
       >
         <!-- Front Face (0deg) -->
@@ -1002,7 +1052,6 @@
             backface-visibility: hidden;
             -webkit-backface-visibility: hidden;
             transform: rotateY(0deg);
-            clip-path: {isMorphing ? islandFrame.pass2.squircleClipPathCss : 'none'};
           "
         >
           <!-- Pass 3: Isolated Interactive Flex Card Content -->
@@ -1017,6 +1066,7 @@
             retryCoverLabel={ft.flexCardRetryCover}
             bind:coverImgEl={previewCoverImgEl}
             editingMode={isCardInteractive}
+            showEditorChrome={!isExporting}
             {isMorphing}
             activeRegion={activeSheet === "color" ? "background" : activeSheet}
             addCommentHint={ft.flexCardAddCommentHint}
@@ -1103,7 +1153,6 @@
             backface-visibility: hidden;
             -webkit-backface-visibility: hidden;
             transform: rotateY(180deg);
-            clip-path: {isMorphing ? islandFrame.pass2.squircleClipPathCss : 'none'};
             background: linear-gradient(155deg, #161926 0%, #090b12 58%, #05070b 100%);
             border: 1px solid rgba(185, 210, 255, 0.28);
             box-shadow: inset 0 -3px 10px rgba(170, 200, 255, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.16);

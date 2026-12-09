@@ -902,7 +902,7 @@ export function computeFlipOpacity(flipDeg: number): number {
   return 0.5 + 0.5 * (1 - smoothstep(0, 90, flipDeg));
 }
 
-const SAVE_TUCKED_TRANSLATE_Y_PX = -56;
+const SAVE_TUCKED_TRANSLATE_Y_PX = -18;
 const PILL_FADE_MS = 120;
 
 export function createDynamicIslandState(initialOpen = false): DynamicIslandState {
@@ -1064,7 +1064,10 @@ export function stepDynamicIsland(
 
   if (modeChanged && nextMode === "open") {
     if (prev.handoffMode === "glass") {
-      glassElapsedMs = prev.glassReveal * DYNAMIC_ISLAND_SPEC.glassRevealDurationMs;
+      glassElapsedMs = Math.max(
+        prev.glassReveal * DYNAMIC_ISLAND_SPEC.glassRevealDurationMs,
+        invertEaseBalanced(prev.pFlip.value) * 340
+      );
       const resumedP = Math.max(prev.pX.value, prev.pW.value, prev.pH.value);
       phaseElapsedMs = Math.max(150, invertEaseBalanced(resumedP) * 540);
       pillFadeElapsedMs = PILL_FADE_MS;
@@ -1207,7 +1210,7 @@ export function stepDynamicIsland(
       pillFadeElapsedMs += dtMs;
       glassReveal = clamp(glassElapsedMs / DYNAMIC_ISLAND_SPEC.glassRevealDurationMs, 0, 1);
       pillOpacity = clamp(1 - pillFadeElapsedMs / PILL_FADE_MS, 0, 1);
-      pFlip = easeBalanced(clamp((phaseElapsedMs - 180) / 360, 0, 1));
+      pFlip = easeBalanced(clamp(glassElapsedMs / 340, 0, 1));
     } else {
       glassReveal = 0;
       pillOpacity = 1;
@@ -1284,9 +1287,11 @@ export function stepDynamicIsland(
     ? targetOpen
       ? 1
       : 0
-    : nextMode === "close" && closeStage === "retract-save"
-      ? 1
-      : clamp(pass2Visible ? pass2Opacity : silhouetteOpacity * 2, 0, 1);
+    : nextMode === "open"
+      ? easeBalanced(clamp(phaseElapsedMs / 360, 0, 1))
+      : closeStage === "retract-save"
+        ? 1
+        : 1 - easeBalanced(clamp(cardCloseElapsedMs / 440, 0, 1));
 
   const sx = curCardRect.width / Math.max(1, cardTargetRect.width);
   const sy = curCardRect.height / Math.max(1, cardTargetRect.height);
@@ -1310,12 +1315,12 @@ export function stepDynamicIsland(
     pass3 = {
       coverOpacity: allSettled ? 1 : coverT,
       headerOpacity: allSettled ? 1 : headerT,
-      headerBlurPx: allSettled ? 0 : cleanZero((1 - headerT) * 6),
+      headerBlurPx: 0,
       lowerOpacity: allSettled ? 1 : lowerT,
-      lowerBlurPx: allSettled ? 0 : cleanZero((1 - lowerT) * 7),
-      lowerTranslateYPx: allSettled ? 0 : cleanZero((1 - lowerT) * 8),
+      lowerBlurPx: 0,
+      lowerTranslateYPx: allSettled ? 0 : cleanZero((1 - lowerT) * 6),
       saveSlideProgress: allSettled ? 1 : pSave,
-      saveBarOpacity: allSettled ? 1 : clamp(pSave * 1.35, 0, 1),
+      saveBarOpacity: allSettled ? 1 : smoothstep(0.15, 0.95, pSave),
       saveBarTranslateYPx: allSettled ? 0 : cleanZero((1 - pSave) * SAVE_TUCKED_TRANSLATE_Y_PX),
     };
   } else {
@@ -1327,7 +1332,7 @@ export function stepDynamicIsland(
       lowerBlurPx: 0,
       lowerTranslateYPx: 0,
       saveSlideProgress: pSave,
-      saveBarOpacity: clamp(pSave * 1.35, 0, 1) * uiCutoffFactor,
+      saveBarOpacity: smoothstep(0.15, 1, pSave) * uiCutoffFactor,
       saveBarTranslateYPx: cleanZero((1 - pSave) * SAVE_TUCKED_TRANSLATE_Y_PX),
     };
   }

@@ -639,3 +639,67 @@ test("computeFlipOpacity and showcase open/close fade 0 -> 0.5 (back face) -> 1.
   assert.ok(lastSilhouetteOpacity <= 0.05, `close silhouette must fade toward 0 at Share button, got ${lastSilhouetteOpacity}`);
   assert.ok(closeMs >= 560 && closeMs <= 640, `close settle ${closeMs.toFixed(1)}ms outside 560..640ms`);
 });
+
+test("stepDynamicIsland maintains monotonic backdropOpacity, smooth handoff flipDeg, and zero per-frame Pass 3 blur", () => {
+  const anchor: RectLike = { left: 146, top: 625, width: 118, height: 44 };
+  const target: RectLike = { left: 46, top: 245, width: 320, height: 240 };
+  const vp = { width: 412, height: 820 };
+
+  let state = createDynamicIslandState(false);
+  let prevBackdrop = 0;
+  let handoffSeen = false;
+  let prevFlipDeg = 180;
+
+  for (let i = 1; i <= 80; i += 1) {
+    const res = stepDynamicIsland(state, true, 1 / 60, anchor, target, vp);
+    assert.ok(
+      res.backdropOpacity >= prevBackdrop - 1e-6,
+      `open backdropOpacity regressed from ${prevBackdrop} to ${res.backdropOpacity}`
+    );
+    assert.ok(
+      res.backdropOpacity - prevBackdrop <= 0.08,
+      `open backdropOpacity jumped by ${res.backdropOpacity - prevBackdrop}`
+    );
+    prevBackdrop = res.backdropOpacity;
+
+    assert.equal(res.pass3.headerBlurPx, 0, "open headerBlurPx must be 0");
+    assert.equal(res.pass3.lowerBlurPx, 0, "open lowerBlurPx must be 0");
+
+    if (res.pass2.visible) {
+      if (!handoffSeen) {
+        handoffSeen = true;
+        assert.equal(res.pass2.flipDeg, 180);
+      } else {
+        assert.ok(
+          Math.abs(prevFlipDeg - res.pass2.flipDeg) <= 15,
+          `open flipDeg snapped from ${prevFlipDeg} to ${res.pass2.flipDeg}`
+        );
+      }
+      prevFlipDeg = res.pass2.flipDeg;
+    }
+
+    state = res.state;
+    if (state.settled) break;
+  }
+  assert.equal(handoffSeen, true);
+
+  prevBackdrop = 1;
+  for (let i = 1; i <= 80; i += 1) {
+    const res = stepDynamicIsland(state, false, 1 / 60, anchor, target, vp);
+    assert.ok(
+      res.backdropOpacity <= prevBackdrop + 1e-6,
+      `close backdropOpacity increased from ${prevBackdrop} to ${res.backdropOpacity}`
+    );
+    assert.ok(
+      prevBackdrop - res.backdropOpacity <= 0.08,
+      `close backdropOpacity dropped by ${prevBackdrop - res.backdropOpacity}`
+    );
+    prevBackdrop = res.backdropOpacity;
+
+    assert.equal(res.pass3.headerBlurPx, 0, "close headerBlurPx must be 0");
+    assert.equal(res.pass3.lowerBlurPx, 0, "close lowerBlurPx must be 0");
+
+    state = res.state;
+    if (state.settled) break;
+  }
+});

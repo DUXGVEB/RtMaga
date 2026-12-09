@@ -31,6 +31,7 @@
     retryCoverLabel = "Retry Cover",
     coverImgEl = $bindable<HTMLImageElement | null>(null),
     editingMode = false,
+    showEditorChrome = false,
     isMorphing = false,
     activeRegion = null,
     addCommentHint = "Tap to add comment…",
@@ -56,6 +57,7 @@
     retryCoverLabel?: string;
     coverImgEl?: HTMLImageElement | null;
     editingMode?: boolean;
+    showEditorChrome?: boolean;
     isMorphing?: boolean;
     activeRegion?: "background" | "comment" | "tags" | "cover" | null;
     addCommentHint?: string;
@@ -72,6 +74,7 @@
     onCoverPlacementSwap?: (next: FlexCardCoverPlacement) => void;
   } = $props();
 
+  const editorChromeVisible = $derived(editingMode || showEditorChrome);
   const layout = $derived(
     computeFlexCardLayout(
       width,
@@ -335,12 +338,12 @@
   const coverOpacityStyle = $derived(pass3 ? `opacity: ${pass3.coverOpacity.toFixed(3)};` : "");
   const headerPass3Style = $derived(
     pass3
-      ? `opacity: ${pass3.headerOpacity.toFixed(3)};${pass3.headerBlurPx > 0.05 ? ` filter: blur(${pass3.headerBlurPx.toFixed(2)}px);` : ""}`
+      ? `opacity: ${pass3.headerOpacity.toFixed(3)};`
       : ""
   );
   const lowerPass3Style = $derived(
     pass3
-      ? `opacity: ${pass3.lowerOpacity.toFixed(3)};${pass3.lowerBlurPx > 0.05 ? ` filter: blur(${pass3.lowerBlurPx.toFixed(2)}px);` : ""} transform: translate3d(0px, ${pass3.lowerTranslateYPx.toFixed(2)}px, 0);`
+      ? `opacity: ${pass3.lowerOpacity.toFixed(3)}; transform: translate3d(0px, ${pass3.lowerTranslateYPx.toFixed(2)}px, 0);`
       : ""
   );
 </script>
@@ -376,6 +379,7 @@
       height: {layout.cardRect.height}px;
       border-radius: {layout.cardRect.radius}px;
       background-color: {palette.surfaceHex};
+      transition: background-color 220ms ease-out;
       box-shadow: {outerShadowCss};
       font-family: {FLEX_CARD_FONT_STACK};
       color: {ink.textPrimary};
@@ -383,29 +387,25 @@
   >
     <!-- Cover-derived 90% blur backdrop behind text/info area when Blur mode is active -->
     {#if resolved.infoBgMode === "blur" && coverUrl}
-      {#if isMorphing}
-        <div
-          aria-hidden="true"
-          data-flex-blur-backdrop
-          class="pointer-events-none absolute inset-0 z-0 h-full w-full"
-          style="background: radial-gradient(circle at 42% 40%, color-mix(in srgb, {palette.accentStart} 24%, {palette.surfaceHex}), {palette.surfaceHex});"
-        ></div>
-      {:else}
-        <img
-          src={coverUrl}
-          alt=""
-          aria-hidden="true"
-          crossorigin="anonymous"
-          draggable="false"
-          data-flex-blur-backdrop
-          class="pointer-events-none absolute inset-0 z-0 h-full w-full object-cover"
-          style="
-            object-position: {coverObjectPositionCss()};
-            filter: blur({layout.infoBgBlurPx}px);
-            transform: scale(1.26);
-          "
-        />
-      {/if}
+      <div
+        aria-hidden="true"
+        class="pointer-events-none absolute inset-0 z-0 h-full w-full"
+        style="background: radial-gradient(circle at 42% 40%, color-mix(in srgb, {palette.accentStart} 24%, {palette.surfaceHex}), {palette.surfaceHex});"
+      ></div>
+      <img
+        src={coverUrl}
+        alt=""
+        aria-hidden="true"
+        crossorigin="anonymous"
+        draggable="false"
+        data-flex-blur-backdrop
+        class="pointer-events-none absolute inset-0 z-0 h-full w-full object-cover"
+        style="
+          object-position: {coverObjectPositionCss()};
+          filter: blur({layout.infoBgBlurPx}px);
+          transform: scale(1.26) translateZ(0);
+        "
+      />
     {/if}
 
     <!-- Rule 1: High-Quality Original Cover Art (largest visual surface area, object-cover) -->
@@ -554,15 +554,15 @@
         <!-- Rule 3: High-contrast bold title clamped strictly to max 2 lines with Vietnamese diacritic headroom -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
-          class="relative shrink-0 {editingMode ? 'pointer-events-auto rounded-lg px-1 -mx-1' : ''}"
+          class="relative shrink-0 {editorChromeVisible ? 'rounded-lg px-1 -mx-1' : ''} {editingMode ? 'pointer-events-auto' : ''}"
           {...titleTap}
         >
-          {#if editingMode}
+          {#if editorChromeVisible}
             <span
               data-flex-layout-guide
               aria-hidden="true"
               class="pointer-events-none absolute inset-0 rounded-lg"
-              style="border: 1px solid {guideBorderColor}; filter: blur(1.2px);"
+              style="border: 1px solid {guideBorderColor}; opacity: {editingMode ? 1 : 0.45}; transition: opacity 180ms ease-out;"
             ></span>
           {/if}
           <h3
@@ -638,23 +638,23 @@
 
       <div class="flex min-h-0 flex-1 flex-col" style={lowerPass3Style}>
       <!-- Rule 5: Multi-line Wrapping Tags (max 3 lines) + "+{N}" Overflow Pill -->
-      {#if tagLayout.rows.length > 0 || editingMode}
+      {#if tagLayout.rows.length > 0 || editorChromeVisible}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
           data-flex-tags-container
           {...tagsTap}
-          class="relative flex shrink-0 flex-col overflow-hidden {editingMode ? 'pointer-events-auto cursor-pointer rounded-lg p-1 -m-1' : ''}"
+          class="relative flex shrink-0 flex-col overflow-hidden {editorChromeVisible ? 'rounded-lg p-1 -m-1' : ''} {editingMode ? 'pointer-events-auto cursor-pointer' : ''}"
           style="
             margin-top: {layout.tagTopGap}px;
             gap: {layout.tagGapY.toFixed(2)}px;
           "
         >
-          {#if editingMode}
+          {#if editorChromeVisible}
             <span
               data-flex-layout-guide
               aria-hidden="true"
               class="pointer-events-none absolute inset-0 rounded-lg"
-              style="border: 1px solid {activeRegion === 'tags' ? guideActiveBorderColor : guideBorderColor}; filter: blur(1.2px);"
+              style="border: 1px solid {activeRegion === 'tags' ? guideActiveBorderColor : guideBorderColor}; opacity: {editingMode ? 1 : 0.45}; transition: opacity 180ms ease-out;"
             ></span>
           {/if}
           {#if tagLayout.rows.length > 0}
@@ -697,7 +697,7 @@
       {/if}
 
       <!-- Rule 6: Bottom Review Block (avatar + optional fixed bold name + italic comment) -->
-      {#if resolved.personalNote.length > 0 || editingMode}
+      {#if resolved.personalNote.length > 0 || editorChromeVisible}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
           data-flex-review-block
@@ -711,12 +711,12 @@
             border: 1px solid {ink.reviewBorder};
           "
         >
-          {#if editingMode}
+          {#if editorChromeVisible}
             <span
               data-flex-layout-guide
               aria-hidden="true"
               class="pointer-events-none absolute inset-0"
-              style="border-radius: {layout.reviewRadius}px; border: 1px solid {activeRegion === 'comment' ? guideActiveBorderColor : guideBorderColor}; filter: blur(1.2px);"
+              style="border-radius: {layout.reviewRadius}px; border: 1px solid {activeRegion === 'comment' ? guideActiveBorderColor : guideBorderColor}; opacity: {editingMode ? 1 : 0.45}; transition: opacity 180ms ease-out;"
             ></span>
           {/if}
           <div
