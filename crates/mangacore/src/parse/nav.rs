@@ -75,7 +75,7 @@ pub fn extract_prev_next(doc: &Html, page_url: &Url, base: &Url) -> ChapterNav {
             a.value().attr("id").unwrap_or("")
         )
         .to_ascii_lowercase();
-        let text = clean_text(&a.text().collect::<String>()).to_ascii_lowercase();
+        let text = clean_text(&a.text().collect::<String>()).to_lowercase();
 
         if nav.next.is_none() && looks_like_next(&class_and_id, &text) {
             nav.next = Some(url.clone());
@@ -131,8 +131,25 @@ fn looks_like_next(class_id: &str, text: &str) -> bool {
         || text.contains("chương sau")
         || text.contains("chap tiếp")
         || text.contains("next chap")
+        || text.contains("next episode")
+        || text.contains("next chapter")
+        || text.contains("下一话")
+        || text.contains("下一話")
+        || text.contains("下一章")
+        || text.contains("下话")
+        || text.contains("下話")
+        || text.contains("下章")
+        || text.contains("次の話")
+        || text.contains("次話")
+        || text.contains("다음화")
+        || text.contains("다음 화")
+        || text.contains("다음회")
+        || text.contains("siguiente capítulo")
+        || text.contains("capítulo siguiente")
+        || text.contains("chapitre suivant")
         || text == "next"
         || text == "tiếp"
+        || text == "次へ"
 }
 
 fn looks_like_prev(class_id: &str, text: &str) -> bool {
@@ -145,7 +162,25 @@ fn looks_like_prev(class_id: &str, text: &str) -> bool {
         || text.contains("chap trước")
         || text.contains("chương trước")
         || text.contains("prev chap")
+        || text.contains("prev episode")
+        || text.contains("previous chapter")
+        || text.contains("previous episode")
+        || text.contains("上一话")
+        || text.contains("上一話")
+        || text.contains("上一章")
+        || text.contains("上话")
+        || text.contains("上話")
+        || text.contains("上章")
+        || text.contains("前の話")
+        || text.contains("前話")
+        || text.contains("이전화")
+        || text.contains("이전 화")
+        || text.contains("이전회")
+        || text.contains("anterior capítulo")
+        || text.contains("capítulo anterior")
+        || text.contains("chapitre précédent")
         || text == "prev"
         || text == "previous"
         || text == "trước"
+        || text == "前へ"
 }

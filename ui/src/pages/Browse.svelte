@@ -328,13 +328,7 @@
     const activeF = normalizeFilterQuery(
       filters ?? webFilterStore.getQuery(filterKeyFor(sourceId, targetUrl))
     );
-    if (
-      sourceId !== undefined &&
-      !targetUrl.includes("/the-loai/") &&
-      !targetUrl.includes("/trang-") &&
-      !targetUrl.includes("/genre/") &&
-      !targetUrl.includes("/genres/")
-    ) {
+    if (sourceId !== undefined && !isFilteredOrTagUrl(targetUrl)) {
       return loadFromSavedSource(
         sourceId,
         activeF.query ?? activeQuery,

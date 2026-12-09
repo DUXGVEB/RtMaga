@@ -162,6 +162,9 @@
     <div class="mt-1 flex w-full justify-center">
       <LinkInput />
     </div>
+    <p class="max-w-2xl px-4 text-center text-xs leading-relaxed" style="color: var(--text-muted);">
+      {t.publicSourceHint}
+    </p>
   </section>
 
   <!-- Unified Action Bar: Random + Import Manga (identical size/3D elevation) + Sort -->

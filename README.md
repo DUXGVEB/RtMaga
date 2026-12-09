@@ -13,7 +13,7 @@
 
 ## Features
 
-- **Universal Link & Multi-Source Discovery:** Paste any series, chapter, or catalog URL or search across saved sources with adaptive site profiles and offscreen Android WebView fallback.
+- **Universal Link & Multi-Source Discovery:** Paste a public series, chapter, or catalog URL or search across saved sources. A domain-agnostic extraction cascade learns site profiles, resolves lazy and script-embedded image paths (including relative CDN URLs), and uses an offscreen Android WebView fallback when static HTML is insufficient.
 - **Adaptive Mobile Reader:** Continuous Webtoon and horizontal spread modes (`1–8` pages, LTR/RTL), double-tap & pinch zoom, one-handed ergonomics, display cutout/IME safe-area handling, orientation lock, immersive system bars, and reading-progress notifications.
 - **On-Device AI Translation:** Bundled Tier 1 `PP-OCRv6_tiny` ONNX (XNNPACK/NNAPI) + ML Kit offline translation, plus optional user-downloaded Tier 2 `Qwen3-VL-2B` GGUF via native Android JNI (`llama.cpp` Vulkan/CPU) with instant unload and cache purge.
 - **Local Comics, Backups & Sharing:** Import offline archives/folders/PDFs/EPUBs, export/restore `.rtmaga` backups via Android SAF, import `.tachibk` backups, sync over local Wi-Fi (QR/PIN), and share rendered Manga Flex Cards via Android `MediaStore` / share sheet.
@@ -21,7 +21,7 @@
 
 ## Important Limitations
 
-- **Public Pages Only:** RtMaga cannot bypass paywalls, VIP coin gates, or DRM-encrypted image protection.
+- **Public Pages Only:** Public chapters are preferred and page images load automatically as you read. Login-required pages, paid/VIP chapters, verification walls, and DRM-protected image flows are treated as access gates; RtMaga does not bypass them.
 
 ## Downloads
 

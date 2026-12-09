@@ -9,9 +9,10 @@ use url::Url;
 
 use crate::model::PageImage;
 use crate::parse::dom::{
-    abs_url, image_candidates, is_declared_too_small, is_ignored_image_url, is_inside_chrome,
+    image_candidates, is_declared_too_small, is_ignored_image_url, is_inside_chrome,
     url_pattern_key,
 };
+use crate::resolver::{CandidateOrigin, RawImageCandidate, resolve_image_url, resolve_page_images};
 
 /// Minimum declared dimension (in pixels) for an image to be considered a manga page.
 const MIN_PAGE_DIMENSION_PX: u32 = 200;
@@ -38,6 +39,14 @@ static NEGATIVE_CONTAINER_RE: LazyLock<Regex> = LazyLock::new(|| {
 static SCRIPT_IMAGE_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"["'](https?:\\?/\\?/[^"'\s<>]+\.(?:jpe?g|png|webp|avif)(?:\?[^"'\s<>]*)?)["']"#)
         .expect("static regex is valid")
+});
+
+// Broader fallback used only after access-gate checks. Supports relative and protocol-relative paths.
+static SCRIPT_IMAGE_CANDIDATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)["']([^"'\s<>]{1,768}\.(?:jpe?g|png|webp|avif|gif|bmp|heic|heif|jxl)(?:[?#][^"'\s<>]*)?)["']"#,
+    )
+    .expect("static script image candidate regex is valid")
 });
 
 #[derive(Debug)]
@@ -190,29 +199,108 @@ fn element_semantic_bonus(el: ElementRef<'_>) -> i64 {
 }
 
 fn extract_from_scripts(doc: &Html, page_url: &Url, base: &Url) -> Vec<PageImage> {
-    let mut groups: BTreeMap<String, Vec<Url>> = BTreeMap::new();
+    extract_script_candidates_with_regex(doc, page_url, base, &SCRIPT_IMAGE_URL_RE)
+}
+
+/// Extracts a best-effort ordered page list from quoted image URLs in inline scripts.
+///
+/// This broader variant also resolves relative paths (`../pages/001.webp`) and
+/// protocol-relative CDN paths (`//cdn.example/...`). Call it only after access-gate
+/// classification so unrelated login or purchase pages are not treated as readable chapters.
+#[must_use]
+pub fn extract_script_embedded_images(doc: &Html, page_url: &Url, base: &Url) -> Vec<PageImage> {
+    extract_script_candidates_with_regex(doc, page_url, base, &SCRIPT_IMAGE_CANDIDATE_RE)
+}
+
+fn extract_script_candidates_with_regex(
+    doc: &Html,
+    page_url: &Url,
+    base: &Url,
+    url_regex: &Regex,
+) -> Vec<PageImage> {
+    let mut groups: BTreeMap<String, Vec<RawImageCandidate>> = BTreeMap::new();
 
     for script in doc.select(&SCRIPT_SEL) {
         let body = script.text().collect::<String>();
-        for caps in SCRIPT_IMAGE_URL_RE.captures_iter(&body) {
-            let raw = caps[1].replace("\\/", "/");
-            if let Some(url) = abs_url(base, &raw)
-                && !is_ignored_image_url(&url)
-            {
-                let key = url_pattern_key(&url);
-                groups.entry(key).or_default().push(url);
+        for caps in url_regex.captures_iter(&body) {
+            let raw_url = caps[1].trim().to_owned();
+            let Some((url, _)) = resolve_image_url(base, &raw_url) else {
+                continue;
+            };
+            if is_ignored_image_url(&url) {
+                continue;
             }
+
+            let key = url_pattern_key(&url);
+            groups.entry(key).or_default().push(RawImageCandidate {
+                raw_url,
+                fallbacks: Vec::new(),
+                referer: page_url.clone(),
+                origin: CandidateOrigin::ScriptEmbedded,
+            });
         }
     }
 
     let Some(best_group) = groups.into_values().max_by_key(Vec::len) else {
         return Vec::new();
     };
+    resolve_page_images(best_group, base).pages
+}
 
-    let mut seen = HashSet::new();
-    best_group
-        .into_iter()
-        .filter(|u| seen.insert(u.as_str().to_owned()))
-        .map(|url| PageImage::simple(url, Vec::new(), page_url.clone()))
-        .collect()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_fallback_resolves_relative_protocol_relative_and_escaped_urls_in_order() {
+        let html = r#"
+            <html><body>
+              <script>
+                const chapterPages = [
+                  "/cdn/chapter-4/001.webp",
+                  "//reader.example.test/cdn/chapter-4/002.webp",
+                  "https:\/\/reader.example.test\/cdn\/chapter-4\/003.webp"
+                ];
+              </script>
+            </body></html>
+        "#;
+        let doc = Html::parse_document(html);
+        let page_url = Url::parse("https://reader.example.test/manga/demo/chapter-4/").unwrap();
+        let base = page_url.clone();
+
+        let pages = extract_script_embedded_images(&doc, &page_url, &base);
+        let urls: Vec<&str> = pages.iter().map(|page| page.url.as_str()).collect();
+
+        assert_eq!(
+            urls,
+            vec![
+                "https://reader.example.test/cdn/chapter-4/001.webp",
+                "https://reader.example.test/cdn/chapter-4/002.webp",
+                "https://reader.example.test/cdn/chapter-4/003.webp",
+            ]
+        );
+    }
+
+    #[test]
+    fn script_fallback_does_not_return_non_image_strings_or_ad_paths() {
+        let html = r#"
+            <html><body>
+              <script>
+                const chapterPages = [
+                  "/images/chapter-9/001.jpg",
+                  "/images/chapter-9/002.jpg",
+                  "/images/chapter-9/003.jpg",
+                  "/ads/banner.jpg",
+                  "/chapter/9"
+                ];
+              </script>
+            </body></html>
+        "#;
+        let doc = Html::parse_document(html);
+        let page_url = Url::parse("https://reader.example.test/manga/demo/chapter-9/").unwrap();
+        let pages = extract_script_embedded_images(&doc, &page_url, &page_url);
+
+        assert_eq!(pages.len(), 3);
+        assert!(pages.iter().all(|page| !page.url.path().contains("/ads/")));
+    }
 }

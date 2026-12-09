@@ -8,8 +8,9 @@ use scraper::{ElementRef, Html, Selector};
 use url::Url;
 
 use crate::ExtractionStrategyKind;
-use crate::detect::{PageInspectInput, SessionPresence, analyze_html_page};
-use crate::error::ScrapeError;
+use crate::detect::{AccessGateKind, PageInspectInput, SessionPresence, analyze_html_page};
+use crate::diagnostics::{SourceErrorCode, redact_url_for_diagnostics};
+use crate::error::{ClassifiedFailureDetail, ScrapeError};
 use crate::extract::{
     HtmlMinimumPolicy, extract_chapter_html_adaptive, extract_structured_chapter,
     extract_structured_manga,
@@ -42,17 +43,23 @@ static INPUT_NAME_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("input[name]").expect("valid static selector"));
 static CARD_GENRE_SEL: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse(
-        "a[href*='/genre/'], a[href*='/genres/'], a[href*='/the-loai/'], a[href*='/manga-genre/'], a[href*='/tag/'], a[href*='/tags/'], .genre, .genres a, .tag, .tags a, .list-tags a, .meta-tags a",
+        "a[href*='/genre/'], a[href*='/genres/'], a[href*='/the-loai/'], a[href*='/tim-truyen/'], a[href*='/manga-genre/'], a[href*='/fenlei/'], a[href*='/leibie/'], a[href*='/theme/'], a[href*='/genero/'], a[href*='/tag/'], a[href*='/tags/'], .genre, .genres a, .tag, .tags a, .list-tags a, .meta-tags a",
     )
     .expect("valid static selector")
 });
 static CARD_CHAPTER_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse(".chapter, .latest-chapter, .last-chapter, .epxs, .chapter-item a, .chap")
+    Selector::parse(".chapter, .latest-chapter, .last-chapter, .epxs, .chapter-item a, .chap, .latest, .newest, .ep, .episode, .chapter-title")
         .expect("valid static selector")
 });
 static CARD_TIME_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse("time, .time, .date, .post-on, .time-ago, .updated-at")
+    Selector::parse("time, .time, .date, .post-on, .time-ago, .updated-at, .update, .updated, .update-time, .release-date")
         .expect("valid static selector")
+});
+static CARD_TITLE_SEL: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(
+        "h2, h3, h4, .title, .name, .post-title, .tt, .book-title, .comic-title, figcaption",
+    )
+    .expect("valid static selector")
 });
 
 const NON_SERIES_PROMO_PREFIXES: &[&str] = &[
@@ -85,6 +92,28 @@ fn is_non_series_promo_path(path: &str) -> bool {
     NON_SERIES_PROMO_PREFIXES
         .iter()
         .any(|prefix| lower == *prefix || lower.starts_with(&format!("{prefix}/")))
+}
+
+fn generic_access_gate_error(gate: AccessGateKind, url: &Url, signals: &[String]) -> ScrapeError {
+    let code = match gate {
+        AccessGateKind::Verification => SourceErrorCode::VerificationRequired,
+        AccessGateKind::LoginRequired => SourceErrorCode::LoginRequired,
+        AccessGateKind::SessionExpired => SourceErrorCode::SessionExpired,
+        AccessGateKind::Paywall => SourceErrorCode::PaywallOrSubscriptionRequired,
+        AccessGateKind::GeoRestriction => SourceErrorCode::GeoRestriction,
+        AccessGateKind::DrmProtected => SourceErrorCode::DrmProtectedContent,
+        AccessGateKind::ExtractionNotPermitted => SourceErrorCode::ExtractionNotPermitted,
+    };
+    let safe_url = redact_url_for_diagnostics(url.as_str());
+    ScrapeError::classified(ClassifiedFailureDetail {
+        code,
+        url: safe_url.clone(),
+        host: url.host_str().map(str::to_owned),
+        status: Some(200),
+        stage: "access_gate_detection".to_owned(),
+        detail: format!("access gate detected ({code:?}) at {safe_url}"),
+        evidence: signals.to_vec(),
+    })
 }
 
 /// Generic heuristic manga source for websites without a dedicated adapter.
@@ -149,6 +178,18 @@ impl GenericSource {
     pub fn parse_chapter_html(html: &str, page_url: &Url) -> Result<Chapter, ScrapeError> {
         let doc = Html::parse_document(html);
         let base = effective_base_url(&doc, page_url);
+        let analysis = analyze_html_page(PageInspectInput {
+            submitted_url: page_url,
+            final_url: page_url,
+            status: 200,
+            content_type: Some("text/html"),
+            html,
+            doc: &doc,
+            session: SessionPresence::NoCookies,
+        });
+        if let Some(gate) = analysis.access_gate {
+            return Err(generic_access_gate_error(gate, page_url, &analysis.signals));
+        }
 
         if page_url.fragment() == Some("rtmaga-gallery")
             && let Some(gallery_ch) = parse_gallery_chapter(html, page_url, &base)
@@ -160,15 +201,6 @@ impl GenericSource {
             return Ok(structured.chapter);
         }
 
-        let analysis = analyze_html_page(PageInspectInput {
-            submitted_url: page_url,
-            final_url: page_url,
-            status: 200,
-            content_type: Some("text/html"),
-            html,
-            doc: &doc,
-            session: SessionPresence::NoCookies,
-        });
         let policy = if analysis.page_kind == UrlKind::ChapterPage && analysis.confidence >= 0.70 {
             HtmlMinimumPolicy::ConfidentChapterOneOrMore
         } else {
@@ -180,12 +212,19 @@ impl GenericSource {
             return Ok(chapter);
         }
 
-        let script_images = crate::parse::images::extract_chapter_images(&doc, page_url, &base);
+        let mut script_images = crate::parse::images::extract_chapter_images(&doc, page_url, &base);
         let min_needed = if policy == HtmlMinimumPolicy::ConfidentChapterOneOrMore {
             1
         } else {
             crate::parse::classify::MIN_CHAPTER_IMAGES
         };
+        if script_images.len() < min_needed {
+            let expanded =
+                crate::parse::images::extract_script_embedded_images(&doc, page_url, &base);
+            if expanded.len() > script_images.len() {
+                script_images = expanded;
+            }
+        }
         if script_images.len() >= min_needed {
             let nav = extract_prev_next(&doc, page_url, &base);
             let manga_url = extract_manga_url_from_chapter(&doc, page_url, &base);
@@ -269,6 +308,18 @@ impl GenericSource {
                 let is_taxonomy_path = [
                     "/genre/",
                     "/genres/",
+                    "/the-loai/",
+                    "/tim-truyen/",
+                    "/fenlei/",
+                    "/leibie/",
+                    "/sort/",
+                    "/label/",
+                    "/theme/",
+                    "/themes/",
+                    "/genero/",
+                    "/generos/",
+                    "/categorie/",
+                    "/kategori/",
                     "/tag/",
                     "/tags/",
                     "/category/",
@@ -309,7 +360,8 @@ impl GenericSource {
                 .or_else(|| {
                     let t = clean_text(&a.text().collect::<Vec<_>>().join(" "));
                     if t.is_empty() { None } else { Some(t) }
-                });
+                })
+                .or_else(|| extract_generic_card_title(card, &base, &url));
             let Some(title) = title else {
                 continue;
             };
@@ -533,7 +585,28 @@ impl Source for GenericSource {
 
     async fn resolve(&self, http: &HttpClient, url: &Url) -> Result<Resolved, ScrapeError> {
         let page = http.fetch_html(url).await?;
-        Self::resolve_html(http, &page.html, &page.final_url).await
+        match Self::resolve_html(http, &page.html, &page.final_url).await {
+            Ok(resolved) => Ok(resolved),
+            Err(err)
+                if matches!(err, ScrapeError::NotRecognized { .. })
+                    && crate::cms::is_root_landing_url(&page.final_url) =>
+            {
+                if let Some((cat, _)) = crate::cms::try_follow_landing_page_catalog(
+                    http,
+                    &page,
+                    &page.final_url,
+                    crate::cms::CmsKind::UniversalHeuristic,
+                    None,
+                    1,
+                )
+                .await
+                {
+                    return Ok(Resolved::Catalog(Box::new(cat)));
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn chapter(&self, http: &HttpClient, url: &Url) -> Result<Chapter, ScrapeError> {
@@ -567,7 +640,24 @@ pub fn discover_search_template(doc: &Html, base: &Url) -> Option<String> {
             };
             if matches!(
                 name.to_ascii_lowercase().as_str(),
-                "q" | "s" | "search" | "keyword" | "query" | "title"
+                "q" | "s"
+                    | "search"
+                    | "keyword"
+                    | "keywords"
+                    | "query"
+                    | "title"
+                    | "k"
+                    | "key"
+                    | "keys"
+                    | "kw"
+                    | "wd"
+                    | "word"
+                    | "searchkey"
+                    | "search_word"
+                    | "search_query"
+                    | "stx"
+                    | "name"
+                    | "term"
             ) {
                 let sep = if action_url.query().is_some() {
                     "&"
@@ -599,7 +689,18 @@ fn discover_category_links(doc: &Html, base: &Url, host: &str) -> Vec<NavLink> {
             "/genre/",
             "/genres/",
             "/the-loai/",
+            "/tim-truyen/",
             "/manga-genre/",
+            "/fenlei/",
+            "/leibie/",
+            "/sort/",
+            "/label/",
+            "/theme/",
+            "/themes/",
+            "/genero/",
+            "/generos/",
+            "/categorie/",
+            "/kategori/",
             "/tag/",
             "/tags/",
             "/category/",
@@ -616,7 +717,8 @@ fn discover_category_links(doc: &Html, base: &Url, host: &str) -> Vec<NavLink> {
             continue;
         }
         let label = clean_text(&a.text().collect::<String>());
-        if label.len() < 2 || label.len() > 36 {
+        let char_len = label.chars().count();
+        if !(1..=36).contains(&char_len) {
             continue;
         }
         if seen.insert(u.as_str().to_owned()) {
@@ -672,11 +774,50 @@ fn find_generic_card_ancestor(anchor: ElementRef<'_>) -> ElementRef<'_> {
     anchor
 }
 
+fn extract_generic_card_title(
+    card: ElementRef<'_>,
+    base: &Url,
+    target_url: &Url,
+) -> Option<String> {
+    let target_key = target_url.as_str().trim_end_matches('/');
+    for link in card.select(&CARD_LINK_SEL) {
+        let Some(href) = link.value().attr("href") else {
+            continue;
+        };
+        let Some(resolved) = abs_url(base, href) else {
+            continue;
+        };
+        if resolved.as_str().trim_end_matches('/') == target_key {
+            let txt = clean_text(&link.text().collect::<Vec<_>>().join(" "));
+            if !txt.is_empty() && txt.chars().count() <= 160 {
+                return Some(txt);
+            }
+            if let Some(t) = link
+                .value()
+                .attr("title")
+                .map(clean_text)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 160)
+            {
+                return Some(t);
+            }
+        }
+    }
+    card.select(&CARD_TITLE_SEL).find_map(|el| {
+        let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
+        if !txt.is_empty() && txt.chars().count() <= 160 {
+            Some(txt)
+        } else {
+            None
+        }
+    })
+}
+
 fn extract_generic_card_genres(card: ElementRef<'_>) -> Vec<String> {
     let mut genres = Vec::new();
     for el in card.select(&CARD_GENRE_SEL) {
         let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
-        if txt.len() < 2 || txt.len() > 36 {
+        let char_len = txt.chars().count();
+        if !(1..=36).contains(&char_len) {
             continue;
         }
         if txt.to_ascii_lowercase().starts_with("chap") {
@@ -698,7 +839,7 @@ fn extract_generic_card_genres(card: ElementRef<'_>) -> Vec<String> {
 fn extract_generic_card_latest_chapter(card: ElementRef<'_>) -> Option<String> {
     card.select(&CARD_CHAPTER_SEL).find_map(|el| {
         let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
-        if txt.is_empty() || txt.len() > 48 {
+        if txt.is_empty() || txt.chars().count() > 48 {
             None
         } else {
             Some(txt)
@@ -709,7 +850,7 @@ fn extract_generic_card_latest_chapter(card: ElementRef<'_>) -> Option<String> {
 fn extract_generic_card_updated_at(card: ElementRef<'_>) -> Option<String> {
     card.select(&CARD_TIME_SEL).find_map(|el| {
         let txt = clean_text(&el.text().collect::<Vec<_>>().join(" "));
-        if txt.is_empty() || txt.len() > 40 {
+        if txt.is_empty() || txt.chars().count() > 40 {
             None
         } else {
             Some(txt)
@@ -726,7 +867,18 @@ fn is_filtered_or_search_catalog_url(page_url: &Url, url_kind: UrlKind) -> bool 
         "/genre/",
         "/genres/",
         "/the-loai/",
+        "/tim-truyen/",
         "/manga-genre/",
+        "/fenlei/",
+        "/leibie/",
+        "/sort/",
+        "/label/",
+        "/theme/",
+        "/themes/",
+        "/genero/",
+        "/generos/",
+        "/categorie/",
+        "/kategori/",
         "/tag/",
         "/tags/",
         "/category/",

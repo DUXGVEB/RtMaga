@@ -398,6 +398,41 @@ impl Database {
             })
     }
 
+    /// Self-heals stale `browser_only` source kinds or missing `search_template` values after
+    /// successful catalog/structure discovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on SQLite failure.
+    pub(crate) async fn heal_saved_source_discovery(
+        &self,
+        id: i64,
+        upgraded_kind: Option<&str>,
+        discovered_search_template: Option<&str>,
+    ) -> Result<(), AppError> {
+        if upgraded_kind.is_none() && discovered_search_template.is_none() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE saved_source
+             SET source_kind = CASE
+                     WHEN source_kind = 'browser_only' AND ? IS NOT NULL THEN ?
+                     ELSE source_kind
+                 END,
+                 search_template = COALESCE(search_template, ?),
+                 updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(upgraded_kind)
+        .bind(upgraded_kind)
+        .bind(discovered_search_template)
+        .bind(now_unix_secs())
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     /// Deletes a saved source record by ID.
     ///
     /// # Errors

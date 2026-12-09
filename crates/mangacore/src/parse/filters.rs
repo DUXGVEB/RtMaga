@@ -32,9 +32,13 @@ static LINK_SEL: LazyLock<Selector> =
 
 static RELATIVE_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(\d+)\s*(giây|phút|giờ|tiếng|ngày|tuần|tháng|năm|sec|second|min|minute|hour|hr|day|week|month|year)s?",
+        r"(?i)(\d+)\s*(giây|phút|giờ|tiếng|ngày|tuần|tháng|năm|sec|second|min|minute|hour|hr|day|week|month|year|秒|分钟|分鐘|分|小时|小時|時間|天|日|週間|週|周|个月|個月|ヶ月|か月|月|年|초|분|시간|일|주|개월|달|년)s?",
     )
     .expect("valid relative time regex")
+});
+static CJK_YMD_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(\d{4})\s*(?:年|년)\s*(\d{1,2})\s*(?:月|월)\s*(\d{1,2})\s*(?:日|일)?")
+        .expect("valid cjk ymd regex")
 });
 static DMY_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b").expect("valid dmy regex")
@@ -480,20 +484,31 @@ pub fn extract_generic_filter_schema(
             }
         }
         Some(CmsKind::WpComics) => {
-            if schema.filter_endpoint.is_none()
-                && let Ok(u) = base.join("/tim-truyen-nang-cao")
-            {
-                schema.filter_endpoint = Some(u.into());
-            }
-            if schema.include_tag_param.is_none() {
-                schema.include_tag_param = Some("genres".to_owned());
-                schema.comma_joined_tags = true;
-            }
-            if schema.exclude_tag_param.is_none() {
-                schema.exclude_tag_param = Some("notgenres".to_owned());
-            }
-            if schema.min_chapters_param.is_none() {
-                schema.min_chapters_param = Some("minchapter".to_owned());
+            let has_advanced_filter = doc.select(&LINK_SEL).any(|a| {
+                a.value()
+                    .attr("href")
+                    .is_some_and(|h| h.to_ascii_lowercase().contains("tim-truyen-nang-cao"))
+            }) || doc.select(&FORM_SEL).any(|f| {
+                f.value()
+                    .attr("action")
+                    .is_some_and(|a| a.to_ascii_lowercase().contains("tim-truyen-nang-cao"))
+            });
+            if has_advanced_filter {
+                if schema.filter_endpoint.is_none()
+                    && let Ok(u) = base.join("/tim-truyen-nang-cao")
+                {
+                    schema.filter_endpoint = Some(u.into());
+                }
+                if schema.include_tag_param.is_none() {
+                    schema.include_tag_param = Some("genres".to_owned());
+                    schema.comma_joined_tags = true;
+                }
+                if schema.exclude_tag_param.is_none() {
+                    schema.exclude_tag_param = Some("notgenres".to_owned());
+                }
+                if schema.min_chapters_param.is_none() {
+                    schema.min_chapters_param = Some("minchapter".to_owned());
+                }
             }
         }
         _ => {}
@@ -520,12 +535,20 @@ pub fn extract_generic_filter_schema(
             "/genre/",
             "/genres/",
             "/the-loai/",
+            "/tim-truyen/",
             "/manga-genre/",
             "/tag/",
             "/tags/",
             "/category/",
             "/danh-muc/",
             "/fenlei/",
+            "/leibie/",
+            "/theme/",
+            "/themes/",
+            "/booklist/",
+            "/series-type/",
+            "/demographic/",
+            "/collection/",
             "/genero/",
             "/generos/",
             "/categorie/",
@@ -677,7 +700,7 @@ fn extract_checkbox_tags_from_form(
                     .map(|p| clean_text(&p.text().collect::<String>()))
             })
             .unwrap_or_else(|| val.to_owned());
-        if label.is_empty() || label.len() > 42 {
+        if label.is_empty() || label.chars().count() > 42 {
             continue;
         }
 
@@ -730,7 +753,7 @@ pub(crate) fn extract_select_axes(doc: &Html) -> Vec<FilterAxis> {
         for opt in sel_el.select(&OPTION_SEL) {
             let val = opt.value().attr("value").unwrap_or("").trim().to_owned();
             let label = clean_text(&opt.text().collect::<String>());
-            if label.is_empty() || label.len() > 48 {
+            if label.is_empty() || label.chars().count() > 48 {
                 continue;
             }
             if seen_vals.insert(val.clone()) {
@@ -826,11 +849,16 @@ fn ensure_default_madara_axes(axes: &mut Vec<FilterAxis>) {
 fn humanize_axis_key(raw: &str) -> String {
     let bare = raw.trim_end_matches("[]").trim_matches('_');
     match bare.to_ascii_lowercase().as_str() {
-        "status" | "tinh-trang" => "Status".to_owned(),
-        "sort" | "order" | "orderby" | "m_orderby" | "sap-xep" => "Sort".to_owned(),
+        "status" | "tinh-trang" | "state" | "end" | "finish" | "complete" => "Status".to_owned(),
+        "sort" | "order" | "orderby" | "m_orderby" | "sap-xep" | "sortby" | "order_by" => {
+            "Sort".to_owned()
+        }
         "country" | "quoc-gia" | "type" => "Type / Country".to_owned(),
-        "gender" | "doi-tuong" => "Target".to_owned(),
+        "gender" | "doi-tuong" | "demographic" | "audience" => "Target".to_owned(),
         "year" | "nam" | "release" => "Year".to_owned(),
+        "area" | "region" => "Region".to_owned(),
+        "lang" | "language" => "Language".to_owned(),
+        "cate" | "category" => "Category".to_owned(),
         other => {
             let mut chars = other.replace(['_', '-'], " ").chars().collect::<Vec<_>>();
             if let Some(first) = chars.first_mut() {
@@ -1013,6 +1041,14 @@ fn is_filtered_or_tag_url(url: &Url, schema: &SiteFilterSchema) -> bool {
         "/genre/",
         "/genres/",
         "/the-loai/",
+        "/tim-truyen/",
+        "/leibie/",
+        "/theme/",
+        "/themes/",
+        "/booklist/",
+        "/series-type/",
+        "/demographic/",
+        "/collection/",
         "/manga-genre/",
         "/tag/",
         "/tags/",
@@ -1123,7 +1159,7 @@ fn strip_managed_query_params(
     }
 }
 
-fn append_generic_page(url: &mut Url, kind: CmsKind, page_num: u32) {
+pub(crate) fn append_generic_page(url: &mut Url, kind: CmsKind, page_num: u32) {
     if page_num <= 1 {
         return;
     }
@@ -1396,6 +1432,8 @@ pub fn estimate_age_hours_from_label(raw: &str) -> Option<u64> {
         || lower.contains("今日")
         || lower.contains("今天")
         || lower.contains("刚刚")
+        || lower.contains("剛剛")
+        || lower.contains("たった今")
         || lower.contains("오늘")
         || lower.contains("방금")
     {
@@ -1413,18 +1451,28 @@ pub fn estimate_age_hours_from_label(raw: &str) -> Option<u64> {
         let num = caps.get(1)?.as_str().parse::<u64>().ok()?;
         let unit = caps.get(2)?.as_str();
         let hours = match unit {
-            "giây" | "sec" | "second" | "phút" | "min" | "minute" => 0,
-            "giờ" | "tiếng" | "hour" | "hr" => num,
-            "ngày" | "day" => num.saturating_mul(24),
-            "tuần" | "week" => num.saturating_mul(24 * 7),
-            "tháng" | "month" => num.saturating_mul(24 * 30),
-            "năm" | "year" => num.saturating_mul(24 * 365),
+            "giây" | "sec" | "second" | "phút" | "min" | "minute" | "秒" | "초" | "分钟"
+            | "分鐘" | "分" | "분" => 0,
+            "giờ" | "tiếng" | "hour" | "hr" | "小时" | "小時" | "時間" | "시간" => num,
+            "ngày" | "day" | "天" | "日" | "일" => num.saturating_mul(24),
+            "tuần" | "week" | "周" | "週" | "週間" | "주" => num.saturating_mul(24 * 7),
+            "tháng" | "month" | "个月" | "個月" | "ヶ月" | "か月" | "개월" | "달" | "月" => {
+                num.saturating_mul(24 * 30)
+            }
+            "năm" | "year" | "年" | "년" => num.saturating_mul(24 * 365),
             _ => return None,
         };
         return Some(hours);
     }
 
     let now_days = unix_days_now();
+    if let Some(caps) = CJK_YMD_DATE_RE.captures(&lower) {
+        let y = caps.get(1)?.as_str().parse::<i32>().ok()?;
+        let m = caps.get(2)?.as_str().parse::<u32>().ok()?;
+        let d = caps.get(3)?.as_str().parse::<u32>().ok()?;
+        let target_days = civil_to_days(y, m, d)?;
+        return Some(now_days.saturating_sub(target_days).saturating_mul(24));
+    }
     if let Some(caps) = DMY_DATE_RE.captures(&lower) {
         let d = caps.get(1)?.as_str().parse::<u32>().ok()?;
         let m = caps.get(2)?.as_str().parse::<u32>().ok()?;

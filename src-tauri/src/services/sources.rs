@@ -362,6 +362,16 @@ pub(crate) async fn get_web_filter_schema(
         }
         let mut discovered = view.filter_schema.clone();
         if let Ok(outcome) = detect_site_structure(state.registry.http(), &row.base_url).await {
+            if (row.source_kind == "browser_only" && outcome.kind != CmsKind::BrowserOnly)
+                || (row.search_template.is_none() && outcome.search_template.is_some())
+            {
+                let upgraded =
+                    (outcome.kind != CmsKind::BrowserOnly).then_some(outcome.kind.as_storage_str());
+                let _ = state
+                    .db
+                    .heal_saved_source_discovery(sid, upgraded, outcome.search_template.as_deref())
+                    .await;
+            }
             discovered = merge_filter_schemas(Some(&discovered), outcome.filter_schema);
         }
         if discovered.tags.is_empty()
@@ -433,7 +443,8 @@ pub(crate) async fn get_web_filter_schema(
 /// Returns [`AppError`] when the source does not exist or upstream resolution fails.
 #[expect(
     clippy::fn_params_excessive_bools,
-    reason = "force_refresh flag bypasses RAM CatalogCache on explicit user refresh"
+    clippy::too_many_lines,
+    reason = "force_refresh flag bypasses RAM CatalogCache and self-heals stale browser_only sources"
 )]
 pub(crate) async fn browse_saved_source(
     state: &Arc<AppState>,
@@ -540,6 +551,31 @@ pub(crate) async fn browse_saved_source(
         }
     };
 
+    if kind == CmsKind::BrowserOnly
+        || (row.search_template.is_none() && cat.search_url_template.is_some())
+    {
+        let upgraded_kind = if kind == CmsKind::BrowserOnly {
+            if cat
+                .search_url_template
+                .as_deref()
+                .is_some_and(|t| t.contains("/tim-truyen?keyword="))
+            {
+                Some(CmsKind::WpComics.as_storage_str())
+            } else {
+                Some(CmsKind::UniversalHeuristic.as_storage_str())
+            }
+        } else {
+            None
+        };
+        let search_tmpl = cat.search_url_template.clone();
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            let _ = db
+                .heal_saved_source_discovery(source_id, upgraded_kind, search_tmpl.as_deref())
+                .await;
+        });
+    }
+
     if cat.site_name.trim().is_empty() || cat.site_name == cat.site.as_storage_key() {
         cat.site_name.clone_from(&row.display_name);
     }
@@ -612,6 +648,7 @@ pub(crate) fn is_unfiltered_catalog_url(url: &Url) -> bool {
         "/tim-kiem",
         "/tim-truyen-nang-cao",
         "/the-loai/",
+        "/tim-truyen/",
         "/genre/",
         "/genres/",
         "/manga-genre/",
@@ -619,6 +656,14 @@ pub(crate) fn is_unfiltered_catalog_url(url: &Url) -> bool {
         "/tags/",
         "/category/",
         "/danh-muc/",
+        "/fenlei/",
+        "/leibie/",
+        "/theme/",
+        "/themes/",
+        "/genero/",
+        "/generos/",
+        "/categorie/",
+        "/kategori/",
         "/search",
     ]
     .iter()
@@ -896,7 +941,7 @@ async fn search_single_source(
             error: Some("invalid base url".to_owned()),
         };
     };
-    let kind = CmsKind::from_storage_str(&row.source_kind);
+    let mut kind = CmsKind::from_storage_str(&row.source_kind);
     let learned_profile = match base_url.host_str() {
         Some(h) => mangacore::ProfileStore::get_by_host(&state.profiles, h)
             .await
@@ -905,15 +950,45 @@ async fn search_single_source(
         None => None,
     };
     let http = state.registry.http().with_cancellation(cancel);
-    let fut = browse_or_search_with_profile(
-        &http,
-        learned_profile.as_ref(),
-        kind,
-        &base_url,
-        row.search_template.as_deref(),
-        Some(query),
-        1,
-    );
+    let mut effective_search_tmpl = row.search_template.clone();
+    let db = state.db.clone();
+    let fut = async move {
+        if kind == CmsKind::BrowserOnly
+            && effective_search_tmpl.is_none()
+            && learned_profile
+                .as_ref()
+                .and_then(|p| p.search_url_template.as_ref())
+                .is_none()
+            && let Ok(outcome) = detect_site_structure(&http, base_url.as_str()).await
+            && (outcome.kind != CmsKind::BrowserOnly || outcome.search_template.is_some())
+        {
+            let upgraded =
+                (outcome.kind != CmsKind::BrowserOnly).then_some(outcome.kind.as_storage_str());
+            let _ = db
+                .heal_saved_source_discovery(
+                    source_id,
+                    upgraded,
+                    outcome.search_template.as_deref(),
+                )
+                .await;
+            if outcome.kind != CmsKind::BrowserOnly {
+                kind = outcome.kind;
+            }
+            if effective_search_tmpl.is_none() {
+                effective_search_tmpl = outcome.search_template;
+            }
+        }
+        browse_or_search_with_profile(
+            &http,
+            learned_profile.as_ref(),
+            kind,
+            &base_url,
+            effective_search_tmpl.as_deref(),
+            Some(query),
+            1,
+        )
+        .await
+    };
 
     match tokio::time::timeout(MULTI_SEARCH_SOURCE_TIMEOUT, fut).await {
         Ok(Ok(cat)) => {

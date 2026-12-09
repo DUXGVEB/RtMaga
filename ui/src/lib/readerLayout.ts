@@ -140,7 +140,7 @@ export function computePageLoadMode(
     return pageIdx <= 1 ? "preload" : "unload";
   }
 
-  const clampedWindow = Math.max(2, Math.min(5, Math.round(windowSize) || 3));
+  const clampedWindow = Math.max(5, Math.min(8, Math.round(windowSize) || 6));
   const delta = pageIdx - focusedIdx;
 
   if (delta >= 0 && delta <= 1) {

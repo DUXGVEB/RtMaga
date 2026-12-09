@@ -188,6 +188,13 @@ pub fn analyze_html_page(ctx: PageInspectInput<'_>) -> PageAnalysis {
     }
 
     let imgs = extract_chapter_images(ctx.doc, ctx.final_url, &base);
+    // Keep script-embedded URLs useful for chapter classification, but do not let them hide
+    // a login/paywall page: only real visible DOM images count as proof of readable access.
+    let visible_dom_img_count = ctx
+        .doc
+        .select(&IMG_SEL)
+        .filter(|el| !is_hidden_or_chrome_subtree(*el))
+        .count();
     let chapters = extract_chapters(ctx.doc, &base);
     let nav = extract_prev_next(ctx.doc, ctx.final_url, &base);
     let reader_box = if ctx.doc.select(&READER_CONTAINER_SEL).next().is_some() {
@@ -207,7 +214,7 @@ pub fn analyze_html_page(ctx: PageInspectInput<'_>) -> PageAnalysis {
     let access_gate = detect_access_gate(
         ctx,
         &lower_html,
-        imgs.len(),
+        visible_dom_img_count,
         chapters.len(),
         state_script,
         &mut signals,
@@ -572,10 +579,7 @@ fn looks_like_paywall(
     chapter_count: usize,
     state_script: EmbeddedStatePresence,
 ) -> bool {
-    if img_count > 0 || chapter_count >= 2 || state_script == EmbeddedStatePresence::Present {
-        return false;
-    }
-    let markers = [
+    let explicit_chapter_gate_markers = [
         "chapter is locked",
         "this chapter requires a subscription",
         "unlock this chapter",
@@ -586,15 +590,38 @@ fn looks_like_paywall(
         "dành riêng cho thành viên vip",
         "vip only chapter",
         "subscribe to read",
-        "定期購読",
+        "购买章节",
+        "購買章節",
+        "付费章节",
+        "付費章節",
+        "开通vip",
+        "開通vip",
+        "充值阅读",
+        "유료 회차",
+        "결제 후 이용",
+        "코인으로 구매",
+        "소장권",
+        "대여권",
         "ポイントで購入",
         "コインで購入",
         "有料エピソード",
         "チケットで読む",
-        "待てば無料",
         "購入して読む",
     ];
-    markers.iter().any(|m| visible_main_lower.contains(m))
+    if explicit_chapter_gate_markers
+        .iter()
+        .any(|marker| visible_main_lower.contains(marker))
+    {
+        return true;
+    }
+
+    if img_count > 0 || chapter_count >= 2 || state_script == EmbeddedStatePresence::Present {
+        return false;
+    }
+    let weaker_markers = ["定期購読", "待てば無料"];
+    weaker_markers
+        .iter()
+        .any(|marker| visible_main_lower.contains(marker))
 }
 
 fn looks_like_geo_block(visible_main_lower: &str, img_count: usize, chapter_count: usize) -> bool {
@@ -608,6 +635,11 @@ fn looks_like_geo_block(visible_main_lower: &str, img_count: usize, chapter_coun
         "content is geo-blocked",
         "giới hạn tại quốc gia của bạn",
         "không khả dụng tại khu vực",
+        "当前地区暂不支持",
+        "您所在的地区无法访问",
+        "地區限制",
+        "해당 지역에서는 이용할 수 없",
+        "해외에서는 이용",
         "お住まいの地域では",
         "この地域では視聴できません",
         "日本国内からのみ",
@@ -640,6 +672,15 @@ fn looks_like_login_gate(
         || visible_main_lower.contains("login to read")
         || visible_main_lower.contains("đăng nhập để đọc")
         || visible_main_lower.contains("vui lòng đăng nhập")
+        || visible_main_lower.contains("请先登录")
+        || visible_main_lower.contains("请登录")
+        || visible_main_lower.contains("請先登入")
+        || visible_main_lower.contains("請登入")
+        || visible_main_lower.contains("登录后阅读")
+        || visible_main_lower.contains("登入後閱讀")
+        || visible_main_lower.contains("로그인 후 이용")
+        || visible_main_lower.contains("로그인이 필요")
+        || visible_main_lower.contains("로그인해 주세요")
         || visible_main_lower.contains("ログインしてください")
         || visible_main_lower.contains("ログインして読む")
         || visible_main_lower.contains("会員登録が必要");
@@ -693,6 +734,10 @@ fn classify_non_reader_card_grid(
     None
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "classifies comic page kind across multilingual DOM/URL signals"
+)]
 fn classify_comic_page_kind(
     s: &ComicSignalsInput<'_>,
     signals: &mut Vec<String>,
@@ -746,16 +791,32 @@ fn classify_comic_page_kind(
         || s.lower_html.contains("manhua")
         || s.lower_html.contains("webtoon")
         || s.lower_html.contains("comic")
+        || s.lower_html.contains("comics")
+        || s.lower_html.contains("graphic novel")
         || s.lower_html.contains("episode")
+        || s.lower_html.contains("truyện")
         || s.lower_html.contains("truyện tranh")
+        || s.lower_html.contains("chương")
         || s.lower_html.contains("chap ")
         || s.lower_html.contains("漫画")
+        || s.lower_html.contains("漫畫")
+        || s.lower_html.contains("国漫")
+        || s.lower_html.contains("國漫")
+        || s.lower_html.contains("韩漫")
+        || s.lower_html.contains("韓漫")
+        || s.lower_html.contains("日漫")
+        || s.lower_html.contains("条漫")
+        || s.lower_html.contains("條漫")
+        || s.lower_html.contains("连载")
         || s.lower_html.contains("マンガ")
         || s.lower_html.contains("コミック")
         || s.lower_html.contains("連載")
         || s.lower_html.contains("単行本")
         || s.lower_html.contains("만화")
-        || s.lower_html.contains("웹툰");
+        || s.lower_html.contains("웹툰")
+        || s.lower_html.contains("코믹")
+        || s.lower_html.contains("연재")
+        || s.lower_html.contains("무료만화");
 
     let has_spa_markers = s.js_shell
         || s.lower_html.contains("__next_data__")
@@ -897,6 +958,37 @@ mod tests {
             Some(AccessGateKind::Paywall),
             "chrome/script/modal VIP text must not trigger paywall"
         );
+    }
+
+    #[test]
+    fn script_embedded_pages_and_preview_images_do_not_mask_explicit_paywall() {
+        let html = r#"
+            <html><body>
+              <main>
+                <p>This chapter requires a subscription to read.</p>
+                <img src="https://cdn.example.com/preview/001.jpg" />
+              </main>
+              <script>
+                window.pagePayload = [
+                  "https://cdn.example.com/chapter/001.jpg",
+                  "https://cdn.example.com/chapter/002.jpg",
+                  "https://cdn.example.com/chapter/003.jpg"
+                ];
+              </script>
+            </body></html>
+        "#;
+        let doc = Html::parse_document(html);
+        let url = Url::parse("https://example.com/manga/demo/chapter-1").unwrap();
+        let analysis = analyze_html_page(PageInspectInput {
+            submitted_url: &url,
+            final_url: &url,
+            status: 200,
+            content_type: Some("text/html"),
+            html,
+            doc: &doc,
+            session: SessionPresence::NoCookies,
+        });
+        assert_eq!(analysis.access_gate, Some(AccessGateKind::Paywall));
     }
 
     #[test]

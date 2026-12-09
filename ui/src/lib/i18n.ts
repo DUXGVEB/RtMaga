@@ -38,6 +38,7 @@ export interface Dictionary {
 
   // Link input
   linkPlaceholder: string;
+  publicSourceHint: string;
   fetching: string;
   open: string;
   openVerification: string;
@@ -295,6 +296,7 @@ const en: Dictionary = {
   noRecentTitle: "No recent manga yet",
 
   linkPlaceholder: "Paste manga/chapter URL or search by title...",
+  publicSourceHint: "Paste a public comic or chapter link. RtMaga detects page images and loads them automatically. Chapters requiring sign-in or payment are skipped.",
   fetching: "Fetching",
   open: "Open",
   openVerification: "Open verification window",
@@ -557,6 +559,7 @@ const vi: Dictionary = {
   noRecentTitle: "Chưa có truyện nào gần đây",
 
   linkPlaceholder: "Dán liên kết truyện/chương hoặc nhập tên để tìm...",
+  publicSourceHint: "Dán liên kết truyện hoặc chương công khai. RtMaga tự tìm và tải ảnh khi đọc; chương yêu cầu đăng nhập hoặc thanh toán sẽ bị bỏ qua.",
   fetching: "Đang tải",
   open: "Mở truyện",
   openVerification: "Mở cửa sổ để tự xác minh",
@@ -819,6 +822,7 @@ const zh: Dictionary = {
   noRecentTitle: "暂无阅读记录",
 
   linkPlaceholder: "粘贴漫画或章节链接",
+  publicSourceHint: "粘贴公开漫画或章节链接。RtMaga 会自动识别并加载页面图片；需要登录或付费的章节将跳过。",
   fetching: "获取中",
   open: "打开",
   openVerification: "打开验证窗口",
@@ -1072,6 +1076,7 @@ const ja: Dictionary = {
   noRecentTitle: "最近読んだ作品はありません",
 
   linkPlaceholder: "作品またはチャプターの URL を貼り付け",
+  publicSourceHint: "公開中の作品またはチャプターのリンクを貼り付けてください。ページ画像を自動検出して読み込みます。ログインや支払いが必要な話はスキップします。",
   fetching: "取得中",
   open: "開く",
   openVerification: "認証ウィンドウを開く",
@@ -1330,6 +1335,7 @@ const ru: Dictionary = {
   noRecentTitle: "Недавней манги пока нет",
 
   linkPlaceholder: "Вставьте ссылку на мангу или главу",
+  publicSourceHint: "Вставьте ссылку на общедоступную мангу или главу. RtMaga автоматически найдёт и загрузит изображения страниц. Главы с обязательным входом или оплатой пропускаются.",
   fetching: "Загрузка",
   open: "Открыть",
   openVerification: "Открыть окно проверки",
@@ -1589,6 +1595,7 @@ const ko: Dictionary = {
   noRecentTitle: "최근 읽은 만화가 없습니다",
 
   linkPlaceholder: "만화 또는 챕터 URL 붙여넣기",
+  publicSourceHint: "공개 만화 또는 챕터 링크를 붙여넣으세요. 페이지 이미지를 자동으로 찾아 불러오며, 로그인이나 결제가 필요한 챕터는 건너뜁니다.",
   fetching: "불러오는 중",
   open: "열기",
   openVerification: "인증 창 열기",
@@ -1846,6 +1853,7 @@ const th: Dictionary = {
   noRecentTitle: "ยังไม่มีประวัติการอ่าน",
 
   linkPlaceholder: "วางลิงก์มังงะหรือลิงก์ตอน",
+  publicSourceHint: "วางลิงก์การ์ตูนหรือตอนที่เปิดให้อ่านสาธารณะ RtMaga จะค้นหาและโหลดภาพหน้าให้อัตโนมัติ โดยข้ามตอนที่ต้องเข้าสู่ระบบหรือชำระเงิน",
   fetching: "กำลังดึงข้อมูล",
   open: "เปิดอ่าน",
   openVerification: "เปิดหน้าต่างยืนยันตัวตน",

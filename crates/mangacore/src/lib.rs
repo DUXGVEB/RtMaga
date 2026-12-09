@@ -36,7 +36,8 @@ pub use adaptive::{AdaptiveSourceEngine, CANVAS_CACHE_SCHEME_PREFIX, canvas_page
 pub use cms::{
     CmsKind, SiteDetectionOutcome, SiteReachability, TRUYENQQ_MIRROR_URLS, browse_or_filter_cms,
     browse_or_search_cms, browse_or_search_with_profile, detect_cms_from_html,
-    detect_site_structure, fetch_madara_chapters_ajax, is_truyenqq_host, normalize_source_root,
+    detect_site_structure, discover_landing_catalog_candidates, fetch_madara_chapters_ajax,
+    is_root_landing_url, is_truyenqq_host, normalize_source_root,
 };
 pub use descramble::{
     DescrambledImage, decode_hex_key, descramble_image, invert_permutation,

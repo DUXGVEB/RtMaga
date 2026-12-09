@@ -28,7 +28,8 @@ static PAGINATION_LINKS_SEL: LazyLock<Selector> = LazyLock::new(|| {
          a.page-numbers[href], .nav-links a[href], .pager a[href], ul.pager a[href], \
          nav[aria-label*='page' i] a[href], nav[aria-label*='pagination' i] a[href], \
          .paging a[href], .pagenav a[href], a[href*='/trang-'], a[href*='/page/'], \
-         a[href*='?page='], a[href*='&page='], a[href*='?paged='], a[href*='&paged=']",
+         a[href*='?page='], a[href*='&page='], a[href*='?paged='], a[href*='&paged='], \
+         a[href*='?p='], a[href*='&p='], a[href*='?pg='], a[href*='&pg=']",
     )
     .expect("valid selector")
 });
@@ -42,7 +43,7 @@ static PATH_PAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
 static DIGITS_ONLY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{1,5}$").expect("valid digits regex"));
 
-const PAGE_QUERY_KEYS: [&str; 4] = ["page", "paged", "trang", "p"];
+const PAGE_QUERY_KEYS: [&str; 5] = ["page", "paged", "trang", "p", "pg"];
 
 /// Extracts page number from a URL's path (`/trang-2.html`, `/page/2/`) or query (`?page=2`).
 #[must_use]
@@ -187,10 +188,10 @@ pub fn extract_universal_pagination(
             continue;
         }
 
-        let label = clean_text(&a.text().collect::<String>()).to_ascii_lowercase();
+        let label = clean_text(&a.text().collect::<String>()).to_lowercase();
         let rel = a.value().attr("rel").unwrap_or("").to_ascii_lowercase();
         let cls = a.value().attr("class").unwrap_or("").to_ascii_lowercase();
-        let title_attr = a.value().attr("title").unwrap_or("").to_ascii_lowercase();
+        let title_attr = a.value().attr("title").unwrap_or("").to_lowercase();
 
         let num_from_url = extract_page_number_from_url(&resolved);
         let num_from_label = DIGITS_ONLY_RE
@@ -221,9 +222,40 @@ pub fn extract_universal_pagination(
                 || cls.contains("next")
                 || title_attr.contains("next")
                 || title_attr.contains("trang sau")
+                || title_attr.contains("下一页")
+                || title_attr.contains("下一頁")
+                || title_attr.contains("次へ")
+                || title_attr.contains("다음")
                 || matches!(
                     label.as_str(),
-                    "next" | "next ›" | "next »" | "›" | ">" | "trang sau" | "sau" | "tiếp"
+                    "next"
+                        | "next page"
+                        | "next ›"
+                        | "next »"
+                        | "›"
+                        | ">"
+                        | "»"
+                        | "trang sau"
+                        | "sau"
+                        | "tiếp"
+                        | "下一页"
+                        | "下一頁"
+                        | "下页"
+                        | "下頁"
+                        | "后一页"
+                        | "後一頁"
+                        | "次へ"
+                        | "次のページ"
+                        | "次ページ"
+                        | "次"
+                        | "つぎへ"
+                        | "다음"
+                        | "다음 페이지"
+                        | "다음페이지"
+                        | "다음으로"
+                        | "siguiente"
+                        | "suivant"
+                        | "далее"
                 ))
         {
             next_url = Some(resolved.clone());
@@ -237,9 +269,41 @@ pub fn extract_universal_pagination(
                 || cls.contains("prev")
                 || title_attr.contains("prev")
                 || title_attr.contains("trang trước")
+                || title_attr.contains("上一页")
+                || title_attr.contains("上一頁")
+                || title_attr.contains("前へ")
+                || title_attr.contains("이전")
                 || matches!(
                     label.as_str(),
-                    "prev" | "previous" | "‹ prev" | "« prev" | "‹" | "<" | "trang trước" | "trước"
+                    "prev"
+                        | "previous"
+                        | "prev page"
+                        | "previous page"
+                        | "‹ prev"
+                        | "« prev"
+                        | "‹"
+                        | "<"
+                        | "«"
+                        | "trang trước"
+                        | "trước"
+                        | "上一页"
+                        | "上一頁"
+                        | "上页"
+                        | "上頁"
+                        | "前一页"
+                        | "前一頁"
+                        | "前へ"
+                        | "前のページ"
+                        | "前ページ"
+                        | "前"
+                        | "まえへ"
+                        | "이전"
+                        | "이전 페이지"
+                        | "이전페이지"
+                        | "이전으로"
+                        | "anterior"
+                        | "précédent"
+                        | "назад"
                 ))
         {
             prev_url = Some(resolved);

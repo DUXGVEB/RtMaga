@@ -8,9 +8,18 @@ import {
 import {
   clampZoomPan,
   computeAnchoredZoom,
+  computePageLoadMode,
   computeVerticalSpeedMultiplier,
   detectWebtoonFromDimensions,
 } from "../src/lib/readerLayout.ts";
+
+test("computePageLoadMode honors the configured 5..8 image preload window", () => {
+  assert.equal(computePageLoadMode(6, 0, 6, true), "preload");
+  assert.equal(computePageLoadMode(8, 0, 8, true), "preload");
+  assert.equal(computePageLoadMode(9, 0, 8, true), "idle");
+  assert.equal(computePageLoadMode(14, 0, 8, true), "unload");
+  assert.equal(computePageLoadMode(5, 0, 2, true), "preload", "window is clamped to the supported minimum");
+});
 
 test("computeAnchoredZoom keeps exact clicked pixel anchored under pointer", () => {
   const vpW = 1000;

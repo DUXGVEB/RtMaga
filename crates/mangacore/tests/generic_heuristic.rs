@@ -171,6 +171,50 @@ fn generic_extracts_script_embedded_images() {
 }
 
 #[test]
+fn generic_refuses_script_image_lists_behind_payment_or_login_gates() {
+    let paywall_url = Url::parse("https://example.net/series/chap-8").unwrap();
+    let paywall_html = r#"
+        <html><body>
+          <main><p>This chapter requires a subscription to read.</p></main>
+          <script>
+            window.pagePayload = [
+              "https://cdn.example.net/images/chapter-8/001.jpg",
+              "https://cdn.example.net/images/chapter-8/002.jpg",
+              "https://cdn.example.net/images/chapter-8/003.jpg"
+            ];
+          </script>
+        </body></html>
+    "#;
+    let paywall_error = GenericSource::parse_chapter_html(paywall_html, &paywall_url).unwrap_err();
+    assert_eq!(
+        paywall_error.error_code(),
+        mangacore::SourceErrorCode::PaywallOrSubscriptionRequired
+    );
+
+    let login_url = Url::parse("https://example.net/series/chap-9").unwrap();
+    let login_html = r#"
+        <html><body>
+          <main>
+            <p>Please log in to continue reading.</p>
+            <form><input type="password" name="password" /></form>
+          </main>
+          <script>
+            window.pagePayload = [
+              "https://cdn.example.net/images/chapter-9/001.jpg",
+              "https://cdn.example.net/images/chapter-9/002.jpg",
+              "https://cdn.example.net/images/chapter-9/003.jpg"
+            ];
+          </script>
+        </body></html>
+    "#;
+    let login_error = GenericSource::parse_chapter_html(login_html, &login_url).unwrap_err();
+    assert_eq!(
+        login_error.error_code(),
+        mangacore::SourceErrorCode::LoginRequired
+    );
+}
+
+#[test]
 fn generic_parses_common_cms_layout_with_fallback_mirrors() {
     let manga_url = Url::parse("https://example.org/series/dawn-horizon-100").unwrap();
     let manga = GenericSource::parse_manga_html(CMS_LAYOUT_MANGA_HTML, &manga_url).unwrap();

@@ -279,3 +279,183 @@ fn classifies_user_inputs_and_computes_similarity_and_mirror_override() {
         "https://new-mirror.example/manga/star-forge?lang=en"
     );
 }
+
+#[test]
+fn landing_page_catalog_discovery_ranks_primary_cta_and_rejects_non_comic_sites() {
+    use mangacore::{discover_landing_catalog_candidates, is_root_landing_url};
+
+    let root_url = Url::parse("https://landing-demo.example/").unwrap();
+    assert!(is_root_landing_url(&root_url));
+    assert!(is_root_landing_url(
+        &Url::parse("https://landing-demo.example/?page=2").unwrap()
+    ));
+    assert!(!is_root_landing_url(
+        &Url::parse("https://landing-demo.example/truyen-tranh-moi").unwrap()
+    ));
+
+    let splash_html = r#"<html><body>
+      <section class="backhome">
+        <h1>COMIC PORTAL CHÍNH THỨC</h1>
+        <a href="https://landing-demo.example/truyen-tranh-moi" class="button-primary"><span>ĐỌC NGAY</span></a>
+        <a href="https://landing-demo.example/tim-truyen/manhwa" class="button-secondary">Manhwa</a>
+        <a href="https://facebook.com/comicportal" class="button-primary">Facebook</a>
+      </section>
+      <footer><a href="https://landing-demo.example/review">Review</a></footer>
+    </body></html>"#;
+    let doc = Html::parse_document(splash_html);
+    let candidates = discover_landing_catalog_candidates(&doc, &root_url);
+    assert_eq!(
+        candidates.first().map(Url::as_str),
+        Some("https://landing-demo.example/truyen-tranh-moi")
+    );
+    assert!(!candidates.iter().any(|u| u.as_str().contains("facebook")));
+    assert!(!candidates.iter().any(|u| u.path().contains("review")));
+
+    let company_html = r#"<html><body>
+      <h1>Acme Cloud</h1>
+      <a href="https://acme.example/about" class="button-primary">About Us</a>
+      <a href="https://acme.example/pricing" class="button-secondary">Pricing</a>
+    </body></html>"#;
+    let company_url = Url::parse("https://acme.example/").unwrap();
+    let company_doc = Html::parse_document(company_html);
+    assert_eq!(
+        discover_landing_catalog_candidates(&company_doc, &company_url),
+        Vec::<url::Url>::new()
+    );
+}
+
+#[test]
+fn wpcomics_filter_schema_avoids_forced_404_endpoint_when_absent() {
+    use mangacore::build_filtered_catalog_url;
+
+    let base = Url::parse("https://wpcomics-demo.example/").unwrap();
+    let html_no_adv = r#"<html><body>
+      <div class="ModuleContent"><div class="items">
+        <div class="item"><a href="/truyen-tranh/alpha"><img src="/a.jpg"/></a></div>
+        <div class="item"><a href="/truyen-tranh/beta"><img src="/b.jpg"/></a></div>
+        <div class="item"><a href="/truyen-tranh/gamma"><img src="/c.jpg"/></a></div>
+      </div></div>
+      <nav>
+        <a href="/tim-truyen/action-95">Action</a>
+        <a href="/tim-truyen/comedy-99">Comedy</a>
+      </nav>
+    </body></html>"#;
+    let doc_no_adv = Html::parse_document(html_no_adv);
+    let schema = extract_generic_filter_schema(&doc_no_adv, &base, Some(CmsKind::WpComics));
+    assert!(schema.filter_endpoint.is_none());
+    assert!(schema.include_tag_param.is_none());
+    assert!(schema.tags.iter().any(|t| t.id == "action-95"));
+
+    let single_tag = CatalogFilterQuery {
+        include_tags: vec!["action-95".to_owned()],
+        ..CatalogFilterQuery::default()
+    };
+    let (routed, mask) = build_filtered_catalog_url(
+        &base,
+        None,
+        CmsKind::WpComics,
+        None,
+        None,
+        &schema,
+        &single_tag,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        routed.as_str(),
+        "https://wpcomics-demo.example/tim-truyen/action-95"
+    );
+    assert!(!mask.include_tags);
+
+    let html_with_adv = r#"<html><body>
+      <a href="/tim-truyen-nang-cao">Tìm nâng cao</a>
+    </body></html>"#;
+    let doc_with_adv = Html::parse_document(html_with_adv);
+    let adv_schema = extract_generic_filter_schema(&doc_with_adv, &base, Some(CmsKind::WpComics));
+    assert_eq!(
+        adv_schema.filter_endpoint.as_deref(),
+        Some("https://wpcomics-demo.example/tim-truyen-nang-cao")
+    );
+    assert_eq!(adv_schema.include_tag_param.as_deref(), Some("genres"));
+}
+
+#[test]
+fn multilingual_landing_catalog_pagination_nav_and_time_parsing_work() {
+    use mangacore::parse::nav::extract_prev_next;
+    use mangacore::source::generic::{GenericSource, discover_search_template};
+    use mangacore::{UrlKind, discover_landing_catalog_candidates, estimate_age_hours_from_label};
+
+    for (root_str, html, expected) in [
+        (
+            "https://zh-demo.example/",
+            r#"<html><body><a href="/shuku" class="button-primary">立即阅读</a></body></html>"#,
+            "https://zh-demo.example/shuku",
+        ),
+        (
+            "https://ja-demo.example/",
+            r#"<html><body><a href="/works" class="btn-primary">作品一覧</a></body></html>"#,
+            "https://ja-demo.example/works",
+        ),
+        (
+            "https://ko-demo.example/",
+            r#"<html><body><a href="/webtoon" class="cta">바로보기</a></body></html>"#,
+            "https://ko-demo.example/webtoon",
+        ),
+        (
+            "https://en-demo.example/en/",
+            r#"<html><body><a href="/en/manga" class="button-primary">Read Now</a></body></html>"#,
+            "https://en-demo.example/en/manga",
+        ),
+    ] {
+        let u = Url::parse(root_str).unwrap();
+        let d = Html::parse_document(html);
+        let cands = discover_landing_catalog_candidates(&d, &u);
+        assert_eq!(cands.first().map(Url::as_str), Some(expected));
+    }
+
+    let cjk_catalog_html = r#"<html><body>
+      <form action="/search" method="get"><input type="text" name="wd" /></form>
+      <div class="manga-card"><a href="/comic/1"><img src="/1.jpg" alt="" /></a><h3>星辰变</h3></div>
+      <div class="manga-card"><a href="/comic/2"><img src="/2.jpg" alt="" /></a><h3>斗破苍穹</h3></div>
+      <div class="manga-card"><a href="/comic/3"><img src="/3.jpg" alt="" /></a><h3>武动乾坤</h3></div>
+      <div class="manga-card"><a href="/comic/4"><img src="/4.jpg" alt="" /></a><h3>完美世界</h3></div>
+      <div class="pagination"><a href="/list?p=2">下一页</a></div>
+    </body></html>"#;
+    let cat_url = Url::parse("https://zh-demo.example/list").unwrap();
+    let cat = GenericSource::parse_catalog_html(cjk_catalog_html, &cat_url, UrlKind::CatalogPage)
+        .expect("CJK catalog cards with sibling h3 titles must parse");
+    assert_eq!(cat.entries.len(), 4);
+    assert_eq!(cat.entries[0].title, "星辰变");
+    assert_eq!(
+        cat.pagination.next_url.as_ref().map(Url::as_str),
+        Some("https://zh-demo.example/list?p=2")
+    );
+    let doc_cjk = Html::parse_document(cjk_catalog_html);
+    assert_eq!(
+        discover_search_template(&doc_cjk, &cat_url).as_deref(),
+        Some("https://zh-demo.example/search?wd={query}")
+    );
+
+    let ch_url = Url::parse("https://ja-demo.example/comic/1/ch-5").unwrap();
+    let ch_html = r#"<html><body>
+      <a href="/comic/1/ch-4">前の話</a>
+      <a href="/comic/1/ch-6">次の話</a>
+    </body></html>"#;
+    let ch_doc = Html::parse_document(ch_html);
+    let nav = extract_prev_next(&ch_doc, &ch_url, &ch_url);
+    assert_eq!(
+        nav.prev.as_ref().map(Url::as_str),
+        Some("https://ja-demo.example/comic/1/ch-4")
+    );
+    assert_eq!(
+        nav.next.as_ref().map(Url::as_str),
+        Some("https://ja-demo.example/comic/1/ch-6")
+    );
+
+    assert_eq!(estimate_age_hours_from_label("3小时前"), Some(3));
+    assert_eq!(estimate_age_hours_from_label("5時間前"), Some(5));
+    assert_eq!(estimate_age_hours_from_label("2일 전"), Some(48));
+    assert_eq!(estimate_age_hours_from_label("3 giờ trước"), Some(3));
+    assert_eq!(estimate_age_hours_from_label("4 hours ago"), Some(4));
+    assert!(estimate_age_hours_from_label("2026年12月08日").is_some());
+}

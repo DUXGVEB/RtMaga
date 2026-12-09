@@ -1462,3 +1462,132 @@ async fn url_adaptation_guards_tier0_tier3_xhr_extended_layers_stale_and_403_esc
 
     server.abort();
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end mock proxy test for landing-page catalog discovery and gate guard"
+)]
+async fn landing_splash_homepage_discovers_wpcomics_catalog_and_respects_gates() {
+    let splash_html = r#"<!DOCTYPE html><html><head><title>Portal</title></head><body>
+      <section class="backhome">
+        <h1>PORTAL CHÍNH THỨC</h1>
+        <a href="http://landing-portal.example/truyen-tranh-moi" class="button-primary"><span>ĐỌC NGAY</span></a>
+      </section>
+    </body></html>"#;
+    let catalog_p1 = r#"<!DOCTYPE html><html><head><title>Truyện Mới</title></head><body>
+      <nav><a href="/tim-truyen/action-95">Action</a></nav>
+      <div class="ModuleContent"><div class="items">
+        <div class="item"><a href="/truyen-tranh/alpha"><img src="/a.jpg"/></a><h3><a href="/truyen-tranh/alpha">Alpha</a></h3></div>
+        <div class="item"><a href="/truyen-tranh/beta"><img src="/b.jpg"/></a><h3><a href="/truyen-tranh/beta">Beta</a></h3></div>
+        <div class="item"><a href="/truyen-tranh/gamma"><img src="/c.jpg"/></a><h3><a href="/truyen-tranh/gamma">Gamma</a></h3></div>
+      </div></div>
+    </body></html>"#;
+    let catalog_p2 = r#"<!DOCTYPE html><html><head><title>Truyện Mới P2</title></head><body>
+      <div class="ModuleContent"><div class="items">
+        <div class="item"><a href="/truyen-tranh/delta"><img src="/d.jpg"/></a><h3><a href="/truyen-tranh/delta">Delta</a></h3></div>
+        <div class="item"><a href="/truyen-tranh/epsilon"><img src="/e.jpg"/></a><h3><a href="/truyen-tranh/epsilon">Epsilon</a></h3></div>
+        <div class="item"><a href="/truyen-tranh/zeta"><img src="/z.jpg"/></a><h3><a href="/truyen-tranh/zeta">Zeta</a></h3></div>
+      </div></div>
+    </body></html>"#;
+    let gated_html = r#"<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>
+      <div class="cf-turnstile"></div>
+      <a href="http://gated-portal.example/truyen-tranh-moi" class="button-primary">ĐỌC NGAY</a>
+    </body></html>"#;
+
+    let (http, proxy_task, _) = spawn_mock_http_proxy(vec![
+        (
+            "http://landing-portal.example/truyen-tranh-moi?page=2",
+            "200 OK",
+            "text/html; charset=utf-8",
+            catalog_p2,
+            vec![],
+        ),
+        (
+            "http://landing-portal.example/truyen-tranh-moi",
+            "200 OK",
+            "text/html; charset=utf-8",
+            catalog_p1,
+            vec![],
+        ),
+        (
+            "http://landing-portal.example/",
+            "200 OK",
+            "text/html; charset=utf-8",
+            splash_html,
+            vec![],
+        ),
+        (
+            "http://gated-portal.example/",
+            "200 OK",
+            "text/html; charset=utf-8",
+            gated_html,
+            vec![],
+        ),
+    ])
+    .await;
+
+    let detected = mangacore::detect_site_structure(&http, "http://landing-portal.example/")
+        .await
+        .expect("detect_site_structure");
+    assert_eq!(detected.kind, CmsKind::WpComics);
+    assert_eq!(detected.base_url.as_str(), "http://landing-portal.example/");
+    assert_eq!(
+        detected.search_template.as_deref(),
+        Some("http://landing-portal.example/tim-truyen?keyword={query}")
+    );
+    assert!(
+        detected
+            .filter_schema
+            .tags
+            .iter()
+            .any(|t| t.id == "action-95")
+    );
+
+    let base = Url::parse("http://landing-portal.example/").unwrap();
+    let empty_f = mangacore::CatalogFilterQuery::default();
+    let cat1 = mangacore::browse_or_filter_cms(
+        &http,
+        CmsKind::BrowserOnly,
+        &base,
+        None,
+        None,
+        None,
+        None,
+        &empty_f,
+        1,
+    )
+    .await
+    .expect("stale browser_only browse page 1");
+    assert_eq!(cat1.entries.len(), 3);
+
+    let cat2 = mangacore::browse_or_filter_cms(
+        &http,
+        CmsKind::WpComics,
+        &base,
+        None,
+        None,
+        None,
+        None,
+        &empty_f,
+        2,
+    )
+    .await
+    .expect("wpcomics browse page 2");
+    assert_eq!(cat2.entries[0].title, "Delta");
+
+    let store = Arc::new(InMemoryProfileStore::default());
+    let registry = Registry::with_adaptive(http.clone(), store, Arc::new(NoopTier3Backend));
+    let (resolved, _) = registry
+        .resolve_with_diagnostics("http://landing-portal.example/", HeadlessPolicy::Disabled)
+        .await
+        .expect("registry resolve landing");
+    assert!(matches!(resolved, Resolved::Catalog(_)));
+
+    let gated = mangacore::detect_site_structure(&http, "http://gated-portal.example/")
+        .await
+        .expect("gated detect");
+    assert_eq!(gated.kind, CmsKind::BrowserOnly);
+
+    proxy_task.abort();
+}

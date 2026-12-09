@@ -893,6 +893,68 @@ impl AdaptiveSourceEngine {
             }
         }
 
+        // Bounded landing-page catalog discovery (max 2 links) when root `/` is a splash doorway.
+        if !cancel_tok.is_cancelled()
+            && analysis.access_gate.is_none()
+            && crate::cms::is_root_landing_url(&page.final_url)
+            && fetch_start.elapsed() < COLD_LEARN_HTTP_BUDGET
+            && let Some((catalog, _)) = crate::cms::try_follow_landing_page_catalog(
+                &scoped_http,
+                &page,
+                &page.final_url,
+                crate::cms::CmsKind::UniversalHeuristic,
+                None,
+                1,
+            )
+            .await
+        {
+            let search_tmpl = catalog.search_url_template.clone().or(discovered_search);
+            let entry_count = catalog.entries.len();
+            record_trace(
+                &mut report,
+                ExtractionStrategyKind::NativeHtml,
+                Some("tier2_landing_catalog"),
+                "succeeded",
+                entry_count,
+                entry_count,
+                fetch_start,
+            );
+            let resolved = Resolved::Catalog(Box::new(catalog));
+            let learned = LearnedResolveMeta {
+                strategy: ProfileStrategy::Html,
+                confidence: 0.80,
+                chapter_link_selector: None,
+                chapter_image_container: None,
+                lazy_attrs: Vec::new(),
+                api_template: None,
+            };
+            persist_learned_resolve_profile(
+                &self.profiles,
+                profile.as_ref(),
+                &effective_host,
+                &skeleton_hash,
+                &resolved,
+                &learned,
+                search_tmpl,
+                now,
+            )
+            .await;
+            report.selected_strategy = Some(ExtractionStrategyKind::NativeHtml);
+            report.extraction_confidence = 0.80;
+            let diag = build_success_diagnostic(
+                raw_url,
+                &resolved,
+                &pre,
+                "adaptive_landing_catalog",
+                report,
+            );
+            return Ok(ResolveFullOutput {
+                resolved,
+                diagnostic: diag,
+                parsed_chapter: None,
+            });
+        }
+
         // Check static NotAComicPage terminal outcome BEFORE marking an otherwise healthy host
         // profile stale (a random non-comic page on the same domain must never invalidate the host).
         if analysis.page_kind == UrlKind::NotAComicPage
@@ -2552,6 +2614,10 @@ fn run_tier1_and_tier2_resolve(
     None
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "runs Tier 1 structured and Tier 2 DOM cluster chapter extraction"
+)]
 fn extract_chapter_tier1_and_tier2(
     page: &FetchedPage,
     doc: &Html,
@@ -2653,6 +2719,69 @@ fn extract_chapter_tier1_and_tier2(
         html_out.raw_candidates,
         html_out.pages.len(),
         t2,
+    );
+
+    // Tier 2B: Some sites keep the actual page list in inline JavaScript instead of rendering
+    // image elements into the initial HTML. This runs only after `analyze_html_page` has already
+    // rejected login, payment, verification, and other access gates.
+    let t2b = Instant::now();
+    let min_script_pages = match policy {
+        HtmlMinimumPolicy::StandardThree => 3,
+        HtmlMinimumPolicy::ConfidentChapterOneOrMore => 1,
+    };
+    let script_pages =
+        crate::parse::images::extract_script_embedded_images(doc, &page.final_url, &base);
+    if script_pages.len() >= min_script_pages {
+        let title = extract_title(doc).unwrap_or_else(|| fallback_chapter_title(&page.final_url));
+        let nav = extract_prev_next(doc, &page.final_url, &base);
+        let manga_url = extract_manga_url_from_chapter(doc, &page.final_url, &base);
+        let has_signed_urls = script_pages
+            .iter()
+            .any(|image| crate::url_template::has_expiring_signature(&image.url));
+        let validated = script_pages.len();
+        let confidence = if validated >= 3 { 0.80 } else { 0.70 };
+        report.image_candidates_count = report.image_candidates_count.max(validated);
+        report.validated_images_count = validated;
+        record_trace(
+            report,
+            ExtractionStrategyKind::StructuredDataAndApi,
+            Some("tier2b_script_urls"),
+            "succeeded",
+            validated,
+            validated,
+            t2b,
+        );
+        return Some(StaticChapterHit {
+            chapter: Chapter {
+                url: page.final_url.clone(),
+                name: title,
+                images: script_pages,
+                prev: nav.prev,
+                next: nav.next,
+                manga_url,
+                is_partial: false,
+                has_signed_urls,
+            },
+            strategy: ExtractionStrategyKind::StructuredDataAndApi,
+            learned: LearnedChapterMeta {
+                strategy: ProfileStrategy::EmbeddedJson,
+                confidence,
+                container_selector: None,
+                canvas_selector: None,
+                lazy_attrs: Vec::new(),
+                api_template: None,
+                extra_headers: BTreeMap::new(),
+            },
+        });
+    }
+    record_trace(
+        report,
+        ExtractionStrategyKind::StructuredDataAndApi,
+        None,
+        &format!("tier2b_script_only_{}_pages", script_pages.len()),
+        script_pages.len(),
+        script_pages.len(),
+        t2b,
     );
 
     None

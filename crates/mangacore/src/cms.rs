@@ -221,7 +221,56 @@ pub async fn detect_site_structure(
     let default_icons = default_origin_favicons(&base_url);
 
     match http.fetch_html(&base_url).await {
-        Ok(page) => Ok(classify_fetched_site_html(&base_url, &bare_host, &page)),
+        Ok(page) => {
+            let mut outcome = classify_fetched_site_html(&base_url, &bare_host, &page);
+            if outcome.kind == CmsKind::BrowserOnly && is_root_landing_url(&page.final_url) {
+                let candidates = {
+                    let doc = Html::parse_document(&page.html);
+                    if has_access_gate(&page, &doc) {
+                        Vec::new()
+                    } else {
+                        discover_landing_catalog_candidates(&doc, &page.final_url)
+                    }
+                };
+                for cand_url in candidates {
+                    let Ok(cand_page) = http.fetch_html(&cand_url).await else {
+                        continue;
+                    };
+                    let gated = {
+                        let cand_doc = Html::parse_document(&cand_page.html);
+                        has_access_gate(&cand_page, &cand_doc)
+                    };
+                    if gated {
+                        continue;
+                    }
+                    let cand_outcome =
+                        classify_fetched_site_html(&base_url, &bare_host, &cand_page);
+                    if cand_outcome.kind != CmsKind::BrowserOnly {
+                        for icon in cand_outcome.icon_candidates {
+                            if !outcome.icon_candidates.contains(&icon) {
+                                outcome.icon_candidates.push(icon);
+                            }
+                        }
+                        if outcome.display_name == bare_host
+                            && !cand_outcome.display_name.is_empty()
+                        {
+                            outcome.display_name = cand_outcome.display_name;
+                        }
+                        outcome.kind = cand_outcome.kind;
+                        outcome.search_template =
+                            cand_outcome.search_template.or(outcome.search_template);
+                        outcome.adult_detected =
+                            outcome.adult_detected || cand_outcome.adult_detected;
+                        outcome.filter_schema = merge_filter_schemas(
+                            Some(&outcome.filter_schema),
+                            cand_outcome.filter_schema,
+                        );
+                        break;
+                    }
+                }
+            }
+            Ok(outcome)
+        }
         Err(ScrapeError::Blocked { .. }) => Ok(SiteDetectionOutcome {
             base_url,
             display_name: bare_host,
@@ -260,7 +309,7 @@ fn classify_fetched_site_html(
     let (genres, tags) = extract_tags_and_genres(&doc);
     let adult_detected = detect_adult_signals(&fetched.final_url, &fetched.html, &genres, &tags);
     let display_name = extract_title(&doc)
-        .filter(|s| !s.is_empty() && s.len() <= 48)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 48)
         .unwrap_or_else(|| {
             root_final
                 .host_str()
@@ -765,8 +814,11 @@ async fn fetch_and_parse_cms_url(
     ) {
         return Ok(cat);
     }
-    let doc = Html::parse_document(&fetched.html);
-    if let Some(detected) = detect_cms_from_html(&doc, &fetched.html)
+    let detected_cms = {
+        let doc = Html::parse_document(&fetched.html);
+        detect_cms_from_html(&doc, &fetched.html)
+    };
+    if let Some(detected) = detected_cms
         && detected != kind
         && let Some(cat) = parse_cms_catalog_html(
             detected,
@@ -779,7 +831,7 @@ async fn fetch_and_parse_cms_url(
     {
         return Ok(cat);
     }
-    GenericSource::parse_catalog_html(
+    let parse_res = GenericSource::parse_catalog_html(
         &fetched.html,
         &fetched.final_url,
         if clean_query.is_some() {
@@ -799,7 +851,24 @@ async fn fetch_and_parse_cms_url(
                 .or_else(|| default_cms_search_template(base_url, kind));
         }
         cat
-    })
+    });
+    if let Err(err) = parse_res {
+        if clean_query.is_none()
+            && let Some((cat, _)) = try_follow_landing_page_catalog(
+                http,
+                &fetched,
+                base_url,
+                kind,
+                search_template,
+                page_num,
+            )
+            .await
+        {
+            return Ok(cat);
+        }
+        return Err(err);
+    }
+    parse_res
 }
 
 /// Attempts generic `WordPress` Madara POST AJAX chapter listing (`/ajax/chapters/` or
@@ -853,8 +922,11 @@ async fn fetch_and_parse_generic_url(
     page_num: u32,
 ) -> Result<CatalogPage, ScrapeError> {
     let fetched = http.fetch_html(target).await?;
-    let doc = Html::parse_document(&fetched.html);
-    if let Some(detected) = detect_cms_from_html(&doc, &fetched.html)
+    let detected_cms = {
+        let doc = Html::parse_document(&fetched.html);
+        detect_cms_from_html(&doc, &fetched.html)
+    };
+    if let Some(detected) = detected_cms
         && let Some(cat) = parse_cms_catalog_html(
             detected,
             &fetched.html,
@@ -873,7 +945,25 @@ async fn fetch_and_parse_generic_url(
     } else {
         UrlKind::CatalogPage
     };
-    let mut cat = GenericSource::parse_catalog_html(&fetched.html, &fetched.final_url, kind)?;
+    let mut cat = match GenericSource::parse_catalog_html(&fetched.html, &fetched.final_url, kind) {
+        Ok(c) => c,
+        Err(err) => {
+            if clean_query.is_none()
+                && let Some((landing_cat, _)) = try_follow_landing_page_catalog(
+                    http,
+                    &fetched,
+                    base_url,
+                    CmsKind::UniversalHeuristic,
+                    search_template,
+                    page_num,
+                )
+                .await
+            {
+                return Ok(landing_cat);
+            }
+            return Err(err);
+        }
+    };
     cat.query = clean_query.map(str::to_owned);
     if cat.pagination.current_page <= 1 && page_num > 1 {
         cat.pagination.current_page = page_num;
@@ -1051,14 +1141,656 @@ fn default_origin_favicons(base: &Url) -> Vec<Url> {
     out
 }
 
-fn default_cms_search_template(base_url: &Url, kind: CmsKind) -> Option<String> {
-    match kind {
-        CmsKind::Madara => Some(format!("{base_url}/?s={{query}}&post_type=wp-manga")),
-        CmsKind::MangaThemesia | CmsKind::UniversalHeuristic => {
-            Some(format!("{base_url}/?s={{query}}"))
+/// Returns `true` when `url` points to a site root, index path, or locale root (`/en/`, `/ja/`, etc.).
+#[must_use]
+pub fn is_root_landing_url(url: &Url) -> bool {
+    let trimmed = url.path().trim_matches('/');
+    trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "index"
+                | "index.html"
+                | "index.htm"
+                | "index.php"
+                | "en"
+                | "vi"
+                | "zh"
+                | "zh-cn"
+                | "zh-tw"
+                | "ja"
+                | "jp"
+                | "ko"
+                | "kr"
+        )
+}
+
+/// Discovers top-ranked same-host catalog entry links on a splash or doorway landing page.
+#[must_use]
+pub fn discover_landing_catalog_candidates(doc: &Html, page_url: &Url) -> Vec<Url> {
+    let base = effective_base_url(doc, page_url);
+    let host = normalize_landing_host(page_url.host_str().unwrap_or(""));
+    let doc_text_low = doc
+        .root_element()
+        .text()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let has_comic_context = has_comic_landing_signal(&doc_text_low);
+
+    let mut scored: Vec<(i32, usize, Url)> = Vec::new();
+    for (idx, a) in doc.select(&LINK_SEL).enumerate() {
+        if is_inside_footer(a) {
+            continue;
         }
-        CmsKind::WpComics => Some(format!("{base_url}/tim-truyen?keyword={{query}}")),
-        CmsKind::FlatGallery => Some(format!("{base_url}/search/?q={{query}}")),
+        let Some(href) = a.value().attr("href") else {
+            continue;
+        };
+        let Some(url) = abs_url(&base, href) else {
+            continue;
+        };
+        if normalize_landing_host(url.host_str().unwrap_or("")) != host {
+            continue;
+        }
+        let score = score_landing_candidate(a, &url);
+        if score >= 45 || (score >= 35 && has_comic_context) {
+            scored.push((score, idx, url));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (_, _, url) in scored {
+        let key = url.as_str().trim_end_matches('/').to_owned();
+        if seen.insert(key) {
+            out.push(url);
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+const EXACT_LANDING_CTA_LABELS: &[&str] = &[
+    "đọc ngay",
+    "đọc truyện",
+    "đọc truyện ngay",
+    "vào trang chủ",
+    "trang chủ",
+    "truyện mới",
+    "truyện tranh mới",
+    "xem ngay",
+    "khám phá",
+    "read now",
+    "read online",
+    "read free",
+    "read comics",
+    "read manga",
+    "read manhwa",
+    "read manhua",
+    "read webtoon",
+    "start reading",
+    "enter",
+    "enter site",
+    "go to home",
+    "visit site",
+    "home",
+    "homepage",
+    "browse",
+    "browse manga",
+    "all manga",
+    "all comics",
+    "all series",
+    "latest",
+    "latest updates",
+    "latest chapters",
+    "latest releases",
+    "new releases",
+    "recently updated",
+    "popular manga",
+    "trending",
+    "explore",
+    "library",
+    "archive",
+    "view all",
+    "see all",
+    "catalog",
+    "directory",
+    "manga list",
+    "comic list",
+    "series list",
+    "manhwa list",
+    "manhua list",
+    "comics",
+    "webtoons",
+    "leer ahora",
+    "inicio",
+    "catálogo",
+    "lire maintenant",
+    "accueil",
+    "立即阅读",
+    "开始阅读",
+    "进入首页",
+    "首页",
+    "主页",
+    "漫画首页",
+    "漫画大全",
+    "全部漫画",
+    "最新更新",
+    "最新漫画",
+    "热门漫画",
+    "分类",
+    "书库",
+    "目录",
+    "进入网站",
+    "免费看",
+    "立即閱讀",
+    "開始閱讀",
+    "進入首頁",
+    "首頁",
+    "主頁",
+    "漫畫首頁",
+    "漫畫大全",
+    "全部漫畫",
+    "最新漫畫",
+    "熱門漫畫",
+    "分類",
+    "書庫",
+    "目錄",
+    "進入網站",
+    "免費看",
+    "ホーム",
+    "トップ",
+    "トップページ",
+    "一覧",
+    "作品一覧",
+    "連載一覧",
+    "新着",
+    "新着一覧",
+    "ランキング",
+    "今すぐ読む",
+    "無料で読む",
+    "読む",
+    "コミック一覧",
+    "マンガ一覧",
+    "漫画一覧",
+    "漫画を読む",
+    "すべて見る",
+    "もっと見る",
+    "新着作品",
+    "人気作品",
+    "홈",
+    "홈으로",
+    "입장하기",
+    "바로가기",
+    "바로보기",
+    "지금 보기",
+    "웹툰",
+    "만화",
+    "전체보기",
+    "전체작품",
+    "작품목록",
+    "최신",
+    "최신화",
+    "최신업데이트",
+    "인기작",
+    "연재작",
+    "완결작",
+    "전체",
+    "무료보기",
+];
+
+const PARTIAL_LANDING_CTA_LABELS: &[&str] = &[
+    "đọc ngay",
+    "trang chủ",
+    "truyện mới",
+    "truyện tranh",
+    "read now",
+    "read online",
+    "read manga",
+    "read manhwa",
+    "read manhua",
+    "read comics",
+    "all manga",
+    "all comics",
+    "latest chapters",
+    "browse",
+    "catalog",
+    "directory",
+    "立即阅读",
+    "开始阅读",
+    "进入首页",
+    "漫画大全",
+    "全部漫画",
+    "最新更新",
+    "立即閱讀",
+    "開始閱讀",
+    "進入首頁",
+    "漫畫大全",
+    "全部漫畫",
+    "作品一覧",
+    "連載一覧",
+    "今すぐ読む",
+    "無料で読む",
+    "전체보기",
+    "작품목록",
+    "바로보기",
+];
+
+fn score_landing_candidate(a: scraper::ElementRef<'_>, url: &Url) -> i32 {
+    let trimmed_path = url.path().trim_matches('/');
+    if trimmed_path.is_empty() || is_static_asset_path(trimmed_path) {
+        return 0;
+    }
+    if extract_chapter_number(url.path()).is_some() || is_non_catalog_landing_path(url.path()) {
+        return 0;
+    }
+
+    let mut score = 0_i32;
+    let cls_low = a.value().attr("class").unwrap_or("").to_ascii_lowercase();
+    if [
+        "button-primary",
+        "btn-primary",
+        "cta",
+        "read-now",
+        "start-reading",
+        "go-home",
+        "enter-site",
+        "backhome",
+    ]
+    .iter()
+    .any(|tok| cls_low.contains(tok))
+    {
+        score += 40;
+    } else if cls_low.contains("button") || cls_low.contains("btn") {
+        score += 15;
+    }
+
+    if is_inside_nav_or_header(a) {
+        score -= 5;
+    }
+
+    let text_low = clean_text(&a.text().collect::<String>()).to_lowercase();
+    if EXACT_LANDING_CTA_LABELS.iter().any(|t| text_low == *t) {
+        score += 35;
+    } else if PARTIAL_LANDING_CTA_LABELS
+        .iter()
+        .any(|t| text_low.contains(t))
+    {
+        score += 20;
+    }
+
+    score += landing_path_bonus(trimmed_path);
+    score
+}
+
+fn is_general_catalog_slug(seg: &str) -> bool {
+    matches!(
+        seg,
+        "truyen-tranh-moi"
+            | "truyen-moi"
+            | "truyen-tranh"
+            | "truyen-tranh-hot"
+            | "truyen-hot"
+            | "truyen-moi-cap-nhat"
+            | "trang-chu"
+            | "home"
+            | "home-page"
+            | "homepage"
+            | "manga"
+            | "mangas"
+            | "manga-list"
+            | "mangalist"
+            | "comics"
+            | "comic"
+            | "comiclist"
+            | "webtoon"
+            | "webtoons"
+            | "toon"
+            | "toons"
+            | "series"
+            | "titles"
+            | "book"
+            | "books"
+            | "booklist"
+            | "manhwa"
+            | "manhua"
+            | "latest"
+            | "latest-updates"
+            | "latest-releases"
+            | "updates"
+            | "update"
+            | "releases"
+            | "new-releases"
+            | "popular"
+            | "hot"
+            | "best"
+            | "rank"
+            | "ranks"
+            | "ranking"
+            | "rankings"
+            | "browse"
+            | "catalog"
+            | "directory"
+            | "list"
+            | "library"
+            | "archive"
+            | "discover"
+            | "explore"
+            | "danh-sach"
+            | "tim-truyen"
+            | "new"
+            | "all"
+            | "read"
+            | "free"
+            | "weekly"
+            | "daily"
+            | "finish"
+            | "complete"
+            | "completed"
+            | "challenge"
+            | "main"
+            | "works"
+            | "serial"
+            | "serialization"
+            | "rensai"
+            | "ichiran"
+            | "shinchaku"
+            | "yomikiri"
+            | "oneshot"
+            | "magazine"
+            | "lineup"
+            | "fenlei"
+            | "shuku"
+            | "mulu"
+            | "quanbu"
+            | "gengxin"
+            | "paihang"
+            | "tuijian"
+            | "genres"
+            | "categories"
+            | "sort"
+            | "filter"
+            | "search"
+    )
+}
+
+fn landing_path_bonus(trimmed_path: &str) -> i32 {
+    let lower = trimmed_path.to_ascii_lowercase();
+    let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() == 1 && is_general_catalog_slug(segments[0]) {
+        return 45;
+    }
+    if segments.len() == 2
+        && matches!(
+            segments[0],
+            "en" | "vi" | "zh" | "zh-cn" | "zh-tw" | "ja" | "jp" | "ko" | "kr"
+        )
+        && is_general_catalog_slug(segments[1])
+    {
+        return 45;
+    }
+    if matches!(
+        lower.as_str(),
+        "manga/list"
+            | "truyen/moi-cap-nhat"
+            | "comics/list"
+            | "comic/list"
+            | "webtoon/list"
+            | "manhwa/list"
+            | "manhua/list"
+            | "series/list"
+            | "book/list"
+            | "books/list"
+            | "comics/all"
+            | "manga/all"
+            | "works/all"
+            | "titles/all"
+            | "category/all"
+            | "fenlei/all"
+            | "sort/all"
+    ) || [
+        "danh-sach/",
+        "list/",
+        "catalog/",
+        "directory/",
+        "browse/",
+        "update/",
+        "latest/",
+        "ranking/",
+        "top/",
+        "popular/",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+    {
+        return 30;
+    }
+    if [
+        "tim-truyen/",
+        "the-loai/",
+        "danh-muc/",
+        "genre/",
+        "genres/",
+        "category/",
+        "categories/",
+        "tag/",
+        "tags/",
+        "fenlei/",
+        "leibie/",
+        "sort/",
+        "type/",
+        "label/",
+        "theme/",
+        "themes/",
+        "collection/",
+        "genero/",
+        "generos/",
+        "categorie/",
+        "kategori/",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+    {
+        return 10;
+    }
+    0
+}
+
+fn has_comic_landing_signal(lower_text: &str) -> bool {
+    [
+        "manga",
+        "manhwa",
+        "manhua",
+        "webtoon",
+        "comic",
+        "comics",
+        "graphic novel",
+        "doujinshi",
+        "scanlation",
+        "historietas",
+        "bande dessinée",
+        "truyện",
+        "truyện tranh",
+        "đọc truyện",
+        "漫画",
+        "漫畫",
+        "国漫",
+        "國漫",
+        "韩漫",
+        "韓漫",
+        "日漫",
+        "条漫",
+        "條漫",
+        "连载",
+        "連載",
+        "マンガ",
+        "コミック",
+        "ウェブトゥーン",
+        "単行本",
+        "読み切り",
+        "만화",
+        "웹툰",
+        "코믹",
+        "연재",
+        "단행본",
+        "무료만화",
+    ]
+    .iter()
+    .any(|kw| lower_text.contains(kw))
+}
+
+fn normalize_landing_host(host: &str) -> String {
+    let lower = host.trim().to_ascii_lowercase();
+    let no_www = lower.strip_prefix("www.").unwrap_or(&lower);
+    no_www.strip_prefix("m.").unwrap_or(no_www).to_owned()
+}
+
+fn is_inside_footer(el: scraper::ElementRef<'_>) -> bool {
+    el.ancestors()
+        .filter_map(scraper::ElementRef::wrap)
+        .any(|anc| anc.value().name() == "footer")
+}
+
+fn is_inside_nav_or_header(el: scraper::ElementRef<'_>) -> bool {
+    el.ancestors()
+        .filter_map(scraper::ElementRef::wrap)
+        .any(|anc| matches!(anc.value().name(), "nav" | "header"))
+}
+
+fn is_static_asset_path(trimmed_path: &str) -> bool {
+    let low = trimmed_path.to_ascii_lowercase();
+    [
+        ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".ico", ".css", ".js", ".xml", ".json",
+    ]
+    .iter()
+    .any(|ext| low.ends_with(ext))
+}
+
+fn is_non_catalog_landing_path(path: &str) -> bool {
+    let low = path.trim().to_ascii_lowercase();
+    [
+        "/login",
+        "/signin",
+        "/signup",
+        "/register",
+        "/account",
+        "/about",
+        "/contact",
+        "/privacy",
+        "/terms",
+        "/policy",
+        "/faq",
+        "/help",
+        "/review",
+        "/secure",
+        "/theo-doi",
+        "/lich-su",
+        "/bookmark",
+        "/history",
+        "/profile",
+        "/user",
+        "/app",
+        "/download",
+        "/donate",
+        "/dmca",
+    ]
+    .iter()
+    .any(|prefix| low == *prefix || low.starts_with(&format!("{prefix}/")))
+}
+
+fn has_access_gate(fetched: &crate::http::FetchedPage, doc: &Html) -> bool {
+    crate::detect::analyze_html_page(crate::detect::PageInspectInput {
+        submitted_url: &fetched.final_url,
+        final_url: &fetched.final_url,
+        status: fetched.status,
+        content_type: fetched.content_type.as_deref(),
+        html: &fetched.html,
+        doc,
+        session: crate::detect::SessionPresence::NoCookies,
+    })
+    .access_gate
+    .is_some()
+}
+
+pub(crate) async fn try_follow_landing_page_catalog(
+    http: &HttpClient,
+    fetched: &crate::http::FetchedPage,
+    base_url: &Url,
+    kind_hint: CmsKind,
+    search_template: Option<&str>,
+    page_num: u32,
+) -> Option<(CatalogPage, Option<CmsKind>)> {
+    if !is_root_landing_url(&fetched.final_url) {
+        return None;
+    }
+    let candidates = {
+        let doc = Html::parse_document(&fetched.html);
+        if has_access_gate(fetched, &doc) {
+            return None;
+        }
+        discover_landing_catalog_candidates(&doc, &fetched.final_url)
+    };
+    for mut cand_url in candidates {
+        if page_num > 1 {
+            crate::parse::filters::append_generic_page(&mut cand_url, kind_hint, page_num);
+        }
+        let Ok(cand_page) = http.fetch_html(&cand_url).await else {
+            continue;
+        };
+        let (gated, detected) = {
+            let cand_doc = Html::parse_document(&cand_page.html);
+            (
+                has_access_gate(&cand_page, &cand_doc),
+                detect_cms_from_html(&cand_doc, &cand_page.html),
+            )
+        };
+        if gated {
+            continue;
+        }
+        let cms_cat = detected.and_then(|cms_kind| {
+            parse_cms_catalog_html(
+                cms_kind,
+                &cand_page.html,
+                &cand_page.final_url,
+                base_url,
+                None,
+                page_num,
+            )
+        });
+        let parsed = cms_cat.or_else(|| {
+            GenericSource::parse_catalog_html(
+                &cand_page.html,
+                &cand_page.final_url,
+                UrlKind::CatalogPage,
+            )
+            .ok()
+        });
+        if let Some(mut cat) = parsed {
+            if cat.pagination.current_page <= 1 && page_num > 1 {
+                cat.pagination.current_page = page_num;
+            }
+            if cat.search_url_template.is_none() {
+                cat.search_url_template = search_template.map(str::to_owned).or_else(|| {
+                    default_cms_search_template(base_url, detected.unwrap_or(kind_hint))
+                });
+            }
+            return Some((cat, detected));
+        }
+    }
+    None
+}
+
+fn default_cms_search_template(base_url: &Url, kind: CmsKind) -> Option<String> {
+    let root = base_url.as_str().trim_end_matches('/');
+    match kind {
+        CmsKind::Madara => Some(format!("{root}/?s={{query}}&post_type=wp-manga")),
+        CmsKind::MangaThemesia | CmsKind::UniversalHeuristic => {
+            Some(format!("{root}/?s={{query}}"))
+        }
+        CmsKind::WpComics => Some(format!("{root}/tim-truyen?keyword={{query}}")),
+        CmsKind::FlatGallery => Some(format!("{root}/search/?q={{query}}")),
         _ => None,
     }
 }

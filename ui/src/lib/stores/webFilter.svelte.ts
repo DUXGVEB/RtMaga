@@ -281,6 +281,7 @@ const FILTERED_PATH_SEGMENTS = [
   "/tim-kiem",
   "/tim-truyen-nang-cao",
   "/the-loai/",
+  "/tim-truyen/",
   "/genre/",
   "/genres/",
   "/manga-genre/",
@@ -288,6 +289,14 @@ const FILTERED_PATH_SEGMENTS = [
   "/tags/",
   "/category/",
   "/danh-muc/",
+  "/fenlei/",
+  "/leibie/",
+  "/theme/",
+  "/themes/",
+  "/genero/",
+  "/generos/",
+  "/categorie/",
+  "/kategori/",
   "/search",
 ];
 
