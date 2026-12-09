@@ -1,0 +1,81 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Rust (Android ARM64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install Android SDK, NDK and CMake
+        run: |
+          set -euo pipefail
+          ANDROID_SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "${ANDROID_SDK_ROOT}/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -r | head -n 1)"
+          (yes || true) | "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" --licenses >/dev/null
+          PLATFORM_PKG="$("${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" --list 2>/dev/null | grep -oE 'platforms;android-[0-9]+(\.[0-9]+)?' | sort -V | tail -n 1)"
+          PLATFORM_PKG="${PLATFORM_PKG:-platforms;android-37.0}"
+          "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" \
+            "platform-tools" \
+            "${PLATFORM_PKG}" \
+            "build-tools;35.0.0" \
+            "ndk;28.2.13676359" \
+            "cmake;3.22.1"
+          NDK_DIR="${ANDROID_SDK_ROOT}/ndk/28.2.13676359"
+          echo "ANDROID_HOME=${ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          npm install
+          npm --prefix ui install
+
+      - name: Generate temporary Android signing key
+        run: |
+          set -euo pipefail
+          keytool -genkeypair -v \
+            -keystore src-tauri/gen/android/rtmaga-release.keystore \
+            -alias rtmaga \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass 123456 -keypass 123456 \
+            -dname "CN=RtMaga, OU=Dev, O=RtMaga, L=Hanoi, S=Hanoi, C=VN"
+          cat <<EOF > src-tauri/gen/android/release-signing.properties
+          storeFile=rtmaga-release.keystore
+          storePassword=123456
+          keyAlias=rtmaga
+          keyPassword=123456
+          EOF
+
+      - name: Build ARM64 APK
+        run: |
+          set -euo pipefail
+          chmod +x src-tauri/gen/android/gradlew
+          npx tauri android build --target aarch64 --apk --ci
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RtMaga-arm64-apk
+          path: src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk
