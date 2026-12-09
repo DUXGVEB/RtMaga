@@ -32,8 +32,8 @@ jobs:
           ANDROID_SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER="$(find "${ANDROID_SDK_ROOT}/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -r | head -n 1)"
           (yes || true) | "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" --licenses >/dev/null
-          PLATFORM_PKG="$("${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" --list 2>/dev/null | grep -oE 'platforms;android-[0-9]+(\.[0-9]+)?' | sort -V | tail -n 1)"
-          PLATFORM_PKG="${PLATFORM_PKG:-platforms;android-37.0}"
+          PLATFORM_PKG="$("${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" --list 2>/dev/null | tr -d ' \r' | cut -d'|' -f1 | grep -E '^platforms;android-[0-9]+(\.[0-9]+)?$' | sort -V | tail -n 1 || true)"
+          PLATFORM_PKG="${PLATFORM_PKG:-platforms;android-35}"
           "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" \
             "platform-tools" \
             "${PLATFORM_PKG}" \
