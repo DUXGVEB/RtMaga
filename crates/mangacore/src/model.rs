@@ -160,6 +160,9 @@ pub struct Manga {
     /// Primary scanlation group or publisher/imprint credited for the series when reported.
     #[serde(default)]
     pub scanlation_group: Option<String>,
+    /// Optional CF9/CF10 chapter list completeness & truncation diagnostics (P5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_quality: Option<crate::parse::chapter_pipeline::ChapterListQuality>,
 }
 
 impl Manga {
@@ -195,6 +198,7 @@ impl Manga {
             chapter_count: count,
             age_rating: None,
             scanlation_group: None,
+            chapter_quality: None,
         }
     }
 }
@@ -229,6 +233,9 @@ pub struct ChapterRef {
     /// Optional timestamp or human-readable hint indicating when a `wait_free` chapter unlocks.
     #[serde(default)]
     pub wait_free_at: Option<String>,
+    /// Optional alternative scanlation/language versions sharing this chapter number (10.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<crate::parse::chapter_pipeline::ChapterVersionRef>,
 }
 
 impl ChapterRef {
@@ -246,51 +253,9 @@ impl ChapterRef {
             access_state: ChapterAccessState::Free,
             scanlation_group: None,
             wait_free_at: None,
+            versions: Vec::new(),
         }
     }
-}
-
-/// Metadata-driven image descrambling instructions attached to a [`PageImage`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum DescrambleSpec {
-    /// Block-matrix transpose grid used by `GigaViewer` / Hatena web viewers, leaving right and
-    /// bottom remainder strips outside `cols * cell_w` / `rows * cell_h` intact.
-    GigaViewerGrid {
-        /// Number of tile columns in the scrambled grid (typically `4`).
-        cols: u32,
-        /// Number of tile rows in the scrambled grid (typically `4`).
-        rows: u32,
-        /// Grid divisor used for block sizing (typically `4`).
-        divide_num: u32,
-        /// Pixel alignment multiple per block (typically `8` to match JPEG MCUs).
-        multiple: u32,
-    },
-    /// Tile-permutation grid used by `Comici+`, `Magapoke`, `pixiv Comic`, and `MangaZ`.
-    ///
-    /// `order[dst_idx] = src_idx` maps each row-major destination tile index (`0..cols*rows`) to
-    /// its source tile index in the scrambled image. When `tile_width` or `tile_height` is `None`
-    /// or `Some(0)`, dimensions default to `image_width / cols` and `image_height / rows`.
-    TilePermutation {
-        /// Number of tile columns.
-        cols: u32,
-        /// Number of tile rows.
-        rows: u32,
-        /// Row-major destination-to-source tile permutation of length `cols * rows`.
-        order: Vec<usize>,
-        /// Optional explicit tile width in pixels.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tile_width: Option<u32>,
-        /// Optional explicit tile height in pixels.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tile_height: Option<u32>,
-    },
-    /// Repeating byte-level XOR mask used by `KadoComi`, `MANGA Plus`, and `Niconico Seiga`.
-    XorMask {
-        /// Hexadecimal key string (even number of ASCII hex digits, optional `0x` prefix).
-        key_hex: String,
-    },
 }
 
 /// Capture mechanism used to obtain a [`PageImage`].
@@ -307,8 +272,8 @@ pub enum PageCaptureKind {
     ElementScreenshot,
 }
 
-/// A single image page within a chapter, including fallback mirrors, required `Referer`, optional
-/// metadata-driven descrambling instructions, and optional extra HTTP headers.
+/// A single image page within a chapter, including fallback mirrors, required `Referer`, and
+/// optional extra HTTP headers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageImage {
     /// Primary image URL.
@@ -317,9 +282,6 @@ pub struct PageImage {
     pub fallbacks: Vec<Url>,
     /// `Referer` header value required by hotlink-protected CDNs.
     pub referer: Url,
-    /// Optional metadata-driven tile or XOR descrambling specification.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub descramble: Option<DescrambleSpec>,
     /// Optional extra HTTP request headers required by the image host.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
@@ -335,14 +297,13 @@ pub struct PageImage {
 }
 
 impl PageImage {
-    /// Constructs a plain [`PageImage`] with no descrambling instructions or extra headers.
+    /// Constructs a plain [`PageImage`] with no extra headers.
     #[must_use]
     pub fn simple(url: Url, fallbacks: Vec<Url>, referer: Url) -> Self {
         Self {
             url,
             fallbacks,
             referer,
-            descramble: None,
             headers: BTreeMap::new(),
             width: None,
             height: None,
@@ -664,20 +625,17 @@ mod tests {
     }
 
     #[test]
-    fn page_image_and_descramble_spec_are_backward_compatible() {
-        use super::{DescrambleSpec, PageImage};
+    fn page_image_ignores_legacy_unknown_fields_and_round_trips_headers() {
+        use super::PageImage;
 
         let legacy_page_json = r#"{
             "url": "https://cdn.example.com/pages/1.jpg",
             "fallbacks": [],
-            "referer": "https://example.com/episode/900001"
+            "referer": "https://example.com/episode/900001",
+            "descramble": { "kind": "xor_mask", "key_hex": "0011" }
         }"#;
         let legacy: PageImage =
             serde_json::from_str(legacy_page_json).expect("legacy PageImage must deserialize");
-        assert_eq!(
-            legacy.descramble, None,
-            "missing descramble field must default to None"
-        );
         assert!(
             legacy.headers.is_empty(),
             "missing headers field must default to empty map"
@@ -688,12 +646,6 @@ mod tests {
             Vec::new(),
             Url::parse("https://example.com/episode/900001").expect("valid synthetic referer"),
         );
-        modern.descramble = Some(DescrambleSpec::GigaViewerGrid {
-            cols: 4,
-            rows: 4,
-            divide_num: 4,
-            multiple: 8,
-        });
         modern
             .headers
             .insert("X-Requested-With".to_owned(), "synthetic-client".to_owned());

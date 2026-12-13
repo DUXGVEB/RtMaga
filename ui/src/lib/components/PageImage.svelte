@@ -1,7 +1,7 @@
 <script lang="ts">
   import { AlertCircle, RotateCcw } from "lucide-svelte";
   import { imgProxyUrl } from "../api";
-  import { viewReveal } from "../motion";
+  import { pressable, viewReveal } from "../motion";
   import type { PageLoadMode } from "../readerLayout";
   import { settingsStore } from "../stores/settings.svelte";
   import LatticeLoader from "./LatticeLoader.svelte";
@@ -82,7 +82,6 @@
     loadMode === "unload" ? false : shouldLoad || loadMode === "high" || loadMode === "preload"
   );
 
-  // Controlled preload window & memory release when far outside viewport.
   $effect(() => {
     const mode = loadMode;
     if (mode === "high" || mode === "preload") {
@@ -100,7 +99,6 @@
     }
   });
 
-  // Fallback observer only for `preload` pages very close to viewport.
   $effect(() => {
     if (shouldLoad || loadMode !== "preload") return;
     if (!containerEl) return;
@@ -138,20 +136,16 @@
 
   const snapStyle = $derived(() => {
     const parts: string[] = [];
-    if (snapPage) {
-      parts.push("scroll-snap-align: center;");
-    }
-    if (snapStopAlways) {
-      parts.push("scroll-snap-stop: always;");
-    }
+    if (snapPage) parts.push("scroll-snap-align: center;");
+    if (snapStopAlways) parts.push("scroll-snap-stop: always;");
     return parts.join(" ");
   });
 
   const placeholderStyle = $derived(() => {
     if (knownAspect && knownAspect > 0.1 && knownAspect < 10) {
-      return `aspect-ratio: ${knownAspect}; background-color: rgba(128, 128, 140, 0.08);`;
+      return `aspect-ratio: ${knownAspect}; background-color: var(--surface-inset);`;
     }
-    return "background-color: rgba(128, 128, 140, 0.10);";
+    return "background-color: var(--surface-inset);";
   });
 
   function handleLoad(e: Event) {
@@ -163,7 +157,6 @@
       handleError(e);
       return;
     }
-    const gen = imageGen;
     abortingLoad = false;
     if (img.naturalWidth > 0 && img.naturalHeight > 0) {
       knownAspect = Number((img.naturalWidth / img.naturalHeight).toFixed(4));
@@ -225,46 +218,45 @@
     {#if skipBroken}
       <div
         in:viewReveal|local={{ duration: 150, y: 4 }}
-        class="my-1 flex items-center justify-center gap-2 rounded-lg border px-3 py-1.5 text-[11px]"
-        style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text-muted);"
+        class="inset-field my-1 flex items-center justify-center gap-2 px-3 py-1.5 text-[11px]"
+        style="color: var(--text-muted);"
       >
-        <AlertCircle size={13} />
+        <AlertCircle size={13} style="color: var(--red-text);" />
         <span>{settingsStore.t.failedPageSkipped(index + 1)}</span>
         <button
           type="button"
+          use:pressable
           onclick={retry}
-          class="gpu-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium"
-          style="background-color: var(--accent-soft); color: var(--accent);"
+          class="btn-secondary press-spring h-7 rounded-[8px] px-2 text-[11px]"
         >
           <RotateCcw size={11} />
-          {settingsStore.t.retry}
+          <span>{settingsStore.t.retry}</span>
         </button>
       </div>
     {:else}
       <div
         in:viewReveal|local={{ duration: 150, y: 4 }}
-        class="flex min-h-[240px] w-full flex-col items-center justify-center gap-3 rounded-lg border px-4 py-8 text-center"
-        style="background-color: var(--surface); border-color: var(--border);"
+        class="card-surface flex min-h-[240px] w-full flex-col items-center justify-center gap-3 px-4 py-8 text-center"
       >
-        <AlertCircle size={22} style="color: var(--danger);" />
-        <span class="text-xs" style="color: var(--text-muted);">
+        <AlertCircle size={22} style="color: var(--red-text);" />
+        <span class="text-[12.5px]" style="color: var(--text-muted);">
           {settingsStore.t.failedPage(index + 1)}
         </span>
         <button
           type="button"
+          use:pressable
           onclick={retry}
-          class="gpu-press inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-medium"
-          style="background-color: var(--accent); color: var(--accent-fg);"
+          class="btn-primary press-spring h-9 rounded-[12px] px-4 text-[12.5px]"
         >
           <RotateCcw size={13} />
-          {settingsStore.t.retry}
+          <span>{settingsStore.t.retry}</span>
         </button>
       </div>
     {/if}
   {:else if effectiveShouldLoad}
     {#if !loaded}
       <div
-        class="aspect-[5/7] flex w-full flex-col items-center justify-center gap-2 text-[11px]"
+        class="flex aspect-[5/7] w-full flex-col items-center justify-center gap-2 text-[11px]"
         style="{placeholderStyle()} color: var(--text-muted);"
       >
         {#if loadMode === "high"}
@@ -291,13 +283,9 @@
       style="backface-visibility: hidden; -webkit-touch-callout: none; -webkit-user-select: none;"
       class="block h-auto w-full select-none"
       class:hidden={!loaded}
-      class:img-reveal={loaded}
     />
   {:else}
-    <div
-      class="aspect-[5/7] w-full"
-      style={placeholderStyle()}
-    ></div>
+    <div class="aspect-[5/7] w-full" style={placeholderStyle()}></div>
   {/if}
   {#if dimEnabled || fallbackDimOpacity > 0.001}
     <div

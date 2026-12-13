@@ -1,16 +1,8 @@
 <script lang="ts">
-  import {
-    ChevronRight,
-    RotateCcw,
-  } from "lucide-svelte";
+  import { ChevronRight, RotateCcw } from "lucide-svelte";
   import type { FullDictionary } from "../../i18n";
-  import { collapseReveal, viewReveal } from "../../motion";
-  import type {
-    DoubleTapAction,
-    ReaderBg,
-    Settings,
-    SettingsSection,
-  } from "../../types";
+  import { collapseReveal, pressable, viewReveal } from "../../motion";
+  import type { DoubleTapAction, ReaderBg, Settings, SettingsSection } from "../../types";
   import ToggleSwitch from "../ToggleSwitch.svelte";
   import SettingAccordion from "./SettingAccordion.svelte";
   import SettingGroup from "./SettingGroup.svelte";
@@ -42,18 +34,17 @@
 </script>
 
 <div in:viewReveal|local={{ duration: 165, y: 6 }} class="flex flex-col gap-5">
-  <!-- Layout -->
   <SettingGroup id="settings-reader" title={t.readerCatLayout}>
     {#snippet headerAction()}
       <button
         type="button"
+        use:pressable
         onclick={() => onResetSection("reader")}
         disabled={resettingSection === "reader"}
-        class="setting-icon-btn"
-        title={t.resetSectionBtn}
+        class="setting-icon-btn press-spring"
         aria-label={t.resetSectionBtn}
       >
-        <RotateCcw size={13} aria-hidden="true" />
+        <RotateCcw size={13} />
       </button>
     {/snippet}
 
@@ -125,36 +116,20 @@
     </SettingRow>
   </SettingGroup>
 
-  <!-- Display -->
   <SettingGroup id="settings-reader-display" title={t.readerCatDisplay}>
     <SettingRow label={t.readerBg} layout="responsive">
       <div class="flex flex-wrap gap-1.5">
-        <button
-          type="button"
-          onclick={() => onPatch((d) => (d.reader.readerBg = "dark" as ReaderBg))}
-          class="setting-chip inline-flex items-center gap-1.5"
-          class:setting-chip-active={s.reader.readerBg === "dark"}
-        >
-          <span class="h-2.5 w-2.5 rounded-full border border-zinc-600 bg-zinc-950" aria-hidden="true"></span>
-          <span>{t.bgDark}</span>
-        </button>
-        <button
-          type="button"
-          onclick={() => onPatch((d) => (d.reader.readerBg = "light" as ReaderBg))}
-          class="setting-chip inline-flex items-center gap-1.5"
-          class:setting-chip-active={s.reader.readerBg === "light"}
-        >
-          <span class="h-2.5 w-2.5 rounded-full border border-zinc-400 bg-zinc-100" aria-hidden="true"></span>
-          <span>{t.bgLight}</span>
-        </button>
-        <button
-          type="button"
-          onclick={() => onPatch((d) => (d.reader.readerBg = "follow_theme" as ReaderBg))}
-          class="setting-chip"
-          class:setting-chip-active={s.reader.readerBg === "follow_theme"}
-        >
-          {t.bgAppTheme}
-        </button>
+        {#each [["dark", t.bgDark], ["light", t.bgLight], ["follow_theme", t.bgAppTheme]] as [val, label] (val)}
+          <button
+            type="button"
+            use:pressable
+            onclick={() => onPatch((d) => (d.reader.readerBg = val as ReaderBg))}
+            class="setting-chip press-spring"
+            class:setting-chip-active={s.reader.readerBg === val}
+          >
+            {label}
+          </button>
+        {/each}
       </div>
     </SettingRow>
 
@@ -170,21 +145,18 @@
       <ToggleSwitch
         checked={dimEnabled}
         ariaLabel={t.dimUnfocusedLabel}
-        onchange={(checked) => {
-          onPatch((d) => {
-            d.reader.vertical.dimUnfocused = checked;
-          });
-        }}
+        onchange={(checked) => onPatch((d) => (d.reader.vertical.dimUnfocused = checked))}
       />
 
       {#snippet below()}
         {#if dimEnabled}
           <div
             transition:collapseReveal|local
-            class="flex items-center justify-between gap-3 rounded-xl border px-3 py-2"
-            style="border-color: var(--border); background-color: var(--surface-subtle);"
+            class="inset-field flex items-center justify-between gap-3 px-3 py-2"
           >
-            <span class="text-xs" style="color: var(--text-muted);">{t.dimLevelLabel(dimLevel)}</span>
+            <span class="text-[12px]" style="color: var(--text-muted);">
+              {t.dimLevelLabel(dimLevel)}
+            </span>
             <input
               type="range"
               min="0"
@@ -194,9 +166,7 @@
               aria-label={t.dimLevelLabel(dimLevel)}
               oninput={(e) => {
                 const v = Number(e.currentTarget.value);
-                onPatch((d) => {
-                  d.reader.vertical.dimLevel = v;
-                }, 120);
+                onPatch((d) => (d.reader.vertical.dimLevel = v), 120);
               }}
               class="w-36 sm:w-48"
             />
@@ -206,7 +176,6 @@
     </SettingRow>
   </SettingGroup>
 
-  <!-- Controls -->
   <SettingGroup id="settings-reader-controls" title={t.readerCatControls}>
     <SettingRow label={t.doubleTapActionLabel} forId="reader-double-tap" layout="responsive">
       <select
@@ -243,7 +212,6 @@
     </SettingRow>
   </SettingGroup>
 
-  <!-- Progressive Disclosure: Behavior & Performance -->
   <SettingAccordion
     id="settings-reader-behavior"
     title={t.readerCatBehavior}
@@ -275,10 +243,7 @@
       />
     </SettingRow>
 
-    <SettingRow
-      label={t.navigationSpeedLabel(s.reader.behavior.navigationSpeed)}
-      layout="responsive"
-    >
+    <SettingRow label={t.navigationSpeedLabel(s.reader.behavior.navigationSpeed)} layout="responsive">
       <div class="flex w-full items-center gap-3 sm:w-52">
         <input
           type="range"
@@ -318,57 +283,57 @@
 
     <button
       type="button"
+      use:pressable
       onclick={onOpenAccessibility}
-      class="shortcut-row flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left"
+      class="press-spring flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left"
     >
-      <span class="truncate text-sm font-medium" style="color: var(--text);">
+      <span class="truncate text-[14px] font-semibold" style="color: var(--text);">
         {t.settingsTabAccessibility}
       </span>
-      <span class="flex shrink-0 items-center gap-2">
-        <ChevronRight size={15} aria-hidden="true" style="color: var(--text-muted);" />
-      </span>
+      <ChevronRight size={15} style="color: var(--text-muted);" />
     </button>
   </SettingAccordion>
 </div>
 
 <style>
   .setting-chip {
-    min-height: 2.1rem;
-    padding: 0.3rem 0.7rem;
-    border-radius: 0.6rem;
+    min-height: 34px;
+    padding: 4px 12px;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
+    background-color: var(--surface-inset);
     color: var(--text);
-    font-size: 0.75rem;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
   }
 
   .setting-chip-active {
-    border-color: var(--accent);
-    background-color: var(--accent-soft);
-    color: var(--accent);
+    border-color: var(--primary-fill);
+    background-color: var(--primary-fill);
+    color: var(--primary-fg);
   }
 
   .setting-select {
-    min-height: 2.25rem;
-    border-radius: 0.65rem;
+    min-height: 40px;
+    border-radius: 12px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
+    background-color: var(--surface-inset);
     color: var(--text);
-    padding: 0.4rem 0.7rem;
-    font-size: 0.8125rem;
+    padding: 6px 12px;
+    font-size: 13px;
+    font-weight: 500;
     outline: none;
   }
 
   .setting-select:focus {
-    border-color: var(--accent);
+    border-color: var(--text);
   }
 
   .slider-val {
-    min-width: 2.5rem;
+    min-width: 40px;
     text-align: right;
-    font-size: 0.75rem;
+    font-size: 12px;
     font-weight: 600;
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
@@ -376,27 +341,20 @@
 
   .setting-icon-btn {
     display: inline-flex;
-    width: 2.1rem;
-    height: 2.1rem;
+    width: 34px;
+    height: 34px;
     flex-shrink: 0;
     align-items: center;
     justify-content: center;
-    border-radius: 0.6rem;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
-    color: var(--text-muted);
+    background-color: var(--chip-bg);
+    color: var(--text);
     cursor: pointer;
   }
 
   .setting-icon-btn:disabled {
     opacity: 0.4;
     cursor: default;
-  }
-
-  .shortcut-row {
-    background: transparent;
-    border: none;
-    cursor: pointer;
-    transition: background-color var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1));
   }
 </style>

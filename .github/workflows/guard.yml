@@ -1,0 +1,29 @@
+name: R1 & Privacy Guard
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run R1 guard unit tests
+        run: node --experimental-strip-types --test ui/tests/r1-guard.test.ts
+
+      - name: Enforce R1 guard on diff
+        if: github.event_name == 'pull_request'
+        run: node scripts/r1-guard.mjs --mode diff --base "origin/${{ github.base_ref }}" --enforce
+
+      - name: Enforce R1, log-lint, and ipc-lint across full repository
+        run: node scripts/r1-guard.mjs --mode full --enforce --enforce-log-lint

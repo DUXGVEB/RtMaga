@@ -53,7 +53,6 @@ pub fn run() {
         .plugin(android_env::init_plugin())
         .plugin(android_notifications::init_plugin())
         .plugin(android_webview::init_plugin())
-        .plugin(services::flex_card::init_plugin())
         .plugin(services::extension_runtime::jvm_dex_runtime::init_plugin());
 
     let builder = builder
@@ -74,7 +73,6 @@ pub fn run() {
             commands::get_manga,
             commands::refresh_manga,
             commands::open_manual_verification,
-            commands::open_browser_login_session,
             commands::get_chapter,
             commands::get_chapter_stream,
             commands::cancel_chapter_fetch,
@@ -191,9 +189,16 @@ pub fn run() {
             commands::update_reading_progress_notification,
             commands::dismiss_reading_progress_notification,
             commands::take_pending_reading_notification_action,
-            commands::save_flex_card_media,
-            commands::copy_flex_card_to_clipboard,
-            commands::share_flex_card_media,
+            commands::forget_learned_data,
+            commands::export_failure_reports,
+            commands::forget_failure_reports,
+            commands::open_recovery_for_report,
+            commands::list_source_fallbacks,
+            commands::set_source_fallback,
+            commands::remove_source_fallback,
+            commands::list_mirror_suggestions,
+            commands::confirm_mirror_suggestion,
+            commands::dismiss_mirror_suggestion,
         ]);
 
     match builder.build(tauri::generate_context!()) {
@@ -414,11 +419,17 @@ async fn init_app_state(
 
     let profiles = SqliteProfileStore::new(db.clone());
     profiles.warm_cache().await;
+    let recipes = repo::recipes::SqliteRecipeStore::new(db.clone());
     let staging_dir = data_dir.join("cache").join("tier3_tmp");
     let tier3: Arc<dyn mangacore::Tier3BrowserBackend> = Arc::new(
         android_webview::AndroidWebViewBackend::new(app_handle, staging_dir),
     );
-    let registry = Registry::with_adaptive(http, Arc::new(profiles.clone()), tier3);
+    let registry = Registry::with_adaptive_and_recipes(
+        http,
+        Arc::new(profiles.clone()),
+        Arc::new(recipes),
+        tier3,
+    );
     let images = ImageCache::new(cache_dir, db.clone()).await?;
 
     Ok(AppState::new(

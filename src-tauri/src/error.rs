@@ -1,8 +1,61 @@
 //! Application-level error type serialized across the Tauri IPC boundary with structured
 //! diagnostic categories and actionable hints.
 
-use mangacore::{ScrapeError, SourceDiagnosticReport, SourceErrorCode};
+use mangacore::{
+    FailureCategoryGroup, ReasonCode, RecoveryActionKind, ScrapeError, SourceDiagnosticReport,
+    SourceErrorCode,
+};
 use serde::Serialize;
+
+/// Allowlisted frontend error DTO sent across Tauri IPC (R10 / R11).
+///
+/// Explicitly omits all internal extraction hints (`strategiesAttempted`, `selectedStrategy`,
+/// `adapterName`, `adapterVersion`, `evidence`, `browserErrors`, `httpStatus`, `contentType`,
+/// `originalUrl`, `finalUrl`, `domain`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FrontendErrorReport {
+    pub report_id: Option<String>,
+    pub reason_code: Option<String>,
+    pub error_code: Option<SourceErrorCode>,
+    pub failure_group: Option<FailureCategoryGroup>,
+    pub title_vi: Option<String>,
+    pub explanation_vi: Option<String>,
+    pub title_en: Option<String>,
+    pub explanation_en: Option<String>,
+    pub retryable: bool,
+    pub user_interaction_required: bool,
+    pub browser_reading_available: bool,
+    pub suggested_action_vi: Option<String>,
+    pub suggested_action_en: Option<String>,
+    pub recovery_actions: Vec<RecoveryActionKind>,
+    pub timestamp_unix: i64,
+}
+
+impl From<SourceDiagnosticReport> for FrontendErrorReport {
+    fn from(r: SourceDiagnosticReport) -> Self {
+        let reason_code = r
+            .error_code
+            .map(|c| ReasonCode::from_source_error(c).as_str().to_owned());
+        Self {
+            report_id: None,
+            reason_code,
+            error_code: r.error_code,
+            failure_group: r.failure_group,
+            title_vi: r.title_vi,
+            explanation_vi: r.explanation_vi,
+            title_en: r.title_en,
+            explanation_en: r.explanation_en,
+            retryable: r.retryable,
+            user_interaction_required: r.user_interaction_required,
+            browser_reading_available: r.browser_reading_available,
+            suggested_action_vi: r.suggested_action_vi,
+            suggested_action_en: r.suggested_action_en,
+            recovery_actions: r.recovery_actions,
+            timestamp_unix: r.timestamp_unix,
+        }
+    }
+}
 use thiserror::Error;
 
 /// Structured error returned by Tauri commands to the Svelte frontend.
@@ -109,12 +162,12 @@ pub(crate) enum AppError {
     #[error("database error: {message}")]
     Db { message: String },
 
-    /// Rich classified source resolution, extraction, format, or access failure with diagnostic report.
+    /// Rich classified source resolution, extraction, format, or access failure with allowlisted DTO.
     #[error("{message}")]
     SourceFailure {
         code: SourceErrorCode,
         message: String,
-        report: Box<SourceDiagnosticReport>,
+        report: Box<FrontendErrorReport>,
     },
 
     /// In-flight chapter load was superseded by a newer chapter selection.
@@ -137,11 +190,11 @@ impl AppError {
             return Self::Cancelled { code: "cancelled" };
         }
         let code = report.error_code.unwrap_or_else(|| err.error_code());
-        let message = err.to_string();
+        let message = mangacore::redact_error_for_log(err);
         Self::SourceFailure {
             code,
             message,
-            report: Box::new(report),
+            report: Box::new(FrontendErrorReport::from(report)),
         }
     }
 
@@ -287,8 +340,8 @@ impl From<ScrapeError> for AppError {
                 );
                 Self::SourceFailure {
                     code: detail.code,
-                    message: detail.detail,
-                    report: Box::new(report),
+                    message: mangacore::redact_error_for_log(&detail.detail),
+                    report: Box::new(FrontendErrorReport::from(report)),
                 }
             }
             other => Self::Internal {
@@ -328,6 +381,76 @@ mod tests {
             std::mem::size_of::<AppError>() <= 128,
             "AppError exceeded clippy::result_large_err limit: {} bytes",
             std::mem::size_of::<AppError>()
+        );
+    }
+
+    #[test]
+    fn frontend_error_dto_strips_all_internal_recipe_and_url_fields() {
+        use mangacore::{
+            BrowserFallbackAvailability, ExtractionStrategyKind, SourceDiagnosticReport,
+            SourceErrorCode, StrategyAttemptTrace, UrlKind,
+        };
+
+        let mut raw = SourceDiagnosticReport::start(
+            "https://secret-host.invalid/read/1?token=supersecret",
+            UrlKind::ChapterPage,
+            Some("secret-host.invalid".to_owned()),
+        );
+        raw.final_url = Some("https://secret-host.invalid/final".to_owned());
+        raw.http_status = Some(403);
+        raw.content_type = Some("text/html".to_owned());
+        raw.adapter_name = Some("internal_adapter".to_owned());
+        raw.adapter_version = Some("1.0".to_owned());
+        raw.selected_strategy = Some(ExtractionStrategyKind::NativeHtml);
+        raw.strategies_attempted.push(StrategyAttemptTrace {
+            strategy: ExtractionStrategyKind::NativeHtml,
+            adapter_id: Some("secret_id".to_owned()),
+            outcome: "failed".to_owned(),
+            candidates_found: 0,
+            validated_count: 0,
+            duration_ms: 12,
+        });
+        raw.evidence.push("secret_evidence_token".to_owned());
+        raw.browser_errors.push("secret_browser_err".to_owned());
+        raw.apply_failure(
+            SourceErrorCode::AccessDenied,
+            "fetch",
+            BrowserFallbackAvailability::Unavailable,
+        );
+
+        let err = AppError::from_scrape_and_report(
+            &mangacore::ScrapeError::HttpStatus {
+                status: 403,
+                url: url::Url::parse("https://secret-host.invalid/read/1?token=supersecret")
+                    .expect("valid url"),
+            },
+            raw,
+        );
+        let json = serde_json::to_value(&err).expect("serialize AppError");
+        let rep = json["report"].as_object().expect("report object present");
+
+        for forbidden_key in [
+            "strategiesAttempted",
+            "selectedStrategy",
+            "adapterName",
+            "adapterVersion",
+            "evidence",
+            "browserErrors",
+            "httpStatus",
+            "contentType",
+            "originalUrl",
+            "finalUrl",
+            "domain",
+        ] {
+            assert!(
+                !rep.contains_key(forbidden_key),
+                "frontend error report must never serialize `{forbidden_key}`"
+            );
+        }
+        let text = json.to_string();
+        assert!(
+            !text.contains("supersecret"),
+            "serialized AppError must never leak query secrets: {text}"
         );
     }
 }

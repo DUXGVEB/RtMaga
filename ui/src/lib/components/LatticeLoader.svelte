@@ -55,25 +55,20 @@
     const started = performance.now() - elapsedMs;
     const id = window.setInterval(() => {
       elapsedMs = performance.now() - started;
-    }, 200);
+    }, 100);
     return () => window.clearInterval(id);
   });
 
   const formattedTime = $derived(() => {
     const secs = elapsedMs / 1000;
-    return secs < 10 ? `${secs.toFixed(1)}s` : `${Math.floor(secs)}s`;
+    return `${secs.toFixed(1)}s`;
   });
 
   const pxSize = $derived(
-    size === "xs" ? 13 : size === "sm" ? 16 : size === "lg" ? 30 : 22
+    size === "xs" ? 13 : size === "sm" ? 16 : size === "lg" ? 36 : 22
   );
 
-  // 3x3 orbit order around the perimeter (clockwise); center cell (index 4) gently breathes.
-  const ORBIT_STEP: readonly (number | null)[] = [
-    0, 1, 2,
-    7, null, 3,
-    6, 5, 4,
-  ];
+  const GRID_STEP: readonly number[] = [0, 1, 2, 1, 2, 3, 2, 3, 4];
 </script>
 
 <span
@@ -89,34 +84,30 @@
   {#if status === "loading"}
     <span
       class="lattice-grid lattice-{size}"
-      class:lattice-tone-accent={tone === "accent"}
+      class:lattice-tone-mono={tone === "accent"}
       class:lattice-tone-inherit={tone === "inherit"}
       aria-hidden="true"
     >
-      {#each ORBIT_STEP as step, idx (idx)}
-        {#if step === null}
-          <span class="lattice-cell lattice-center"></span>
-        {:else}
-          <span class="lattice-cell lattice-orbit" style="--step: {step};"></span>
-        {/if}
+      {#each GRID_STEP as step, idx (idx)}
+        <span class="lattice-cell" style="--step: {step};"></span>
       {/each}
     </span>
   {:else if status === "success"}
-    <span class="lattice-state lattice-state-ok" aria-hidden="true">
-      <Check size={pxSize} strokeWidth={2.5} />
+    <span class="lattice-state" style="color: var(--text);" aria-hidden="true">
+      <Check size={pxSize} strokeWidth={2.4} />
     </span>
   {:else}
-    <span class="lattice-state lattice-state-err" aria-hidden="true">
-      <AlertCircle size={pxSize} strokeWidth={2.2} />
+    <span class="lattice-state" style="color: var(--red-text);" aria-hidden="true">
+      <AlertCircle size={pxSize} strokeWidth={2.1} />
     </span>
   {/if}
 
-  {#if label || (showTimer && status === "loading" && elapsedMs >= 400)}
+  {#if label || (showTimer && status === "loading")}
     <span class="lattice-meta" class:lattice-meta-inline={inline}>
       {#if label}
         <span class="lattice-label">{label}</span>
       {/if}
-      {#if showTimer && status === "loading" && elapsedMs >= 400}
+      {#if showTimer && status === "loading"}
         <span class="lattice-timer">{formattedTime()}</span>
       {/if}
     </span>
@@ -128,17 +119,17 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 0.45rem;
+    gap: 8px;
   }
 
   .lattice-stack {
     flex-direction: column;
-    gap: 0.55rem;
+    gap: 14px;
   }
 
   .lattice-inline {
     flex-direction: row;
-    gap: 0.4rem;
+    gap: 6px;
   }
 
   .lattice-grid {
@@ -148,8 +139,8 @@
     flex-shrink: 0;
   }
 
-  .lattice-tone-accent {
-    color: var(--accent);
+  .lattice-tone-mono {
+    color: var(--text);
   }
 
   .lattice-tone-inherit {
@@ -157,76 +148,50 @@
   }
 
   .lattice-xs {
-    width: 13px;
-    height: 13px;
-    gap: 1.5px;
-  }
-
-  .lattice-sm {
-    width: 16px;
-    height: 16px;
+    width: 14px;
+    height: 14px;
     gap: 2px;
   }
 
-  .lattice-md {
-    width: 22px;
-    height: 22px;
+  .lattice-sm {
+    width: 18px;
+    height: 18px;
     gap: 2.5px;
   }
 
-  .lattice-lg {
-    width: 30px;
-    height: 30px;
+  .lattice-md {
+    width: 26px;
+    height: 26px;
     gap: 3px;
+  }
+
+  .lattice-lg {
+    width: 38px;
+    height: 38px;
+    gap: 5px;
   }
 
   .lattice-cell {
     display: block;
     width: 100%;
     height: 100%;
-    border-radius: 2px;
+    border-radius: 3px;
     background-color: currentColor;
+    animation: lattice-pulse 1050ms ease-in-out infinite;
+    animation-delay: calc(var(--step) * 110ms);
   }
 
-  .lattice-paused .lattice-orbit,
-  .lattice-paused .lattice-center {
+  .lattice-paused .lattice-cell {
     animation-play-state: paused !important;
   }
 
-  .lattice-orbit {
-    animation: lattice-orbit-wave 920ms var(--ease-out, cubic-bezier(0.22, 1, 0.36, 1)) infinite;
-    animation-delay: calc(var(--step) * -115ms);
-  }
-
-  .lattice-center {
-    animation: lattice-center-breathe 1840ms ease-in-out infinite;
-  }
-
-  @keyframes lattice-orbit-wave {
+  @keyframes lattice-pulse {
     0%,
     100% {
-      opacity: 0.96;
-      transform: scale(1);
+      opacity: 0.2;
     }
-    40% {
-      opacity: 0.22;
-      transform: scale(0.68);
-    }
-    72% {
-      opacity: 0.34;
-      transform: scale(0.76);
-    }
-  }
-
-  @keyframes lattice-center-breathe {
-    0%,
-    100% {
-      opacity: 0.32;
-      transform: scale(0.72);
-    }
-    50% {
-      opacity: 0.56;
-      transform: scale(0.86);
+    45% {
+      opacity: 1;
     }
   }
 
@@ -235,67 +200,37 @@
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    animation: lattice-pop 200ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
-  }
-
-  .lattice-state-ok {
-    color: #10b981;
-  }
-
-  .lattice-state-err {
-    color: var(--danger);
-  }
-
-  @keyframes lattice-pop {
-    0% {
-      opacity: 0;
-      transform: scale(0.72);
-    }
-    100% {
-      opacity: 1;
-      transform: scale(1);
-    }
   }
 
   .lattice-meta {
     display: inline-flex;
     flex-direction: column;
     align-items: center;
-    gap: 0.1rem;
-    line-height: 1.25;
+    gap: 4px;
+    line-height: 1.3;
   }
 
   .lattice-meta-inline {
     flex-direction: row;
-    gap: 0.35rem;
+    gap: 6px;
   }
 
   .lattice-label {
-    font-size: inherit;
+    font-size: 13px;
     font-weight: 500;
+    color: var(--text-muted);
   }
 
   .lattice-timer {
-    font-size: 10px;
+    font-size: 11px;
     font-variant-numeric: tabular-nums;
-    opacity: 0.72;
+    color: var(--text-subtle);
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .lattice-orbit,
-    .lattice-center {
+    .lattice-cell {
       animation: none;
-    }
-    .lattice-orbit {
-      opacity: 0.78;
-      transform: scale(0.9);
-    }
-    .lattice-center {
-      opacity: 0.4;
-      transform: scale(0.8);
-    }
-    .lattice-state {
-      animation: none;
+      opacity: 0.65;
     }
   }
 </style>

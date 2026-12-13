@@ -158,20 +158,14 @@
   }
 </script>
 
-<div class="flex flex-col gap-3.5 text-xs">
-  <!-- Kind Selector: Bug Report / Feature Suggestion -->
+<div class="flex flex-col gap-3.5 text-[12.5px]">
   <div class="flex flex-col gap-1.5">
-    <span class="font-medium">{t.feedbackKindLabel}</span>
+    <span class="font-semibold" style="color: var(--text);">{t.feedbackKindLabel}</span>
     <div class="grid grid-cols-2 gap-2">
       <button
         type="button"
         onclick={() => (kind = "bug")}
-        class="gpu-press inline-flex items-center justify-center gap-1.5 rounded-xl border py-2 font-semibold"
-        style="border-color: {kind === 'bug'
-          ? 'var(--accent)'
-          : 'var(--border)'}; background-color: {kind === 'bug'
-          ? 'var(--accent-soft)'
-          : 'var(--surface-subtle)'}; color: {kind === 'bug' ? 'var(--accent)' : 'var(--text)'};"
+        class="{kind === 'bug' ? 'btn-primary' : 'btn-secondary'} gpu-press h-10 rounded-[12px] text-[12.5px]"
       >
         <Bug size={14} />
         <span>{t.feedbackKindBug}</span>
@@ -180,14 +174,7 @@
       <button
         type="button"
         onclick={() => (kind = "suggestion")}
-        class="gpu-press inline-flex items-center justify-center gap-1.5 rounded-xl border py-2 font-semibold"
-        style="border-color: {kind === 'suggestion'
-          ? 'var(--accent)'
-          : 'var(--border)'}; background-color: {kind === 'suggestion'
-          ? 'var(--accent-soft)'
-          : 'var(--surface-subtle)'}; color: {kind === 'suggestion'
-          ? 'var(--accent)'
-          : 'var(--text)'};"
+        class="{kind === 'suggestion' ? 'btn-primary' : 'btn-secondary'} gpu-press h-10 rounded-[12px] text-[12.5px]"
       >
         <Lightbulb size={14} />
         <span>{t.feedbackKindSuggestion}</span>
@@ -195,37 +182,29 @@
     </div>
   </div>
 
-  <!-- Title -->
   <label class="flex flex-col gap-1.5">
-    <span class="font-medium">{t.feedbackTitleLabel}</span>
+    <span class="font-semibold" style="color: var(--text);">{t.feedbackTitleLabel}</span>
     <input
       type="text"
       bind:value={title}
       placeholder={t.feedbackTitlePlaceholder}
-      class="rounded-xl border px-3 py-2 text-xs outline-none"
-      style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text);"
+      class="inset-field h-10 px-3 text-[13px] outline-none"
     />
   </label>
 
-  <!-- Description -->
   <label class="flex flex-col gap-1.5">
-    <span class="font-medium">{t.feedbackDescLabel}</span>
+    <span class="font-semibold" style="color: var(--text);">{t.feedbackDescLabel}</span>
     <textarea
       rows="5"
       bind:value={description}
       placeholder={t.feedbackDescPlaceholder}
-      class="w-full rounded-xl border p-3 text-xs outline-none"
-      style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text);"
+      class="inset-field w-full p-3 text-[13px] outline-none"
     ></textarea>
   </label>
 
-  <!-- Optional Diagnostic Log Attachment Toggle + Selective Checklist -->
-  <div
-    class="flex flex-col gap-2.5 rounded-xl border p-3"
-    style="border-color: var(--border); background-color: var(--surface-subtle);"
-  >
+  <div class="inset-field flex flex-col gap-2.5 p-3">
     <div class="flex items-center justify-between gap-2">
-      <div class="min-w-0 font-semibold">{t.feedbackAttachLogsLabel}</div>
+      <div class="min-w-0 font-semibold" style="color: var(--text);">{t.feedbackAttachLogsLabel}</div>
       <ToggleSwitch
         size="sm"
         checked={attachLogs}
@@ -238,7 +217,7 @@
 
     {#if attachLogs}
       <div transition:collapseReveal|local class="flex flex-col gap-2.5">
-        <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-2" style="border-color: var(--border);">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-2" style="border-color: var(--divider);">
           <span class="text-[11px] font-medium" style="color: var(--text-muted);">
             {t.feedbackSelectedCount(selectedLogIds.size)}
           </span>
@@ -247,17 +226,15 @@
               type="button"
               onclick={() => void refreshLogs(false)}
               disabled={loadingLogs}
-              class="gpu-press inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px]"
-              style="border-color: var(--border); background-color: var(--surface);"
-              title={t.retry}
+              aria-label={t.retry}
+              class="btn-secondary gpu-press h-8 w-8 rounded-[10px]"
             >
-              <RefreshCw size={11} class={loadingLogs ? "animate-spin" : ""} />
+              <RefreshCw size={12} class={loadingLogs ? "animate-spin" : ""} />
             </button>
             <button
               type="button"
               onclick={selectAllLogs}
-              class="gpu-press inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium"
-              style="border-color: var(--border); background-color: var(--surface);"
+              class="btn-secondary gpu-press h-8 rounded-[10px] px-2.5 text-[11px]"
             >
               <CheckSquare size={11} />
               <span>{t.feedbackSelectAllLogs}</span>
@@ -265,8 +242,7 @@
             <button
               type="button"
               onclick={clearSelectedLogs}
-              class="gpu-press inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium"
-              style="border-color: var(--border); background-color: var(--surface);"
+              class="btn-secondary gpu-press h-8 rounded-[10px] px-2.5 text-[11px]"
             >
               <Square size={11} />
               <span>{t.feedbackClearSelectedLogs}</span>
@@ -287,33 +263,29 @@
             {#each logs as log (log.id)}
               {@const checked = selectedLogIds.has(log.id)}
               <label
-                class="flex cursor-pointer items-start gap-2.5 rounded-lg border px-2.5 py-2 transition-colors"
-                style="border-color: {checked ? 'var(--accent)' : 'var(--border)'}; background-color: var(--surface);"
+                class="flex cursor-pointer items-start gap-2.5 rounded-[12px] border px-2.5 py-2"
+                style="border-color: {checked ? 'var(--text)' : 'var(--border)'}; background-color: var(--surface);"
               >
                 <input
                   type="checkbox"
                   {checked}
                   onchange={() => toggleLogId(log.id)}
-                  class="mt-0.5 h-3.5 w-3.5 shrink-0"
+                  class="mt-0.5 shrink-0"
                 />
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
                     <span
-                      class="rounded px-1.5 py-0.5 font-bold uppercase"
-                      style="background-color: {log.level === 'crash' || log.level === 'error'
-                        ? 'rgba(239, 68, 68, 0.14)'
-                        : 'var(--surface-hover)'}; color: {log.level === 'crash' ||
-                      log.level === 'error'
-                        ? 'var(--danger)'
-                        : 'var(--text-muted)'};"
+                      class="{log.level === 'crash' || log.level === 'error'
+                        ? 'chip-red-text'
+                        : 'chip-neutral'} px-1.5 py-0.5 uppercase"
                     >
                       {log.level}
                     </span>
-                    <span class="font-mono font-semibold">{log.category}</span>
+                    <span class="font-mono font-semibold" style="color: var(--text);">{log.category}</span>
                     {#if log.source}
-                      <span class="truncate opacity-75">· {log.source}</span>
+                      <span class="truncate" style="color: var(--text-muted);">· {log.source}</span>
                     {/if}
-                    <span class="ml-auto opacity-65">{formatTs(log.createdAt)}</span>
+                    <span class="ml-auto" style="color: var(--text-subtle);">{formatTs(log.createdAt)}</span>
                   </div>
                   <div class="mt-0.5 line-clamp-2 text-[11px]" style="color: var(--text);">
                     {log.message}
@@ -327,14 +299,12 @@
     {/if}
   </div>
 
-  <!-- Export & Submit Action Buttons -->
   <div class="flex flex-wrap items-center gap-2 pt-1">
     <button
       type="button"
       disabled={busyAction !== null}
       onclick={() => void submitGithub()}
-      class="btn-3d btn-3d-accent gpu-press inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
-      style="background-color: var(--accent); color: var(--accent-fg);"
+      class="btn-primary gpu-press h-10 rounded-[12px] px-4 text-[12.5px] disabled:opacity-45"
     >
       {#if busyAction === "github"}
         <Loader2 size={13} class="animate-spin" />
@@ -348,8 +318,7 @@
       type="button"
       disabled={busyAction !== null}
       onclick={() => void copyMarkdown()}
-      class="gpu-press inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium disabled:opacity-50"
-      style="border-color: var(--border); background-color: var(--surface-subtle);"
+      class="btn-secondary gpu-press h-10 rounded-[12px] px-3.5 text-[12.5px] disabled:opacity-45"
     >
       <Copy size={13} />
       <span>{t.feedbackCopyMarkdownBtn}</span>
@@ -359,8 +328,7 @@
       type="button"
       disabled={busyAction !== null}
       onclick={() => void saveMarkdownFile()}
-      class="gpu-press inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium disabled:opacity-50"
-      style="border-color: var(--border); background-color: var(--surface-subtle);"
+      class="btn-secondary gpu-press h-10 rounded-[12px] px-3.5 text-[12.5px] disabled:opacity-45"
     >
       <Download size={13} />
       <span>{t.feedbackSaveFileBtn}</span>

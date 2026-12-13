@@ -75,15 +75,17 @@ android {
         }
     }
     signingConfigs {
-        create("release") {
-            storeFile = rootProject.file(releaseSigningProperty("storeFile"))
-            storePassword = releaseSigningProperty("storePassword")
-            keyAlias = releaseSigningProperty("keyAlias")
-            keyPassword = releaseSigningProperty("keyPassword")
-            enableV1Signing = true
-            enableV2Signing = true
-            enableV3Signing = true
-            enableV4Signing = true
+        if (releaseSigningPropertiesFile.isFile) {
+            create("release") {
+                storeFile = rootProject.file(releaseSigningProperty("storeFile"))
+                storePassword = releaseSigningProperty("storePassword")
+                keyAlias = releaseSigningProperty("keyAlias")
+                keyPassword = releaseSigningProperty("keyPassword")
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+                enableV4Signing = true
+            }
         }
     }
     buildTypes {
@@ -97,7 +99,9 @@ android {
             }
         }
         getByName("release") {
-            signingConfig = signingConfigs.getByName("release")
+            if (releaseSigningPropertiesFile.isFile) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

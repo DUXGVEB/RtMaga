@@ -48,8 +48,8 @@ use crate::services::sources::{
 use crate::services::sync::{SyncDecision, SyncSenderMode, SyncStatusView};
 use crate::services::updater::{CheckScope, UpdateSummary};
 use crate::services::{
-    app_release, backup_service, comics, extensions, flex_card, layout_detect, library, reader,
-    sources, sync, updater,
+    app_release, backup_service, comics, extensions, layout_detect, library, reader, sources, sync,
+    updater,
 };
 use crate::settings::{ReaderSettings, Settings, SettingsSection};
 use crate::state::AppState;
@@ -101,16 +101,6 @@ pub(crate) async fn refresh_manga(
     library::get_manga(&state, id, FetchMode::RefreshFromWeb).await
 }
 
-/// Outcome returned after starting an interactive browser authentication flow.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct BrowserAuthOutcome {
-    /// `"integrated_session"` when Chromium synced cookies directly, or `"external_browser"`.
-    pub mode: &'static str,
-    /// `true` when domain session cookies were synchronized back into `HttpClient`.
-    pub cookies_synced: bool,
-}
-
 /// Opens a visible browser window so the user can manually complete a site verification check.
 #[tauri::command]
 pub(crate) async fn open_manual_verification(
@@ -118,46 +108,6 @@ pub(crate) async fn open_manual_verification(
     url: String,
 ) -> Result<(), AppError> {
     library::open_manual_verification(&state, &url).await
-}
-
-/// Opens an interactive browser sign-in flow for `url`, synchronizing domain cookies back into
-/// the app on desktop when Chromium is available, or opening the system browser on mobile.
-#[tauri::command]
-pub(crate) async fn open_browser_login_session(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    url: String,
-) -> Result<BrowserAuthOutcome, AppError> {
-    let normalized = mangacore::normalize_url(&url).map_err(AppError::from)?;
-    mangacore::http::validate_public_http_url(&normalized).map_err(AppError::from)?;
-
-    match state.registry.open_user_login_session(&normalized).await {
-        Ok(()) => Ok(BrowserAuthOutcome {
-            mode: "integrated_session",
-            cookies_synced: true,
-        }),
-        Err(mangacore::ScrapeError::Headless(msg))
-            if {
-                let lower = msg.to_ascii_lowercase();
-                lower.contains("unavailable")
-                    || lower.contains("executable")
-                    || lower.contains("disabled")
-            } =>
-        {
-            if crate::android_env::open_external_url_android(&app, normalized.as_str()).is_err() {
-                app.opener()
-                    .open_url(normalized.as_str(), None::<&str>)
-                    .map_err(|e| AppError::Internal {
-                        message: format!("failed to open external login URL: {e}"),
-                    })?;
-            }
-            Ok(BrowserAuthOutcome {
-                mode: "external_browser",
-                cookies_synced: false,
-            })
-        }
-        Err(err) => Err(AppError::from(err)),
-    }
 }
 
 /// Fetches ordered image tokens and neighbor chapter links for a chapter URL.
@@ -579,13 +529,26 @@ pub(crate) async fn log_client_error(
     state.db.record_diagnostic_log(&entry).await
 }
 
-/// Lists recent sanitized crash and error diagnostic logs.
+/// Lists recent sanitized crash and error diagnostic logs (frontend view strips URLs and
+/// internal extraction/adapter fields per R10/R11).
 #[tauri::command]
 pub(crate) async fn list_diagnostic_logs(
     state: State<'_, Arc<AppState>>,
     limit: Option<i64>,
 ) -> Result<Vec<DiagnosticLogEntry>, AppError> {
-    state.db.list_diagnostic_logs(limit.unwrap_or(100)).await
+    let mut rows = state.db.list_diagnostic_logs(limit.unwrap_or(100)).await?;
+    for row in &mut rows {
+        row.failed_url = None;
+        row.resolved_url = None;
+        row.chapter_url = None;
+        row.adapter = None;
+        row.parsing_stage = None;
+        row.api_error = None;
+        row.stack_trace = None;
+        row.message = mangacore::redact_error_for_log(&row.message);
+        row.detail = None;
+    }
+    Ok(rows)
 }
 
 /// Clears all stored diagnostic logs.
@@ -1315,17 +1278,11 @@ async fn compose_feedback_report_inner(
     let markdown =
         render_feedback_markdown(kind_label, &clean_title, &clean_desc, env.as_ref(), &logs);
     let issue_title = format!("{issue_prefix} {clean_title}");
-    let full_url = build_github_issue_url(&issue_title, github_label, &markdown);
-
-    let (github_issue_url, url_truncated) = if full_url.len() <= 5500 {
-        (full_url, false)
-    } else {
-        let short_body = render_short_issue_body(kind_label, &clean_desc, env.as_ref(), logs.len());
-        (
-            build_github_issue_url(&issue_title, github_label, &short_body),
-            true,
-        )
-    };
+    // B1: pre-filled public GitHub issue URL must never contain source URLs or diagnostic logs.
+    let safe_issue_body =
+        render_short_issue_body(kind_label, &clean_desc, env.as_ref(), logs.len());
+    let github_issue_url = build_github_issue_url(&issue_title, github_label, &safe_issue_body);
+    let url_truncated = !logs.is_empty();
 
     Ok(FormattedFeedbackReport {
         markdown,
@@ -1406,12 +1363,13 @@ fn render_short_issue_body(
             e.orientation, e.viewport_width_dp, e.viewport_height_dp
         );
     }
-    let trimmed_desc: String = description.chars().take(1200).collect();
+    let scrubbed_desc = mangacore::redact_error_for_log(&description);
+    let trimmed_desc: String = scrubbed_desc.chars().take(1200).collect();
     let _ = writeln!(out, "\n### Description\n{trimmed_desc}\n");
     if log_count > 0 {
         let _ = writeln!(
             out,
-            "\n*(Full Markdown report with {log_count} sanitized log entries was copied to your clipboard â€” please paste below.)*"
+            "\n*(Export your local report file manually if you choose to attach full details; source URLs and logs are excluded from pre-filled issue links.)*"
         );
     }
     out
@@ -1771,29 +1729,195 @@ pub(crate) async fn take_pending_reading_notification_action(
     })?
 }
 
-/// Saves a rendered Flex Card PNG to user storage (Windows Save dialog / Android `MediaStore`).
+/// Clears all learned backend extraction data (recipes, site profiles, HTTP validators, and
+/// in-memory clearances) for a single source ID or for all sources when `source_id` is `None` (R10).
 #[tauri::command]
-pub(crate) async fn save_flex_card_media(
-    app: AppHandle,
-    request: tauri::ipc::Request<'_>,
-) -> Result<flex_card::FlexCardMediaSaveResult, AppError> {
-    flex_card::save_flex_card_media(&app, &request).await
+pub(crate) async fn forget_learned_data(
+    state: State<'_, Arc<AppState>>,
+    source_id: Option<String>,
+) -> Result<u64, AppError> {
+    let target_domain = if let Some(ref raw_id) = source_id {
+        let trimmed = raw_id.trim();
+        if let Ok(parsed_id) = trimmed.parse::<i64>() {
+            state
+                .db
+                .get_saved_source_by_id(parsed_id)
+                .await?
+                .and_then(|s| url::Url::parse(&s.base_url).ok())
+                .and_then(|u| u.host_str().map(str::to_owned))
+        } else if let Ok(u) = url::Url::parse(trimmed) {
+            u.host_str().map(str::to_owned)
+        } else if !trimmed.is_empty() {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let removed = if let Some(domain) = target_domain.as_deref() {
+        let count = state.registry.recipes().delete_for_domain(domain).await?;
+        let _ = state.registry.profiles().delete_host(domain).await;
+        state.registry.http().clear_learned_http_state(Some(domain));
+        let reg = mangacore::registrable_domain(domain);
+        let _ = sqlx::query("DELETE FROM http_validator WHERE domain = ?")
+            .bind(&reg)
+            .execute(state.db.pool())
+            .await;
+        let _ = sqlx::query("DELETE FROM catalog_map WHERE domain = ?")
+            .bind(&reg)
+            .execute(state.db.pool())
+            .await;
+        count
+    } else {
+        let count = state.registry.recipes().delete_all().await?;
+        let _ = state.registry.profiles().delete_all().await;
+        state.registry.http().clear_learned_http_state(None);
+        let _ = sqlx::query("DELETE FROM http_validator")
+            .execute(state.db.pool())
+            .await;
+        let _ = sqlx::query("DELETE FROM catalog_map")
+            .execute(state.db.pool())
+            .await;
+        let _ = sqlx::query("DELETE FROM mirror_suggestion")
+            .execute(state.db.pool())
+            .await;
+        count
+    };
+    state.chapters.invalidate_all();
+    state.catalogs.invalidate_all();
+    Ok(removed)
 }
 
-/// Copies a rendered Flex Card PNG to the native OS clipboard (Windows `arboard` / Android `FileProvider` URI).
+/// User-initiated manual export of stored R11 failure reports (returns JSON payload and warning).
 #[tauri::command]
-pub(crate) async fn copy_flex_card_to_clipboard(
-    app: AppHandle,
-    request: tauri::ipc::Request<'_>,
-) -> Result<flex_card::FlexCardClipboardResult, AppError> {
-    flex_card::copy_flex_card_to_clipboard(&app, &request).await
+pub(crate) async fn export_failure_reports(
+    state: State<'_, Arc<AppState>>,
+) -> Result<serde_json::Value, AppError> {
+    let reports = state.db.list_failure_reports_for_manual_export().await?;
+    Ok(serde_json::json!({
+        "warning": "This exported file contains target URLs (secret parameters redacted). Review before sharing.",
+        "count": reports.len(),
+        "reports": reports,
+    }))
 }
 
-/// Shares a rendered Flex Card PNG via native OS share sheet (Android `ACTION_SEND` / desktop clipboard fallback).
+/// Clears all locally persisted R11 failure reports.
 #[tauri::command]
-pub(crate) async fn share_flex_card_media(
-    app: AppHandle,
-    request: tauri::ipc::Request<'_>,
-) -> Result<flex_card::FlexCardShareResult, AppError> {
-    flex_card::share_flex_card_media(&app, &request).await
+pub(crate) async fn forget_failure_reports(
+    state: State<'_, Arc<AppState>>,
+) -> Result<u64, AppError> {
+    state.db.clear_failure_reports().await
+}
+
+/// Opens manual `WebView` verification for the URL recorded inside an R11 failure report by `report_id`.
+#[tauri::command]
+pub(crate) async fn open_recovery_for_report(
+    state: State<'_, Arc<AppState>>,
+    report_id: String,
+) -> Result<(), AppError> {
+    let Some(raw_url) = state.db.get_failure_report_url(&report_id).await? else {
+        return Err(AppError::NotFound {
+            message: "failure report not found".to_owned(),
+        });
+    };
+    let parsed = mangacore::normalize_url(&raw_url)?;
+    state.registry.open_manual_verification(&parsed).await?;
+    Ok(())
+}
+
+/// Lists user-marked fallback sources (A11), optionally filtered by `source_key`.
+#[tauri::command]
+pub(crate) async fn list_source_fallbacks(
+    state: State<'_, Arc<AppState>>,
+    source_key: Option<String>,
+) -> Result<Vec<crate::repo::mirrors::SourceFallbackRow>, AppError> {
+    state.db.list_source_fallbacks(source_key.as_deref()).await
+}
+
+/// Records a user-marked fallback source (`fallback_source_key`) for `source_key` (A11).
+#[tauri::command]
+pub(crate) async fn set_source_fallback(
+    state: State<'_, Arc<AppState>>,
+    source_key: String,
+    fallback_source_key: String,
+) -> Result<(), AppError> {
+    state
+        .db
+        .set_source_fallback(&source_key, &fallback_source_key)
+        .await
+}
+
+/// Removes a user-marked fallback source link (A11).
+#[tauri::command]
+pub(crate) async fn remove_source_fallback(
+    state: State<'_, Arc<AppState>>,
+    source_key: String,
+    fallback_source_key: String,
+) -> Result<u64, AppError> {
+    state
+        .db
+        .remove_source_fallback(&source_key, &fallback_source_key)
+        .await
+}
+
+/// Lists pending content-signal mirror suggestions awaiting explicit user confirmation (A11, 12.5).
+#[tauri::command]
+pub(crate) async fn list_mirror_suggestions(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<crate::repo::mirrors::MirrorSuggestionRow>, AppError> {
+    state.db.list_pending_mirror_suggestions().await
+}
+
+/// Confirms a pending mirror suggestion and records user fallback entries (never auto-merges).
+#[tauri::command]
+pub(crate) async fn confirm_mirror_suggestion(
+    state: State<'_, Arc<AppState>>,
+    source_a: String,
+    source_b: String,
+) -> Result<(), AppError> {
+    state
+        .db
+        .confirm_mirror_suggestion(&source_a, &source_b)
+        .await
+}
+
+/// Dismisses a pending mirror suggestion so it is not proposed again.
+#[tauri::command]
+pub(crate) async fn dismiss_mirror_suggestion(
+    state: State<'_, Arc<AppState>>,
+    source_a: String,
+    source_b: String,
+) -> Result<(), AppError> {
+    state
+        .db
+        .dismiss_mirror_suggestion(&source_a, &source_b)
+        .await
+}
+
+#[cfg(test)]
+mod feedback_privacy_tests {
+    use super::{build_github_issue_url, render_short_issue_body};
+
+    #[test]
+    fn prefilled_github_issue_url_excludes_source_urls_and_logs() {
+        let body = render_short_issue_body(
+            "Bug Report",
+            "Failed on https://secret-source.invalid/series/123?token=abc&sig=xyz",
+            None,
+            4,
+        );
+        let url = build_github_issue_url("[Bug] Reader error", "bug", &body);
+        assert!(
+            !url.contains("series%2F123")
+                && !url.contains("token%3Dabc")
+                && !url.contains("sig%3Dxyz"),
+            "prefilled issue URL must not contain source path or query secrets: {url}"
+        );
+        assert!(
+            !url.contains("Attached+Diagnostic+Logs"),
+            "prefilled issue URL must never inline diagnostic logs: {url}"
+        );
+    }
 }

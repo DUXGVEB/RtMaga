@@ -5,7 +5,6 @@ pub(crate) mod backup_service;
 pub(crate) mod comics;
 pub(crate) mod extension_runtime;
 pub(crate) mod extensions;
-pub(crate) mod flex_card;
 pub(crate) mod layout_detect;
 pub(crate) mod library;
 pub(crate) mod reader;

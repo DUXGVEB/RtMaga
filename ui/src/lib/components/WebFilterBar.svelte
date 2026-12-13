@@ -239,10 +239,7 @@
         type="button"
         onclick={handleApply}
         disabled={applying}
-        class="btn-3d btn-3d-accent gpu-press inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold hover:opacity-90 disabled:opacity-50"
-        style="background-color: var(--accent); color: var(--accent-fg); box-shadow: {hasDraftChanges
-          ? '0 0 0 2px color-mix(in srgb, var(--accent) 32%, transparent)'
-          : undefined};"
+        class="btn-primary gpu-press h-8 rounded-[10px] px-3 text-[12px] disabled:opacity-45"
       >
         {#if applying}
           <LatticeLoader size="xs" tone="inherit" inline />
@@ -388,21 +385,16 @@
           {/if}
         </div>
 
-        <!-- Active Tag Summary Strip (1-click deselect for any included/excluded tag) -->
         {#if activeTagPills.length > 0}
           <div class="flex flex-wrap items-center gap-1.5">
             {#each activeTagPills as pill (`${pill.mode}:${pill.id}`)}
               <button
                 type="button"
                 onclick={() => clearTag(pill.id)}
-                class="gpu-press inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold"
-                style="border-color: {pill.mode === 'include'
-                  ? 'var(--accent)'
-                  : 'var(--danger)'}; background-color: {pill.mode === 'include'
-                  ? 'var(--accent-soft)'
-                  : 'rgba(239, 68, 68, 0.14)'}; color: {pill.mode === 'include'
-                  ? 'var(--accent)'
-                  : 'var(--danger)'};"
+                class="gpu-press inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+                style={pill.mode === "include"
+                  ? "background-color: var(--primary-fill); color: var(--primary-fg);"
+                  : "background-color: var(--chip-bg); color: var(--red-text);"}
               >
                 {#if pill.mode === "include"}
                   <Check size={11} />
@@ -417,7 +409,7 @@
         {/if}
 
         {#if loadingSchema && schema.tags.length === 0}
-          <div class="flex items-center gap-2 py-1 text-xs" style="color: var(--text-muted);">
+          <div class="flex items-center gap-2 py-1 text-[12px]" style="color: var(--text-muted);">
             <LatticeLoader size="xs" label={t.webFilterLoadingSchema} showTimer inline />
           </div>
         {:else if visibleTags.length > 0}
@@ -428,20 +420,12 @@
                 type="button"
                 onclick={() => cycleTag(tag.id)}
                 aria-pressed={st !== "off"}
-                class="gpu-press inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium"
-                style="border-color: {st === 'include'
-                  ? 'var(--accent)'
-                  : st === 'exclude'
-                    ? 'var(--danger)'
-                    : 'var(--border)'}; background-color: {st === 'include'
-                  ? 'var(--accent-soft)'
-                  : st === 'exclude'
-                    ? 'rgba(239, 68, 68, 0.14)'
-                    : 'var(--surface-subtle)'}; color: {st === 'include'
-                  ? 'var(--accent)'
-                  : st === 'exclude'
-                    ? 'var(--danger)'
-                    : 'var(--text)'};"
+                class="gpu-press inline-flex items-center gap-1 rounded-[10px] border px-2.5 py-1 text-[12px] font-semibold"
+                style={st === "include"
+                  ? "border-color: var(--primary-fill); background-color: var(--primary-fill); color: var(--primary-fg);"
+                  : st === "exclude"
+                    ? "border-color: var(--border); background-color: var(--chip-bg); color: var(--red-text);"
+                    : "border-color: var(--border); background-color: var(--surface-inset); color: var(--text);"}
               >
                 {#if st === "include"}
                   <span in:badgePop|local={{ duration: 120, start: 0.6 }} class="inline-flex">

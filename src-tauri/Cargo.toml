@@ -15,10 +15,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build.workspace = true
 
 [dependencies]
+aes.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 boa_engine.workspace = true
 bytes.workspace = true
+cbc.workspace = true
 crc32fast.workspace = true
 dashmap.workspace = true
 flate2.workspace = true
@@ -39,6 +41,7 @@ rand.workspace = true
 rars.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rmp-serde.workspace = true
 serde.workspace = true
 serde_json.workspace = true

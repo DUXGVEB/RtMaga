@@ -298,7 +298,7 @@ fn landing_page_catalog_discovery_ranks_primary_cta_and_rejects_non_comic_sites(
         <h1>COMIC PORTAL CHÍNH THỨC</h1>
         <a href="https://landing-demo.example/truyen-tranh-moi" class="button-primary"><span>ĐỌC NGAY</span></a>
         <a href="https://landing-demo.example/tim-truyen/manhwa" class="button-secondary">Manhwa</a>
-        <a href="https://facebook.com/comicportal" class="button-primary">Facebook</a>
+        <a href="https://social-external.example.com/comicportal" class="button-primary">Social</a>
       </section>
       <footer><a href="https://landing-demo.example/review">Review</a></footer>
     </body></html>"#;
@@ -308,7 +308,11 @@ fn landing_page_catalog_discovery_ranks_primary_cta_and_rejects_non_comic_sites(
         candidates.first().map(Url::as_str),
         Some("https://landing-demo.example/truyen-tranh-moi")
     );
-    assert!(!candidates.iter().any(|u| u.as_str().contains("facebook")));
+    assert!(
+        !candidates
+            .iter()
+            .any(|u| u.as_str().contains("social-external"))
+    );
     assert!(!candidates.iter().any(|u| u.path().contains("review")));
 
     let company_html = r#"<html><body>

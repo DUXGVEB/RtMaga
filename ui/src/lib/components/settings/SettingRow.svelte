@@ -3,7 +3,6 @@
 
   interface Props {
     label: string;
-    description?: string;
     forId?: string;
     layout?: "row" | "responsive" | "stack";
     danger?: boolean;
@@ -13,7 +12,6 @@
 
   let {
     label,
-    description,
     forId,
     layout = "row",
     danger = false,
@@ -36,26 +34,18 @@
       {#if forId}
         <label
           for={forId}
-          class="block cursor-pointer text-sm leading-snug font-medium"
-          style="color: {danger ? 'var(--danger)' : 'var(--text)'};"
+          class="block cursor-pointer text-[14px] leading-snug font-semibold"
+          style="color: {danger ? 'var(--red-text)' : 'var(--text)'};"
         >
           {label}
         </label>
       {:else}
         <div
-          class="text-sm leading-snug font-medium"
-          style="color: {danger ? 'var(--danger)' : 'var(--text)'};"
+          class="text-[14px] leading-snug font-semibold"
+          style="color: {danger ? 'var(--red-text)' : 'var(--text)'};"
         >
           {label}
         </div>
-      {/if}
-      {#if description}
-        <p
-          class="mt-0.5 text-xs leading-snug"
-          style="color: var(--text-muted);"
-        >
-          {description}
-        </p>
       {/if}
     </div>
 

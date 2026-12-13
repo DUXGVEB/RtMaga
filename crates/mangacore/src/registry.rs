@@ -11,6 +11,7 @@ use crate::error::ScrapeError;
 use crate::http::{CancellationToken, HttpClient, RequestPriority};
 use crate::model::{Chapter, Resolved};
 use crate::profile::{InMemoryProfileStore, ProfileStore};
+use crate::recipe::RecipeStore;
 use crate::recognize::RecognitionDiagnostic;
 use crate::tier3::{
     InteractiveSessionMode, NoopTier3Backend, NullPageSink, Tier3BrowserBackend, Tier3PageSink,
@@ -79,6 +80,20 @@ impl Registry {
         }
     }
 
+    /// Creates a [`Registry`] backed by custom [`ProfileStore`], hidden [`RecipeStore`], and
+    /// [`Tier3BrowserBackend`].
+    #[must_use]
+    pub fn with_adaptive_and_recipes(
+        http: HttpClient,
+        profiles: Arc<dyn ProfileStore>,
+        recipes: Arc<dyn RecipeStore>,
+        tier3: Arc<dyn Tier3BrowserBackend>,
+    ) -> Self {
+        Self {
+            engine: AdaptiveSourceEngine::new(http, profiles, tier3).with_recipe_store(recipes),
+        }
+    }
+
     /// Returns a reference to the shared [`HttpClient`].
     #[must_use]
     pub fn http(&self) -> &HttpClient {
@@ -89,6 +104,12 @@ impl Registry {
     #[must_use]
     pub fn profiles(&self) -> &Arc<dyn ProfileStore> {
         self.engine.profiles()
+    }
+
+    /// Returns a reference to the hidden [`RecipeStore`] (backend only, R10).
+    #[must_use]
+    pub fn recipes(&self) -> &Arc<dyn RecipeStore> {
+        self.engine.recipes()
     }
 
     /// Resolves any user-pasted homepage, catalog, search, series, or chapter link and returns
@@ -277,17 +298,6 @@ impl Registry {
     pub async fn open_manual_verification(&self, url: &Url) -> Result<(), ScrapeError> {
         self.engine
             .open_interactive(url, InteractiveSessionMode::ManualVerification)
-            .await
-    }
-
-    /// Opens an interactive visible browser window so the user can sign in with an ordinary account.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScrapeError::Headless`] if the browser runtime is unavailable or login times out.
-    pub async fn open_user_login_session(&self, url: &Url) -> Result<(), ScrapeError> {
-        self.engine
-            .open_interactive(url, InteractiveSessionMode::UserAuthentication)
             .await
     }
 

@@ -120,10 +120,7 @@
 <section class="net-card">
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div class="flex items-start gap-2.5">
-      <div
-        class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
-        style="background-color: var(--accent-soft); color: var(--accent);"
-      >
+      <div class="icon-tile">
         <Shield size={16} />
       </div>
       <div>
@@ -178,20 +175,18 @@
             <button
               type="button"
               onclick={() => selectProvider(provider)}
-              class="gpu-press flex flex-col gap-1 rounded-xl border p-3 text-left"
-              style="border-color: {active
-                ? 'var(--accent)'
-                : 'var(--border)'}; background-color: {active
-                ? 'color-mix(in srgb, var(--surface) 88%, var(--accent-soft))'
-                : 'var(--surface-subtle)'};"
+              class="gpu-press flex flex-col gap-1 rounded-[14px] border p-3 text-left"
+              style={active
+                ? "border-color: var(--primary-fill); background-color: var(--primary-fill); color: var(--primary-fg);"
+                : "border-color: var(--border); background-color: var(--surface-inset); color: var(--text);"}
             >
               <div class="flex items-center justify-between gap-2">
-                <span class="text-xs font-semibold">{provider.name}</span>
+                <span class="text-[12.5px] font-bold">{provider.name}</span>
                 <span
-                  class="rounded-full px-2 py-0.5 text-[10px] font-medium"
-                  style="background-color: {active
-                    ? 'var(--accent-soft)'
-                    : 'var(--surface-hover)'}; color: {active ? 'var(--accent)' : 'var(--text-muted)'};"
+                  class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  style={active
+                    ? "background-color: rgba(128, 128, 128, 0.22); color: var(--primary-fg);"
+                    : "background-color: var(--chip-bg); color: var(--text-muted);"}
                 >
                   {serviceTypeLabel(provider.serviceType)}
                 </span>
@@ -249,7 +244,7 @@
                 <div
                   transition:collapseReveal|local
                   class="mt-1 flex items-center gap-1.5 text-[11px] font-medium"
-                  style="color: var(--danger);"
+                  style="color: var(--red-text);"
                 >
                   <AlertTriangle size={12} class="shrink-0" />
                   <span>{t.netMissingAccountIdWarn}</span>
@@ -270,14 +265,12 @@
             />
           </div>
 
-          <!-- Live Connectivity & Latency Test -->
           <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
             <button
               type="button"
               onclick={runDohTest}
               disabled={testing || missingRequiredAccountId}
-              class="btn-3d btn-3d-surface gpu-press inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
-              style="background-color: var(--surface); border-color: var(--border);"
+              class="btn-secondary gpu-press h-9 rounded-[10px] px-3 text-[12px] disabled:opacity-45"
             >
               {#if testing}
                 <Loader2 size={13} class="animate-spin" />
@@ -291,8 +284,8 @@
             {#if testResult}
               <div
                 transition:popoverPop|local={{ duration: 150, y: 4 }}
-                class="inline-flex items-center gap-1.5 text-xs font-medium"
-                style="color: {testResult.ok ? 'var(--success, #16a34a)' : 'var(--danger)'};"
+                class="inline-flex items-center gap-1.5 text-[12px] font-semibold"
+                style="color: {testResult.ok ? 'var(--text)' : 'var(--red-text)'};"
               >
                 {#if testResult.ok}
                   <CheckCircle2 size={14} />
@@ -350,52 +343,45 @@
   .net-card {
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
-    padding: 1rem 1.15rem;
-    border-radius: 1rem;
+    gap: 12px;
+    padding: 16px;
+    border-radius: 20px;
     border: 1px solid var(--border);
     background-color: var(--surface);
   }
 
   .net-pill {
-    padding: 0.3rem 0.7rem;
-    border-radius: 0.5rem;
+    padding: 6px 12px;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
-    color: var(--text-muted);
-    font-size: 0.75rem;
-    font-weight: 500;
+    background-color: var(--surface-inset);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
     cursor: pointer;
-    transition:
-      transform var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1)),
-      background-color var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1)),
-      border-color var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1)),
-      color var(--dur-fast, 140ms) var(--ease-out, cubic-bezier(0.2, 0, 0, 1));
   }
 
   .net-pill-active {
-    border-color: var(--accent);
-    background-color: var(--accent-soft);
-    color: var(--accent);
+    border-color: var(--primary-fill);
+    background-color: var(--primary-fill);
+    color: var(--primary-fg);
   }
 
   .net-reset-btn {
     display: inline-flex;
     align-items: center;
-    gap: 0.3rem;
-    padding: 0.3rem 0.6rem;
-    border-radius: 0.5rem;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
-    color: var(--text-muted);
-    font-size: 0.72rem;
-    font-weight: 500;
+    background-color: var(--chip-bg);
+    color: var(--text);
     cursor: pointer;
-    transition: opacity 120ms ease;
   }
 
   .net-reset-btn:disabled {
-    opacity: 0.5;
+    opacity: 0.45;
     cursor: default;
   }
 </style>

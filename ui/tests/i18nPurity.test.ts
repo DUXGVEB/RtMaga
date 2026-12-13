@@ -6,7 +6,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 // Allow Node's native ESM TypeScript loader to resolve extensionless relative `.ts` imports
-// (such as `import { FLEX_CARD_DICTIONARIES } from "./flexCard"` inside `i18n.ts`).
+// (such as locale helper modules imported inside `i18n.ts`).
 registerHooks({
   resolve(specifier, context, nextResolve) {
     try {
@@ -136,12 +136,9 @@ test("Vietnamese locale enforces standardized consistent terminology", () => {
   assert.equal(vi.readingNotifOpenPopupAction, "Mở cửa sổ nổi");
   assert.equal(vi.readingNotifPrivacyLabel, "Chế độ riêng tư");
   assert.equal(vi.resetSectionBtn, "Đặt lại");
-  assert.equal(vi.flexCardCopyBtn, "Sao chép vào bộ nhớ tạm");
   assert.equal(vi.chapterAccessFree, "Miễn phí");
   assert.equal(vi.chapterAccessWaitFree, "Chờ miễn phí");
   assert.equal(vi.chapterAccessLocked, "Đã khóa");
-  assert.equal(vi.flexCardDropShadowToggle, "Đổ bóng");
-  assert.equal(vi.flexCardAvatarLabel, "Ảnh đại diện");
   assert.equal(vi.mangaStatusOngoing, "Đang tiến hành");
   assert.equal(vi.mangaStatusCompleted, "Đã hoàn thành");
 });

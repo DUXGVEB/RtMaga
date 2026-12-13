@@ -40,18 +40,6 @@ static DESC_META_SEL: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse("meta[property='og:description'], meta[name='description']")
         .expect("static selector is valid")
 });
-static GENRE_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse(
-        ".genres-content a, .mgen a, .seriestugenre a, .post-content_item a[href*='genre'], a[href*='/genre/'], a[href*='/genres/'], a[href*='/the-loai/'], a[href*='/category/']",
-    )
-    .expect("static selector is valid")
-});
-static TAG_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse(
-        ".tag-links a, a[href*='/tag/'], a[href*='/tags/'], a[rel='tag'], .tag-container .tags a .name, .tag-container a.tag .name, .tag-container a.tag, a[href*='/parody/'], a[href*='/character/']",
-    )
-    .expect("static selector is valid")
-});
 static AUTHOR_SEL: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse(
         ".author-content a, a[href*='/author/'], a[href*='/tac-gia/'], [itemprop='author']",
@@ -148,11 +136,13 @@ pub fn extract_description(doc: &Html) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Extracts deduplicated `(genres, tags)` from manga and gallery tag containers.
+/// Extracts deduplicated `(genres, tags)` from manga and gallery tag containers using
+/// mechanism-neutral selectors loaded from `signatures.v1.json`.
 pub fn extract_tags_and_genres(doc: &Html) -> (Vec<String>, Vec<String>) {
+    let sigs = crate::signatures::embedded_signatures();
     let mut seen = HashSet::new();
     let mut genres = Vec::new();
-    for el in doc.select(&GENRE_SEL) {
+    for el in doc.select(sigs.genre_selector()) {
         let raw = el.text().collect::<String>();
         if let Some(clean) = clean_tag_label(&raw) {
             let key = clean.to_lowercase();
@@ -166,7 +156,7 @@ pub fn extract_tags_and_genres(doc: &Html) -> (Vec<String>, Vec<String>) {
     }
 
     let mut tags = Vec::new();
-    for el in doc.select(&TAG_SEL) {
+    for el in doc.select(sigs.tag_selector()) {
         let raw = el.text().collect::<String>();
         if let Some(clean) = clean_tag_label(&raw) {
             let key = clean.to_lowercase();
@@ -527,8 +517,8 @@ mod tests {
 
     #[test]
     fn sanitize_tag_label_rejects_urls_domains_and_gambling_spam() {
-        assert_eq!(sanitize_tag_label("https://example-bet.vip/promo"), None);
-        assert_eq!(sanitize_tag_label("http://spam.com"), None);
+        assert_eq!(sanitize_tag_label("https://promo-spam.invalid/promo"), None);
+        assert_eq!(sanitize_tag_label("http://spam.invalid"), None);
         assert_eq!(sanitize_tag_label("www.nhacai88.bet"), None);
         assert_eq!(sanitize_tag_label("kubet88.vip"), None);
         assert_eq!(sanitize_tag_label("Nhà cái uy tín"), None);
@@ -553,7 +543,7 @@ mod tests {
 
         let cleaned = sanitize_tag_list(&[
             "Action".to_owned(),
-            "https://junk.bet".to_owned(),
+            "https://junk.invalid".to_owned(),
             "action".to_owned(),
             "Romance".to_owned(),
             "casino online".to_owned(),

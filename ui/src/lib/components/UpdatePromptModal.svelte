@@ -4,20 +4,12 @@
     CheckCircle2,
     Download,
     ExternalLink,
-    ShieldCheck,
-    Sparkles,
     X,
   } from "lucide-svelte";
-  import {
-    adaptiveOverlay,
-    backdropFade,
-    collapseReveal,
-    createOverlayGuard,
-    pressable,
-  } from "../motion";
+  import { collapseReveal, createOverlayGuard, pressable } from "../motion";
   import { appReleaseStore } from "../stores/appRelease.svelte";
-  import { deviceEnv } from "../stores/deviceEnv.svelte";
   import { settingsStore } from "../stores/settings.svelte";
+  import GlassSheet from "./GlassSheet.svelte";
   import LatticeLoader from "./LatticeLoader.svelte";
 
   const t = $derived(settingsStore.t);
@@ -55,48 +47,24 @@
         return t.updateStageInstalling;
     }
   });
-
 </script>
 
-{#if appReleaseStore.promptOpen && release}
-  <div
-    class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
-    style="padding-top: max(1rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="update-modal-title"
-  >
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      transition:backdropFade|local
-      onclick={dismissSafely}
-      class="modal-backdrop fixed inset-0"
-    ></div>
-
-    <div
-      transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact" }}
-      class="modal-cq relative z-10 flex max-h-[calc(100dvh-1.5rem-var(--safe-top))] w-full max-w-md flex-col gap-4 overflow-y-auto overscroll-contain rounded-t-3xl border-t p-5 sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-2xl sm:border"
-      style="background-color: var(--surface); border-color: var(--border); color: var(--text); box-shadow: var(--shadow-lg); padding-bottom: max(1.25rem, var(--safe-bottom));"
-    >
-      <div class="sheet-handle -mt-2 sm:hidden" aria-hidden="true"></div>
-      <!-- Header -->
+<GlassSheet open={appReleaseStore.promptOpen && Boolean(release)} onClose={dismissSafely} zIndex={75}>
+  {#if release}
+    <div class="flex flex-col gap-4 px-4 pt-1 pb-2">
       <div class="flex items-start justify-between gap-3">
         <div class="flex items-center gap-2.5">
-          <div
-            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
-            style="background-color: var(--accent-soft); color: var(--accent);"
-          >
-            <Sparkles size={18} />
-          </div>
+          <span class="icon-tile">
+            <Download size={17} />
+          </span>
           <div>
-            <h2 id="update-modal-title" class="text-base font-bold leading-snug">
+            <h2 class="text-[16px] font-bold leading-snug" style="color: var(--text);">
               {t.releaseAvailableBanner(release.latestVersion)}
             </h2>
-            <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs" style="color: var(--text-muted);">
+            <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[12px]" style="color: var(--text-muted);">
               <span>v{release.currentVersion} → v{release.latestVersion}</span>
               {#if release.downloadSize}
-                <span>·</span>
+                <span>•</span>
                 <span>{formatMb(release.downloadSize)}</span>
               {/if}
             </div>
@@ -106,111 +74,86 @@
         {#if !appReleaseStore.installing}
           <button
             type="button"
+            use:pressable
             onclick={dismissSafely}
-            class="gpu-press flex h-8 w-8 items-center justify-center rounded-xl opacity-65 hover:opacity-100"
             aria-label={t.dismissUpdate}
+            class="press-spring flex h-9 w-9 items-center justify-center rounded-full"
+            style="background-color: var(--chip-bg); color: var(--text);"
           >
             <X size={16} />
           </button>
         {/if}
       </div>
 
-      <!-- Prompt description -->
-      <p class="text-xs leading-relaxed" style="color: var(--text-muted);">
-        {t.updatePromptQuestion}
-      </p>
-
-      <!-- Data preservation assurance -->
-      <div
-        class="flex items-start gap-2.5 rounded-xl border px-3 py-2.5 text-xs"
-        style="background-color: var(--surface-subtle); border-color: var(--border);"
-      >
-        <ShieldCheck size={16} class="mt-0.5 shrink-0" style="color: #22c55e;" />
-        <span class="leading-relaxed" style="color: var(--text);">
-          {t.updateDataSafeNote}
-        </span>
-      </div>
-
-      <!-- Live download / install progress -->
       {#if appReleaseStore.installing && progress}
         <div transition:collapseReveal|local class="flex flex-col gap-2">
-          <div class="flex items-center justify-between text-xs font-medium">
-            <span class="flex items-center gap-1.5">
-              <LatticeLoader size="xs" label={stageLabel()} showTimer inline />
-            </span>
+          <div class="flex items-center justify-between text-[12px] font-medium">
+            <LatticeLoader size="xs" label={stageLabel()} showTimer inline />
             {#if progress.stage === "downloading" && progress.totalBytes}
               <span style="color: var(--text-muted);">
                 {formatMb(progress.downloadedBytes)} / {formatMb(progress.totalBytes)} ({percent()}%)
               </span>
             {:else if progress.stage === "downloading" && progress.downloadedBytes > 0}
-              <span style="color: var(--text-muted);">
-                {formatMb(progress.downloadedBytes)}
-              </span>
+              <span style="color: var(--text-muted);">{formatMb(progress.downloadedBytes)}</span>
             {/if}
           </div>
 
-          <div
-            class="h-2 w-full overflow-hidden rounded-full"
-            style="background-color: var(--surface-hover);"
-          >
+          <div class="h-2 w-full overflow-hidden rounded-full" style="background-color: var(--icon-tile);">
             <div
-              class="h-full w-full origin-left rounded-full transition-transform duration-150 ease-out"
-              style="transform: scaleX({Math.max(0, Math.min(1, percent() / 100))}); background-color: var(--accent);"
+              class="h-full w-full origin-left rounded-full transition-transform duration-150"
+              style="transform: scaleX({Math.max(0, Math.min(1, percent() / 100))}); background-color: var(--primary-fill);"
             ></div>
           </div>
         </div>
       {/if}
 
-      <!-- Outcome / Status messages -->
       {#if appReleaseStore.installStatus === "permission_required"}
         <div
           transition:collapseReveal|local
-          class="flex items-start gap-2 rounded-xl border px-3 py-2.5 text-xs"
-          style="background-color: var(--surface-subtle); border-color: var(--accent); color: var(--text);"
+          class="inset-field flex items-start gap-2 px-3 py-2.5 text-[12.5px]"
+          style="color: var(--text);"
         >
-          <AlertCircle size={15} class="mt-0.5 shrink-0" style="color: var(--accent);" />
+          <AlertCircle size={15} class="mt-0.5 shrink-0" />
           <span>{t.updateAndroidPermissionHint}</span>
         </div>
       {:else if appReleaseStore.installStatus === "installer_launched"}
         <div
           transition:collapseReveal|local
-          class="flex items-start gap-2 rounded-xl border px-3 py-2.5 text-xs"
-          style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text);"
+          class="inset-field flex items-start gap-2 px-3 py-2.5 text-[12.5px]"
+          style="color: var(--text);"
         >
-          <CheckCircle2 size={15} class="mt-0.5 shrink-0" style="color: #22c55e;" />
+          <CheckCircle2 size={15} class="mt-0.5 shrink-0" />
           <span>{t.updateAndroidInstallerOpened}</span>
         </div>
       {/if}
 
-      <!-- Error box -->
       {#if appReleaseStore.installError}
         <div
           transition:collapseReveal|local
-          class="flex items-start gap-2 rounded-xl border px-3 py-2.5 text-xs"
-          style="background-color: var(--surface-subtle); border-color: var(--danger); color: var(--danger);"
+          class="inset-field flex items-start gap-2 px-3 py-2.5 text-[12.5px]"
+          style="color: var(--red-text);"
         >
           <AlertCircle size={15} class="mt-0.5 shrink-0" />
           <span class="break-words">{appReleaseStore.installError}</span>
         </div>
       {/if}
 
-      <!-- Action buttons -->
-      <div class="mt-1 flex flex-wrap items-center justify-end gap-2">
-        {#if !appReleaseStore.installing}
+      {#if !appReleaseStore.installing}
+        <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
           <button
             type="button"
+            use:pressable
             onclick={() => appReleaseStore.dismissPrompt()}
-            class="gpu-press rounded-xl border px-3.5 py-2 text-xs font-medium hover:opacity-85"
-            style="border-color: var(--border); background-color: var(--surface-subtle);"
+            class="btn-secondary press-spring h-10 rounded-[12px] px-3.5 text-[12.5px]"
           >
             {t.updateLater}
           </button>
 
           <button
             type="button"
+            use:pressable
             onclick={() => appReleaseStore.openReleasePage()}
-            class="gpu-press inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-medium hover:opacity-85"
-            style="border-color: var(--border); background-color: var(--surface);"
+            class="btn-secondary press-spring h-10 rounded-[12px] px-3.5 text-[12.5px]"
           >
             <ExternalLink size={13} />
             <span>{t.viewRelease}</span>
@@ -220,8 +163,7 @@
             type="button"
             use:pressable
             onclick={() => appReleaseStore.installNow()}
-            class="gpu-press inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold hover:opacity-90"
-            style="background-color: var(--accent); color: var(--accent-fg);"
+            class="btn-primary press-spring h-10 rounded-[12px] px-4 text-[12.5px]"
           >
             <Download size={14} />
             <span>
@@ -230,8 +172,8 @@
                 : t.updateDownloadAndInstall}
             </span>
           </button>
-        {/if}
-      </div>
+        </div>
+      {/if}
     </div>
-  </div>
-{/if}
+  {/if}
+</GlassSheet>

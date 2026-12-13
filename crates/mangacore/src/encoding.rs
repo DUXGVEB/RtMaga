@@ -238,7 +238,7 @@ mod tests {
             default_accept_language_for_host("toon.example.kr"),
             "ko,en;q=0.8"
         );
-        assert_eq!(http_timeout_scale_for_host("truyen.vn"), 1.0);
-        assert_eq!(http_timeout_scale_for_host("manga.jp"), 1.5);
+        assert_eq!(http_timeout_scale_for_host("site.example.vn"), 1.0);
+        assert_eq!(http_timeout_scale_for_host("site.example.jp"), 1.5);
     }
 }

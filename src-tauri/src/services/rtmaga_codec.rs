@@ -349,7 +349,7 @@ pub(crate) struct BackupTrackerEntry {
     pub display_name: String,
     #[serde(rename = "bu")]
     pub base_url: String,
-    #[serde(rename = "kd")]
+    #[serde(rename = "kd", default)]
     pub source_kind: String,
     #[serde(rename = "pr", default, skip_serializing_if = "Option::is_none")]
     pub parser_ref: Option<String>,
@@ -385,6 +385,10 @@ pub(crate) struct RtmagaPayload {
     pub manga: Vec<BackupMangaEntry>,
     #[serde(rename = "trackers", default, skip_serializing_if = "Vec::is_empty")]
     pub trackers: Vec<BackupTrackerEntry>,
+    /// User-marked fallback source pairs `(source_key, fallback_source_key)` (A11; computed
+    /// `mirror_suggestion` rows are never exported).
+    #[serde(rename = "fb", default, skip_serializing_if = "Vec::is_empty")]
+    pub source_fallbacks: Vec<(String, String)>,
     #[serde(rename = "prefs", default, skip_serializing_if = "Option::is_none")]
     pub prefs: Option<BackupPrefs>,
 }
@@ -909,6 +913,7 @@ mod tests {
                 }),
             }],
             trackers: Vec::new(),
+            source_fallbacks: Vec::new(),
             prefs: Some(BackupPrefs {
                 settings_json: "{}".to_owned(),
             }),

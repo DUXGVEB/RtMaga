@@ -13,13 +13,8 @@
     Settings as SettingsIcon,
   } from "lucide-svelte";
   import type { FullDictionary } from "../../i18n";
-  import { viewReveal } from "../../motion";
-  import type {
-    FloatingEdge,
-    FloatingScreenKey,
-    Settings,
-    SettingsSection,
-  } from "../../types";
+  import { pressable, viewReveal } from "../../motion";
+  import type { FloatingEdge, FloatingScreenKey, Settings, SettingsSection } from "../../types";
   import ToggleSwitch from "../ToggleSwitch.svelte";
   import SettingAccordion from "./SettingAccordion.svelte";
   import SettingGroup from "./SettingGroup.svelte";
@@ -99,13 +94,13 @@
     {#snippet headerAction()}
       <button
         type="button"
+        use:pressable
         onclick={() => onResetSection("floating")}
         disabled={resettingSection === "floating"}
-        class="setting-icon-btn"
-        title={t.resetSectionBtn}
+        class="setting-icon-btn press-spring"
         aria-label={t.resetSectionBtn}
       >
-        <RotateCcw size={13} aria-hidden="true" />
+        <RotateCcw size={13} />
       </button>
     {/snippet}
 
@@ -139,27 +134,28 @@
           {@const active = s.floating.scrollToTopScreens.includes(screen)}
           <button
             type="button"
+            use:pressable
             onclick={() => toggleScrollTopScreen(screen)}
             aria-pressed={active}
-            class="setting-chip inline-flex items-center gap-1.5"
+            class="setting-chip press-spring inline-flex items-center gap-1.5"
             class:setting-chip-active={active}
           >
             {#if screen === "home"}
-              <Home size={12} aria-hidden="true" />
+              <Home size={12} />
             {:else if screen === "sources"}
-              <Globe size={12} aria-hidden="true" />
+              <Globe size={12} />
             {:else if screen === "browse"}
-              <Compass size={12} aria-hidden="true" />
+              <Compass size={12} />
             {:else if screen === "bookmarks"}
-              <Bookmark size={12} aria-hidden="true" />
+              <Bookmark size={12} />
             {:else if screen === "history"}
-              <Clock size={12} aria-hidden="true" />
+              <Clock size={12} />
             {:else if screen === "manga"}
-              <Book size={12} aria-hidden="true" />
+              <Book size={12} />
             {:else if screen === "reader"}
-              <BookOpen size={12} aria-hidden="true" />
+              <BookOpen size={12} />
             {:else}
-              <SettingsIcon size={12} aria-hidden="true" />
+              <SettingsIcon size={12} />
             {/if}
             <span>{floatingScreenLabel(screen)}</span>
           </button>
@@ -168,7 +164,6 @@
     </SettingRow>
   </SettingGroup>
 
-  <!-- Progressive Disclosure: Screen-Edge Placement -->
   <SettingAccordion
     id="settings-floating-placement"
     title={t.floatingPositionLabel}
@@ -180,23 +175,23 @@
       <div class="flex w-full items-center gap-2 sm:w-auto">
         <button
           type="button"
+          use:pressable
           onclick={() => onPatch((d) => (d.floating.scrollToTop.edge = "left" as FloatingEdge))}
-          class="edge-btn"
+          class="edge-btn press-spring"
           class:edge-btn-active={s.floating.scrollToTop.edge === "left"}
-          title={t.floatingEdgeLeft}
           aria-label={t.floatingEdgeLeft}
         >
-          <PanelLeft size={14} aria-hidden="true" />
+          <PanelLeft size={14} />
         </button>
         <button
           type="button"
+          use:pressable
           onclick={() => onPatch((d) => (d.floating.scrollToTop.edge = "right" as FloatingEdge))}
-          class="edge-btn"
+          class="edge-btn press-spring"
           class:edge-btn-active={s.floating.scrollToTop.edge === "right"}
-          title={t.floatingEdgeRight}
           aria-label={t.floatingEdgeRight}
         >
-          <PanelRight size={14} aria-hidden="true" />
+          <PanelRight size={14} />
         </button>
         <input
           type="range"
@@ -220,25 +215,25 @@
         <div class="flex w-full items-center gap-2 sm:w-auto">
           <button
             type="button"
+            use:pressable
             onclick={() =>
               onPatch((d) => (d.floating.readerSettings.edge = "left" as FloatingEdge))}
-            class="edge-btn"
+            class="edge-btn press-spring"
             class:edge-btn-active={s.floating.readerSettings.edge === "left"}
-            title={t.floatingEdgeLeft}
             aria-label={t.floatingEdgeLeft}
           >
-            <PanelLeft size={14} aria-hidden="true" />
+            <PanelLeft size={14} />
           </button>
           <button
             type="button"
+            use:pressable
             onclick={() =>
               onPatch((d) => (d.floating.readerSettings.edge = "right" as FloatingEdge))}
-            class="edge-btn"
+            class="edge-btn press-spring"
             class:edge-btn-active={s.floating.readerSettings.edge === "right"}
-            title={t.floatingEdgeRight}
             aria-label={t.floatingEdgeRight}
           >
-            <PanelRight size={14} aria-hidden="true" />
+            <PanelRight size={14} />
           </button>
           <input
             type="range"
@@ -263,25 +258,25 @@
         <div class="flex w-full items-center gap-2 sm:w-auto">
           <button
             type="button"
+            use:pressable
             onclick={() =>
               onPatch((d) => (d.floating.orientationLock.edge = "left" as FloatingEdge))}
-            class="edge-btn"
+            class="edge-btn press-spring"
             class:edge-btn-active={s.floating.orientationLock.edge === "left"}
-            title={t.floatingEdgeLeft}
             aria-label={t.floatingEdgeLeft}
           >
-            <PanelLeft size={14} aria-hidden="true" />
+            <PanelLeft size={14} />
           </button>
           <button
             type="button"
+            use:pressable
             onclick={() =>
               onPatch((d) => (d.floating.orientationLock.edge = "right" as FloatingEdge))}
-            class="edge-btn"
+            class="edge-btn press-spring"
             class:edge-btn-active={s.floating.orientationLock.edge === "right"}
-            title={t.floatingEdgeRight}
             aria-label={t.floatingEdgeRight}
           >
-            <PanelRight size={14} aria-hidden="true" />
+            <PanelRight size={14} />
           </button>
           <input
             type="range"
@@ -305,47 +300,47 @@
 
 <style>
   .setting-chip {
-    min-height: 2.1rem;
-    padding: 0.3rem 0.7rem;
-    border-radius: 0.6rem;
+    min-height: 34px;
+    padding: 4px 12px;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
+    background-color: var(--surface-inset);
     color: var(--text);
-    font-size: 0.75rem;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
   }
 
   .setting-chip-active {
-    border-color: var(--accent);
-    background-color: var(--accent-soft);
-    color: var(--accent);
+    border-color: var(--primary-fill);
+    background-color: var(--primary-fill);
+    color: var(--primary-fg);
   }
 
   .edge-btn {
     display: inline-flex;
-    width: 2.1rem;
-    height: 2.1rem;
+    width: 34px;
+    height: 34px;
     flex-shrink: 0;
     align-items: center;
     justify-content: center;
-    border-radius: 0.55rem;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
+    background-color: var(--surface-inset);
     color: var(--text-muted);
     cursor: pointer;
   }
 
   .edge-btn-active {
-    border-color: var(--accent);
-    background-color: var(--accent-soft);
-    color: var(--accent);
+    border-color: var(--primary-fill);
+    background-color: var(--primary-fill);
+    color: var(--primary-fg);
   }
 
   .slider-val {
-    min-width: 2.4rem;
+    min-width: 38px;
     text-align: right;
-    font-size: 0.75rem;
+    font-size: 12px;
     font-weight: 600;
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
@@ -353,15 +348,15 @@
 
   .setting-icon-btn {
     display: inline-flex;
-    width: 2.1rem;
-    height: 2.1rem;
+    width: 34px;
+    height: 34px;
     flex-shrink: 0;
     align-items: center;
     justify-content: center;
-    border-radius: 0.6rem;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
-    color: var(--text-muted);
+    background-color: var(--chip-bg);
+    color: var(--text);
     cursor: pointer;
   }
 

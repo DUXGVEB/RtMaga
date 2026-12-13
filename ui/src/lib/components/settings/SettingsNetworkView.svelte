@@ -2,7 +2,7 @@
   import { Plus, RotateCcw } from "lucide-svelte";
   import { tick } from "svelte";
   import type { FullDictionary } from "../../i18n";
-  import { viewReveal } from "../../motion";
+  import { pressable, viewReveal } from "../../motion";
   import type { Settings, SettingsSection } from "../../types";
   import LanSyncPanel from "../LanSyncPanel.svelte";
   import NetworkProtectionPanel from "../NetworkProtectionPanel.svelte";
@@ -78,21 +78,17 @@
     {#snippet headerAction()}
       <button
         type="button"
+        use:pressable
         onclick={() => onResetSection("sources")}
         disabled={resettingSection === "sources"}
-        class="setting-icon-btn"
-        title={t.resetSectionBtn}
+        class="setting-icon-btn press-spring"
         aria-label={t.resetSectionBtn}
       >
-        <RotateCcw size={13} aria-hidden="true" />
+        <RotateCcw size={13} />
       </button>
     {/snippet}
 
-    <SettingRow
-      label={t.speedLimitLabel}
-      forId="settings-speed-limit"
-      layout="responsive"
-    >
+    <SettingRow label={t.speedLimitLabel} forId="settings-speed-limit" layout="responsive">
       <div class="flex items-center gap-1.5">
         <input
           id="settings-speed-limit"
@@ -110,7 +106,7 @@
           }}
           class="setting-num-input"
         />
-        <span class="text-xs" style="color: var(--text-muted);">KB/s</span>
+        <span class="text-[12px]" style="color: var(--text-muted);">KB/s</span>
       </div>
 
       {#snippet below()}
@@ -118,8 +114,9 @@
           {#each speedPresets as preset (preset.kbps)}
             <button
               type="button"
+              use:pressable
               onclick={() => onPatch((d) => (d.sources.speedLimitKbps = preset.kbps))}
-              class="setting-chip"
+              class="setting-chip press-spring"
               class:setting-chip-active={s.sources.speedLimitKbps === preset.kbps}
             >
               {speedPresetLabel(preset.labelKey)}
@@ -148,11 +145,12 @@
     {#snippet headerAction()}
       <button
         type="button"
+        use:pressable
         onclick={openAddSource}
-        class="btn-3d btn-3d-accent inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-semibold"
+        class="btn-primary press-spring h-8 shrink-0 rounded-[10px] px-3 text-[12px]"
       >
-        <Plus size={14} aria-hidden="true" />
-        <span class="whitespace-nowrap">{t.sourcesAddBtn}</span>
+        <Plus size={13} />
+        <span>{t.sourcesAddBtn}</span>
       </button>
     {/snippet}
     <SourceManagerPanel bind:this={sourceManager} scope="supplemental" />
@@ -161,51 +159,51 @@
 
 <style>
   .setting-num-input {
-    width: 5.5rem;
-    min-height: 2.15rem;
-    border-radius: 0.6rem;
+    width: 88px;
+    min-height: 36px;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
+    background-color: var(--surface-inset);
     color: var(--text);
-    padding: 0.35rem 0.6rem;
+    padding: 4px 10px;
     text-align: right;
-    font-size: 0.8125rem;
+    font-size: 13px;
     outline: none;
   }
 
   .setting-num-input:focus {
-    border-color: var(--accent);
+    border-color: var(--text);
   }
 
   .setting-chip {
-    min-height: 2.1rem;
-    padding: 0.3rem 0.7rem;
-    border-radius: 0.6rem;
+    min-height: 34px;
+    padding: 4px 12px;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
+    background-color: var(--surface-inset);
     color: var(--text);
-    font-size: 0.75rem;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
   }
 
   .setting-chip-active {
-    border-color: var(--accent);
-    background-color: var(--accent-soft);
-    color: var(--accent);
+    border-color: var(--primary-fill);
+    background-color: var(--primary-fill);
+    color: var(--primary-fg);
   }
 
   .setting-icon-btn {
     display: inline-flex;
-    width: 2.1rem;
-    height: 2.1rem;
+    width: 34px;
+    height: 34px;
     flex-shrink: 0;
     align-items: center;
     justify-content: center;
-    border-radius: 0.6rem;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
-    color: var(--text-muted);
+    background-color: var(--chip-bg);
+    color: var(--text);
     cursor: pointer;
   }
 

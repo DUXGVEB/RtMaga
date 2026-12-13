@@ -150,7 +150,6 @@ pub(crate) struct PaginationView {
     pub total_pages: Option<u32>,
     pub prev_url: Option<String>,
     pub next_url: Option<String>,
-    pub page_url_template: Option<String>,
 }
 
 /// Resolved catalog/homepage/search view sent to the Svelte Browse page.
@@ -163,12 +162,19 @@ pub(crate) struct CatalogPageView {
     pub title: String,
     pub url_kind: UrlKind,
     pub query: Option<String>,
-    pub search_url_template: Option<String>,
     pub entries: Vec<CatalogEntryView>,
     pub categories: Vec<NavLinkView>,
     pub pagination: PaginationView,
     pub filter_schema: SiteFilterSchema,
     pub source_id: Option<i64>,
+}
+
+fn sanitize_recognition_diagnostic_for_ipc(
+    mut diag: RecognitionDiagnostic,
+) -> RecognitionDiagnostic {
+    diag.report = None;
+    diag.adapter = None;
+    diag
 }
 
 /// Response returned when the user submits any homepage, catalog, search, manga, or chapter URL.
@@ -651,29 +657,14 @@ pub(crate) async fn enrich_and_cache_catalog_view(
 }
 
 pub(crate) async fn rewrite_raw_url_if_mirrored(state: &AppState, raw_url: &str) -> String {
+    // A11: no hardcoded mirror family rewrites; only honor exact host matches in saved_source.
     let Ok(parsed) = normalize_url(raw_url) else {
         return raw_url.to_owned();
     };
     let Some(host) = parsed.host_str() else {
         return raw_url.to_owned();
     };
-    let family_key = mangacore::source::mirror_family_key(host);
-    let saved = match state.db.find_matching_saved_source(None, Some(host)).await {
-        Ok(Some(row)) => Some(row),
-        _ => {
-            if let Some(key) = family_key {
-                state
-                    .db
-                    .find_matching_saved_source(Some(key), None)
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            }
-        }
-    };
-    let Some(saved) = saved else {
+    let Ok(Some(saved)) = state.db.find_matching_saved_source(None, Some(host)).await else {
         return raw_url.to_owned();
     };
     let Ok(mirror_base) = Url::parse(&saved.base_url) else {
@@ -757,7 +748,7 @@ async fn resolve_app_deep_link(
             manga: Some(view),
             start_at: None,
             catalog: None,
-            diagnostic: diag,
+            diagnostic: sanitize_recognition_diagnostic_for_ipc(diag),
         });
     }
 
@@ -851,7 +842,7 @@ async fn finish_resolved_response(
                 manga: None,
                 start_at: None,
                 catalog: Some(view),
-                diagnostic,
+                diagnostic: sanitize_recognition_diagnostic_for_ipc(diagnostic),
             })
         }
         Resolved::Manga(manga) => {
@@ -876,7 +867,7 @@ async fn finish_resolved_response(
                 manga: Some(view),
                 start_at: None,
                 catalog: None,
-                diagnostic,
+                diagnostic: sanitize_recognition_diagnostic_for_ipc(diagnostic),
             })
         }
         Resolved::Chapter { manga, at } => {
@@ -921,7 +912,7 @@ async fn finish_resolved_response(
                 manga: Some(view),
                 start_at: Some(matched),
                 catalog: None,
-                diagnostic,
+                diagnostic: sanitize_recognition_diagnostic_for_ipc(diagnostic),
             })
         }
         _ => Err(AppError::Internal {
@@ -1044,7 +1035,6 @@ pub(crate) fn map_catalog_view(
         title: cat.title,
         url_kind: cat.url_kind,
         query: cat.query,
-        search_url_template: cat.search_url_template,
         entries,
         categories,
         pagination: PaginationView {
@@ -1052,7 +1042,6 @@ pub(crate) fn map_catalog_view(
             total_pages: cat.pagination.total_pages,
             prev_url: cat.pagination.prev_url.map(Into::into),
             next_url: cat.pagination.next_url.map(Into::into),
-            page_url_template: cat.pagination.page_url_template,
         },
         filter_schema: cat.filter_schema,
         source_id,

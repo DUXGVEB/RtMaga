@@ -2,9 +2,8 @@
 //!
 //! Classification precedence:
 //! 1. **Manual per-manga override** (`reader_mode_override` or `reader_settings_json`) always wins.
-//! 2. **Strict Webtoon metadata signals** (`webtoon`, `long strip`, `vertical scroll`, or dedicated
-//!    vertical-strip publishers `webtoons`, `toomics`, `lezhin`). Neutral/ambiguous tags such as
-//!    `"full color"`, `"truyện màu"`, generic `"toon"` substrings, or standalone `"manhwa"` /
+//! 2. **Strict Webtoon metadata signals** (`webtoon`, `long strip`, `vertical scroll`, `vertical strip`).
+//!    Neutral/ambiguous tags such as `"full color"`, `"truyện màu"`, or standalone `"manhwa"` /
 //!    `"manhua"` NEVER force Webtoon mode on their own.
 //! 3. **Multi-signal page dimension & structure heuristic** on up to 6 leading pages via
 //!    header-only `imagesize::blob_size` (plus lightweight PNG border/gutter uniformity when bytes
@@ -176,19 +175,6 @@ const STRICT_WEBTOON_KEYWORDS: &[&str] = &[
     "infinite scroll",
     "truyen doc",
     "truyện dọc",
-    "toomics",
-    "lezhin",
-];
-
-/// Dedicated vertical-strip publisher domain labels (matched by exact DNS label, NEVER generic `"toon"`).
-const STRICT_WEBTOON_HOST_LABELS: &[&str] = &[
-    "webtoons",
-    "webtoon",
-    "toomics",
-    "lezhin",
-    "lezhinus",
-    "lezhinjp",
-    "lezhincomics",
 ];
 
 /// Ambiguous regional origin tags that must NOT auto-classify as Webtoon without strip evidence.
@@ -243,27 +229,8 @@ fn contains_whole_phrase(haystack: &str, needle: &str) -> bool {
     before_ok && after_ok
 }
 
-fn host_matches_strict_webtoon_publisher(site: &str) -> bool {
-    let lower = site.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.starts_with("local:") {
-        return false;
-    }
-    let host_only = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-        .unwrap_or(&lower)
-        .split('/')
-        .next()
-        .unwrap_or("");
-    let host_no_port = host_only.split(':').next().unwrap_or("");
-
-    host_no_port
-        .split('.')
-        .any(|label| STRICT_WEBTOON_HOST_LABELS.contains(&label))
-}
-
-fn assess_metadata(genres: &[String], tags: &[String], site: &str) -> MetadataAssessment {
-    let mut strict_webtoon = host_matches_strict_webtoon_publisher(site);
+fn assess_metadata(genres: &[String], tags: &[String], _site: &str) -> MetadataAssessment {
+    let mut strict_webtoon = false;
     let mut manga_positive = false;
     let mut soft_manhwa_manhua = false;
 
@@ -299,11 +266,10 @@ fn assess_metadata(genres: &[String], tags: &[String], site: &str) -> MetadataAs
     }
 }
 
-/// Evaluates manga genres, tags, and strict publisher hostname hints for instant metadata
-/// classification without misclassifying colored manga or paged manhwa/manhua.
+/// Evaluates manga genres and format tags for instant metadata classification without
+/// misclassifying colored manga or paged manhwa/manhua (purely format-based, zero per-site hosts).
 ///
-/// - Strict Webtoon tags (`webtoon`, `long strip`, `vertical scroll`, `toomics`, `lezhin`,
-///   `webtoons`) -> `Some(DetectedLayout::Webtoon)`.
+/// - Strict Webtoon tags (`webtoon`, `long strip`, `vertical scroll`, `vertical strip`) -> `Some(DetectedLayout::Webtoon)`.
 /// - Manga-positive tags (`manga`, `doujinshi`, `oneshot`, `tankobon`, `4-koma`, `shonen`,
 ///   `seinen`, `shojo`, `josei`) with no strict Webtoon or conflicting `manhwa`/`manhua` tag
 ///   -> `Some(DetectedLayout::Manga)`.
@@ -1053,19 +1019,9 @@ mod tests {
             "vertical scroll tag must trigger Webtoon"
         );
         assert_eq!(
-            classify_from_metadata(&[], &[], "www.webtoons.com"),
+            classify_from_metadata(&[], &["Long Strip".to_owned()], "example.com"),
             Some(DetectedLayout::Webtoon),
-            "webtoons.com publisher host must trigger Webtoon"
-        );
-        assert_eq!(
-            classify_from_metadata(&[], &[], "toomics.com"),
-            Some(DetectedLayout::Webtoon),
-            "toomics.com publisher host must trigger Webtoon"
-        );
-        assert_eq!(
-            classify_from_metadata(&[], &[], "www.lezhinus.com"),
-            Some(DetectedLayout::Webtoon),
-            "lezhinus.com publisher host must trigger Webtoon"
+            "long strip tag must trigger Webtoon"
         );
 
         // Regression: neutral/ambiguous tags MUST NOT auto-classify as Webtoon!
@@ -1080,9 +1036,9 @@ mod tests {
             "truyen mau alone must NOT auto-classify as Webtoon"
         );
         assert_eq!(
-            classify_from_metadata(&["Action".to_owned()], &[], "cartoon-archive.com"),
+            classify_from_metadata(&["Action".to_owned()], &[], "cartoon-archive.example.com"),
             None,
-            "generic 'toon' substring in host must NOT auto-classify as Webtoon"
+            "generic host label must NOT auto-classify as Webtoon"
         );
         assert_eq!(
             classify_from_metadata(

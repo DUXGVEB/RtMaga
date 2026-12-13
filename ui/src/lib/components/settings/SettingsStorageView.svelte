@@ -3,7 +3,7 @@
   import { flip } from "svelte/animate";
   import { imgProxyUrl } from "../../api";
   import type { FullDictionary } from "../../i18n";
-  import { flipDuration, itemExit, popoverPop, viewReveal } from "../../motion";
+  import { flipDuration, itemExit, popoverPop, pressable, viewReveal } from "../../motion";
   import type {
     CacheInfo,
     CacheMangaStats,
@@ -12,6 +12,7 @@
     Settings,
     SettingsSection,
   } from "../../types";
+  import CbzDropZone from "../CbzDropZone.svelte";
   import RtmagaBackupPanel from "../RtmagaBackupPanel.svelte";
   import SettingGroup from "./SettingGroup.svelte";
   import type { SettingsPatchFn, StorageSubTab } from "./types";
@@ -77,25 +78,14 @@
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
-
-  function handleConfirmClearAll() {
-    confirmingClearAllCache = false;
-    onClearAllCache();
-  }
-
-  function handleConfirmClearSource(site: string) {
-    confirmingScopeKey = null;
-    onClearSourceCache(site);
-  }
-
-  function handleConfirmClearManga(entry: CacheMangaStats) {
-    confirmingScopeKey = null;
-    onClearMangaCache(entry);
-  }
 </script>
 
 <div in:viewReveal|local={{ duration: 165, y: 6 }} class="flex flex-col gap-5">
   <RtmagaBackupPanel onImported={onBackupImported} />
+
+  <SettingGroup id="settings-local-import" title={t.importMangaBtn} flush={false}>
+    <CbzDropZone {onBackupImported} />
+  </SettingGroup>
 
   <SettingGroup id="settings-cache" title={t.cacheSection}>
     {#snippet headerAction()}
@@ -103,19 +93,23 @@
         <div in:popoverPop|local={{ duration: 140, y: 0 }} class="flex items-center gap-1.5">
           <button
             type="button"
-            onclick={handleConfirmClearAll}
+            use:pressable
+            onclick={() => {
+              confirmingClearAllCache = false;
+              onClearAllCache();
+            }}
             disabled={clearingCache}
-            class="gpu-press min-h-[34px] rounded-lg px-2.5 py-1 text-xs font-semibold text-white"
-            style="background-color: var(--danger);"
+            class="btn-destructive-text press-spring h-8 rounded-[10px] px-2.5 text-[12px]"
           >
             {clearingCache ? t.clearing : t.confirmClear}
           </button>
           <button
             type="button"
+            use:pressable
             onclick={() => {
               confirmingClearAllCache = false;
             }}
-            class="setting-btn"
+            class="btn-secondary press-spring h-8 rounded-[10px] px-2.5 text-[12px]"
           >
             {t.cancel}
           </button>
@@ -123,34 +117,33 @@
       {:else}
         <button
           type="button"
+          use:pressable
           onclick={() => {
             confirmingClearAllCache = true;
           }}
           disabled={clearingCache}
-          class="gpu-press inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium"
-          style="border-color: var(--border); background-color: var(--surface-subtle); color: var(--danger);"
+          class="btn-destructive-text press-spring h-8 rounded-[10px] px-2.5 text-[12px]"
         >
-          <Trash2 size={13} aria-hidden="true" />
+          <Trash2 size={13} />
           <span>{clearingCache ? t.clearing : t.clearCache}</span>
         </button>
       {/if}
 
       <button
         type="button"
+        use:pressable
         onclick={() => onResetSection("cache")}
         disabled={resettingSection === "cache"}
-        class="setting-icon-btn"
-        title={t.resetSectionBtn}
+        class="setting-icon-btn press-spring"
         aria-label={t.resetSectionBtn}
       >
-        <RotateCcw size={13} aria-hidden="true" />
+        <RotateCcw size={13} />
       </button>
     {/snippet}
 
-    <!-- Usage Gauge & Max Limit -->
     <div class="flex flex-col gap-3 p-4">
-      <div class="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-        <span class="font-semibold" style="color: var(--text);">
+      <div class="flex flex-wrap items-baseline justify-between gap-2 text-[12px]">
+        <span class="font-bold" style="color: var(--text);">
           {#if cache}
             {t.cacheUsageDesc(formatBytes(cache.bytes), cache.files)}
           {:else}
@@ -160,10 +153,10 @@
         <span style="color: var(--text-muted);">{t.maxCacheLabel(s.cache.maxMb)}</span>
       </div>
 
-      <div class="h-2 w-full overflow-hidden rounded-full" style="background-color: var(--border);">
+      <div class="h-2 w-full overflow-hidden rounded-full" style="background-color: var(--icon-tile);">
         <div
-          class="h-full w-full origin-left rounded-full transition-transform duration-300 ease-out"
-          style="transform: scaleX({Math.max(0, Math.min(1, cacheUsagePercent / 100))}); background-color: var(--accent);"
+          class="h-full w-full origin-left rounded-full transition-transform duration-300"
+          style="transform: scaleX({Math.max(0, Math.min(1, cacheUsagePercent / 100))}); background-color: var(--primary-fill);"
         ></div>
       </div>
 
@@ -186,15 +179,15 @@
       </div>
     </div>
 
-    <!-- Scoped Cache & Hidden Manga Switcher -->
     <div class="flex flex-col gap-3 p-4">
       <div class="flex flex-wrap items-center gap-1.5" role="tablist">
         <button
           type="button"
           role="tab"
           aria-selected={storageSubTab === "source"}
+          use:pressable
           onclick={() => (storageSubTab = "source")}
-          class="setting-chip"
+          class="setting-chip press-spring"
           class:setting-chip-active={storageSubTab === "source"}
         >
           {t.settingsBySourceTabLabel(cacheBySource.length)}
@@ -203,8 +196,9 @@
           type="button"
           role="tab"
           aria-selected={storageSubTab === "manga"}
+          use:pressable
           onclick={() => (storageSubTab = "manga")}
-          class="setting-chip"
+          class="setting-chip press-spring"
           class:setting-chip-active={storageSubTab === "manga"}
         >
           {t.settingsByMangaTabLabel(cacheByManga.length)}
@@ -213,11 +207,12 @@
           type="button"
           role="tab"
           aria-selected={storageSubTab === "hidden"}
+          use:pressable
           onclick={() => (storageSubTab = "hidden")}
-          class="setting-chip inline-flex items-center gap-1.5"
+          class="setting-chip press-spring inline-flex items-center gap-1.5"
           class:setting-chip-active={storageSubTab === "hidden"}
         >
-          <EyeOff size={12} aria-hidden="true" />
+          <EyeOff size={12} />
           <span>{t.settingsHiddenTabLabel(hiddenManga.length)}</span>
         </button>
       </div>
@@ -227,7 +222,7 @@
           {#if cacheBySource.length === 0}
             <div class="empty-box">{t.cacheUsageDesc("0 B", 0)}</div>
           {:else}
-            <div class="storage-list-box">
+            <div class="flex flex-col gap-2">
               {#each cacheBySource as item (item.site)}
                 {@const scopeKey = `site:${item.site}`}
                 <div
@@ -236,7 +231,7 @@
                   class="list-row"
                 >
                   <div class="min-w-0">
-                    <div class="truncate text-xs font-semibold sm:text-sm">{item.site}</div>
+                    <div class="truncate text-[13px] font-bold">{item.site}</div>
                     <div class="text-[11px]" style="color: var(--text-muted);">
                       {t.cacheUsageDesc(formatBytes(item.bytes), item.files)}
                     </div>
@@ -246,17 +241,18 @@
                       <button
                         type="button"
                         disabled={clearingScopeKey === scopeKey}
-                        onclick={() => handleConfirmClearSource(item.site)}
-                        class="gpu-press rounded-md px-2.5 py-1 text-xs font-semibold text-white"
-                        style="background-color: var(--danger);"
+                        onclick={() => {
+                          confirmingScopeKey = null;
+                          onClearSourceCache(item.site);
+                        }}
+                        class="btn-destructive-text h-8 rounded-[10px] px-2.5 text-[12px]"
                       >
                         {t.confirmClear}
                       </button>
                       <button
                         type="button"
                         onclick={() => (confirmingScopeKey = null)}
-                        class="gpu-press rounded-md border px-2 py-1 text-xs"
-                        style="border-color: var(--border);"
+                        class="btn-secondary h-8 rounded-[10px] px-2.5 text-[12px]"
                       >
                         {t.cancel}
                       </button>
@@ -265,8 +261,7 @@
                     <button
                       type="button"
                       onclick={() => (confirmingScopeKey = scopeKey)}
-                      class="gpu-press shrink-0 whitespace-nowrap rounded-lg border px-2.5 py-1 text-xs font-medium"
-                      style="border-color: var(--border); color: var(--danger);"
+                      class="btn-destructive-text h-8 shrink-0 rounded-[10px] px-2.5 text-[12px]"
                     >
                       {t.clearCache}
                     </button>
@@ -281,7 +276,7 @@
           {#if cacheByManga.length === 0}
             <div class="empty-box">{t.cacheUsageDesc("0 B", 0)}</div>
           {:else}
-            <div class="storage-list-box">
+            <div class="flex flex-col gap-2">
               {#each cacheByManga as item (item.mangaId)}
                 {@const scopeKey = `manga:${item.mangaId}`}
                 <div
@@ -290,7 +285,7 @@
                   class="list-row"
                 >
                   <div class="min-w-0">
-                    <div class="truncate text-xs font-semibold sm:text-sm">{item.title}</div>
+                    <div class="truncate text-[13px] font-bold">{item.title}</div>
                     <div class="text-[11px]" style="color: var(--text-muted);">
                       {item.site} · {t.cacheUsageDesc(formatBytes(item.bytes), item.files)}
                     </div>
@@ -300,17 +295,18 @@
                       <button
                         type="button"
                         disabled={clearingScopeKey === scopeKey}
-                        onclick={() => handleConfirmClearManga(item)}
-                        class="gpu-press rounded-md px-2.5 py-1 text-xs font-semibold text-white"
-                        style="background-color: var(--danger);"
+                        onclick={() => {
+                          confirmingScopeKey = null;
+                          onClearMangaCache(item);
+                        }}
+                        class="btn-destructive-text h-8 rounded-[10px] px-2.5 text-[12px]"
                       >
                         {t.confirmClear}
                       </button>
                       <button
                         type="button"
                         onclick={() => (confirmingScopeKey = null)}
-                        class="gpu-press rounded-md border px-2 py-1 text-xs"
-                        style="border-color: var(--border);"
+                        class="btn-secondary h-8 rounded-[10px] px-2.5 text-[12px]"
                       >
                         {t.cancel}
                       </button>
@@ -319,8 +315,7 @@
                     <button
                       type="button"
                       onclick={() => (confirmingScopeKey = scopeKey)}
-                      class="gpu-press shrink-0 whitespace-nowrap rounded-lg border px-2.5 py-1 text-xs font-medium"
-                      style="border-color: var(--border); color: var(--danger);"
+                      class="btn-destructive-text h-8 shrink-0 rounded-[10px] px-2.5 text-[12px]"
                     >
                       {t.clearCache}
                     </button>
@@ -335,7 +330,7 @@
           {#if hiddenManga.length === 0}
             <div class="empty-box">{t.hiddenMangaEmpty}</div>
           {:else}
-            <div class="storage-list-box">
+            <div class="flex flex-col gap-2">
               {#each hiddenManga as item (item.id)}
                 <div
                   animate:flip={{ duration: flipDuration(170, hiddenManga.length) }}
@@ -344,13 +339,14 @@
                 >
                   <button
                     type="button"
+                    use:pressable
                     onclick={(e) => onOpenHiddenManga(item, e.currentTarget)}
-                    class="gpu-press group flex min-w-0 flex-1 items-center gap-2.5 rounded-lg py-0.5 text-left"
+                    class="press-spring flex min-w-0 flex-1 items-center gap-2.5 text-left"
                   >
                     <div
                       data-hidden-cover
-                      class="flex h-11 w-8 shrink-0 items-center justify-center overflow-hidden rounded-md"
-                      style="background-color: var(--surface-hover); color: var(--text-muted);"
+                      class="flex h-11 w-8 shrink-0 items-center justify-center overflow-hidden rounded-[8px]"
+                      style="background-color: var(--icon-tile); color: var(--text-muted);"
                     >
                       {#if item.coverToken}
                         <img
@@ -364,13 +360,11 @@
                           class="h-full w-full object-cover"
                         />
                       {:else}
-                        <BookOpen size={13} aria-hidden="true" />
+                        <BookOpen size={13} />
                       {/if}
                     </div>
                     <div class="min-w-0 flex-1">
-                      <div class="truncate text-xs font-semibold group-hover:underline sm:text-sm">
-                        {item.title}
-                      </div>
+                      <div class="truncate text-[13px] font-bold">{item.title}</div>
                       <div class="truncate text-[11px]" style="color: var(--text-muted);">
                         {item.site}{item.latestChapterName ? ` · ${item.latestChapterName}` : ""}
                       </div>
@@ -380,22 +374,22 @@
                   <div class="flex shrink-0 items-center gap-1.5">
                     <button
                       type="button"
+                      use:pressable
                       onclick={() => onUnhideManga(item)}
-                      class="gpu-press inline-flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium"
-                      style="border-color: var(--accent); background-color: var(--accent-soft); color: var(--accent);"
+                      class="btn-secondary press-spring h-8 rounded-[10px] px-2.5 text-[12px]"
                     >
-                      <Eye size={13} aria-hidden="true" />
+                      <Eye size={13} />
                       <span>{t.unhideMangaBtn}</span>
                     </button>
                     <button
                       type="button"
+                      use:pressable
                       onclick={() => onRequestDeleteHidden(item)}
-                      class="setting-icon-btn"
-                      style="color: var(--danger);"
-                      title={t.deleteMangaBtn}
+                      class="setting-icon-btn press-spring"
+                      style="color: var(--red-text);"
                       aria-label={t.deleteMangaBtn}
                     >
-                      <Trash2 size={13} aria-hidden="true" />
+                      <Trash2 size={13} />
                     </button>
                   </div>
                 </div>
@@ -410,49 +404,34 @@
 
 <style>
   .setting-chip {
-    min-height: 2.1rem;
-    padding: 0.3rem 0.7rem;
-    border-radius: 0.6rem;
+    min-height: 34px;
+    padding: 4px 12px;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
+    background-color: var(--surface-inset);
     color: var(--text);
-    font-size: 0.75rem;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
   }
 
   .setting-chip-active {
-    border-color: var(--accent);
-    background-color: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .setting-btn {
-    display: inline-flex;
-    min-height: 2.1rem;
-    align-items: center;
-    gap: 0.35rem;
-    padding: 0.35rem 0.7rem;
-    border-radius: 0.65rem;
-    border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
-    color: var(--text);
-    font-size: 0.75rem;
-    font-weight: 600;
-    cursor: pointer;
+    border-color: var(--primary-fill);
+    background-color: var(--primary-fill);
+    color: var(--primary-fg);
   }
 
   .setting-icon-btn {
     display: inline-flex;
-    width: 2.1rem;
-    height: 2.1rem;
+    width: 34px;
+    height: 34px;
     flex-shrink: 0;
     align-items: center;
     justify-content: center;
-    border-radius: 0.6rem;
+    border-radius: 10px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
-    color: var(--text-muted);
+    background-color: var(--chip-bg);
+    color: var(--text);
     cursor: pointer;
   }
 
@@ -465,33 +444,20 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.75rem;
-    padding: 0.6rem 0.75rem;
-    border-radius: 0.75rem;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 14px;
     border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
-  }
-
-  .storage-list-box {
-    display: flex;
-    flex-direction: column;
-    gap: 0.45rem;
-  }
-
-  @media (min-width: 768px) and (min-height: 620px) {
-    .storage-list-box {
-      max-height: 18rem;
-      overflow-y: auto;
-      overscroll-behavior-y: contain;
-    }
+    background-color: var(--surface-inset);
   }
 
   .empty-box {
-    border-radius: 0.75rem;
-    border: 1px dashed var(--border);
-    padding: 1.25rem 1rem;
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    padding: 20px 16px;
     text-align: center;
-    font-size: 0.75rem;
+    font-size: 12.5px;
+    font-weight: 600;
     color: var(--text-muted);
   }
 </style>

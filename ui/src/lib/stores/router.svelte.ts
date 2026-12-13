@@ -49,6 +49,7 @@ export type Route =
       pageIndex?: number;
     }
   | { name: "history" }
+  | { name: "search" }
   | { name: "settings"; section?: SettingsRouteSection; subTarget?: SettingsSubTarget };
 
 type BackInterceptor = () => boolean;
@@ -74,6 +75,7 @@ function routesEqual(a: Route, b: Route): boolean {
 
 class RouterStore {
   current = $state<Route>({ name: "home" });
+  settingsSubScreenActive = $state(false);
   /** Incremented on route changes and explicit re-taps (except Home re-tap, which uses scrollTopPulse). */
   navPulse = $state(0);
   /** Incremented when the user taps the already-active primary tab (e.g. Home) to smoothly scroll to top without reloading. */
@@ -192,6 +194,10 @@ class RouterStore {
 
   goHistory() {
     this.pushAndSet({ name: "history" });
+  }
+
+  goSearch() {
+    this.pushAndSet({ name: "search" });
   }
 
   /**

@@ -1,6 +1,5 @@
 import { setReducedMotion } from "./motion";
 import {
-  computeAccentTokens,
   DEFAULT_DARK_ACCENT,
   DEFAULT_LIGHT_ACCENT,
   normalizeHexColor,
@@ -46,33 +45,20 @@ function readBootCache(): BootAppearanceCache | null {
   }
 }
 
-/**
- * Synchronously hydrates theme, accent CSS custom properties, and in-app reduced-motion
- * before Svelte mounts frame 0, eliminating first-frame backdrop/logo flicker.
- */
 export function hydrateBootAppearance(): void {
   if (typeof document === "undefined") return;
   const cached = readBootCache();
   const themeMode: Theme = cached?.themeMode ?? "system";
   const resolved = resolveSystemTheme(themeMode);
-  const accentHex =
-    resolved === "dark"
-      ? (cached?.darkAccent ?? DEFAULT_DARK_ACCENT)
-      : (cached?.lightAccent ?? DEFAULT_LIGHT_ACCENT);
-  const tokens = computeAccentTokens(accentHex, resolved);
-
   const root = document.documentElement;
   root.setAttribute("data-theme", resolved);
-  root.style.setProperty("--accent", tokens.accent);
-  root.style.setProperty("--accent-hover", tokens.accentHover);
-  root.style.setProperty("--accent-soft", tokens.accentSoft);
-  root.style.setProperty("--accent-fg", tokens.accentFg);
+  root.style.removeProperty("--accent");
+  root.style.removeProperty("--accent-hover");
+  root.style.removeProperty("--accent-soft");
+  root.style.removeProperty("--accent-fg");
   setReducedMotion(cached?.reduceMotion ?? false);
 }
 
-/**
- * Persists lightweight appearance hints for next cold launch.
- */
 export function saveBootAppearance(settings: Settings): void {
   if (typeof window === "undefined") return;
   try {
@@ -84,6 +70,5 @@ export function saveBootAppearance(settings: Settings): void {
     };
     window.localStorage?.setItem(BOOT_APPEARANCE_KEY, JSON.stringify(payload));
   } catch {
-    // Ignore storage failures in restricted WebViews.
   }
 }

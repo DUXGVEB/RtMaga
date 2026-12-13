@@ -298,14 +298,12 @@
     </div>
   {/if}
 
-  <!-- Primary Export & Import Actions -->
   <div class="flex flex-wrap items-center gap-2">
     <button
       type="button"
       onclick={handleExport}
       disabled={busy || !anySelected}
-      class="btn-3d btn-3d-accent gpu-press inline-flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold hover:opacity-92 disabled:opacity-45 sm:flex-initial"
-      style="background-color: var(--accent); color: var(--accent-fg);"
+      class="btn-primary gpu-press h-11 flex-1 rounded-[12px] px-4 text-[13px] disabled:opacity-45 sm:flex-initial"
     >
       {#if exporting}
         <Loader2 size={14} class="animate-spin" />
@@ -320,8 +318,7 @@
       type="button"
       onclick={handlePickImport}
       disabled={busy}
-      class="btn-3d btn-3d-surface gpu-press inline-flex min-h-[42px] flex-1 items-center justify-center gap-2 rounded-xl border px-4 py-2 text-xs font-semibold hover:opacity-88 disabled:opacity-45 sm:flex-initial"
-      style="border-color: var(--border); background-color: var(--surface-subtle); color: var(--text);"
+      class="btn-secondary gpu-press h-11 flex-1 rounded-[12px] px-4 text-[13px] disabled:opacity-45 sm:flex-initial"
     >
       {#if pickingImport}
         <Loader2 size={14} class="animate-spin" />
@@ -334,7 +331,6 @@
   </div>
 </section>
 
-<!-- Import Preview & Smart Merge / Overwrite Modal -->
 {#if preview}
   <div
     class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
@@ -352,27 +348,23 @@
 
     <div
       transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact" }}
-      class="modal-cq relative z-10 flex max-h-[calc(var(--app-height,100dvh)-1.5rem-var(--safe-top)-var(--ime-bottom))] w-full max-w-lg flex-col gap-4 overflow-y-auto overscroll-contain rounded-t-3xl border-t p-5 sm:max-h-[calc(var(--app-height,100dvh)-2rem-var(--safe-top)-var(--safe-bottom)-var(--ime-bottom))] sm:rounded-2xl sm:border"
-      style="background-color: var(--surface); border-color: var(--border); box-shadow: var(--shadow-lg); padding-bottom: max(1.25rem, var(--safe-bottom));"
+      class="glass-sheet relative z-10 flex max-h-[88dvh] w-full max-w-lg flex-col gap-4 overflow-y-auto overscroll-contain p-5"
+      style="padding-bottom: max(1.25rem, var(--safe-bottom));"
     >
-      <div class="sheet-handle -mt-2 sm:hidden" aria-hidden="true"></div>
+      <div class="sheet-grabber -mt-2" aria-hidden="true"></div>
 
       <div class="flex items-start justify-between gap-3">
         <div class="flex min-w-0 items-start gap-2.5">
-          <span
-            class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
-            style="background-color: var(--accent-soft); color: var(--accent);"
-          >
-            <Archive size={19} />
+          <span class="icon-tile h-10 w-10">
+            <Archive size={18} />
           </span>
           <div class="min-w-0">
-            <h3 class="text-base font-bold">{t.rtmagaBackupPreviewTitle}</h3>
+            <h3 class="text-[16px] font-bold" style="color: var(--text);">
+              {t.rtmagaBackupPreviewTitle}
+            </h3>
             <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px]" style="color: var(--text-muted);">
               <span class="truncate font-mono">{preview.fileName}</span>
-              <span
-                class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                style="background-color: rgba(16, 185, 129, 0.14); color: #10b981;"
-              >
+              <span class="chip-neutral px-2 py-0.5 text-[10px]">
                 <ShieldCheck size={11} />
                 {t.rtmagaBackupChecksumVerified} · {preview.checksumHex}
               </span>
@@ -383,63 +375,51 @@
           type="button"
           disabled={importing}
           onclick={() => void closePreview()}
-          class="gpu-press flex h-8 w-8 shrink-0 items-center justify-center rounded-xl opacity-75 hover:opacity-100 disabled:opacity-40"
+          class="gpu-press flex h-9 w-9 shrink-0 items-center justify-center rounded-full disabled:opacity-40"
+          style="background-color: var(--chip-bg); color: var(--text);"
           aria-label={t.cancel}
         >
           <X size={16} />
         </button>
       </div>
 
-      <!-- Verified Header & Payload Stats -->
       <div class="grid grid-cols-3 gap-2">
-        <div
-          class="rounded-xl border px-3 py-2 text-center"
-          style="border-color: var(--border); background-color: var(--surface-subtle);"
-        >
-          <div class="text-base font-bold tabular-nums">{preview.mangaCount}</div>
+        <div class="inset-field px-3 py-2 text-center">
+          <div class="text-[16px] font-bold tabular-nums">{preview.mangaCount}</div>
           <div class="text-[11px]" style="color: var(--text-muted);">{t.rtmagaBackupStatManga}</div>
         </div>
-        <div
-          class="rounded-xl border px-3 py-2 text-center"
-          style="border-color: var(--border); background-color: var(--surface-subtle);"
-        >
-          <div class="text-base font-bold tabular-nums">{preview.interactedChapterCount}</div>
+        <div class="inset-field px-3 py-2 text-center">
+          <div class="text-[16px] font-bold tabular-nums">{preview.interactedChapterCount}</div>
           <div class="text-[11px]" style="color: var(--text-muted);">{t.rtmagaBackupStatChapters}</div>
         </div>
-        <div
-          class="rounded-xl border px-3 py-2 text-center"
-          style="border-color: var(--border); background-color: var(--surface-subtle);"
-        >
-          <div class="text-base font-bold tabular-nums">{preview.trackerCount}</div>
+        <div class="inset-field px-3 py-2 text-center">
+          <div class="text-[16px] font-bold tabular-nums">{preview.trackerCount}</div>
           <div class="text-[11px]" style="color: var(--text-muted);">{t.rtmagaBackupStatSources}</div>
         </div>
       </div>
 
-      <div
-        class="flex flex-col gap-1.5 rounded-xl border px-3.5 py-2.5 text-xs"
-        style="border-color: var(--border); background-color: var(--surface-subtle);"
-      >
+      <div class="inset-field flex flex-col gap-1.5 px-3.5 py-2.5 text-[12px]">
         <div class="flex items-center justify-between gap-2">
           <span style="color: var(--text-muted);">{t.rtmagaBackupCreatedAtLabel}</span>
-          <span class="font-medium">{formatTimestamp(preview.timestampMs)}</span>
+          <span class="font-semibold">{formatTimestamp(preview.timestampMs)}</span>
         </div>
         <div class="flex items-center justify-between gap-2">
           <span style="color: var(--text-muted);">{t.rtmagaBackupDeviceLabel}</span>
-          <span class="truncate font-medium">
+          <span class="truncate font-semibold">
             {preview.deviceName || "—"} · v{preview.appVersion} ({t.rtmagaBackupFormatVersion(preview.formatVersion)})
           </span>
         </div>
         <div class="flex items-center justify-between gap-2">
           <span style="color: var(--text-muted);">{t.rtmagaBackupArchiveSizeLabel}</span>
-          <span class="font-mono text-[11px] font-medium">
+          <span class="font-mono text-[11px] font-semibold">
             {formatBytes(preview.fileSizeBytes)} ({t.rtmagaBackupUncompressedSize(formatBytes(preview.uncompressedBytes))})
           </span>
         </div>
         <div class="flex items-center justify-between gap-2 pt-0.5">
           <span style="color: var(--text-muted);">{t.rtmagaBackupBlockPrefs}</span>
           <span
-            class="inline-flex items-center gap-1 font-medium"
-            style="color: {preview.hasPrefs ? '#10b981' : 'var(--text-muted)'};"
+            class="inline-flex items-center gap-1 font-semibold"
+            style="color: {preview.hasPrefs ? 'var(--text)' : 'var(--text-muted)'};"
           >
             {#if preview.hasPrefs}
               <CheckCircle2 size={12} />
@@ -451,26 +431,21 @@
         </div>
       </div>
 
-      <!-- Mode Selector: Smart Merge (default) vs Overwrite -->
       <div class="flex flex-col gap-2">
-        <div class="text-xs font-semibold">{t.rtmagaBackupModeHeading}</div>
+        <div class="text-[12.5px] font-bold" style="color: var(--text);">{t.rtmagaBackupModeHeading}</div>
         <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <button
             type="button"
             disabled={importing}
             onclick={() => (importMode = "smart_merge")}
-            class="btn-3d btn-3d-surface gpu-press flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left"
-            style="border-color: {importMode === 'smart_merge'
-              ? 'var(--accent)'
-              : 'var(--border)'}; background-color: {importMode === 'smart_merge'
-              ? 'var(--accent-soft)'
-              : 'var(--surface-subtle)'};"
+            class="gpu-press flex items-center justify-between gap-2 rounded-[12px] border px-3 py-2.5 text-left"
+            style={importMode === "smart_merge"
+              ? "border-color: var(--primary-fill); background-color: var(--primary-fill); color: var(--primary-fg);"
+              : "border-color: var(--border); background-color: var(--surface-inset); color: var(--text);"}
           >
-            <span class="text-xs font-semibold" style="color: {importMode === 'smart_merge' ? 'var(--accent)' : 'var(--text)'};">
-              {t.rtmagaBackupModeSmartMerge}
-            </span>
+            <span class="text-[12.5px] font-semibold">{t.rtmagaBackupModeSmartMerge}</span>
             {#if importMode === "smart_merge"}
-              <Check size={13} style="color: var(--accent);" />
+              <Check size={13} />
             {/if}
           </button>
 
@@ -478,18 +453,14 @@
             type="button"
             disabled={importing}
             onclick={() => (importMode = "overwrite")}
-            class="btn-3d btn-3d-surface gpu-press flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left"
-            style="border-color: {importMode === 'overwrite'
-              ? 'var(--danger)'
-              : 'var(--border)'}; background-color: {importMode === 'overwrite'
-              ? 'rgba(239, 68, 68, 0.08)'
-              : 'var(--surface-subtle)'};"
+            class="gpu-press flex items-center justify-between gap-2 rounded-[12px] border px-3 py-2.5 text-left"
+            style={importMode === "overwrite"
+              ? "border-color: var(--text); background-color: var(--surface-inset); color: var(--red-text);"
+              : "border-color: var(--border); background-color: var(--surface-inset); color: var(--text);"}
           >
-            <span class="text-xs font-semibold" style="color: {importMode === 'overwrite' ? 'var(--danger)' : 'var(--text)'};">
-              {t.rtmagaBackupModeOverwrite}
-            </span>
+            <span class="text-[12.5px] font-semibold">{t.rtmagaBackupModeOverwrite}</span>
             {#if importMode === "overwrite"}
-              <Check size={13} style="color: var(--danger);" />
+              <Check size={13} />
             {/if}
           </button>
         </div>
@@ -497,8 +468,8 @@
         {#if importMode === "overwrite"}
           <div
             transition:collapseReveal|local
-            class="flex items-start gap-2 rounded-xl border px-3 py-2 text-[11px]"
-            style="border-color: rgba(239, 68, 68, 0.45); background-color: rgba(239, 68, 68, 0.08); color: var(--danger);"
+            class="inset-field flex items-start gap-2 px-3 py-2 text-[11.5px] font-medium"
+            style="color: var(--red-text);"
           >
             <AlertTriangle size={14} class="mt-0.5 shrink-0" />
             <span>{t.rtmagaBackupOverwriteWarning}</span>
@@ -507,31 +478,26 @@
       </div>
 
       {#if importing && progress}
-        <div
-          transition:collapseReveal|local
-          class="flex flex-col gap-1.5 rounded-xl border px-3 py-2 text-xs"
-          style="border-color: var(--border); background-color: var(--surface-subtle);"
-        >
+        <div transition:collapseReveal|local class="inset-field flex flex-col gap-1.5 px-3 py-2 text-[12px]">
           <div class="flex items-center justify-between gap-2">
             <span class="truncate font-medium">{progress.detail}</span>
             <span class="font-mono text-[11px] tabular-nums">{progress.percent}%</span>
           </div>
-          <div class="h-1.5 w-full overflow-hidden rounded-full" style="background-color: var(--border);">
+          <div class="h-1.5 w-full overflow-hidden rounded-full" style="background-color: var(--icon-tile);">
             <div
-              class="h-full w-full origin-left rounded-full transition-transform duration-150 ease-out"
-              style="transform: scaleX({Math.max(0.05, Math.min(1, progress.percent / 100))}); background-color: var(--accent);"
+              class="h-full w-full origin-left rounded-full transition-transform duration-150"
+              style="transform: scaleX({Math.max(0.05, Math.min(1, progress.percent / 100))}); background-color: var(--primary-fill);"
             ></div>
           </div>
         </div>
       {/if}
 
-      <div class="modal-footer-stack flex items-center justify-end gap-2 pt-1">
+      <div class="flex items-center justify-end gap-2 pt-1">
         <button
           type="button"
           disabled={importing}
           onclick={() => void closePreview()}
-          class="gpu-press min-h-[42px] rounded-xl border px-4 py-2 text-xs font-medium disabled:opacity-45"
-          style="border-color: var(--border); background-color: var(--surface-subtle);"
+          class="btn-secondary gpu-press h-10 rounded-[12px] px-4 text-[13px] disabled:opacity-45"
         >
           {t.cancel}
         </button>
@@ -539,8 +505,9 @@
           type="button"
           disabled={importing}
           onclick={confirmImport}
-          class="gpu-press inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
-          style="background-color: {importMode === 'overwrite' ? 'var(--danger)' : 'var(--accent)'}; color: {importMode === 'overwrite' ? '#ffffff' : 'var(--accent-fg)'};"
+          class="{importMode === 'overwrite'
+            ? 'btn-destructive-text'
+            : 'btn-primary'} gpu-press h-10 rounded-[12px] px-4 text-[13px] disabled:opacity-45"
         >
           {#if importing}
             <Loader2 size={13} class="animate-spin" />

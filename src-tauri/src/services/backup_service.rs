@@ -342,6 +342,13 @@ fn is_valid_cover_url(raw: &str) -> bool {
     is_valid_backup_url(trimmed)
 }
 
+fn canonical_backup_source_key(base_url: &str) -> Option<String> {
+    let parsed = Url::parse(base_url.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let bare = mangacore::normalize_host_key(host);
+    (!bare.is_empty()).then(|| format!("host:{bare}"))
+}
+
 fn sanitize_ratio(raw: f64) -> f64 {
     if raw.is_finite() {
         raw.clamp(0.0, 1.0)
@@ -546,6 +553,7 @@ pub(crate) async fn build_payload_from_db(
     }
 
     let mut trackers = Vec::new();
+    let mut source_fallbacks = Vec::new();
     if selection.trackers {
         let saved = db
             .list_saved_sources(crate::repo::sources::VisibilityFilter::All)
@@ -556,18 +564,26 @@ pub(crate) async fn build_payload_from_db(
                 .icon_url
                 .filter(|u| is_valid_cover_url(u))
                 .map(|u| u.trim().to_owned());
+            let canonical_key = canonical_backup_source_key(&s.base_url).unwrap_or(s.source_key);
             trackers.push(BackupTrackerEntry {
-                source_key: s.source_key,
+                source_key: canonical_key,
                 display_name: s.display_name,
                 base_url: s.base_url,
-                source_kind: s.source_kind,
-                parser_ref: s.parser_ref,
-                search_template: s.search_template,
+                // A1/R10: never export learned extraction/parser/search metadata.
+                source_kind: String::new(),
+                parser_ref: None,
+                search_template: None,
                 icon_url,
                 is_enabled: s.is_enabled != 0,
                 is_supplemental: s.is_supplemental != 0,
                 manual_visibility: s.manual_visibility != 0,
             });
+        }
+        // A11: Export explicit user-marked fallback sources (never computed mirror_suggestion).
+        if let Ok(fbs) = db.list_source_fallbacks(None).await {
+            for fb in fbs {
+                source_fallbacks.push((fb.source_key, fb.fallback_source_key));
+            }
         }
     }
 
@@ -601,6 +617,7 @@ pub(crate) async fn build_payload_from_db(
         dict: interner.finish(),
         manga: manga_entries,
         trackers,
+        source_fallbacks,
         prefs,
     })
 }
@@ -907,11 +924,14 @@ pub(crate) async fn apply_backup_to_db(
     if import_trackers {
         for tr in &payload.trackers {
             let base = tr.base_url.trim();
-            let key = tr.source_key.trim();
             let name = tr.display_name.trim();
-            if key.is_empty() || name.is_empty() || !is_valid_backup_url(base) {
+            if name.is_empty() || !is_valid_backup_url(base) {
                 continue;
             }
+            // A9: derive canonical host key from base_url and discard any legacy/learned fields.
+            let Some(key) = canonical_backup_source_key(base) else {
+                continue;
+            };
             let icon = tr
                 .icon_url
                 .as_deref()
@@ -921,25 +941,19 @@ pub(crate) async fn apply_backup_to_db(
                 "INSERT INTO saved_source
                     (source_key, display_name, base_url, source_kind, parser_ref, search_template,
                      icon_url, is_enabled, is_supplemental, manual_visibility, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 VALUES (?, ?, ?, 'unknown', NULL, NULL, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(source_key) DO UPDATE SET
                     display_name = excluded.display_name,
                     base_url = excluded.base_url,
-                    source_kind = excluded.source_kind,
-                    parser_ref = COALESCE(excluded.parser_ref, saved_source.parser_ref),
-                    search_template = COALESCE(excluded.search_template, saved_source.search_template),
                     icon_url = COALESCE(excluded.icon_url, saved_source.icon_url),
                     is_enabled = excluded.is_enabled,
                     is_supplemental = excluded.is_supplemental,
                     manual_visibility = excluded.manual_visibility,
                     updated_at = excluded.updated_at",
             )
-            .bind(key)
+            .bind(&key)
             .bind(name)
             .bind(base)
-            .bind(tr.source_kind.trim())
-            .bind(tr.parser_ref.as_deref())
-            .bind(tr.search_template.as_deref())
             .bind(icon)
             .bind(i64::from(tr.is_enabled))
             .bind(i64::from(tr.is_supplemental))
@@ -949,6 +963,23 @@ pub(crate) async fn apply_backup_to_db(
             .execute(&mut *tx)
             .await?;
             report.restored_trackers += 1;
+        }
+        for (primary_key, fallback_key) in &payload.source_fallbacks {
+            let p = primary_key.trim();
+            let f = fallback_key.trim();
+            if p.is_empty() || f.is_empty() || p.eq_ignore_ascii_case(f) {
+                continue;
+            }
+            let _ = sqlx::query(
+                "INSERT INTO source_fallback (source_key, fallback_source_key, created_at)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT(source_key, fallback_source_key) DO NOTHING",
+            )
+            .bind(p)
+            .bind(f)
+            .bind(now)
+            .execute(&mut *tx)
+            .await;
         }
     }
 
@@ -2016,5 +2047,161 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_excludes_learned_profiles_filter_schemas_logs_cache_and_credentials() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let now = crate::repo::now_unix_secs();
+
+        // Populate learned tables and saved source learned fields.
+        sqlx::query(
+            "INSERT INTO saved_source
+                (source_key, display_name, base_url, source_kind, parser_ref, search_template,
+                 filter_schema_json, is_enabled, is_supplemental, manual_visibility, created_at, updated_at)
+             VALUES ('family:legacy', 'Demo Source', 'https://demo.example.com', 'legacy_kind', 'legacy_parser',
+                     'https://demo.example.com/search?q={query}', '{\"tags\":[\"action\"]}', 1, 0, 0, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("insert saved source with learned fields");
+
+        sqlx::query(
+            "INSERT INTO site_profiles
+                (host, strategy, selectors_json, lazy_attrs_json, headers_json, referer_policy,
+                 api_template, confidence, max_in_flight, stale, relearn_attempts, cooldown_until,
+                 consecutive_failures, created_at, updated_at, last_used_at, winning_layer)
+             VALUES ('demo.example.com', 'html', '{\"mangaTitle\":\"h1.secret-sel\"}', '[]', '{}',
+                     'page', '{\"detail\":null}', 0.95, 4, 0, 0, 0, 0, ?, ?, ?, 'l1_static_html')",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("insert site_profile");
+
+        sqlx::query(
+            "INSERT INTO diagnostic_log (created_at, level, category, message, failed_url)
+             VALUES (?, 'error', 'network', 'secret_diag_marker', 'https://demo.example.com/secret?token=abc')",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("insert diagnostic_log");
+
+        sqlx::query(
+            "INSERT INTO image_cache (cache_key, file_path, byte_size, last_access)
+             VALUES ('cache-secret-key', '/tmp/secret.png', 1024, ?)",
+        )
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .expect("insert image_cache");
+
+        let mut settings = Settings::default();
+        settings.proxy.default_proxy.username = Some("secret_proxy_user".to_owned());
+        settings.proxy.default_proxy.password = Some("secret_proxy_pass".to_owned());
+        db.save_settings(&settings).await.expect("save settings");
+
+        let payload =
+            build_payload_from_db(&db, "TestDevice", BackupBlockSelection::default(), None)
+                .await
+                .expect("build backup payload");
+        let serialized = serde_json::to_string(&payload).expect("serialize backup payload");
+
+        assert_eq!(payload.trackers.len(), 1, "one user source exported");
+        let tr = &payload.trackers[0];
+        assert_eq!(
+            tr.source_key, "host:demo.example.com",
+            "exported key must normalize legacy family prefix to host:<bare>"
+        );
+        assert!(
+            tr.source_kind.is_empty(),
+            "source_kind must not be exported"
+        );
+        assert!(tr.parser_ref.is_none(), "parser_ref must not be exported");
+        assert!(
+            tr.search_template.is_none(),
+            "search_template must not be exported"
+        );
+        for forbidden in [
+            "secret-sel",
+            "l1_static_html",
+            "legacy_kind",
+            "legacy_parser",
+            "search?q={query}",
+            "secret_diag_marker",
+            "cache-secret-key",
+            "secret_proxy_user",
+            "secret_proxy_pass",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "backup payload must never contain learned/secret token `{forbidden}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn import_handles_legacy_backup_and_discards_learned_source_fields() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let payload = RtmagaPayload {
+            meta: BackupMeta {
+                app_version: "4.1.0".to_owned(),
+                device_name: "LegacyPhone".to_owned(),
+                exported_at_ms: 1_700_000_000_000,
+                blocks_mask: crate::services::rtmaga_codec::BLOCK_TRACKERS,
+            },
+            dict: crate::services::rtmaga_codec::BackupDict::default(),
+            manga: Vec::new(),
+            trackers: vec![BackupTrackerEntry {
+                source_key: "family:legacy_group".to_owned(),
+                display_name: "Legacy Source".to_owned(),
+                base_url: "https://www.legacy-mock.example.org".to_owned(),
+                source_kind: "legacy_unknown_kind".to_owned(),
+                parser_ref: Some("legacy_parser_id".to_owned()),
+                search_template: Some("https://www.legacy-mock.example.org/s?q={query}".to_owned()),
+                icon_url: None,
+                is_enabled: true,
+                is_supplemental: false,
+                manual_visibility: false,
+            }],
+            source_fallbacks: Vec::new(),
+            prefs: None,
+        };
+
+        let mut encoded = Vec::new();
+        crate::services::rtmaga_codec::write_encoded_to(&payload, &mut encoded)
+            .expect("encode legacy backup");
+        let mut cursor = std::io::Cursor::new(encoded);
+        let decoded = crate::services::rtmaga_codec::decode_backup_from_reader(&mut cursor)
+            .expect("decode legacy backup");
+
+        let report = apply_backup_to_db(&db, &decoded, BackupImportMode::SmartMerge, None)
+            .await
+            .expect("import legacy backup");
+        assert_eq!(report.restored_trackers, 1, "legacy tracker must restore");
+
+        let rows = db
+            .list_saved_sources(crate::repo::sources::VisibilityFilter::All)
+            .await
+            .expect("list restored sources");
+        assert_eq!(rows.len(), 1, "one restored source row");
+        assert_eq!(
+            rows[0].source_key, "host:legacy-mock.example.org",
+            "legacy family key must normalize to canonical host:<bare>"
+        );
+        assert_eq!(
+            rows[0].source_kind, "unknown",
+            "restored source_kind must reset to unknown for runtime re-learning"
+        );
+        assert!(rows[0].parser_ref.is_none(), "parser_ref must be discarded");
+        assert!(
+            rows[0].search_template.is_none(),
+            "search_template must be discarded"
+        );
     }
 }

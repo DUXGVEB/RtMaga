@@ -15,8 +15,8 @@ test("classifyUrlInput accepts ports, query/hash bare domains, protocol-relative
     ["//site.example/manga/sky-blade", "//site.example/manga/sky-blade"],
     ["<https://site.example/manga/sky-blade>", "https://site.example/manga/sky-blade"],
     ['"https://site.example/manga/sky-blade"', "https://site.example/manga/sky-blade"],
-    ["site.xn--p1ai/manga/sky-blade", "site.xn--p1ai/manga/sky-blade"],
-    ["truyện.vn/truyen/anh-hung", "truyện.vn/truyen/anh-hung"],
+    ["site.example.test/manga/sky-blade", "site.example.test/manga/sky-blade"],
+    ["truyện.example.vn/truyen/anh-hung", "truyện.example.vn/truyen/anh-hung"],
     ["\u200Bhttps://site.example/manga/sky-blade\uFEFF", "https://site.example/manga/sky-blade"],
     ["rtmaga://manga?url=https://site.example/manga/1", "rtmaga://manga?url=https://site.example/manga/1"],
   ];

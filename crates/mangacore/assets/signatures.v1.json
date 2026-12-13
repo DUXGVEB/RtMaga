@@ -1,0 +1,220 @@
+{
+  "schema_version": 1,
+  "signatures": [
+    {
+      "id": "layout.card_grid.a",
+      "kind": "layout",
+      "patterns": {
+        "dom": [".page-item-detail", ".c-tabs-item__content", ".manga-item"],
+        "url": ["/wp-content/themes/", "wp-manga"],
+        "header": [],
+        "script": ["manga_get_chapters"]
+      },
+      "extracts": {
+        "card_selector": ".page-item-detail, .c-tabs-item__content, .manga-item",
+        "title_selector": "h3 a, h4 a, .post-title a, .tt, .title, figcaption",
+        "latest_chapter_selector": ".chapter-item a, .epxs, .chapter a, .latest-chapter",
+        "time_selector": ".post-on, .time, .date, .chapter-time, .time-ago"
+      }
+    },
+    {
+      "id": "layout.card_grid.b",
+      "kind": "layout",
+      "patterns": {
+        "dom": [".listupd .bsx", ".utao .uta", ".bs .bsx"],
+        "url": ["/series/", "/manga/"],
+        "header": [],
+        "script": ["ts_reader"]
+      },
+      "extracts": {
+        "card_selector": ".listupd .bsx, .utao .uta, .bs .bsx",
+        "title_selector": "h3 a, h4 a, .post-title a, .tt, .title, figcaption",
+        "latest_chapter_selector": ".chapter-item a, .epxs, .chapter a, .latest-chapter",
+        "time_selector": ".post-on, .time, .date, .chapter-time, .time-ago"
+      }
+    },
+    {
+      "id": "layout.card_grid.c",
+      "kind": "layout",
+      "patterns": {
+        "dom": [".ModuleContent .items .item", ".items .item"],
+        "url": ["/tim-truyen", "/the-loai/"],
+        "header": [],
+        "script": []
+      },
+      "extracts": {
+        "card_selector": ".ModuleContent .items .item, .items .item",
+        "title_selector": "h3 a, h4 a, .post-title a, .tt, .title, figcaption",
+        "latest_chapter_selector": ".chapter-item a, .epxs, .chapter a, .latest-chapter",
+        "time_selector": ".post-on, .time, .date, .chapter-time, .time-ago"
+      }
+    },
+    {
+      "id": "layout.card_grid.d",
+      "kind": "layout",
+      "patterns": {
+        "dom": [".gallery", ".gallery-item", ".thumb-item", ".doujin-item"],
+        "url": ["/g/", "/gallery/"],
+        "header": [],
+        "script": []
+      },
+      "extracts": {
+        "card_selector": ".gallery, .gallery-item, .thumb-item, .doujin-item",
+        "title_selector": "h3 a, h4 a, .post-title a, .tt, .title, figcaption",
+        "latest_chapter_selector": ".chapter-item a, .epxs, .chapter a, .latest-chapter",
+        "time_selector": ".post-on, .time, .date, .chapter-time, .time-ago"
+      }
+    },
+    {
+      "id": "taxonomy.genre_links.a",
+      "kind": "taxonomy",
+      "patterns": {
+        "dom": [".genres-content a", ".mgen a", ".seriestugenre a", ".post-content_item a[href*='genre']"],
+        "url": ["/genre/", "/genres/", "/the-loai/", "/category/", "/categories/", "/danh-muc/", "/manga-genre/"],
+        "header": [],
+        "script": []
+      },
+      "extracts": {
+        "selector": ".genres-content a, .mgen a, .seriestugenre a, .post-content_item a[href*='genre'], a[href*='/genre/'], a[href*='/genres/'], a[href*='/the-loai/'], a[href*='/category/']"
+      }
+    },
+    {
+      "id": "taxonomy.tag_links.a",
+      "kind": "taxonomy",
+      "patterns": {
+        "dom": [".tag-links a", "a[rel='tag']", ".tag-container .tags a .name", ".tag-container a.tag .name", ".tag-container a.tag"],
+        "url": ["/tag/", "/tags/", "/parody/", "/character/", "/theme/", "/demographic/"],
+        "header": [],
+        "script": []
+      },
+      "extracts": {
+        "selector": ".tag-links a, a[href*='/tag/'], a[href*='/tags/'], a[rel='tag'], .tag-container .tags a .name, .tag-container a.tag .name, .tag-container a.tag, a[href*='/parody/'], a[href*='/character/']"
+      }
+    },
+    {
+      "id": "filter.default_axes.a",
+      "kind": "filter",
+      "patterns": {
+        "dom": ["form[action]", "select[name]"],
+        "url": [],
+        "header": [],
+        "script": []
+      },
+      "extracts": {
+        "axes": [
+          {
+            "key": "status[]",
+            "label": "Status",
+            "kind": "multi_select",
+            "options": [
+              { "value": "", "label": "All" },
+              { "value": "on-going", "label": "Ongoing" },
+              { "value": "end", "label": "Completed" },
+              { "value": "on-hold", "label": "On Hold" }
+            ]
+          },
+          {
+            "key": "m_orderby",
+            "label": "Order By",
+            "kind": "single_select",
+            "options": [
+              { "value": "latest", "label": "Latest" },
+              { "value": "views", "label": "Most Views" },
+              { "value": "rating", "label": "Rating" },
+              { "value": "new-manga", "label": "New" }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "keywords.multilingual.v1",
+      "kind": "keywords",
+      "patterns": {
+        "dom": [],
+        "url": [],
+        "header": [],
+        "script": []
+      },
+      "extracts": {
+        "taxonomy_segments": [
+          "genre",
+          "genres",
+          "tag",
+          "tags",
+          "category",
+          "categories",
+          "theme",
+          "themes",
+          "the-loai",
+          "theloai",
+          "danh-muc",
+          "loai",
+          "ジャンル",
+          "タグ",
+          "分类",
+          "分類",
+          "标签",
+          "標籤",
+          "장르",
+          "태그",
+          "жанр",
+          "жанры",
+          "тег",
+          "теги",
+          "หมวดหมู่",
+          "แท็ก"
+        ],
+        "search_param_names": [
+          "s",
+          "q",
+          "keyword",
+          "keywords",
+          "search",
+          "query",
+          "title",
+          "term",
+          "text",
+          "k",
+          "name"
+        ],
+        "genre_section_headings": [
+          "genre",
+          "genres",
+          "tag",
+          "tags",
+          "category",
+          "categories",
+          "thể loại",
+          "nhãn",
+          "ジャンル",
+          "タグ",
+          "类型",
+          "類型",
+          "标签",
+          "장르",
+          "태그",
+          "жанры",
+          "теги",
+          "หมวดหมู่"
+        ],
+        "pagination_labels": [
+          "next",
+          "prev",
+          "previous",
+          "tiếp",
+          "sau",
+          "trang sau",
+          "次へ",
+          "次のページ",
+          "下一页",
+          "下一頁",
+          "다음",
+          "далее",
+          "следующая",
+          "ถัดไป"
+        ]
+      }
+    }
+  ]
+}

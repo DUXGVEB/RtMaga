@@ -7,7 +7,7 @@
     isBackupFilename,
     shouldUploadBrowserFile,
   } from "../comicFormats";
-  import { badgePop, popoverPop, pressable } from "../motion";
+  import { badgePop, glassMenu, pressable } from "../motion";
   import { libraryCache } from "../stores/libraryCache.svelte";
   import { router } from "../stores/router.svelte";
   import { settingsStore } from "../stores/settings.svelte";
@@ -125,7 +125,11 @@
     try {
       const backupFile =
         !compact && !isFolderInput
-          ? files.find((f) => isBackupFilename(f.name) || (files.length === 1 && f.name.toLowerCase().endsWith(".gz")))
+          ? files.find(
+              (f) =>
+                isBackupFilename(f.name) ||
+                (files.length === 1 && f.name.toLowerCase().endsWith(".gz"))
+            )
           : undefined;
       const comicFiles = backupFile ? files.filter((f) => f !== backupFile) : files;
 
@@ -170,14 +174,13 @@
 />
 
 {#if compact}
-  <div class="inline-flex flex-wrap items-center gap-1.5">
+  <div class="inline-flex flex-wrap items-center gap-2">
     <button
       type="button"
       use:pressable
       disabled={importing}
       onclick={handlePickFilesClick}
-      class="btn-3d btn-3d-subtle inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold disabled:opacity-55"
-      style="background-color: var(--accent-soft); border-color: var(--accent); color: var(--accent);"
+      class="btn-primary press-spring h-9 rounded-[12px] px-3 text-[12px] disabled:opacity-50"
     >
       {#if importing}
         <LatticeLoader size="xs" status="loading" tone="inherit" inline />
@@ -193,8 +196,7 @@
           type="button"
           use:pressable
           onclick={(e) => handlePickFolderClick(e)}
-          class="btn-3d btn-3d-surface inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium"
-          title={t.cbzPickFolderBtn}
+          class="btn-secondary press-spring h-9 rounded-[12px] px-3 text-[12px]"
         >
           <FolderOpen size={13} />
           <span>{t.cbzPickFolderBtn}</span>
@@ -214,49 +216,45 @@
         if (importing) return;
         menuOpen = !menuOpen;
       }}
-      class="btn-3d btn-3d-surface inline-flex min-h-[38px] items-center gap-2 rounded-xl px-3.5 py-1.5 text-xs font-semibold disabled:opacity-55"
+      class="btn-secondary press-spring h-10 rounded-[12px] px-3.5 text-[13px] disabled:opacity-50"
     >
       {#if importing}
-        <LatticeLoader size="xs" status="loading" tone="accent" inline />
+        <LatticeLoader size="xs" status="loading" tone="inherit" inline />
         <span>{t.cbzImporting}</span>
       {:else}
-        <Upload size={15} style="color: var(--accent);" />
+        <Upload size={15} />
         <span>{importMangaLabel()}</span>
-        <ChevronDown
-          size={13}
-          class="chevron-rot opacity-65"
-          data-open={menuOpen ? "true" : "false"}
-        />
+        <ChevronDown size={14} class="chevron-rot" data-open={menuOpen} />
       {/if}
     </button>
 
     {#if menuOpen && !importing}
       <div
-        transition:popoverPop|local={{ duration: 150, y: -4 }}
+        transition:glassMenu|local={{ origin: "top left", duration: 200 }}
         role="menu"
-        class="glass-chrome absolute top-full left-0 z-30 mt-2 flex min-w-44 flex-col gap-1 rounded-xl border p-1.5 shadow-lg"
-        style="border-color: var(--border);"
+        class="glass-menu absolute top-full left-0 z-30 mt-2 flex min-w-[188px] flex-col overflow-hidden rounded-[18px] py-1.5"
       >
         <button
           type="button"
           role="menuitem"
           use:pressable
           onclick={handlePickFilesClick}
-          class="btn-3d btn-3d-subtle flex min-h-[38px] w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-xs font-semibold"
-          style="background-color: var(--surface); border-color: transparent;"
+          class="press-spring flex min-h-[42px] w-full items-center gap-2.5 px-4 py-2 text-left text-[13px] font-semibold"
+          style="color: var(--text);"
         >
-          <FileArchive size={14} style="color: var(--accent);" />
+          <FileArchive size={15} />
           <span>{importFilesLabel()}</span>
         </button>
+        <div class="mx-3 h-px" style="background-color: var(--divider);"></div>
         <button
           type="button"
           role="menuitem"
           use:pressable
           onclick={(e) => handlePickFolderClick(e)}
-          class="btn-3d btn-3d-subtle flex min-h-[38px] w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left text-xs font-semibold"
-          style="background-color: var(--surface); border-color: transparent;"
+          class="press-spring flex min-h-[42px] w-full items-center gap-2.5 px-4 py-2 text-left text-[13px] font-semibold"
+          style="color: var(--text);"
         >
-          <FolderOpen size={14} style="color: var(--text-muted);" />
+          <FolderOpen size={15} />
           <span>{importFolderLabel()}</span>
         </button>
       </div>

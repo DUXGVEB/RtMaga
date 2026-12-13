@@ -17,7 +17,7 @@ test("preserves raw-language tags including 1-char CJK and long CJK labels", () 
 
 test("rejects gambling spam, URLs, and single Latin chars while keeping raw-language dedup", () => {
   assert.equal(sanitizeTagLabel("a"), null);
-  assert.equal(sanitizeTagLabel("https://spam.bet"), null);
+  assert.equal(sanitizeTagLabel("https://spam.invalid"), null);
   assert.equal(sanitizeTagLabel("Nhà cái uy tín"), null);
   assert.deepEqual(sanitizeTagList(["Action", "action", "アクション", "热血"]), [
     "Action",

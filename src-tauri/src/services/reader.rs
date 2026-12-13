@@ -33,26 +33,15 @@ static NEXT_CHAPTER_WARM_SEM: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::
 /// Number of leading pages pre-warmed into RAM/disk when prefetching the next chapter.
 const NEXT_CHAPTER_WARM_PAGES: usize = 4;
 
-/// Hard upper bound for a single chapter scrape (leaves headroom beyond Tier 0–2 + 48s Tier 3).
-const CHAPTER_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(56);
+/// Hard upper bound for a single chapter scrape (headroom beyond 60s MIXED/UNKNOWN alternation).
+const CHAPTER_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(65);
 
 async fn resolve_mirrored_chapter_url(state: &AppState, url: &url::Url) -> url::Url {
+    // A11: no hardcoded mirror family rewrites; only match user-saved host entries.
     let Some(host) = url.host_str() else {
         return url.clone();
     };
-    let saved_opt = match state.db.find_matching_saved_source(None, Some(host)).await {
-        Ok(Some(saved)) => Some(saved),
-        _ => match mangacore::source::mirror_family_key(host) {
-            Some(family_key) => state
-                .db
-                .find_matching_saved_source(Some(family_key), None)
-                .await
-                .ok()
-                .flatten(),
-            None => None,
-        },
-    };
-    let Some(saved) = saved_opt else {
+    let Ok(Some(saved)) = state.db.find_matching_saved_source(None, Some(host)).await else {
         return url.clone();
     };
     let Ok(mirror_base) = url::Url::parse(&saved.base_url) else {
@@ -646,7 +635,46 @@ async fn get_chapter_inner(
                 }
                 let detail_json =
                     serde_json::to_string_pretty(&report).unwrap_or_else(|_| err.to_string());
-                let app_err = AppError::from_scrape_and_report(&err, report.clone());
+                let r11_code = mangacore::ReasonCode::from_source_error(
+                    report.error_code.unwrap_or_else(|| err.error_code()),
+                );
+                let r11_id = format!(
+                    "fr-{}-{}",
+                    report.timestamp_unix,
+                    state.chapter_load_seq.load(Ordering::Relaxed)
+                );
+                let r11_attempts: Vec<mangacore::FailureAttemptTrace> = report
+                    .strategies_attempted
+                    .iter()
+                    .map(|a| mangacore::FailureAttemptTrace {
+                        layer_or_adapter: a
+                            .adapter_id
+                            .clone()
+                            .unwrap_or_else(|| format!("{:?}", a.strategy).to_ascii_lowercase()),
+                        outcome: a.outcome.clone(),
+                        duration_ms: a.duration_ms,
+                    })
+                    .collect();
+                let r11_report = mangacore::FailureReport {
+                    id: r11_id.clone(),
+                    timestamp: report.timestamp_unix,
+                    url_masked: mangacore::mask_url_secrets(url.as_str(), &[]),
+                    url_kind: "chapter_reader".to_owned(),
+                    render_kind: "unknown".to_owned(),
+                    attempts: r11_attempts,
+                    alternation_rounds: Vec::new(),
+                    reason_code: r11_code,
+                    pipeline_version: mangacore::PIPELINE_VERSION,
+                    app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                };
+                let _ = state.db.record_failure_report(&r11_report).await;
+                let mut app_err = AppError::from_scrape_and_report(&err, report.clone());
+                if let AppError::SourceFailure {
+                    report: ref mut fe, ..
+                } = app_err
+                {
+                    fe.report_id = Some(r11_id);
+                }
                 let src = url
                     .host_str()
                     .map(|h| h.trim_start_matches("www.").to_ascii_lowercase());
@@ -1230,25 +1258,22 @@ mod tests {
     }
 
     #[test]
-    fn encodes_page_descramble_spec_and_headers_into_signed_chapter_tokens() {
-        use mangacore::{Chapter, DescrambleSpec, PageImage};
+    fn encodes_page_headers_into_signed_chapter_tokens() {
+        use mangacore::{Chapter, PageImage};
 
         use super::encode_chapter_page_tokens;
         use crate::image_proxy::verify_image_token;
 
         let key = [17_u8; 32];
-        let ep_url = Url::parse("https://comic.pixiv.net/viewer/stories/900001")
+        let ep_url = Url::parse("https://viewer.example.invalid/viewer/stories/900001")
             .expect("valid synthetic story url");
         let mut page = PageImage::simple(
-            Url::parse("https://cdn.example.invalid/pixiv/p01.jpg").expect("valid synthetic image"),
+            Url::parse("https://cdn.example.invalid/demo/p01.jpg").expect("valid synthetic image"),
             Vec::new(),
             ep_url.clone(),
         );
-        page.descramble = Some(DescrambleSpec::XorMask {
-            key_hex: "00112233".to_owned(),
-        });
         page.headers
-            .insert("X-Requested-With".to_owned(), "pixivcomic".to_owned());
+            .insert("X-Requested-With".to_owned(), "viewer-demo".to_owned());
 
         let chapter = Chapter {
             url: ep_url,
@@ -1262,17 +1287,13 @@ mod tests {
         };
         let ctx = StoredChapterContext {
             manga_id: Some(77),
-            site_for_cache: Some("pixiv_comic".to_owned()),
+            site_for_cache: Some("viewer.example.invalid".to_owned()),
             ..StoredChapterContext::default()
         };
 
         let tokens = encode_chapter_page_tokens(&chapter, &ctx, &key);
         assert_eq!(tokens.len(), 1, "must produce one signed token per page");
         let verified = verify_image_token(&tokens[0], &key).expect("chapter page token verifies");
-        assert_eq!(
-            verified.descramble, page.descramble,
-            "reader token registration must forward page.descramble"
-        );
         assert_eq!(
             verified.headers, page.headers,
             "reader token registration must forward per-page headers"

@@ -11,6 +11,7 @@
   } from "lucide-svelte";
   import { api, formatAppError, imgProxyUrl } from "../lib/api";
   import { isChapterCancellation } from "../lib/chapterLoadRace";
+  import GlassTopBar from "../lib/components/GlassTopBar.svelte";
   import LatticeLoader from "../lib/components/LatticeLoader.svelte";
   import SourceDiagnosticCard from "../lib/components/SourceDiagnosticCard.svelte";
   import WebFilterBar from "../lib/components/WebFilterBar.svelte";
@@ -70,7 +71,6 @@
   let failedCovers = $state<Record<string, boolean>>({});
   let errorState = $state<FormattedAppError | null>(null);
   let verifying = $state(false);
-  let loggingIn = $state(false);
   let loadSeq = 0;
   let entryOpenSeq = 0;
   let activeLoadController: AbortController | null = null;
@@ -658,29 +658,6 @@
     }
   }
 
-  async function handleBrowserLogin(targetUrl: string) {
-    const target = targetUrl || url;
-    if (!target || loggingIn) return;
-    const seq = loadSeq;
-    loggingIn = true;
-    try {
-      toasts.push(t.errActionOpeningLogin, "info", 4500);
-      const outcome = await api.openBrowserLoginSession(target);
-      if (isDestroyed || seq !== loadSeq) return;
-      if (outcome.cookiesSynced) {
-        toasts.push(t.toastLoginSynced, "success");
-        await loadCatalogUrl(target, currentPage, activeFilters, true);
-      } else {
-        toasts.push(t.toastLoginExternalOpened, "info", 4500);
-      }
-    } catch (err) {
-      if (isDestroyed || seq !== loadSeq) return;
-      errorState = formatAppError(err, settingsStore.value.language);
-    } finally {
-      if (!isDestroyed && seq === loadSeq) loggingIn = false;
-    }
-  }
-
   async function handleOpenExternal(targetUrl: string) {
     const target = targetUrl || errorState?.externalUrl || url;
     if (!target) return;
@@ -695,339 +672,253 @@
   );
 </script>
 
-<div class="mx-auto flex w-full max-w-6xl flex-col gap-5 px-4 py-5 sm:px-8 sm:py-7">
-  <!-- Top Bar -->
-  <div
-    class="flex flex-wrap items-center justify-between gap-2 {browseOneHanded === 'right'
-      ? 'flex-row-reverse'
-      : ''}"
+<div class="flex min-h-full flex-col">
+  <GlassTopBar
+    title={catalog?.title ?? t.browseTitle}
+    subtitle={catalog ? `${catalog.siteName} · ${t.browseResultsCount(catalog.entries.length)}` : url}
+    onBack={() => {
+      if (!router.goBack()) router.goHome();
+    }}
+    backLabel={t.back}
   >
-    <button
-      type="button"
-      use:pressable
-      onclick={() => {
-        if (!router.goBack()) router.goHome();
-      }}
-      class="btn-3d btn-3d-subtle inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-sm font-medium"
-      style="color: var(--text-muted);"
-    >
-      <ArrowLeft size={16} />
-      <span>{t.back}</span>
-    </button>
-
-    <div class="flex flex-wrap items-center gap-2">
-      {#if catalog}
-        <span
-          class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium"
-          style="background-color: var(--surface); border-color: var(--border);"
-        >
-          <Globe size={13} style="color: var(--accent);" />
-          <span>{catalog.siteName}</span>
-          <span class="opacity-60">· {t.browseResultsCount(catalog.entries.length)}</span>
-        </span>
-      {/if}
+    {#snippet actions()}
       <button
         type="button"
         use:pressable
         disabled={loading}
         onclick={() => reloadCurrentCatalog(true)}
-        class="btn-3d btn-3d-surface inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium"
+        aria-label={t.retry}
+        class="press-spring flex h-9 w-9 items-center justify-center rounded-full disabled:opacity-45"
+        style="color: var(--text);"
       >
-        <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
-        <span>{t.retry}</span>
+        <RefreshCw size={16} class={loading ? "animate-spin" : ""} />
       </button>
-    </div>
-  </div>
+    {/snippet}
+  </GlassTopBar>
 
-  <!-- Header + Site Search + Categories -->
-  <section
-    class="flex flex-col gap-3 rounded-2xl border p-4 sm:p-5"
-    style="background-color: var(--surface); border-color: var(--border);"
+  <div
+    class="flex flex-col gap-4 pt-2 pb-10"
+    style="padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right));"
   >
-    <div class="flex flex-wrap items-start justify-between gap-3">
-      <div class="min-w-0 flex-1">
-        <h1 class="truncate text-lg font-bold tracking-tight sm:text-xl">
-          {catalog?.title ?? t.browseTitle}
-        </h1>
-        <div class="mt-0.5 truncate text-xs" style="color: var(--text-muted);">
-          {catalog?.url ?? url}
-        </div>
-      </div>
-
-      {#if effectiveSourceId !== undefined || catalog?.searchUrlTemplate}
-        <form
-          onsubmit={(e) => {
-            e.preventDefault();
-            submitSearch();
-          }}
-          class="flex w-full items-center gap-1.5 rounded-xl border px-2.5 py-1.5 sm:w-80"
-          style="background-color: var(--surface-subtle); border-color: var(--border);"
-        >
-          <Search size={14} class="shrink-0" style="color: var(--text-muted);" />
-          <input
-            type="text"
-            bind:value={searchQuery}
-            placeholder={t.browseSearchPlaceholder}
-            class="min-w-0 flex-1 bg-transparent text-xs outline-none"
-          />
-          <button
-            type="submit"
-            use:pressable
-            disabled={(effectiveSourceId === undefined && !searchQuery.trim()) || loading}
-            class="btn-3d btn-3d-accent shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold disabled:opacity-45"
-          >
-            {t.browseSearchBtn}
-          </button>
-        </form>
-      {/if}
-    </div>
-
-    {#if catalog && catalog.categories.length > 0}
-      <div class="flex flex-wrap items-center gap-1.5 pt-1">
-        <span class="mr-1 text-[11px] font-medium" style="color: var(--text-muted);">
-          {t.browseCategoriesLabel}:
-        </span>
-        {#each catalog.categories.slice(0, 28) as cat (cat.url)}
-          <button
-            type="button"
-            use:pressable
-            onclick={() => navigateCategory(cat.url)}
-            class="pill-3d rounded-lg border px-2.5 py-1 text-xs font-medium"
-            style="background-color: {cat.url === catalog.url
-              ? 'var(--accent-soft)'
-              : 'var(--surface-subtle)'}; border-color: {cat.url === catalog.url
-              ? 'var(--accent)'
-              : 'var(--border)'}; color: {cat.url === catalog.url ? 'var(--accent)' : 'var(--text)'};"
-          >
-            {cat.label}
-          </button>
-        {/each}
-      </div>
-    {/if}
-  </section>
-
-  <!-- Synchronized Per-Website Multi-Tag, Min Chapters, Update Recency & Dynamic Filter Bar -->
-  <WebFilterBar
-    schema={activeSchema}
-    value={activeFilters}
-    applying={loading}
-    defaultExpanded={hasActiveFilters(activeFilters, activeSchema)}
-    siteLabel={catalog?.siteName ?? ""}
-    onApply={handleApplyFilters}
-    onReset={handleResetFilters}
-  />
-
-  <!-- Body -->
-  {#if loading}
-    <div class="fluid-manga-grid">
-      {#each Array(10) as _, i (i)}
-        <div
-          class="aspect-[3/4] animate-pulse rounded-2xl"
-          style="background-color: var(--surface-hover);"
-        ></div>
-      {/each}
-    </div>
-  {:else if errorState}
-    <SourceDiagnosticCard
-      error={errorState}
-      fallbackUrl={url}
-      {verifying}
-      {loggingIn}
-      onRetry={() => reloadCurrentCatalog(true)}
-      onVerify={(u) => void handleManualVerify(u)}
-      onLogin={(u) => void handleBrowserLogin(u)}
-      onOpenExternal={(u) => void handleOpenExternal(u)}
-      onOpenNetworkSettings={() => router.goSettings("network")}
-    />
-  {:else if !catalog || catalog.entries.length === 0}
-    <div
-      in:viewReveal|local={{ duration: 165, y: 6 }}
-      class="flex flex-col items-center justify-center gap-3 rounded-2xl border border-dashed py-16 text-center"
-      style="border-color: var(--border-strong); color: var(--text-muted);"
-    >
-      <BookOpen size={30} strokeWidth={1.5} />
-      <div class="text-sm font-medium" style="color: var(--text);">{t.browseEmptyTitle}</div>
-    </div>
-  {:else}
-    {#key `${catalog.url}:${currentPage}:${catalogRevision}`}
-      <div class="fluid-manga-grid">
-        {#each catalog.entries as entry, idx (entry.url)}
-          {@const isOpening = openingEntryUrl === entry.url}
-          {@const animateStagger = shouldStaggerItem(idx, catalog.entries.length)}
-          <button
-            type="button"
-            use:pressable
-            disabled={openingEntryUrl !== null}
-            onclick={(e) => void openEntry(entry, e.currentTarget)}
-            class="card-cq card-contain card-press surface-card group flex flex-col overflow-hidden rounded-2xl text-left disabled:opacity-70"
-            class:stagger-item={animateStagger}
-            style={animateStagger ? `--stagger-delay: ${staggerDelay(idx, 16, 180, catalog.entries.length)}ms;` : undefined}
-          >
-            <div
-              data-hero-cover-src
-              class="relative aspect-[3/4] w-full overflow-hidden"
-              style="background-color: var(--surface-subtle);"
-            >
-              {#if entry.coverToken && !failedCovers[entry.url]}
-                <img
-                  src={imgProxyUrl(entry.coverToken)}
-                  alt={entry.title}
-                  loading="lazy"
-                  decoding="async"
-                  onerror={() => {
-                    failedCovers = { ...failedCovers, [entry.url]: true };
-                  }}
-                  class="h-full w-full object-cover transition-transform duration-200 ease-out group-hover:scale-[1.03]"
-                />
-              {:else}
-                <div
-                  class="flex h-full w-full items-center justify-center"
-                  style="color: var(--text-muted);"
-                >
-                  <BookOpen size={30} strokeWidth={1.5} />
-                </div>
-              {/if}
-
-              {#if entry.updatedAt}
-                <span
-                  class="absolute top-2 left-2 max-w-[60%] truncate rounded-lg px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-md"
-                  style="background-color: rgba(11, 11, 15, 0.74);"
-                >
-                  {entry.updatedAt}
-                </span>
-              {/if}
-
-              {#if entry.latestChapter}
-                <span
-                  class="absolute bottom-2 left-2 max-w-[calc(100%-1rem)] truncate rounded-lg px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md"
-                  style="background-color: rgba(11, 11, 15, 0.8);"
-                >
-                  {entry.latestChapter}
-                </span>
-              {/if}
-
-              {#if entry.status}
-                <span
-                  class="absolute top-2 right-2 rounded-lg px-1.5 py-0.5 text-[10px] font-semibold uppercase text-white backdrop-blur-md"
-                  style="background-color: rgba(11, 11, 15, 0.72);"
-                >
-                  {entry.status}
-                </span>
-              {/if}
-
-              {#if isOpening}
-                <div
-                  transition:backdropFade|local={{ duration: 140 }}
-                  class="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-black/55 text-xs font-semibold text-white"
-                >
-                  <LatticeLoader size="md" tone="inherit" label={t.browseOpeningManga} showTimer />
-                </div>
-              {/if}
-            </div>
-
-            <div class="card-body flex flex-1 flex-col gap-1 p-2.5">
-              <div class="card-title line-clamp-2 font-semibold">
-                {entry.title}
-              </div>
-              {#if entry.genres.length > 0}
-                <div class="mt-auto flex flex-wrap gap-1 pt-1">
-                  {#each entry.genres.slice(0, 2) as genre (genre)}
-                    <span
-                      class="rounded-md px-1.5 py-0.5 text-[10px]"
-                      style="background-color: var(--surface-subtle); color: var(--text-muted);"
-                    >
-                      {genre}
-                    </span>
-                  {/each}
-                </div>
-              {/if}
-            </div>
-          </button>
-        {/each}
-      </div>
-    {/key}
-
-    <!-- Full Multi-Page Pagination + Direct Page Jump -->
-    {#if canGoPrev || canGoNext || pageNumbers.length > 0}
-      <div class="flex flex-wrap items-center justify-center gap-2 pt-2">
-        <button
-          type="button"
-          use:pressable
-          disabled={!canGoPrev || loading}
-          onclick={() => goToPage(currentPage - 1)}
-          class="btn-3d btn-3d-surface inline-flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-medium disabled:opacity-40"
-        >
-          <ChevronLeft size={14} />
-          <span>{t.browsePrevPage}</span>
-        </button>
-
-        {#if pageNumbers.length > 0}
-          <div class="flex flex-wrap items-center justify-center gap-1">
-            {#each pageNumbers as item, idx (String(item) + "-" + idx)}
-              {#if item === "..."}
-                <span class="px-1.5 text-xs opacity-60">…</span>
-              {:else}
-                {@const active = item === currentPage}
-                <button
-                  type="button"
-                  use:pressable
-                  disabled={loading}
-                  onclick={() => goToPage(item)}
-                  class="btn-3d min-w-8 rounded-lg px-2.5 py-1.5 text-xs font-semibold tabular-nums {active
-                    ? 'btn-3d-accent'
-                    : 'btn-3d-surface'}"
-                >
-                  {item}
-                </button>
-              {/if}
-            {/each}
-          </div>
-        {:else}
-          <span class="px-2 text-xs font-semibold tabular-nums" style="color: var(--text-muted);">
-            {t.browsePageIndicator(catalog.pagination.currentPage, catalog.pagination.totalPages)}
-          </span>
-        {/if}
-
-        <button
-          type="button"
-          use:pressable
-          disabled={!canGoNext || loading}
-          onclick={() => goToPage(currentPage + 1)}
-          class="btn-3d btn-3d-surface inline-flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-medium disabled:opacity-40"
-        >
-          <span>{t.browseNextPage}</span>
-          <ChevronRight size={14} />
-        </button>
-
-        {#if canJumpArbitrary}
+    {#if effectiveSourceId !== undefined || catalog?.searchUrlTemplate || (catalog && catalog.categories.length > 0)}
+      <section class="card-surface flex flex-col gap-3 p-4">
+        {#if effectiveSourceId !== undefined || catalog?.searchUrlTemplate}
           <form
             onsubmit={(e) => {
               e.preventDefault();
-              submitPageJump();
+              submitSearch();
             }}
-            class="ml-1 flex items-center gap-1 rounded-xl border px-2 py-1 text-xs"
-            style="background-color: var(--surface); border-color: var(--border);"
+            class="inset-field flex h-11 items-center gap-2 px-3"
           >
+            <Search size={15} class="shrink-0" style="color: var(--text-muted);" />
             <input
-              type="number"
-              min="1"
-              max={catalog.pagination.totalPages ?? 9999}
-              bind:value={jumpPageInput}
-              placeholder={t.browseJumpPagePlaceholder}
-              class="w-16 bg-transparent py-0.5 text-xs outline-none tabular-nums"
+              type="text"
+              bind:value={searchQuery}
+              placeholder={t.browseSearchPlaceholder}
+              class="min-w-0 flex-1 bg-transparent text-[13.5px] outline-none placeholder:text-[var(--text-subtle)]"
               style="color: var(--text);"
             />
             <button
               type="submit"
               use:pressable
-              disabled={loading || !jumpPageInput.trim()}
-              class="btn-3d btn-3d-accent rounded-lg px-2 py-1 text-[11px] font-semibold disabled:opacity-45"
+              disabled={(effectiveSourceId === undefined && !searchQuery.trim()) || loading}
+              class="btn-primary press-spring h-8 shrink-0 rounded-[10px] px-3 text-[12px] disabled:opacity-45"
             >
-              {t.browseJumpGoBtn}
+              {t.browseSearchBtn}
             </button>
           </form>
         {/if}
-      </div>
+
+        {#if catalog && catalog.categories.length > 0}
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#each catalog.categories.slice(0, 28) as cat (cat.url)}
+              {@const active = cat.url === catalog.url}
+              <button
+                type="button"
+                use:pressable
+                onclick={() => navigateCategory(cat.url)}
+                class="press-spring rounded-[10px] border px-2.5 py-1.5 text-[12px] font-semibold"
+                style={active
+                  ? "background-color: var(--primary-fill); border-color: var(--primary-fill); color: var(--primary-fg);"
+                  : "background-color: var(--surface-inset); border-color: var(--border); color: var(--text);"}
+              >
+                {cat.label}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </section>
     {/if}
-  {/if}
+
+    <WebFilterBar
+      schema={activeSchema}
+      value={activeFilters}
+      applying={loading}
+      defaultExpanded={hasActiveFilters(activeFilters, activeSchema)}
+      siteLabel={catalog?.siteName ?? ""}
+      onApply={handleApplyFilters}
+      onReset={handleResetFilters}
+    />
+
+    {#if loading}
+      <div class="grid grid-cols-2 gap-3">
+        {#each Array(6) as _, i (i)}
+          <div class="card-surface overflow-hidden">
+            <div class="aspect-[4/5] w-full animate-pulse" style="background-color: var(--surface-inset);"></div>
+            <div class="px-3 py-3">
+              <div class="h-3.5 w-4/5 animate-pulse rounded" style="background-color: var(--surface-inset);"></div>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {:else if errorState}
+      <SourceDiagnosticCard
+        error={errorState}
+        fallbackUrl={url}
+        {verifying}
+        onRetry={() => reloadCurrentCatalog(true)}
+        onVerify={(u) => void handleManualVerify(u)}
+        onOpenExternal={(u) => void handleOpenExternal(u)}
+        onOpenNetworkSettings={() => router.goSettings("network")}
+      />
+    {:else if !catalog || catalog.entries.length === 0}
+      <div class="card-empty flex min-h-[280px] items-center justify-center p-6 text-center">
+        <p class="text-[15px] font-bold" style="color: var(--text);">{t.browseEmptyTitle}</p>
+      </div>
+    {:else}
+      {#key `${catalog.url}:${currentPage}:${catalogRevision}`}
+        <div class="list-contain list-fade-mask grid grid-cols-2 gap-3 pb-6">
+          {#each catalog.entries as entry (entry.url)}
+            {@const isOpening = openingEntryUrl === entry.url}
+            <button
+              type="button"
+              use:pressable
+              disabled={openingEntryUrl !== null}
+              onclick={(e) => void openEntry(entry, e.currentTarget)}
+              class="card-surface card-contain card-press flex w-full flex-col overflow-hidden text-left disabled:opacity-65"
+            >
+              <div
+                data-hero-cover-src
+                class="relative aspect-[4/5] w-full overflow-hidden"
+                style="background-color: var(--surface-inset);"
+              >
+                {#if entry.coverToken && !failedCovers[entry.url]}
+                  <img
+                    src={imgProxyUrl(entry.coverToken)}
+                    alt={entry.title}
+                    loading="lazy"
+                    decoding="async"
+                    onerror={() => {
+                      failedCovers = { ...failedCovers, [entry.url]: true };
+                    }}
+                    class="h-full w-full object-cover"
+                  />
+                {:else}
+                  <div class="flex h-full w-full items-center justify-center" style="color: var(--text-muted);">
+                    <BookOpen size={28} strokeWidth={1.5} class="opacity-45" />
+                  </div>
+                {/if}
+
+                {#if isOpening}
+                  <div
+                    transition:backdropFade|local={{ duration: 140 }}
+                    class="modal-backdrop absolute inset-0 flex flex-col items-center justify-center"
+                  >
+                    <LatticeLoader size="md" />
+                  </div>
+                {/if}
+              </div>
+
+              <div class="flex min-h-[62px] items-start px-3 py-2.5">
+                <span class="line-clamp-2 text-[14px] font-bold leading-[1.32]" style="color: var(--text);">
+                  {entry.title}
+                </span>
+              </div>
+            </button>
+          {/each}
+        </div>
+      {/key}
+
+      {#if canGoPrev || canGoNext || pageNumbers.length > 0}
+        <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
+          <button
+            type="button"
+            use:pressable
+            disabled={!canGoPrev || loading}
+            onclick={() => goToPage(currentPage - 1)}
+            class="btn-secondary press-spring h-9 rounded-[12px] px-3 text-[12px] disabled:opacity-35"
+          >
+            <ChevronLeft size={14} />
+            <span>{t.browsePrevPage}</span>
+          </button>
+
+          {#if pageNumbers.length > 0}
+            <div class="flex flex-wrap items-center justify-center gap-1">
+              {#each pageNumbers as item, idx (String(item) + "-" + idx)}
+                {#if item === "..."}
+                  <span class="px-1.5 text-[12px]" style="color: var(--text-muted);">…</span>
+                {:else}
+                  {@const active = item === currentPage}
+                  <button
+                    type="button"
+                    use:pressable
+                    disabled={loading}
+                    onclick={() => goToPage(item)}
+                    class="{active
+                      ? 'btn-primary'
+                      : 'btn-secondary'} press-spring h-9 min-w-9 rounded-[10px] px-2.5 text-[12px] tabular-nums"
+                  >
+                    {item}
+                  </button>
+                {/if}
+              {/each}
+            </div>
+          {:else}
+            <span class="px-2 text-[12px] font-semibold tabular-nums" style="color: var(--text-muted);">
+              {t.browsePageIndicator(catalog.pagination.currentPage, catalog.pagination.totalPages)}
+            </span>
+          {/if}
+
+          <button
+            type="button"
+            use:pressable
+            disabled={!canGoNext || loading}
+            onclick={() => goToPage(currentPage + 1)}
+            class="btn-secondary press-spring h-9 rounded-[12px] px-3 text-[12px] disabled:opacity-35"
+          >
+            <span>{t.browseNextPage}</span>
+            <ChevronRight size={14} />
+          </button>
+
+          {#if canJumpArbitrary}
+            <form
+              onsubmit={(e) => {
+                e.preventDefault();
+                submitPageJump();
+              }}
+              class="inset-field flex h-9 items-center gap-1 px-2 text-[12px]"
+            >
+              <input
+                type="number"
+                min="1"
+                max={catalog.pagination.totalPages ?? 9999}
+                bind:value={jumpPageInput}
+                placeholder={t.browseJumpPagePlaceholder}
+                class="w-14 bg-transparent text-[12px] outline-none tabular-nums"
+                style="color: var(--text);"
+              />
+              <button
+                type="submit"
+                use:pressable
+                disabled={loading || !jumpPageInput.trim()}
+                class="btn-primary press-spring h-7 rounded-[8px] px-2 text-[11px] disabled:opacity-45"
+              >
+                {t.browseJumpGoBtn}
+              </button>
+            </form>
+          {/if}
+        </div>
+      {/if}
+    {/if}
+  </div>
 </div>

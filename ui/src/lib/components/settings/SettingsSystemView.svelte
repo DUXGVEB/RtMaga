@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Download, RefreshCw, RotateCcw } from "lucide-svelte";
   import type { FullDictionary } from "../../i18n";
-  import { viewReveal } from "../../motion";
+  import { pressable, viewReveal } from "../../motion";
   import { appReleaseStore } from "../../stores/appRelease.svelte";
   import DiagnosticsPanel from "../DiagnosticsPanel.svelte";
   import FeedbackComposer from "../FeedbackComposer.svelte";
@@ -25,56 +25,41 @@
 </script>
 
 <div in:viewReveal|local={{ duration: 165, y: 6 }} class="flex flex-col gap-5">
-  <!-- Version / About Summary -->
   <SettingGroup id="settings-about" title={t.appUpdatesSection}>
     <div class="px-4 py-3.5">
       <div class="flex min-h-[28px] flex-nowrap items-center gap-2">
-        <span class="min-w-0 truncate whitespace-nowrap text-sm leading-snug font-medium" style="color: var(--text);">
+        <span class="min-w-0 flex-1 truncate text-[14px] font-semibold" style="color: var(--text);">
           RtMaga v{appReleaseStore.currentVersion}
         </span>
         <button
           type="button"
+          use:pressable
           onclick={() => appReleaseStore.checkNow()}
           disabled={appReleaseStore.checking}
-          class="setting-btn shrink-0 whitespace-nowrap"
+          class="btn-secondary press-spring h-8 shrink-0 rounded-[10px] px-3 text-[12px]"
         >
-          <RefreshCw
-            size={12}
-            aria-hidden="true"
-            class={appReleaseStore.checking ? "animate-spin" : ""}
-          />
+          <RefreshCw size={12} class={appReleaseStore.checking ? "animate-spin" : ""} />
           <span>{t.checkReleaseNow}</span>
         </button>
         {#if appReleaseStore.release?.updateAvailable}
           <button
             type="button"
+            use:pressable
             onclick={() => appReleaseStore.openPrompt()}
-            class="gpu-press inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold"
-            style="background-color: var(--accent); color: var(--accent-fg);"
+            class="btn-primary press-spring h-8 shrink-0 rounded-[10px] px-3 text-[12px]"
           >
-            <Download size={12} aria-hidden="true" />
+            <Download size={12} />
             <span>v{appReleaseStore.release.latestVersion}</span>
           </button>
         {/if}
       </div>
-      <p class="mt-0.5 text-xs leading-snug" style="color: var(--text-muted);">
-        {appReleaseStore.release?.updateAvailable
-          ? t.releaseAvailableBanner(appReleaseStore.release.latestVersion)
-          : t.settingsUpToDateShort}
-      </p>
     </div>
   </SettingGroup>
 
-  <!-- Progressive Disclosure: Feedback Composer -->
-  <SettingAccordion
-    id="settings-feedback"
-    title={t.feedbackSectionTitle}
-    bind:open={feedbackOpen}
-  >
+  <SettingAccordion id="settings-feedback" title={t.feedbackSectionTitle} bind:open={feedbackOpen}>
     <FeedbackComposer />
   </SettingAccordion>
 
-  <!-- Progressive Disclosure: Diagnostics -->
   <SettingAccordion
     id="settings-diagnostics"
     title={t.diagnosticsSection}
@@ -83,44 +68,17 @@
     <DiagnosticsPanel />
   </SettingAccordion>
 
-  <!-- Reset All -->
   <SettingGroup id="settings-reset-all">
-    <SettingRow
-      label={t.resetAllSection}
-      danger={true}
-      layout="responsive"
-    >
+    <SettingRow label={t.resetAllSection} danger={true} layout="responsive">
       <button
         type="button"
+        use:pressable
         onclick={onRequestResetAll}
-        class="gpu-press inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold"
-        style="border-color: var(--danger); color: var(--danger);"
+        class="btn-destructive-text press-spring h-9 shrink-0 rounded-[12px] px-3.5 text-[12.5px]"
       >
-        <RotateCcw size={13} aria-hidden="true" />
+        <RotateCcw size={13} />
         <span>{t.resetAllBtn}</span>
       </button>
     </SettingRow>
   </SettingGroup>
 </div>
-
-<style>
-  .setting-btn {
-    display: inline-flex;
-    min-height: 2.1rem;
-    align-items: center;
-    gap: 0.35rem;
-    padding: 0.35rem 0.7rem;
-    border-radius: 0.65rem;
-    border: 1px solid var(--border);
-    background-color: var(--surface-subtle);
-    color: var(--text);
-    font-size: 0.75rem;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .setting-btn:disabled {
-    opacity: 0.45;
-    cursor: default;
-  }
-</style>

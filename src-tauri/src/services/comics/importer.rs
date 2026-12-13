@@ -638,6 +638,7 @@ async fn persist_series_group(
                 access_state: ChapterAccessState::from_storage_str(&r.access_state),
                 scanlation_group: r.scanlation_group,
                 wait_free_at: r.wait_free_at,
+                versions: Vec::new(),
             })
         })
         .collect();
@@ -742,6 +743,7 @@ async fn persist_series_group(
                 access_state: ChapterAccessState::Free,
                 scanlation_group: None,
                 wait_free_at: None,
+                versions: Vec::new(),
             });
         }
 

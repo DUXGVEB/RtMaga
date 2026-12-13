@@ -9,6 +9,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use aes::Aes256;
+use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
@@ -16,11 +18,12 @@ use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use http::{Response, StatusCode};
 use mangacore::{
-    CancellationToken, DescrambleSpec, ImageFetchOptions, ImageValidationMode, PageImage,
-    RequestPriority, ScrapeError, descramble_image, inspect_image_bytes,
+    CancellationToken, ImageFetchOptions, ImageValidationMode, PageImage, RequestPriority,
+    ScrapeError,
 };
+use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{Semaphore, watch};
 use tracing::warn;
 use url::Url;
@@ -31,6 +34,22 @@ use crate::repo::diagnostics::NewDiagnosticLog;
 use crate::state::AppState;
 
 type HmacSha256 = Hmac<Sha256>;
+type Aes256CbcEnc = cbc::Encryptor<Aes256>;
+type Aes256CbcDec = cbc::Decryptor<Aes256>;
+
+fn derive_token_subkeys(master_key: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let mut enc_hasher = Sha256::new();
+    enc_hasher.update(master_key);
+    enc_hasher.update(b"rtmaga-img-token-enc-v2");
+    let enc_key: [u8; 32] = enc_hasher.finalize().into();
+
+    let mut mac_hasher = Sha256::new();
+    mac_hasher.update(master_key);
+    mac_hasher.update(b"rtmaga-img-token-mac-v2");
+    let mac_key: [u8; 32] = mac_hasher.finalize().into();
+
+    (enc_key, mac_key)
+}
 
 /// Failure classes that justify a short negative cache entry and a per-host cooldown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +242,6 @@ fn normalized_image_key(
     url: &Url,
     referer: Option<&Url>,
     headers: &BTreeMap<String, String>,
-    descramble: Option<&DescrambleSpec>,
 ) -> String {
     let mut parts = vec![format!("img:{}", normalized_url_string(url))];
     if let Some(referer) = referer {
@@ -235,9 +253,6 @@ fn normalized_image_key(
         if matches!(key.as_str(), "user-agent" | "origin" | "accept") {
             parts.push(format!("{key}={value}"));
         }
-    }
-    if let Some(spec) = descramble {
-        parts.push(format!("descramble:{spec:?}"));
     }
     parts.join("|")
 }
@@ -416,7 +431,6 @@ async fn fetch_image_candidate_dedup(
     candidate_url: &Url,
     referer: Option<&Url>,
     headers: &BTreeMap<String, String>,
-    descramble: Option<&DescrambleSpec>,
     opts: ImageFetchOptions,
     cancel: Option<CancellationToken>,
 ) -> Result<(Bytes, String), ScrapeError> {
@@ -434,7 +448,6 @@ async fn fetch_image_candidate_dedup(
         candidate_url,
         effective_referer.as_ref(),
         &effective_headers,
-        descramble,
     );
 
     if let Some(cached) = negative_cached_image(&key) {
@@ -456,12 +469,10 @@ async fn fetch_image_candidate_dedup(
     let fetch_state = state;
     let fetch_referer = effective_referer;
     let fetch_headers = effective_headers;
-    let fetch_descramble = descramble.cloned();
     let outcome = dedup_image_fetch(key.clone(), move || {
         let fetch_url = candidate_url.clone();
         let fetch_referer = fetch_referer.clone();
         let fetch_headers = fetch_headers.clone();
-        let fetch_descramble = fetch_descramble.clone();
         async move {
             let permit = host_fetch_permit(fetch_state, &fetch_url);
             let Ok(_permit) = permit.acquire().await else {
@@ -471,12 +482,11 @@ async fn fetch_image_candidate_dedup(
                     None,
                 );
             };
-            match fetch_and_descramble_candidate(
+            match fetch_and_validate_candidate(
                 fetch_state,
                 &fetch_url,
                 fetch_referer.as_ref(),
                 &fetch_headers,
-                fetch_descramble.as_ref(),
                 opts,
                 cancel,
             )
@@ -552,10 +562,7 @@ struct TokenPayload {
     /// Optional owning chapter URL for post-chapter cache reclamation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ch: Option<String>,
-    /// Optional metadata-driven tile/XOR descrambling instructions signed into the token.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    d: Option<DescrambleSpec>,
-    /// Optional extra HTTP request headers signed into the token.
+    /// Optional extra HTTP request headers encrypted inside the token.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     h: BTreeMap<String, String>,
 }
@@ -591,7 +598,6 @@ pub(crate) fn encode_page_token(
         c: false,
         co: cache_only,
         ch: chapter_url.map(str::to_owned),
-        d: image.descramble.clone(),
         h: image.headers.clone(),
     };
     sign_payload(&payload, key)
@@ -622,7 +628,6 @@ pub(crate) fn encode_canvas_page_token(
         c: false,
         co: true,
         ch: chapter_url.map(str::to_owned),
-        d: None,
         h: BTreeMap::new(),
     };
     sign_payload(&payload, key)
@@ -651,7 +656,6 @@ pub(crate) fn encode_cover_token(
         c: true,
         co: false,
         ch: None,
-        d: None,
         h: BTreeMap::new(),
     };
     sign_payload(&payload, key)
@@ -659,25 +663,51 @@ pub(crate) fn encode_cover_token(
 
 fn sign_payload(payload: &TokenPayload, key: &[u8; 32]) -> String {
     let json = serde_json::to_vec(payload).expect("TokenPayload serialization cannot fail");
-    let encoded_body = URL_SAFE_NO_PAD.encode(&json);
+    let (enc_key, mac_key) = derive_token_subkeys(key);
 
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts 32-byte keys");
+    let mut iv = [0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut iv);
+
+    let mut buf = vec![0_u8; json.len() + 16];
+    buf[..json.len()].copy_from_slice(&json);
+    let ciphertext = Aes256CbcEnc::new((&enc_key).into(), (&iv).into())
+        .encrypt_padded_mut::<Pkcs7>(&mut buf, json.len())
+        .expect("AES-256-CBC buffer sized with full block padding headroom");
+
+    let mut blob = Vec::with_capacity(iv.len() + ciphertext.len());
+    blob.extend_from_slice(&iv);
+    blob.extend_from_slice(ciphertext);
+    let encoded_body = URL_SAFE_NO_PAD.encode(&blob);
+
+    let mut mac = HmacSha256::new_from_slice(&mac_key).expect("HMAC accepts 32-byte keys");
+    mac.update(b"v2.");
     mac.update(encoded_body.as_bytes());
     let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
 
-    format!("{encoded_body}.{sig}")
+    format!("v2.{encoded_body}.{sig}")
 }
 
 fn decode_and_verify(token: &str, key: &[u8; 32]) -> Option<TokenPayload> {
-    let (body_b64, sig_b64) = token.split_once('.')?;
+    let rest = token.strip_prefix("v2.")?;
+    let (body_b64, sig_b64) = rest.split_once('.')?;
     let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
+    let (enc_key, mac_key) = derive_token_subkeys(key);
 
-    let mut mac = HmacSha256::new_from_slice(key).ok()?;
+    let mut mac = HmacSha256::new_from_slice(&mac_key).ok()?;
+    mac.update(b"v2.");
     mac.update(body_b64.as_bytes());
     mac.verify_slice(&sig_bytes).ok()?;
 
-    let json_bytes = URL_SAFE_NO_PAD.decode(body_b64).ok()?;
-    serde_json::from_slice(&json_bytes).ok()
+    let mut blob = URL_SAFE_NO_PAD.decode(body_b64).ok()?;
+    if blob.len() < 32 || !(blob.len() - 16).is_multiple_of(16) {
+        return None;
+    }
+    let iv: [u8; 16] = blob[..16].try_into().ok()?;
+    let ct = &mut blob[16..];
+    let plaintext = Aes256CbcDec::new((&enc_key).into(), (&iv).into())
+        .decrypt_padded_mut::<Pkcs7>(ct)
+        .ok()?;
+    serde_json::from_slice(plaintext).ok()
 }
 
 /// Verified contents extracted from an HMAC-signed `img://` token.
@@ -691,11 +721,10 @@ pub(crate) struct VerifiedImageToken {
     pub is_cover: bool,
     pub cache_only: bool,
     pub chapter_url: Option<String>,
-    pub descramble: Option<DescrambleSpec>,
     pub headers: BTreeMap<String, String>,
 }
 
-/// Verifies an HMAC-signed `img://` token and returns its trusted metadata.
+/// Verifies an encrypted `img://` token and returns its trusted metadata.
 pub(crate) fn verify_image_token(token: &str, key: &[u8; 32]) -> Option<VerifiedImageToken> {
     let payload = decode_and_verify(token, key)?;
     let cache_only = payload.co || payload.u.starts_with(mangacore::CANVAS_CACHE_SCHEME_PREFIX);
@@ -708,113 +737,67 @@ pub(crate) fn verify_image_token(token: &str, key: &[u8; 32]) -> Option<Verified
         is_cover: payload.c,
         cache_only,
         chapter_url: payload.ch,
-        descramble: payload.d,
         headers: payload.h,
     })
 }
 
-fn cache_key_for_token(url: &str, descramble: Option<&DescrambleSpec>) -> String {
-    match descramble {
-        None => ImageCache::key_for_url(url),
-        Some(spec) => {
-            use sha2::Digest as _;
-            use std::fmt::Write as _;
-
-            let base_key = ImageCache::key_for_url(url);
-            let sig = serde_json::to_string(spec).unwrap_or_default();
-            let mut hasher = Sha256::new();
-            hasher.update(base_key.as_bytes());
-            hasher.update(b"|descramble|");
-            hasher.update(sig.as_bytes());
-            let digest = hasher.finalize();
-            let mut out = String::with_capacity(64);
-            for b in digest {
-                let _ = write!(&mut out, "{b:02x}");
-            }
-            out
-        }
-    }
+fn cache_key_for_token(url: &str) -> String {
+    ImageCache::key_for_url(url)
 }
 
-/// Executes metadata-driven tile or XOR descrambling off the async runtime via `spawn_blocking`
-/// and validates the resulting image bytes via magic-byte header inspection.
-async fn descramble_if_needed(
-    raw_bytes: Bytes,
-    content_type: String,
-    descramble: Option<DescrambleSpec>,
-) -> Result<(Bytes, String), ScrapeError> {
-    let Some(spec) = descramble else {
-        return Ok((raw_bytes, content_type));
-    };
-
-    tokio::task::spawn_blocking(move || -> Result<(Bytes, String), ScrapeError> {
-        let out = descramble_image(&raw_bytes, &spec, Some(&content_type))?;
-        inspect_image_bytes(&out.bytes).map_err(|err| ScrapeError::CorruptedData {
-            detail: format!("descrambled image failed header validation: {err:?}"),
-        })?;
-        Ok((Bytes::from(out.bytes), out.content_type))
-    })
-    .await
-    .map_err(|err| ScrapeError::CorruptedData {
-        detail: format!("image descramble worker panicked or cancelled: {err}"),
-    })?
-}
-
-async fn fetch_and_descramble_candidate(
+async fn fetch_and_validate_candidate(
     state: &AppState,
     candidate_url: &Url,
     referer: Option<&Url>,
     headers: &BTreeMap<String, String>,
-    descramble: Option<&DescrambleSpec>,
     opts: ImageFetchOptions,
     cancel: Option<CancellationToken>,
 ) -> Result<(Bytes, String), ScrapeError> {
-    let validation = if matches!(descramble, Some(DescrambleSpec::XorMask { .. })) {
-        ImageValidationMode::DeferredForDescramble
-    } else {
-        ImageValidationMode::StrictMagicBytes
-    };
     let base_http = state.registry.http();
     let http = match cancel {
         Some(token) => base_http.with_cancellation(token),
         None => base_http.clone(),
     };
     let fetched = http
-        .fetch_image_with_headers(candidate_url, referer, headers, validation, opts)
+        .fetch_image_with_headers(
+            candidate_url,
+            referer,
+            headers,
+            ImageValidationMode::StrictMagicBytes,
+            opts,
+        )
         .await?;
     if fetched.bytes.is_empty() {
         return Err(ScrapeError::CorruptedData {
             detail: "upstream returned an empty image".to_owned(),
         });
     }
-    if descramble.is_none() {
-        let bytes_check = fetched.bytes.clone();
-        let ct_check = fetched.content_type.clone();
-        tokio::task::spawn_blocking(move || {
-            let info = mangacore::inspect_image_bytes(&bytes_check)
-                .map_err(|err| format!("invalid image header: {err:?}"))?;
-            if !ct_check.eq_ignore_ascii_case("image/svg+xml")
-                && matches!(
-                    info.format,
-                    mangacore::DetectedImageFormat::Jpeg
-                        | mangacore::DetectedImageFormat::Png
-                        | mangacore::DetectedImageFormat::Webp
-                        | mangacore::DetectedImageFormat::Gif
-                        | mangacore::DetectedImageFormat::Bmp
-                )
-            {
-                image::load_from_memory(&bytes_check)
-                    .map_err(|e| format!("corrupted raster image failed codec decode: {e}"))?;
-            }
-            Ok::<(), String>(())
-        })
-        .await
-        .map_err(|e| ScrapeError::CorruptedData {
-            detail: format!("image integrity check panicked: {e}"),
-        })?
-        .map_err(|detail| ScrapeError::CorruptedData { detail })?;
-    }
-    descramble_if_needed(fetched.bytes, fetched.content_type, descramble.cloned()).await
+    let bytes_check = fetched.bytes.clone();
+    let ct_check = fetched.content_type.clone();
+    tokio::task::spawn_blocking(move || {
+        let info = mangacore::inspect_image_bytes(&bytes_check)
+            .map_err(|err| format!("invalid image header: {err:?}"))?;
+        if !ct_check.eq_ignore_ascii_case("image/svg+xml")
+            && matches!(
+                info.format,
+                mangacore::DetectedImageFormat::Jpeg
+                    | mangacore::DetectedImageFormat::Png
+                    | mangacore::DetectedImageFormat::Webp
+                    | mangacore::DetectedImageFormat::Gif
+                    | mangacore::DetectedImageFormat::Bmp
+            )
+        {
+            image::load_from_memory(&bytes_check)
+                .map_err(|e| format!("corrupted raster image failed codec decode: {e}"))?;
+        }
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| ScrapeError::CorruptedData {
+        detail: format!("image integrity check panicked: {e}"),
+    })?
+    .map_err(|detail| ScrapeError::CorruptedData { detail })?;
+    Ok((fetched.bytes, fetched.content_type))
 }
 
 /// Resolves raw image bytes and MIME content-type for a verified `img://` page or cover token
@@ -862,7 +845,7 @@ pub(crate) async fn resolve_image_bytes(
         return Ok((bytes, mime, verified));
     }
 
-    let cache_key = cache_key_for_token(&verified.url, verified.descramble.as_ref());
+    let cache_key = cache_key_for_token(&verified.url);
     let meta = CacheEntryMeta {
         site: verified.site.as_deref(),
         manga_id: verified.manga_id,
@@ -893,8 +876,7 @@ pub(crate) async fn resolve_image_bytes(
         });
     }
 
-    // Coalesce with any concurrent `img://` protocol or prefetch download + descramble for the
-    // exact same cache key (which already incorporates `DescrambleSpec`).
+    // Coalesce with any concurrent `img://` protocol or prefetch download for the same cache key.
     let _flight_guard = {
         let guard = state.images.begin_single_flight(&cache_key).await;
         if guard.is_none() {
@@ -929,7 +911,6 @@ pub(crate) async fn resolve_image_bytes(
             &candidate_url,
             referer.as_ref(),
             &verified.headers,
-            verified.descramble.as_ref(),
             ImageFetchOptions::default(),
             None,
         )
@@ -997,14 +978,14 @@ pub(crate) async fn prefetch_page_token_for_generation(
     if payload.c || crate::services::comics::is_local_comic_url(&payload.u) {
         return;
     }
-    let cache_key = cache_key_for_token(&payload.u, payload.d.as_ref());
+    let cache_key = cache_key_for_token(&payload.u);
     let meta = CacheEntryMeta {
         site: payload.s.as_deref(),
         manga_id: payload.m,
         is_cover: false,
         chapter_url: payload.ch.as_deref(),
     };
-    if is_page_already_cached(state, &payload, &cache_key, &meta).await {
+    if is_page_already_cached(state, &payload) {
         return;
     }
 
@@ -1017,7 +998,7 @@ pub(crate) async fn prefetch_page_token_for_generation(
         if state.chapter_load_seq.load(Ordering::Acquire) != expected_seq {
             return;
         }
-        if is_page_already_cached(state, &payload, &cache_key, &meta).await {
+        if is_page_already_cached(state, &payload) {
             return;
         }
         let referer = Url::parse(&payload.r).ok();
@@ -1047,7 +1028,6 @@ pub(crate) async fn prefetch_page_token_for_generation(
                 &candidate_url,
                 referer.as_ref(),
                 &payload.h,
-                payload.d.as_ref(),
                 opts,
                 None,
             )
@@ -1082,17 +1062,8 @@ pub(crate) async fn prefetch_page_token_for_generation(
     }
 }
 
-async fn is_page_already_cached(
-    state: &AppState,
-    payload: &TokenPayload,
-    cache_key: &str,
-    meta: &CacheEntryMeta<'_>,
-) -> bool {
-    if payload.d.is_none() {
-        state.images.has_cached_url(&payload.u)
-    } else {
-        state.images.get(cache_key, meta.clone()).await.is_some()
-    }
+fn is_page_already_cached(state: &AppState, payload: &TokenPayload) -> bool {
+    state.images.has_cached_url(&payload.u)
 }
 
 /// Handles an incoming `img://` (or `http://img.localhost/`) protocol request asynchronously.
@@ -1128,7 +1099,7 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
     } else {
         ResponseCachePolicy::NoStorePage
     };
-    let cache_key = cache_key_for_token(&payload.u, payload.d.as_ref());
+    let cache_key = cache_key_for_token(&payload.u);
     let meta = CacheEntryMeta {
         site: payload.s.as_deref(),
         manga_id: payload.m,
@@ -1293,7 +1264,6 @@ async fn fetch_full_cover_image(
             &candidate_url,
             referer.as_ref(),
             &payload.h,
-            None,
             opts,
             None,
         )
@@ -1387,7 +1357,6 @@ async fn fetch_and_cache_image(
             &candidate_url,
             referer.as_ref(),
             &payload.h,
-            payload.d.as_ref(),
             opts,
             None,
         )
@@ -1421,7 +1390,11 @@ async fn fetch_and_cache_image(
                 return image_ok_response(bytes.to_vec(), &content_type, policy);
             }
             Err(err) => {
-                warn!(%candidate_url, %err, "failed to fetch or descramble image candidate");
+                warn!(
+                    domain = %mangacore::log_domain(&candidate_url),
+                    err = %mangacore::redact_error_for_log(&err),
+                    "failed to fetch image candidate"
+                );
                 let halt = should_halt_fallbacks(image_failure_kind(&err));
                 let (st, cat) = classify_image_fetch_err(&err);
                 last_status = st;
@@ -1585,144 +1558,58 @@ mod tests {
             decode_and_verify(&token, &[7_u8; 32]).is_none(),
             "wrong key must reject token"
         );
+
+        // R10 opacity check: base64-decoding the token body must never reveal plaintext URLs or headers.
+        let body_part = token
+            .strip_prefix("v2.")
+            .and_then(|s| s.split('.').next())
+            .expect("v2 opaque token format");
+        let raw_body = URL_SAFE_NO_PAD
+            .decode(body_part)
+            .expect("valid base64url ciphertext");
+        let body_lossy = String::from_utf8_lossy(&raw_body);
+        assert!(
+            !body_lossy.contains("example.com") && !body_lossy.contains("chap-44"),
+            "encrypted image token must be opaque to frontend inspection"
+        );
     }
 
     #[test]
-    fn signed_token_preserves_descramble_spec_and_custom_headers() {
+    fn signed_token_preserves_custom_headers_and_stays_opaque() {
         let key = [99_u8; 32];
         let mut img = PageImage::simple(
             Url::parse("https://cdn.example.invalid/pages/p01.jpg").expect("valid synthetic url"),
             Vec::new(),
-            Url::parse("https://shonenjumpplus.com/episode/900001").expect("valid referer"),
+            Url::parse("https://viewer.example.invalid/episode/900001").expect("valid referer"),
         );
-        img.descramble = Some(DescrambleSpec::GigaViewerGrid {
-            cols: 4,
-            rows: 4,
-            divide_num: 4,
-            multiple: 8,
-        });
-        img.headers
-            .insert("Origin".to_owned(), "https://shonenjumpplus.com".to_owned());
+        img.headers.insert(
+            "Origin".to_owned(),
+            "https://viewer.example.invalid".to_owned(),
+        );
 
         let token = encode_page_token(
             &img,
             Some(101),
-            Some("shonenjumpplus"),
-            Some("https://shonenjumpplus.com/episode/900001"),
+            Some("viewer.example.invalid"),
+            Some("https://viewer.example.invalid/episode/900001"),
             &key,
         );
-        let verified = verify_image_token(&token, &key).expect("signed token verifies");
-        assert_eq!(
-            verified.descramble, img.descramble,
-            "DescrambleSpec must survive HMAC signing"
-        );
+        let verified = verify_image_token(&token, &key).expect("encrypted token verifies");
         assert_eq!(
             verified.headers, img.headers,
-            "custom per-page headers must survive HMAC signing"
+            "custom per-page headers must survive opaque token round-trip"
         );
-        assert_ne!(
-            cache_key_for_token(&verified.url, verified.descramble.as_ref()),
-            cache_key_for_token(&verified.url, None),
-            "descrambled images must use a distinct cache key from raw unscrambled entries"
-        );
-    }
-
-    #[tokio::test]
-    async fn descramble_if_needed_restores_tile_and_xor_payloads_off_runtime() {
-        use std::io::Cursor;
-
-        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-        use mangacore::scramble_image_for_spec;
-
-        let mut img = RgbaImage::new(72, 72);
-        for y in 0..72_u32 {
-            for x in 0..72_u32 {
-                let r = u8::try_from((x * 3 + y * 5) % 256).expect("fits u8");
-                let g = u8::try_from((x * 7 + y * 2) % 256).expect("fits u8");
-                let b = u8::try_from((x + y * 9) % 256).expect("fits u8");
-                img.put_pixel(x, y, Rgba([r, g, b, 255]));
-            }
-        }
-        let mut png_buf = Cursor::new(Vec::new());
-        DynamicImage::ImageRgba8(img.clone())
-            .write_to(&mut png_buf, ImageFormat::Png)
-            .expect("synthetic PNG encodes");
-        let plain_png = png_buf.into_inner();
-
-        let gv_spec = DescrambleSpec::GigaViewerGrid {
-            cols: 4,
-            rows: 4,
-            divide_num: 4,
-            multiple: 8,
-        };
-        let scrambled = scramble_image_for_spec(&plain_png, &gv_spec).expect("gv scramble works");
-        let (restored_bytes, restored_ct) = descramble_if_needed(
-            Bytes::from(scrambled),
-            "image/png".to_owned(),
-            Some(gv_spec),
-        )
-        .await
-        .expect("spawn_blocking GigaViewer descramble succeeds");
-        assert_eq!(restored_ct, "image/png", "tile descramble emits PNG");
-        let restored_rgba = image::load_from_memory(&restored_bytes)
-            .expect("restored PNG decodes")
-            .to_rgba8();
-        assert_eq!(
-            restored_rgba.as_raw(),
-            img.as_raw(),
-            "off-runtime GigaViewer descramble must restore exact pixels"
-        );
-
-        let xor_spec = DescrambleSpec::XorMask {
-            key_hex: format!("{:016x}", 0x0123_4567_89ab_cdef_u64),
-        };
-        let masked = scramble_image_for_spec(&plain_png, &xor_spec).expect("xor mask works");
-        let (unmasked_bytes, unmasked_ct) = descramble_if_needed(
-            Bytes::from(masked),
-            "application/octet-stream".to_owned(),
-            Some(xor_spec),
-        )
-        .await
-        .expect("spawn_blocking XOR descramble succeeds");
-        assert_eq!(
-            unmasked_ct, "image/png",
-            "XOR unmasking must recover canonical image MIME"
-        );
-        assert_eq!(
-            unmasked_bytes.as_ref(),
-            plain_png.as_slice(),
-            "XOR unmasking must recover byte-exact original PNG"
-        );
-    }
-
-    #[test]
-    fn descrambled_cache_keys_isolate_distinct_specs_for_single_flight_coalescing() {
-        let url = "https://cdn.example.invalid/episode/page-01.jpg";
-        let plain_key = cache_key_for_token(url, None);
-        let gv_spec = DescrambleSpec::GigaViewerGrid {
-            cols: 4,
-            rows: 4,
-            divide_num: 4,
-            multiple: 8,
-        };
-        let xor_spec = DescrambleSpec::XorMask {
-            key_hex: "0123456789abcdef".to_owned(), // gitleaks:allow synthetic XOR key in unit test
-        };
-        let gv_key_a = cache_key_for_token(url, Some(&gv_spec));
-        let gv_key_b = cache_key_for_token(url, Some(&gv_spec));
-        let xor_key = cache_key_for_token(url, Some(&xor_spec));
-
-        assert_eq!(
-            gv_key_a, gv_key_b,
-            "identical descrambled tokens must map to the exact same single-flight & cache key"
-        );
-        assert_ne!(
-            plain_key, gv_key_a,
-            "descrambled image key must differ from raw image key"
-        );
-        assert_ne!(
-            gv_key_a, xor_key,
-            "distinct descramble specs must not collide in single-flight or cache"
+        let body_part = token
+            .strip_prefix("v2.")
+            .and_then(|s| s.split('.').next())
+            .expect("v2 opaque token format");
+        let raw_body = URL_SAFE_NO_PAD
+            .decode(body_part)
+            .expect("valid base64url ciphertext");
+        let body_lossy = String::from_utf8_lossy(&raw_body);
+        assert!(
+            !body_lossy.contains("Origin") && !body_lossy.contains("viewer.example.invalid"),
+            "custom headers must never be plaintext-readable in opaque token"
         );
     }
 
@@ -1888,8 +1775,8 @@ mod tests {
             .expect("valid synthetic url");
         let b = Url::parse("https://cdn.example.invalid/p.jpg?v=1").expect("valid synthetic url");
         assert_eq!(
-            normalized_image_key(&a, None, &BTreeMap::new(), None),
-            normalized_image_key(&b, None, &BTreeMap::new(), None)
+            normalized_image_key(&a, None, &BTreeMap::new()),
+            normalized_image_key(&b, None, &BTreeMap::new())
         );
     }
 

@@ -12,7 +12,6 @@
     ExternalLink,
     Filter,
     Globe,
-    Pin,
     Plus,
     Search,
     Trash2,
@@ -20,11 +19,6 @@
   } from "lucide-svelte";
   import { flip } from "svelte/animate";
   import { api, formatAppError, imgProxyUrl } from "../api";
-  import {
-    JP_OFFICIAL_PORTALS,
-    filterJpPortals,
-    type JpOfficialPortal,
-  } from "../jpPortals";
   import {
     adaptiveOverlay,
     backdropFade,
@@ -100,7 +94,6 @@
   let openingEntryUrl = $state<string | null>(null);
   let entryOpenSeq = 0;
 
-  // Active per-website filter bar state (shown when a saved source is selected OR a direct link is typed)
   let selectedSourceForFilter = $state<SavedSourceView | null>(null);
   let activeFilterSchema = $state<SiteFilterSchema>(emptyFilterSchema());
   let filterBarHostEl = $state<HTMLDivElement | null>(null);
@@ -168,46 +161,12 @@
     };
   });
 
-  // Collapsible Japanese Official Portals section (collapsed by default)
-  let jpPortalsExpanded = $state(false);
-  let jpPortalSearch = $state("");
-  let jpPortalLangFilter = $state<"ja" | "all">("ja");
-  let pinningPortalId = $state<string | null>(null);
-
   let lastInitQuery = "";
   const t = $derived(settingsStore.t);
-
-  const filteredJpPortals = $derived(
-    filterJpPortals(JP_OFFICIAL_PORTALS, jpPortalSearch, jpPortalLangFilter)
-  );
-
-  const savedSourceHosts = $derived(
-    new Set(sources.map((s) => hostFromUrl(s.baseUrl).toLowerCase()))
-  );
-
-  function isJpPortalPinned(portal: JpOfficialPortal): boolean {
-    return savedSourceHosts.has(hostFromUrl(portal.baseUrl).toLowerCase());
-  }
-
-  async function pinJpPortal(portal: JpOfficialPortal) {
-    if (pinningPortalId) return;
-    pinningPortalId = portal.id;
-    try {
-      await api.addSavedSource(portal.baseUrl, portal.name, "auto");
-      await loadSources();
-      toasts.push(t.jpPortalsPinnedToast(portal.name), "success", 2800);
-    } catch (err) {
-      toasts.push(formatAppError(err, settingsStore.value.language).detail, "error", 3600);
-    } finally {
-      pinningPortalId = null;
-    }
-  }
 
   const typedLink = $derived.by(() => {
     const classified = classifyUrlInput(searchQuery);
     if (classified.kind !== "direct_link") return null;
-    // Direct manga detail / chapter / deep-link URLs should resolve straight to the content
-    // instead of opening the catalog filter bar or probing site-wide tag schemas.
     if (isLikelyDirectContentUrl(classified.url)) return null;
     return classified.url;
   });
@@ -279,7 +238,6 @@
     }
   });
 
-  // Automatically fetch/load per-website filter schema when a link is entered in the Sources bar.
   $effect(() => {
     const link = typedLink;
     if (!link) return;
@@ -310,7 +268,6 @@
           webFilterStore.setSchema(key, merged);
         })
         .catch(() => {
-          // Non-fatal: baseline chapter & recency filters still remain ready immediately.
         })
         .finally(() => {
           if (!isDestroyed && seq === schemaReqSeq) loadingFilterSchema = false;
@@ -364,7 +321,6 @@
         activeFilterSchema = merged;
         webFilterStore.setSchema(key, merged);
       } catch {
-        // Keep baseline filters usable even if schema probe times out.
       } finally {
         if (!isDestroyed && seq === schemaReqSeq) loadingFilterSchema = false;
       }
@@ -716,7 +672,6 @@
       ? searchResult.groups.reduce((sum, g) => sum + g.entries.length, 0)
       : 0
   );
-  /** Opens the Add Source dialog; used by the Settings header inline button. */
   export function openAddModal() {
     if (!modalGuard.canAct()) return;
     modalGuard.lock();
@@ -726,8 +681,6 @@
 
 <div class="flex flex-col gap-4">
   {#if scope === "supplemental"}
-    <!-- Minimal Supplemental Sources (Settings > Network & LAN > Additional Sources):
-         NO tag-filtering, NO search/filter clutter, NO CMS/disabled badges — ONLY Name + URL + minimal actions -->
     {#if loadingSources}
       <div class="flex flex-col gap-2">
         {#each Array(2) as _, i (i)}
@@ -737,14 +690,14 @@
     {:else if sources.length === 0}
       <div
         in:viewReveal|local={{ duration: 160, y: 6 }}
-        class="flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed py-10 text-center"
-        style="border-color: var(--border); color: var(--text-muted);"
+        class="card-surface flex flex-col items-center justify-center gap-2 py-10 text-center"
+        style="color: var(--text-muted);"
       >
-        <Compass size={24} strokeWidth={1.5} />
-        <div class="text-xs font-medium" style="color: var(--text);">{t.sourcesEmptyTitle}</div>
+        <Compass size={22} strokeWidth={1.6} />
+        <div class="text-[13px] font-semibold" style="color: var(--text);">{t.sourcesEmptyTitle}</div>
       </div>
     {:else}
-      <div class="flex flex-col gap-2">
+      <div class="card-surface overflow-hidden">
         {#each sources as src, idx (src.id)}
           {@const animateStagger = shouldStaggerItem(idx, sources.length)}
           <div
@@ -753,13 +706,27 @@
             class:stagger-item={animateStagger}
             style={animateStagger ? `--stagger-delay: ${staggerDelay(idx, 16, 180, sources.length)}ms;` : undefined}
           >
-            <article
-              class="card-contain flex items-center justify-between gap-3 rounded-2xl border px-4 py-3"
-              style="background-color: var(--surface); border-color: var(--border);"
-            >
+            <article class="card-contain flex items-center gap-3 px-4 py-3">
+              <div class="icon-tile text-xs font-bold">
+                {#if src.iconToken && !failedIcons[src.id]}
+                  <img
+                    src={imgProxyUrl(src.iconToken)}
+                    alt=""
+                    loading="eager"
+                    decoding="async"
+                    onerror={() => {
+                      failedIcons = { ...failedIcons, [src.id]: true };
+                    }}
+                    class="h-5 w-5 object-contain"
+                  />
+                {:else}
+                  <span>{src.displayName.slice(0, 1).toUpperCase()}</span>
+                {/if}
+              </div>
+
               <div class="min-w-0 flex-1">
-                <h3 class="truncate text-sm font-semibold">{src.displayName}</h3>
-                <div class="mt-0.5 truncate text-xs" style="color: var(--text-muted);">
+                <h3 class="truncate text-[14px] font-bold" style="color: var(--text);">{src.displayName}</h3>
+                <div class="mt-0.5 truncate text-[11px]" style="color: var(--text-muted);">
                   {src.baseUrl}
                 </div>
               </div>
@@ -769,9 +736,7 @@
                   type="button"
                   use:pressable
                   onclick={() => router.goBrowse(src.baseUrl, undefined, false, src.id)}
-                  class="btn-3d btn-3d-subtle flex h-9 w-9 items-center justify-center rounded-xl"
-                  style="color: var(--accent);"
-                  title={t.sourcesBrowseBtn}
+                  class="btn-secondary flex h-9 w-9 items-center justify-center rounded-xl"
                   aria-label={t.sourcesBrowseBtn}
                 >
                   <ExternalLink size={14} />
@@ -785,9 +750,8 @@
                     modalGuard.lock();
                     startEditSource(src);
                   }}
-                  class="btn-3d btn-3d-subtle flex h-9 w-9 items-center justify-center rounded-xl"
+                  class="btn-secondary flex h-9 w-9 items-center justify-center rounded-xl"
                   style="color: var(--text-muted);"
-                  title={t.sourcesEditBtn}
                   aria-label={t.sourcesEditBtn}
                 >
                   <Edit3 size={14} />
@@ -799,7 +763,7 @@
                       type="button"
                       use:pressable
                       onclick={() => void removeSource(src.id)}
-                      class="btn-3d btn-3d-danger inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2.5 py-1 text-[11px] font-semibold"
+                      class="btn-destructive-text inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2.5 py-1 text-[11px]"
                     >
                       <Check size={12} />
                       <span>{t.sourcesDeleteBtn}</span>
@@ -810,7 +774,7 @@
                       onclick={() => {
                         confirmDeleteId = null;
                       }}
-                      class="btn-3d btn-3d-subtle flex h-9 w-9 items-center justify-center rounded-xl"
+                      class="btn-secondary flex h-9 w-9 items-center justify-center rounded-xl"
                       style="color: var(--text-muted);"
                       aria-label={t.cancel}
                     >
@@ -824,9 +788,7 @@
                     onclick={() => {
                       confirmDeleteId = src.id;
                     }}
-                    class="btn-3d btn-3d-subtle flex h-9 w-9 items-center justify-center rounded-xl"
-                    style="color: var(--danger);"
-                    title={t.sourcesDeleteBtn}
+                    class="btn-destructive-text flex h-9 w-9 items-center justify-center rounded-xl"
                     aria-label={t.sourcesDeleteBtn}
                   >
                     <Trash2 size={14} />
@@ -834,20 +796,21 @@
                 {/if}
               </div>
             </article>
+            {#if idx < sources.length - 1}
+              <div class="ml-[64px] mr-4 h-px" style="background-color: var(--divider);"></div>
+            {/if}
           </div>
         {/each}
       </div>
     {/if}
   {:else}
-  <!-- Search & Quick Action Toolbar -->
   <div class="flex flex-col gap-2.5 sm:flex-row sm:items-center">
     <form
       onsubmit={(e) => {
         e.preventDefault();
         void runSearch();
       }}
-      class="flex min-w-0 flex-1 items-center gap-2 rounded-xl border px-3 py-2"
-      style="background-color: var(--surface); border-color: var(--border);"
+      class="url-input-surface flex min-w-0 flex-1 items-center gap-2 px-3 py-2"
     >
       <Search size={15} class="shrink-0" style="color: var(--text-muted);" />
       <input
@@ -880,7 +843,7 @@
         type="submit"
         use:pressable
         disabled={searching || !searchQuery.trim()}
-        class="btn-3d btn-3d-accent inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold disabled:opacity-45"
+        class="btn-primary inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1 text-xs disabled:opacity-45"
       >
         {#if searching}
           <LatticeLoader size="xs" tone="inherit" inline />
@@ -898,8 +861,7 @@
           modalGuard.lock();
           addModalOpen = true;
         }}
-        class="btn-3d btn-3d-surface inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold"
-        style="color: var(--accent);"
+        class="btn-secondary inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs"
       >
         <Plus size={14} />
         <span>{t.sourcesAddBtn}</span>
@@ -907,7 +869,6 @@
     </div>
   </div>
 
-  <!-- Per-Website Multi-Tag, Min Chapters & Update Recency Filter Bar (ready as soon as a link is entered or a source is selected) -->
   {#if typedLink || selectedSourceForFilter}
     <div bind:this={filterBarHostEl} transition:collapseReveal|local>
       <WebFilterBar
@@ -933,7 +894,6 @@
   {/if}
 
   {#if searchResult}
-    <!-- Multi-Source Search Results -->
     <div in:viewReveal|local={{ duration: 165, y: 6 }} class="flex flex-col gap-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
@@ -941,10 +901,7 @@
             {t.sourcesResultsHeading(searchResult.query, totalSearchHits)}
           </div>
           {#if searching && searchProgress}
-            <span
-              class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
-              style="background-color: var(--accent-soft); color: var(--accent);"
-            >
+            <span class="chip-neutral px-2.5 py-0.5 text-[11px]">
               <LatticeLoader size="xs" tone="inherit" inline />
               <span>{t.sourcesSearchProgress(searchProgress.done, searchProgress.total)}</span>
             </span>
@@ -959,7 +916,7 @@
             searchProgress = null;
             searchResult = null;
           }}
-          class="btn-3d btn-3d-surface rounded-xl px-3 py-1.5 text-xs font-medium"
+          class="btn-secondary rounded-xl px-3 py-1.5 text-xs"
         >
           {t.sourcesClearSearchBtn}
         </button>
@@ -968,34 +925,22 @@
       {#if searchResult.groups.length === 0 && searching}
         <div class="flex flex-col gap-3">
           {#each Array(2) as _, i (i)}
-            <div
-              class="h-32 animate-pulse rounded-2xl border"
-              style="background-color: var(--surface); border-color: var(--border);"
-            ></div>
+            <div class="card-surface h-32 animate-pulse"></div>
           {/each}
         </div>
       {:else if searchResult.groups.length === 0}
-        <div
-          class="rounded-2xl border border-dashed py-10 text-center text-xs"
-          style="border-color: var(--border); color: var(--text-muted);"
-        >
+        <div class="card-surface py-10 text-center text-xs" style="color: var(--text-muted);">
           {t.sourcesSearchEmpty}
         </div>
       {:else}
-        <div class="flex flex-col gap-5">
+        <div class="flex flex-col gap-4">
           {#each searchResult.groups as group (group.source.id)}
-            <section
-              class="flex flex-col gap-3 rounded-2xl border p-4"
-              style="background-color: var(--surface); border-color: var(--border);"
-            >
+            <section class="card-surface flex flex-col gap-3 p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
-                  <Globe size={15} style="color: var(--accent);" />
-                  <span class="text-sm font-semibold">{group.source.displayName}</span>
-                  <span
-                    class="rounded-full px-2 py-0.5 text-[11px] font-medium"
-                    style="background-color: var(--surface-hover); color: var(--text-muted);"
-                  >
+                  <Globe size={15} style="color: var(--text);" />
+                  <span class="text-sm font-bold">{group.source.displayName}</span>
+                  <span class="chip-neutral px-2 py-0.5 text-[11px]">
                     {group.entries.length}
                   </span>
                 </div>
@@ -1010,8 +955,7 @@
                       false,
                       group.source.id
                     )}
-                  class="btn-3d btn-3d-subtle inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium"
-                  style="color: var(--accent);"
+                  class="btn-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs"
                 >
                   <ExternalLink size={12} />
                   <span>{t.sourcesBrowseBtn}</span>
@@ -1021,15 +965,15 @@
               {#if group.error}
                 <div
                   class="flex items-center gap-2 rounded-xl border px-3 py-2 text-xs"
-                  style="border-color: var(--border); background-color: var(--surface-subtle); color: var(--text-muted);"
+                  style="border-color: var(--border); background-color: var(--chip-bg); color: var(--text-muted);"
                 >
-                  <AlertTriangle size={13} style="color: var(--danger);" />
+                  <AlertTriangle size={13} style="color: var(--red-text);" />
                   <span class="truncate">{group.error}</span>
                 </div>
               {:else if group.entries.length === 0}
                 <div class="text-xs" style="color: var(--text-muted);">{t.sourcesSearchEmpty}</div>
               {:else}
-                <div class="fluid-manga-grid">
+                <div class="grid grid-cols-2 gap-3 sm:grid-cols-3">
                   {#each group.entries as entry, idx (entry.url)}
                     {@const busy = openingEntryUrl === entry.url}
                     {@const animateStagger = shouldStaggerItem(idx, group.entries.length)}
@@ -1038,14 +982,14 @@
                       use:pressable
                       disabled={openingEntryUrl !== null}
                       onclick={(e) => void openCatalogEntry(entry, e.currentTarget, group.source.displayName)}
-                      class="card-cq card-contain card-press surface-card group flex flex-col overflow-hidden rounded-2xl text-left disabled:opacity-70"
+                      class="card-contain card-press card-surface flex flex-col overflow-hidden text-left disabled:opacity-70"
                       class:stagger-item={animateStagger}
                       style={animateStagger ? `--stagger-delay: ${staggerDelay(idx, 16, 180, group.entries.length)}ms;` : undefined}
                     >
                       <div
                         data-hero-cover-src
                         class="relative aspect-[3/4] w-full overflow-hidden"
-                        style="background-color: var(--surface-hover);"
+                        style="background-color: var(--surface-inset);"
                       >
                         {#if entry.coverToken && !failedEntryCovers[entry.url]}
                           <img
@@ -1055,35 +999,32 @@
                             onerror={() => {
                               failedEntryCovers = { ...failedEntryCovers, [entry.url]: true };
                             }}
-                            class="h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.04]"
+                            class="h-full w-full object-cover"
                           />
                         {:else}
                           <div
                             class="flex h-full w-full items-center justify-center"
                             style="color: var(--text-muted);"
                           >
-                            <BookOpen size={26} strokeWidth={1.5} />
+                            <BookOpen size={24} strokeWidth={1.5} />
                           </div>
                         {/if}
                         {#if entry.latestChapter}
-                          <span
-                            class="absolute bottom-1.5 left-1.5 max-w-[calc(100%-0.75rem)] truncate rounded-lg px-1.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md"
-                            style="background-color: rgba(11, 11, 15, 0.8);"
-                          >
+                          <span class="glass-surface absolute bottom-1.5 left-1.5 max-w-[calc(100%-0.75rem)] truncate rounded-lg px-1.5 py-0.5 text-[10px] font-semibold">
                             {entry.latestChapter}
                           </span>
                         {/if}
                         {#if busy}
                           <div
                             transition:backdropFade|local={{ duration: 140 }}
-                            class="absolute inset-0 flex items-center justify-center bg-black/55 text-white"
+                            class="modal-backdrop absolute inset-0 flex items-center justify-center text-white"
                           >
                             <LatticeLoader size="md" tone="inherit" />
                           </div>
                         {/if}
                       </div>
-                      <div class="card-body p-2.5">
-                        <div class="card-title line-clamp-2 font-semibold">{entry.title}</div>
+                      <div class="px-2.5 py-2">
+                        <div class="line-clamp-2 text-[13px] font-bold leading-snug">{entry.title}</div>
                       </div>
                     </button>
                   {/each}
@@ -1095,7 +1036,6 @@
       {/if}
     </div>
   {:else}
-    <!-- Unified Brand-Agnostic Extension & Repository Import Panel -->
     <ExtensionImportPanel
       onSourceAdded={() => {
         libraryCache.invalidateSources();
@@ -1103,201 +1043,9 @@
       }}
     />
 
-    <!-- Collapsible Japanese Official Free Portals (collapsed by default) -->
-    <section
-      class="flex flex-col rounded-2xl border"
-      style="background-color: var(--surface); border-color: var(--border);"
-    >
-      <button
-        type="button"
-        use:pressable
-        onclick={() => {
-          jpPortalsExpanded = !jpPortalsExpanded;
-        }}
-        aria-expanded={jpPortalsExpanded}
-        class="flex w-full items-center justify-between gap-3 rounded-2xl px-4 py-3 text-left transition-colors hover:opacity-95"
-      >
-        <div class="flex min-w-0 items-center gap-2.5">
-          <div
-            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border"
-            style="background-color: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 28%, transparent); color: var(--accent);"
-          >
-            <Globe size={15} />
-          </div>
-          <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <span class="truncate text-sm font-semibold">{t.jpPortalsSectionTitle}</span>
-              <span
-                class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                style="background-color: var(--surface-hover); color: var(--text-muted);"
-              >
-                {t.jpPortalsCountLabel(JP_OFFICIAL_PORTALS.length)}
-              </span>
-              <span
-                class="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
-                style="background-color: var(--accent-soft); color: var(--accent);"
-              >
-                JA
-              </span>
-            </div>
-          </div>
-        </div>
-        <ChevronDown
-          size={16}
-          class="chevron-rot shrink-0"
-          style="color: var(--text-muted);"
-          data-open={jpPortalsExpanded ? "true" : "false"}
-        />
-      </button>
-
-      {#if jpPortalsExpanded}
-        <div
-          transition:collapseReveal|local
-          class="flex flex-col gap-3 border-t px-4 py-3.5"
-          style="border-color: var(--border);"
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div
-              class="flex min-w-44 flex-1 items-center gap-2 rounded-lg border px-2.5 py-1.5 sm:max-w-xs"
-              style="background-color: var(--surface-subtle); border-color: var(--border);"
-            >
-              <Search size={13} class="shrink-0" style="color: var(--text-muted);" />
-              <input
-                type="text"
-                bind:value={jpPortalSearch}
-                placeholder={t.jpPortalsSearchPlaceholder}
-                class="min-w-0 flex-1 bg-transparent text-xs outline-none"
-                style="color: var(--text);"
-              />
-              {#if jpPortalSearch}
-                <button
-                  type="button"
-                  onclick={() => {
-                    jpPortalSearch = "";
-                  }}
-                  class="rounded p-0.5 opacity-70 hover:opacity-100"
-                  style="color: var(--text-muted);"
-                  aria-label={t.clearUrlBtn}
-                >
-                  <X size={12} />
-                </button>
-              {/if}
-            </div>
-
-            <div class="flex items-center gap-1.5">
-              <button
-                type="button"
-                use:pressable
-                onclick={() => {
-                  jpPortalLangFilter = "ja";
-                }}
-                class="btn-3d btn-3d-subtle rounded-lg px-2.5 py-1 text-[11px] font-semibold"
-                style="background-color: {jpPortalLangFilter === 'ja'
-                  ? 'var(--accent-soft)'
-                  : 'var(--surface-subtle)'}; border-color: {jpPortalLangFilter === 'ja'
-                  ? 'var(--accent)'
-                  : 'var(--border)'}; color: {jpPortalLangFilter === 'ja'
-                  ? 'var(--accent)'
-                  : 'var(--text-muted)'};"
-              >
-                {t.jpPortalsLangFilterJa}
-              </button>
-              <button
-                type="button"
-                use:pressable
-                onclick={() => {
-                  jpPortalLangFilter = "all";
-                }}
-                class="btn-3d btn-3d-subtle rounded-lg px-2.5 py-1 text-[11px] font-medium"
-                style="background-color: {jpPortalLangFilter === 'all'
-                  ? 'var(--accent-soft)'
-                  : 'var(--surface-subtle)'}; border-color: {jpPortalLangFilter === 'all'
-                  ? 'var(--accent)'
-                  : 'var(--border)'}; color: {jpPortalLangFilter === 'all'
-                  ? 'var(--accent)'
-                  : 'var(--text-muted)'};"
-              >
-                {t.jpPortalsLangFilterAll}
-              </button>
-            </div>
-          </div>
-
-          {#if filteredJpPortals.length === 0}
-            <div
-              class="rounded-xl border border-dashed py-6 text-center text-xs"
-              style="border-color: var(--border); color: var(--text-muted);"
-            >
-              {t.jpPortalsEmptySearch}
-            </div>
-          {:else}
-            <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              {#each filteredJpPortals as portal (portal.id)}
-                {@const pinned = isJpPortalPinned(portal)}
-                {@const busyPin = pinningPortalId === portal.id}
-                <article
-                  class="flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5"
-                  style="background-color: var(--surface-subtle); border-color: var(--border);"
-                >
-                  <div class="min-w-0 flex-1">
-                    <div class="truncate text-xs font-semibold">{portal.name}</div>
-                    <div class="truncate text-[11px]" style="color: var(--text-muted);">
-                      {portal.nativeName} · {hostFromUrl(portal.baseUrl)}
-                    </div>
-                  </div>
-                  <div class="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      use:pressable
-                      onclick={() => router.goBrowse(portal.baseUrl)}
-                      class="btn-3d btn-3d-subtle inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
-                      style="background-color: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 30%, transparent); color: var(--accent);"
-                      title={t.jpPortalsBrowseBtn}
-                    >
-                      <ExternalLink size={11} />
-                      <span>{t.jpPortalsBrowseBtn}</span>
-                    </button>
-                    {#if pinned}
-                      <span
-                        class="inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium"
-                        style="border-color: var(--border); background-color: var(--surface); color: var(--text-muted);"
-                      >
-                        <Check size={11} />
-                        <span>{t.jpPortalsPinnedBadge}</span>
-                      </span>
-                    {:else}
-                      <button
-                        type="button"
-                        use:pressable
-                        disabled={pinningPortalId !== null}
-                        onclick={() => void pinJpPortal(portal)}
-                        class="btn-3d btn-3d-subtle inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium disabled:opacity-50"
-                        style="color: var(--text);"
-                        title={t.jpPortalsPinBtn}
-                      >
-                        {#if busyPin}
-                          <LatticeLoader size="xs" tone="inherit" inline />
-                        {:else}
-                          <Pin size={11} />
-                        {/if}
-                        <span>{t.jpPortalsPinBtn}</span>
-                      </button>
-                    {/if}
-                  </div>
-                </article>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      {/if}
-    </section>
-
-    <!-- Sort & Filter Controls -->
     {#if sources.length > 0}
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div
-          class="flex min-w-44 flex-1 items-center gap-2 rounded-lg border px-2.5 py-1.5 sm:max-w-xs"
-          style="background-color: var(--surface); border-color: var(--border);"
-        >
+        <div class="inset-field flex min-w-44 flex-1 items-center gap-2 px-2.5 py-1.5 sm:max-w-xs">
           <Search size={13} class="shrink-0" style="color: var(--text-muted);" />
           <input
             type="text"
@@ -1311,8 +1059,7 @@
           <span class="text-xs" style="color: var(--text-muted);">{t.sortByLabel}</span>
           <select
             bind:value={sortField}
-            class="rounded-lg border px-2.5 py-1.5 text-xs font-medium outline-none"
-            style="background-color: var(--surface); border-color: var(--border); color: var(--text);"
+            class="inset-field px-2.5 py-1.5 text-xs font-medium outline-none"
           >
             <option value="added">{t.sortDateAdded}</option>
             <option value="title">{t.sortTitleName}</option>
@@ -1323,8 +1070,7 @@
             onclick={() => {
               sortDir = sortDir === "desc" ? "asc" : "desc";
             }}
-            class="btn-3d btn-3d-surface inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium"
-            title={sortDir === "desc" ? t.sortDesc : t.sortAsc}
+            class="btn-secondary inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs"
           >
             <ArrowDown size={13} class="chevron-rot" data-open={sortDir === "asc" ? "true" : "false"} />
             <span>{sortDir === "desc" ? t.sortDesc : t.sortAsc}</span>
@@ -1334,7 +1080,7 @@
     {/if}
 
     {#if loadingSources}
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         {#each Array(3) as _, i (i)}
           <div class="h-28 animate-pulse rounded-2xl" style="background-color: var(--surface-hover);"></div>
         {/each}
@@ -1342,15 +1088,15 @@
     {:else if sortedFilteredSources.length === 0}
       <div
         in:viewReveal|local={{ duration: 160, y: 6 }}
-        class="flex flex-col items-center justify-center gap-2.5 rounded-2xl border border-dashed py-12 text-center"
-        style="border-color: var(--border); color: var(--text-muted);"
+        class="card-surface flex flex-col items-center justify-center gap-2.5 py-12 text-center"
+        style="color: var(--text-muted);"
       >
-        <Compass size={28} strokeWidth={1.5} />
-        <div class="text-sm font-medium" style="color: var(--text);">{t.sourcesEmptyTitle}</div>
+        <Compass size={26} strokeWidth={1.6} />
+        <div class="text-sm font-semibold" style="color: var(--text);">{t.sourcesEmptyTitle}</div>
       </div>
     {:else}
       {@const visibleSources = sortedFilteredSources}
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         {#each visibleSources as src, idx (src.id)}
           {@const isSelectedFilter = selectedSourceForFilter?.id === src.id && !typedLink}
           {@const animateStagger = shouldStaggerItem(idx, visibleSources.length)}
@@ -1361,16 +1107,13 @@
             style={animateStagger ? `--stagger-delay: ${staggerDelay(idx, 16, 180, visibleSources.length)}ms;` : undefined}
           >
             <article
-              class="card-contain flex h-full flex-col justify-between gap-3 rounded-2xl border p-4 transition-colors"
-              style="background-color: var(--surface); border-color: {isSelectedFilter
-                ? 'var(--accent)'
+              class="card-contain card-surface flex h-full flex-col justify-between gap-3 p-4 transition-colors"
+              style="border-color: {isSelectedFilter
+                ? 'var(--text)'
                 : 'var(--border)'}; opacity: {src.isEnabled ? 1 : 0.62};"
             >
               <div class="flex items-start gap-3">
-                <div
-                  class="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl border text-sm font-bold"
-                  style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--accent);"
-                >
+                <div class="icon-tile text-sm font-bold">
                   {#if src.iconToken && !failedIcons[src.id]}
                     <img
                       src={imgProxyUrl(src.iconToken)}
@@ -1389,18 +1132,12 @@
 
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <h3 class="truncate text-sm font-semibold">{src.displayName}</h3>
-                    <span
-                      class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                      style="background-color: var(--surface-hover); color: var(--text-muted);"
-                    >
+                    <h3 class="truncate text-sm font-bold">{src.displayName}</h3>
+                    <span class="chip-neutral px-1.5 py-0.5 text-[10px]">
                       {friendlyKind(src.sourceKind)}
                     </span>
                     {#if !src.isEnabled}
-                      <span
-                        class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                        style="background-color: rgba(239, 68, 68, 0.14); color: var(--danger);"
-                      >
+                      <span class="chip-red-text px-1.5 py-0.5 text-[10px]">
                         {t.sourcesDisabledBadge}
                       </span>
                     {/if}
@@ -1411,14 +1148,13 @@
                 </div>
               </div>
 
-              <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5" style="border-color: var(--border);">
+              <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5" style="border-color: var(--divider);">
                 <div class="flex items-center gap-1.5">
                   <button
                     type="button"
                     use:pressable
                     onclick={() => router.goBrowse(src.baseUrl, undefined, false, src.id)}
-                    class="btn-3d btn-3d-subtle inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold"
-                    style="background-color: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 32%, transparent); color: var(--accent);"
+                    class="btn-primary inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs"
                   >
                     <ExternalLink size={12} />
                     <span>{t.sourcesBrowseBtn}</span>
@@ -1427,12 +1163,12 @@
                     type="button"
                     use:pressable
                     onclick={() => void openSourceFilters(src)}
-                    class="btn-3d btn-3d-subtle inline-flex min-h-[38px] items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium"
+                    class="inline-flex min-h-[38px] items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-semibold"
                     style="border-color: {isSelectedFilter
-                      ? 'var(--accent)'
+                      ? 'var(--primary-fill)'
                       : 'var(--border)'}; background-color: {isSelectedFilter
-                      ? 'var(--accent-soft)'
-                      : 'var(--surface-subtle)'}; color: {isSelectedFilter ? 'var(--accent)' : 'var(--text)'};"
+                      ? 'var(--primary-fill)'
+                      : 'var(--chip-bg)'}; color: {isSelectedFilter ? 'var(--primary-fg)' : 'var(--text)'};"
                   >
                     <Filter size={11} />
                     <span>{t.sourcesFilterThisSiteBtn}</span>
@@ -1448,9 +1184,8 @@
                       modalGuard.lock();
                       startEditSource(src);
                     }}
-                    class="btn-3d btn-3d-subtle flex h-9 w-9 items-center justify-center rounded-xl"
+                    class="btn-secondary flex h-9 w-9 items-center justify-center rounded-xl"
                     style="color: var(--text-muted);"
-                    title={t.sourcesEditBtn}
                     aria-label={t.sourcesEditBtn}
                   >
                     <Edit3 size={14} />
@@ -1460,9 +1195,8 @@
                     type="button"
                     use:pressable
                     onclick={() => void moveVisibility(src)}
-                    class="btn-3d btn-3d-subtle flex h-9 w-9 items-center justify-center rounded-xl"
+                    class="btn-secondary flex h-9 w-9 items-center justify-center rounded-xl"
                     style="color: var(--text-muted);"
-                    title={t.sourcesMoveToSuppBtn}
                     aria-label={t.sourcesMoveToSuppBtn}
                   >
                     <ArrowLeftRight size={14} />
@@ -1474,7 +1208,7 @@
                         type="button"
                         use:pressable
                         onclick={() => void removeSource(src.id)}
-                        class="btn-3d btn-3d-danger inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2.5 py-1 text-[11px] font-semibold"
+                        class="btn-destructive-text inline-flex min-h-[36px] items-center gap-1 rounded-xl px-2.5 py-1 text-[11px]"
                       >
                         <Check size={12} />
                         <span>{t.sourcesDeleteBtn}</span>
@@ -1485,7 +1219,7 @@
                         onclick={() => {
                           confirmDeleteId = null;
                         }}
-                        class="btn-3d btn-3d-subtle flex h-9 w-9 items-center justify-center rounded-xl"
+                        class="btn-secondary flex h-9 w-9 items-center justify-center rounded-xl"
                         style="color: var(--text-muted);"
                         aria-label={t.cancel}
                       >
@@ -1499,9 +1233,7 @@
                       onclick={() => {
                         confirmDeleteId = src.id;
                       }}
-                      class="btn-3d btn-3d-subtle flex h-9 w-9 items-center justify-center rounded-xl"
-                      style="color: var(--danger);"
-                      title={t.sourcesDeleteBtn}
+                      class="btn-destructive-text flex h-9 w-9 items-center justify-center rounded-xl"
                       aria-label={t.sourcesDeleteBtn}
                     >
                       <Trash2 size={14} />
@@ -1518,7 +1250,6 @@
   {/if}
 </div>
 
-<!-- Add Source Modal (Bottom Sheet on Compact Mobile, Centered Dialog on sm+) -->
 {#if addModalOpen}
   <div
     class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
@@ -1526,9 +1257,8 @@
     role="dialog"
     aria-modal="true"
   >
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
+    <button
+      type="button"
       transition:backdropFade|local
       onclick={() => {
         if (!addingSource && modalGuard.canAct()) {
@@ -1536,8 +1266,9 @@
           addModalOpen = false;
         }
       }}
-      class="modal-backdrop fixed inset-0"
-    ></div>
+      class="modal-backdrop fixed inset-0 border-0 p-0"
+      aria-label={t.cancel}
+    ></button>
 
     <form
       transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact" }}
@@ -1545,51 +1276,49 @@
         e.preventDefault();
         void submitAddSource();
       }}
-      class="modal-cq relative z-10 flex max-h-[calc(100dvh-1.5rem-var(--safe-top))] w-full max-w-md flex-col gap-3.5 overflow-y-auto overscroll-contain rounded-t-3xl border-t p-5 sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-2xl sm:border"
-      style="background-color: var(--surface); border-color: var(--border); box-shadow: var(--shadow-lg); padding-bottom: max(1.25rem, var(--safe-bottom));"
+      class="glass-sheet relative z-10 flex max-h-[calc(100dvh-1.5rem-var(--safe-top))] w-full max-w-md flex-col gap-3.5 overflow-y-auto overscroll-contain p-5 sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-3xl"
+      style="padding-bottom: max(1.25rem, var(--safe-bottom));"
     >
-      <div class="sheet-handle -mt-2 sm:hidden" aria-hidden="true"></div>
+      <div class="sheet-grabber -mt-2 sm:hidden" aria-hidden="true"></div>
       <div class="flex items-center justify-between">
         <h3 class="text-base font-bold">{t.sourcesAddModalTitle}</h3>
         <button
           type="button"
           onclick={() => (addModalOpen = false)}
-          class="gpu-press flex h-9 w-9 items-center justify-center rounded-xl opacity-70 hover:opacity-100"
+          class="btn-secondary flex h-9 w-9 items-center justify-center rounded-xl"
           aria-label={t.cancel}
         >
           <X size={16} />
         </button>
       </div>
 
-      <label class="flex flex-col gap-1 text-xs">
-        <span class="font-medium">{t.sourcesAddUrlLabel}</span>
+      <label class="flex flex-col gap-1.5 text-xs">
+        <span class="font-semibold">{t.sourcesAddUrlLabel}</span>
         <input
           type="url"
           required
           bind:value={addUrl}
           placeholder={t.sourcesAddUrlPlaceholder}
-          class="min-h-[42px] rounded-xl border px-3 py-2 text-xs outline-none"
-          style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text);"
+          class="inset-field min-h-[42px] px-3 py-2 text-xs outline-none"
         />
       </label>
 
-      <label class="flex flex-col gap-1 text-xs">
-        <span class="font-medium">{t.sourcesAddNameLabel}</span>
+      <label class="flex flex-col gap-1.5 text-xs">
+        <span class="font-semibold">{t.sourcesAddNameLabel}</span>
         <input
           type="text"
           bind:value={addName}
           placeholder={t.sourcesAddNamePlaceholder}
-          class="min-h-[42px] rounded-xl border px-3 py-2 text-xs outline-none"
-          style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text);"
+          class="inset-field min-h-[42px] px-3 py-2 text-xs outline-none"
         />
       </label>
 
-      <div class="modal-footer-stack flex justify-end gap-2 pt-1">
+      <div class="flex justify-end gap-2 pt-1">
         <button
           type="button"
           use:pressable
           onclick={() => (addModalOpen = false)}
-          class="btn-3d btn-3d-subtle min-h-[42px] rounded-xl px-4 py-2 text-xs font-medium"
+          class="btn-secondary min-h-[42px] rounded-xl px-4 py-2 text-xs"
         >
           {t.cancel}
         </button>
@@ -1597,7 +1326,7 @@
           type="submit"
           use:pressable
           disabled={addingSource || !addUrl.trim()}
-          class="btn-3d btn-3d-accent inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
+          class="btn-primary inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs disabled:opacity-50"
         >
           {#if addingSource}
             <LatticeLoader size="xs" tone="inherit" inline />
@@ -1609,7 +1338,6 @@
   </div>
 {/if}
 
-<!-- Edit Source & Mirror Modal (Bottom Sheet on Compact Mobile, Centered Dialog on sm+) -->
 {#if editTarget}
   <div
     class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
@@ -1617,9 +1345,8 @@
     role="dialog"
     aria-modal="true"
   >
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
+    <button
+      type="button"
       transition:backdropFade|local
       onclick={() => {
         if (!savingEdit && modalGuard.canAct()) {
@@ -1627,8 +1354,9 @@
           editTarget = null;
         }
       }}
-      class="modal-backdrop fixed inset-0"
-    ></div>
+      class="modal-backdrop fixed inset-0 border-0 p-0"
+      aria-label={t.cancel}
+    ></button>
 
     <form
       transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact" }}
@@ -1636,46 +1364,44 @@
         e.preventDefault();
         void submitEditSource();
       }}
-      class="modal-cq relative z-10 flex max-h-[calc(100dvh-1.5rem-var(--safe-top))] w-full max-w-md flex-col gap-3.5 overflow-y-auto overscroll-contain rounded-t-3xl border-t p-5 sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-2xl sm:border"
-      style="background-color: var(--surface); border-color: var(--border); box-shadow: var(--shadow-lg); padding-bottom: max(1.25rem, var(--safe-bottom));"
+      class="glass-sheet relative z-10 flex max-h-[calc(100dvh-1.5rem-var(--safe-top))] w-full max-w-md flex-col gap-3.5 overflow-y-auto overscroll-contain p-5 sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-3xl"
+      style="padding-bottom: max(1.25rem, var(--safe-bottom));"
     >
-      <div class="sheet-handle -mt-2 sm:hidden" aria-hidden="true"></div>
+      <div class="sheet-grabber -mt-2 sm:hidden" aria-hidden="true"></div>
       <div class="flex items-center justify-between">
         <h3 class="text-base font-bold">{t.sourcesEditModalTitle}</h3>
         <button
           type="button"
           onclick={() => (editTarget = null)}
-          class="gpu-press flex h-9 w-9 items-center justify-center rounded-xl opacity-70 hover:opacity-100"
+          class="btn-secondary flex h-9 w-9 items-center justify-center rounded-xl"
           aria-label={t.cancel}
         >
           <X size={16} />
         </button>
       </div>
 
-      <label class="flex flex-col gap-1 text-xs">
-        <span class="font-medium">{t.sourcesAddNameLabel}</span>
+      <label class="flex flex-col gap-1.5 text-xs">
+        <span class="font-semibold">{t.sourcesAddNameLabel}</span>
         <input
           type="text"
           required
           bind:value={editName}
-          class="min-h-[42px] rounded-xl border px-3 py-2 text-xs outline-none"
-          style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text);"
+          class="inset-field min-h-[42px] px-3 py-2 text-xs outline-none"
         />
       </label>
 
-      <label class="flex flex-col gap-1 text-xs">
-        <span class="font-medium">{t.sourcesMirrorLabel}</span>
+      <label class="flex flex-col gap-1.5 text-xs">
+        <span class="font-semibold">{t.sourcesMirrorLabel}</span>
         <input
           type="url"
           required
           bind:value={editBaseUrl}
-          class="min-h-[42px] rounded-xl border px-3 py-2 text-xs outline-none"
-          style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text);"
+          class="inset-field min-h-[42px] px-3 py-2 text-xs outline-none"
         />
       </label>
 
-      <div class="flex min-h-[44px] items-center justify-between rounded-xl border px-3 py-2 text-xs" style="border-color: var(--border); background-color: var(--surface-subtle);">
-        <span class="font-medium">{t.sourcesEnabledLabel}</span>
+      <div class="inset-field flex min-h-[44px] items-center justify-between px-3 py-2 text-xs">
+        <span class="font-semibold">{t.sourcesEnabledLabel}</span>
         <SquishSwitch
           size="sm"
           checked={editEnabled}
@@ -1696,20 +1422,19 @@
             editTarget = null;
             void moveVisibility(target);
           }}
-          class="btn-3d btn-3d-subtle inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium"
-          style="color: var(--text-muted);"
+          class="btn-secondary inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs"
         >
           <ArrowLeftRight size={13} />
           <span>{t.sourcesMoveToMainBtn}</span>
         </button>
       {/if}
 
-      <div class="modal-footer-stack flex justify-end gap-2 pt-1">
+      <div class="flex justify-end gap-2 pt-1">
         <button
           type="button"
           use:pressable
           onclick={() => (editTarget = null)}
-          class="btn-3d btn-3d-subtle min-h-[42px] rounded-xl px-4 py-2 text-xs font-medium"
+          class="btn-secondary min-h-[42px] rounded-xl px-4 py-2 text-xs"
         >
           {t.cancel}
         </button>
@@ -1717,7 +1442,7 @@
           type="submit"
           use:pressable
           disabled={savingEdit}
-          class="btn-3d btn-3d-accent inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
+          class="btn-primary inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs disabled:opacity-50"
         >
           {#if savingEdit}
             <LatticeLoader size="xs" tone="inherit" inline />

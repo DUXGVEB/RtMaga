@@ -3,9 +3,12 @@
 pub(crate) mod bookmark;
 pub(crate) mod diagnostics;
 pub(crate) mod extensions;
+pub(crate) mod failure_reports;
 pub(crate) mod history;
 pub(crate) mod manga;
+pub(crate) mod mirrors;
 pub(crate) mod notification;
+pub(crate) mod recipes;
 pub(crate) mod session;
 pub(crate) mod settings;
 pub(crate) mod site_profiles;
@@ -90,7 +93,78 @@ impl Database {
         MIGRATOR.run(&pool).await.map_err(|e| AppError::Db {
             message: format!("migration failed: {e}"),
         })?;
+        Self::canonicalize_legacy_source_keys(&pool).await?;
         Ok(Self { pool, db_path })
+    }
+
+    /// One-shot post-migration key canonicalization (A9): rewrites any non-canonical `saved_source.source_key`
+    /// to `host:<bare>` derived from `base_url`, and normalizes non-generic `manga.site` keys from `url`,
+    /// using purely generic parsing with zero hardcoded site literals. Idempotent and UNIQUE-safe.
+    async fn canonicalize_legacy_source_keys(pool: &SqlitePool) -> Result<(), AppError> {
+        const MARKER_KEY: &str = "source_key_canon_v1";
+        let already: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM settings WHERE key = ? LIMIT 1")
+                .bind(MARKER_KEY)
+                .fetch_optional(pool)
+                .await?;
+        if already.is_some() {
+            return Ok(());
+        }
+
+        let sources: Vec<(i64, String, String)> =
+            sqlx::query_as("SELECT id, source_key, base_url FROM saved_source")
+                .fetch_all(pool)
+                .await?;
+        for (id, current_key, base_url) in sources {
+            if let Ok(parsed) = url::Url::parse(base_url.trim())
+                && let Some(host) = parsed.host_str()
+            {
+                let bare = mangacore::normalize_host_key(host);
+                if bare.is_empty() {
+                    continue;
+                }
+                let canonical = format!("host:{bare}");
+                if canonical != current_key {
+                    // Ignore UNIQUE collision cleanly if another row already owns `canonical`.
+                    let _ = sqlx::query(
+                        "UPDATE OR IGNORE saved_source SET source_key = ? WHERE id = ?",
+                    )
+                    .bind(&canonical)
+                    .bind(id)
+                    .execute(pool)
+                    .await?;
+                }
+            }
+        }
+
+        let manga_rows: Vec<(i64, String, String)> =
+            sqlx::query_as("SELECT id, site, url FROM manga")
+                .fetch_all(pool)
+                .await?;
+        for (id, site, url) in manga_rows {
+            if site.starts_with("generic:") || site.starts_with("local:") {
+                continue;
+            }
+            if let Ok(parsed) = url::Url::parse(url.trim())
+                && let Some(host) = parsed.host_str()
+            {
+                let bare = mangacore::normalize_host_key(host);
+                if !bare.is_empty() {
+                    let canonical = format!("generic:{bare}");
+                    sqlx::query("UPDATE manga SET site = ? WHERE id = ?")
+                        .bind(&canonical)
+                        .bind(id)
+                        .execute(pool)
+                        .await?;
+                }
+            }
+        }
+
+        sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '1')")
+            .bind(MARKER_KEY)
+            .execute(pool)
+            .await?;
+        Ok(())
     }
 
     /// Normalizes `_sqlx_migrations` SHA-384 checksums when a previously applied migration differs
@@ -420,7 +494,10 @@ mod tests {
             .unwrap();
         db.mark_manga_detected_webtoon(id_fav).await.unwrap();
         let updated_row = db.get_manga_by_id(id_fav).await.unwrap().unwrap();
-        assert_eq!(updated_row.reader_mode_override.as_deref(),);
+        assert_eq!(
+            updated_row.reader_mode_override.as_deref(),
+            Some("vertical_strip")
+        );
         assert_eq!(updated_row.detected_webtoon, 1);
     }
 
@@ -818,6 +895,7 @@ mod tests {
             "Chapter 2",
             0.55,
             6,
+            "horizontal",
         )
         .await
         .unwrap();
@@ -927,12 +1005,12 @@ mod tests {
             .await;
         cache
             .put(
-                &ImageCache::key_for_url("https://cdn.other.org/2.png"),
+                &ImageCache::key_for_url("https://cdn.other.example.org/2.png"),
                 &payload,
                 "image/png",
                 512,
                 CacheEntryMeta {
-                    site: Some("other.org"),
+                    site: Some("other.example.org"),
                     manga_id: None,
                     ..CacheEntryMeta::default()
                 },
@@ -947,7 +1025,7 @@ mod tests {
             1,
             "history must survive cache clear"
         );
-        let after_src_clear = cache.clear_by_source("other.org").await.unwrap();
+        let after_src_clear = cache.clear_by_source("other.example.org").await.unwrap();
         assert_eq!(after_src_clear.files, 0);
 
         let mut s = Settings {
@@ -1481,5 +1559,74 @@ mod tests {
         );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn migration_0016_and_canonicalize_legacy_keys_preserve_data_and_stay_empty_on_fresh_db()
+    {
+        let db = Database::open_in_memory().await.unwrap();
+
+        // A3: fresh installation must have zero pre-seeded sources.
+        let initial_sources = db
+            .list_saved_sources(crate::repo::sources::VisibilityFilter::All)
+            .await
+            .unwrap();
+        assert!(
+            initial_sources.is_empty(),
+            "fresh DB must not seed built-in sources"
+        );
+
+        // Insert a synthetic legacy source_key + non-generic manga.site + clear marker, then re-run canonicalization.
+        sqlx::query("DELETE FROM settings WHERE key = 'source_key_canon_v1'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO saved_source (source_key, name, base_url, source_kind, enabled, is_supplemental, created_at, updated_at)
+             VALUES ('legacy:alpha', 'Alpha', 'https://www.alpha.example/', 'madara', 1, 0, 100, 100),
+                    ('host:beta.example', 'Beta Canonical', 'https://beta.example/', 'unknown', 1, 0, 100, 100),
+                    ('legacy:beta_dup', 'Beta Dup', 'https://www.beta.example/', 'unknown', 1, 0, 100, 100)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO manga (url, site, title, updated_at)
+             VALUES ('https://www.alpha.example/series/1', 'legacy_site', 'Demo', 100)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        Database::canonicalize_legacy_source_keys(db.pool())
+            .await
+            .unwrap();
+        // Idempotent second run must be a clean no-op.
+        Database::canonicalize_legacy_source_keys(db.pool())
+            .await
+            .unwrap();
+
+        let alpha_key: (String,) =
+            sqlx::query_as("SELECT source_key FROM saved_source WHERE name = 'Alpha'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(alpha_key.0, "host:alpha.example");
+
+        let beta_dup_key: (String,) =
+            sqlx::query_as("SELECT source_key FROM saved_source WHERE name = 'Beta Dup'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            beta_dup_key.0, "legacy:beta_dup",
+            "UNIQUE collision must leave duplicate row intact without crashing"
+        );
+
+        let manga_site: (String,) = sqlx::query_as("SELECT site FROM manga WHERE title = 'Demo'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(manga_site.0, "generic:alpha.example");
     }
 }

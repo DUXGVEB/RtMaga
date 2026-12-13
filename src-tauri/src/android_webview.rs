@@ -192,6 +192,10 @@ mod imp {
                 "canvasSelector": req.canvas_selector,
                 "timeoutMs": timeout_ms,
                 "stagingDir": staging_dir.to_string_lossy(),
+                "hookEnabled": req.hook_enabled,
+                "noCache": req.no_cache,
+                "slowScroll": req.slow_scroll,
+                "stabilityWaitMs": req.stability_wait_ms,
             });
 
             let app_for_start = self.app.clone();
@@ -457,13 +461,9 @@ mod imp {
                 .chromium_proxy_args_for_url(url)?
                 .map(|(arg, _)| arg.trim_start_matches("--proxy-server=").to_owned());
 
-            let mode_str = match mode {
-                InteractiveSessionMode::UserAuthentication => "login",
-                _ => "verification",
-            };
+            let _ = mode;
             let payload = serde_json::json!({
                 "url": url.as_str(),
-                "mode": mode_str,
                 "userAgent": mangacore::http::DEFAULT_USER_AGENT,
                 "cookies": http.cookie_header_for(url),
                 "proxyUrl": proxy_url,
@@ -504,17 +504,25 @@ mod imp {
                 .filter(|u| mangacore::http::validate_public_http_url(u).is_ok());
 
             if !reply.cookies_header.trim().is_empty() {
-                for part in reply.cookies_header.split(';') {
-                    let clean = part.trim();
-                    if clean.is_empty() {
-                        continue;
-                    }
-                    http.add_cookie(clean, url);
-                    if let Some(ref fu) = target_final
-                        && fu.host_str() != url.host_str()
-                    {
-                        http.add_cookie(clean, fu);
-                    }
+                let clearance_ttl = Duration::from_mins(20);
+                if let Some(host) = url.host_str() {
+                    http.set_clearance(
+                        host,
+                        mangacore::http::DEFAULT_USER_AGENT,
+                        &reply.cookies_header,
+                        clearance_ttl,
+                    );
+                }
+                if let Some(ref fu) = target_final
+                    && let Some(fhost) = fu.host_str()
+                    && fu.host_str() != url.host_str()
+                {
+                    http.set_clearance(
+                        fhost,
+                        mangacore::http::DEFAULT_USER_AGENT,
+                        &reply.cookies_header,
+                        clearance_ttl,
+                    );
                 }
             }
 

@@ -44,9 +44,13 @@ use crate::parse::meta::{
 };
 use crate::parse::nav::{extract_manga_url_from_chapter, extract_prev_next};
 use crate::profile::{
-    ApiEndpointTemplate, LearnedApiTemplates, ProfileStore, ProfileStrategy, SiteProfile,
-    SkeletonRole, compute_dom_skeleton_hash, current_profile_ts, normalize_host_key,
+    AdaptiveLayer, ApiEndpointTemplate, LearnedApiTemplates, ProfileStore, ProfileStrategy,
+    SiteProfile, SkeletonRole, compute_dom_skeleton_hash, current_profile_ts, normalize_host_key,
     sanitize_safe_headers,
+};
+use crate::recipe::{
+    InMemoryRecipeStore, Recipe, RecipeProbe, RecipeRenderKind, RecipeRules, RecipeStore,
+    RecipeUrlKind, derive_url_path_template, evaluate_html_probes,
 };
 use crate::recognize::{
     PreFetchClassification, RecognitionDiagnostic, RecognitionStatus, UrlKind,
@@ -198,6 +202,22 @@ async fn try_extended_http_layers_l2_to_l7(
     None
 }
 
+fn profile_view_from_recipe(rec: &Recipe) -> SiteProfile {
+    let mut p = SiteProfile::new(&rec.host_scope, rec.last_verified_at);
+    p.selectors = rec.rules.selectors.clone();
+    p.lazy_attrs.clone_from(&rec.rules.lazy_attrs);
+    p.headers.clone_from(&rec.rules.safe_headers);
+    p.api_template.clone_from(&rec.rules.api_templates);
+    p.catalog_api_template
+        .clone_from(&rec.rules.catalog_api_template);
+    p.image_url_template
+        .clone_from(&rec.rules.image_url_template);
+    p.has_signed_urls = rec.rules.signed_urls;
+    p.confidence = rec.confidence;
+    p.winning_layer = Some(rec.winning_layer);
+    p
+}
+
 /// Builds the deterministic `rtmaga-canvas://<chapter_sha256>/<page_index>` URI shared by
 /// [`Tier3PageSink`] disk writers and signed `cache_only` `img://` tokens.
 #[must_use]
@@ -211,12 +231,14 @@ pub fn canvas_page_cache_uri(chapter_url: &Url, page_index: usize) -> String {
     format!("{CANVAS_CACHE_SCHEME_PREFIX}{hex}/{page_index:04}.webp")
 }
 
-/// Unified, zero-hardcoding Adaptive Source Engine shared across Windows and Android.
+/// Unified, zero-hardcoding Adaptive Source Engine for Android.
 #[derive(Debug, Clone)]
 pub struct AdaptiveSourceEngine {
     http: HttpClient,
     profiles: Arc<dyn ProfileStore>,
+    recipes: Arc<dyn RecipeStore>,
     tier3: Arc<dyn Tier3BrowserBackend>,
+    use_recipes: bool,
 }
 
 impl AdaptiveSourceEngine {
@@ -229,8 +251,28 @@ impl AdaptiveSourceEngine {
         Self {
             http,
             profiles,
+            recipes: Arc::new(InMemoryRecipeStore::new()),
             tier3,
+            use_recipes: true,
         }
+    }
+
+    /// Attaches a persistent [`RecipeStore`] (e.g. SQLite) to this engine (UP12).
+    #[must_use]
+    pub fn with_recipe_store(mut self, recipes: Arc<dyn RecipeStore>) -> Self {
+        self.recipes = recipes;
+        self
+    }
+
+    /// Toggles UP12 recipe-first routing (`true` by default; rollback safety switch).
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "single rollback toggle matching builder pattern"
+    )]
+    pub fn with_use_recipes(mut self, enabled: bool) -> Self {
+        self.use_recipes = enabled;
+        self
     }
 
     /// Returns a reference to the shared [`HttpClient`].
@@ -243,6 +285,12 @@ impl AdaptiveSourceEngine {
     #[must_use]
     pub fn profiles(&self) -> &Arc<dyn ProfileStore> {
         &self.profiles
+    }
+
+    /// Returns a reference to the hidden [`RecipeStore`] (backend only, R10).
+    #[must_use]
+    pub fn recipes(&self) -> &Arc<dyn RecipeStore> {
+        &self.recipes
     }
 
     /// Opens an interactive browser session for manual anti-bot verification or account sign-in.
@@ -357,76 +405,6 @@ impl AdaptiveSourceEngine {
                     "tier0_cooldown",
                     report,
                 ));
-            }
-        }
-
-        if let Some(outcome) =
-            crate::source::try_resolve_dedicated_adapter(&scoped_http, &url).await
-        {
-            let t0 = Instant::now();
-            match outcome.result {
-                Ok(resolved) => {
-                    record_trace(
-                        &mut report,
-                        ExtractionStrategyKind::StructuredDataAndApi,
-                        Some(outcome.adapter_id),
-                        "succeeded",
-                        1,
-                        1,
-                        t0,
-                    );
-                    report.selected_strategy = Some(ExtractionStrategyKind::StructuredDataAndApi);
-                    report.extraction_confidence = outcome.confidence;
-                    let diag = build_success_diagnostic(
-                        raw_url,
-                        &resolved,
-                        &pre,
-                        outcome.adapter_id,
-                        report,
-                    );
-                    return Ok(ResolveFullOutput {
-                        resolved,
-                        diagnostic: diag,
-                        parsed_chapter: None,
-                    });
-                }
-                Err(err) => {
-                    if let ScrapeError::RateLimited {
-                        retry_after_secs, ..
-                    } = &err
-                    {
-                        let _ = self
-                            .profiles
-                            .record_failure_cooldown(
-                                &host,
-                                Some(429),
-                                *retry_after_secs,
-                                false,
-                                now,
-                            )
-                            .await;
-                    }
-                    report
-                        .evidence
-                        .push(format!("{}_fallback: {err}", outcome.adapter_id));
-                    // On TLS peer reset (e.g. os error 104) fall through to Tier 3 WebView when enabled.
-                    if !matches!(
-                        err,
-                        ScrapeError::TlsFailure { .. } | ScrapeError::Blocked { .. }
-                    ) || headless_policy != HeadlessPolicy::Enabled
-                        || !self.tier3.is_available()
-                    {
-                        report.http_status = status_from_scrape_error(&err);
-                        return Err(finalize_resolve_failure(
-                            err,
-                            raw_url,
-                            &url,
-                            &pre,
-                            outcome.adapter_id,
-                            report,
-                        ));
-                    }
-                }
             }
         }
 
@@ -1113,20 +1091,38 @@ impl AdaptiveSourceEngine {
             }
         }
 
-        if let Some(outcome) =
-            crate::source::try_fetch_chapter_dedicated_adapter(&scoped_http, url).await
+        // IMG0 (UP12): Recipe-first lookup with mandatory cheap probe before reuse.
+        let mut active_recipe = if self.use_recipes {
+            self.recipes
+                .lookup_best(url, RecipeUrlKind::ChapterReader)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let mut failed_recipe_layer: Option<AdaptiveLayer> = None;
+
+        if let Some(ref rec) = active_recipe
+            && let Some(pages_api) = rec
+                .rules
+                .api_templates
+                .as_ref()
+                .and_then(|a| a.chapter_pages.as_ref())
         {
             let t0 = Instant::now();
-            match outcome.result {
-                Ok(ch) => {
+            let synth_profile = profile_view_from_recipe(rec);
+            match execute_chapter_api_template(&scoped_http, url, pages_api, &synth_profile).await {
+                Ok(ch) if !ch.images.is_empty() => {
+                    let _ = self.recipes.record_success(&rec.id, now).await;
                     report.image_candidates_count = ch.images.len();
                     report.validated_images_count = ch.images.len();
-                    report.extraction_confidence = outcome.confidence;
+                    report.extraction_confidence = rec.confidence.max(0.92);
                     report.selected_strategy = Some(ExtractionStrategyKind::StructuredDataAndApi);
                     record_trace(
                         &mut report,
                         ExtractionStrategyKind::StructuredDataAndApi,
-                        Some(outcome.adapter_id),
+                        Some("img0_recipe_api"),
                         "succeeded",
                         ch.images.len(),
                         ch.images.len(),
@@ -1134,61 +1130,17 @@ impl AdaptiveSourceEngine {
                     );
                     return Ok((ch, report));
                 }
-                Err(err) => {
-                    if let ScrapeError::RateLimited {
-                        retry_after_secs, ..
-                    } = &err
-                    {
-                        let _ = self
-                            .profiles
-                            .record_failure_cooldown(
-                                &host,
-                                Some(429),
-                                *retry_after_secs,
-                                false,
-                                now,
-                            )
-                            .await;
-                    }
-                    if matches!(
-                        err,
-                        ScrapeError::TlsFailure { .. } | ScrapeError::Blocked { .. }
-                    ) && headless_policy == HeadlessPolicy::Enabled
-                        && self.tier3.is_available()
-                    {
-                        report.evidence.push(format!(
-                            "{}_chapter_tier3_escalation: {err}",
-                            outcome.adapter_id
-                        ));
-                        return self
-                            .try_tier3_chapter(
-                                &scoped_http,
-                                url,
-                                url,
-                                &host,
-                                "",
-                                None,
-                                profile.as_ref(),
-                                false,
-                                Tier3Mode::XhrOrDom,
-                                page_sink,
-                                cancel_tok,
-                                report,
-                            )
-                            .await;
-                    }
-                    report.apply_failure(
-                        err.error_code(),
-                        outcome.adapter_id,
-                        BrowserFallbackAvailability::Available,
-                    );
-                    return Err(Box::new((err, report)));
+                _ => {
+                    let _ = self.recipes.record_failure_and_prune(&rec.id, now).await;
+                    failed_recipe_layer = Some(rec.winning_layer);
+                    active_recipe = None;
                 }
             }
         }
 
-        // Tier 0A: Cached pure-HTTP API template fast-path (learned from prior XHR capture).
-        if let Some(ref p) = profile
+        // Tier 0A: Cached pure-HTTP API template fast-path (legacy profile fallback until P11).
+        if failed_recipe_layer != Some(AdaptiveLayer::L3EngineApi)
+            && let Some(ref p) = profile
             && !p.stale
             && let Some(pages_api) = p
                 .api_template
@@ -1347,17 +1299,34 @@ impl AdaptiveSourceEngine {
             let skeleton_hash = compute_dom_skeleton_hash(&doc);
 
             let hit = if analysis.access_gate.is_some()
-                || (profile.is_none() && !skeleton_hash.is_empty())
+                || (profile.is_none() && active_recipe.is_none() && !skeleton_hash.is_empty())
             {
                 None
             } else {
-                let mut res = profile.as_ref().and_then(|p| {
-                    if p.stale {
-                        None
+                let mut res = if let Some(ref rec) = active_recipe {
+                    if evaluate_html_probes(&page.html, &rec.probes) {
+                        let synth = profile_view_from_recipe(rec);
+                        try_tier0_cached_chapter(&page, &doc, &synth, &mut report)
                     } else {
-                        try_tier0_cached_chapter(&page, &doc, p, &mut report)
+                        None
                     }
-                });
+                } else {
+                    None
+                };
+                if res.is_none()
+                    && let Some(ref rec) = active_recipe
+                {
+                    failed_recipe_layer = Some(rec.winning_layer);
+                }
+                if res.is_none() {
+                    res = profile.as_ref().and_then(|p| {
+                        if p.stale {
+                            None
+                        } else {
+                            try_tier0_cached_chapter(&page, &doc, p, &mut report)
+                        }
+                    });
+                }
                 if res.is_none() {
                     res = extract_chapter_tier1_and_tier2(&page, &doc, &analysis, &mut report);
                 }
@@ -1474,8 +1443,19 @@ impl AdaptiveSourceEngine {
             extracted_opt = res;
         }
 
+        if let Some(ref rec) = active_recipe
+            && failed_recipe_layer.is_some()
+        {
+            let _ = self.recipes.record_failure_and_prune(&rec.id, now).await;
+        }
+
         if let Some(hit) = extracted_opt {
             let mut ch = hit.chapter;
+            ch.has_signed_urls = ch.has_signed_urls
+                || ch
+                    .images
+                    .iter()
+                    .any(|p| crate::url_template::has_expiring_signature(&p.url));
             if let Some(ref p) = profile {
                 apply_profile_headers_to_chapter(&mut ch, p);
             }
@@ -1488,6 +1468,51 @@ impl AdaptiveSourceEngine {
                 now,
             )
             .await;
+            if self.use_recipes {
+                if let Some(ref rec) = active_recipe
+                    && failed_recipe_layer.is_none()
+                {
+                    let _ = self.recipes.record_success(&rec.id, now).await;
+                } else {
+                    let mut selectors = crate::profile::SiteSelectors::default();
+                    selectors
+                        .chapter_image_container
+                        .clone_from(&hit.learned.container_selector);
+                    selectors
+                        .chapter_canvas_selector
+                        .clone_from(&hit.learned.canvas_selector);
+                    if let Some(ref c) = hit.learned.container_selector {
+                        selectors.chapter_image_item = Some(format!("{c} img"));
+                    }
+                    let mut rules = RecipeRules {
+                        selectors: selectors.clone(),
+                        lazy_attrs: hit.learned.lazy_attrs.clone(),
+                        signed_urls: ch.has_signed_urls,
+                        ..RecipeRules::default()
+                    };
+                    if let Some(ref p) = profile {
+                        rules.safe_headers.clone_from(&p.headers);
+                    }
+                    let mut rec = Recipe::new_for_url(
+                        &page.final_url,
+                        RecipeUrlKind::ChapterReader,
+                        derive_url_path_template(&page.final_url),
+                        AdaptiveLayer::L1StaticHtml,
+                        rules,
+                        now,
+                    );
+                    if let Some(ref sel) = selectors.chapter_image_item {
+                        rec.probes.push(RecipeProbe {
+                            css_selector: Some(sel.clone()),
+                            json_pointer: None,
+                            min_matches: 1,
+                        });
+                    }
+                    rec.render_kind = RecipeRenderKind::Img;
+                    rec.confidence = hit.learned.confidence.clamp(0.5, 1.0);
+                    let _ = self.recipes.upsert(&rec).await;
+                }
+            }
             report.selected_strategy = Some(hit.strategy);
             report.extraction_confidence = hit.learned.confidence;
             return Ok((ch, report));
@@ -4008,12 +4033,13 @@ mod tests {
         );
 
         let next_chapter_url =
-            Url::parse("https://mirror-reader.net/manga/my-series/chapter-98422").expect("url");
+            Url::parse("https://mirror-reader.example.net/manga/my-series/chapter-98422")
+                .expect("url");
         let instantiated = instantiate_api_template(&next_chapter_url, &tmpl)
             .expect("template must instantiate cleanly on mirror domain and new chapter ID");
         assert_eq!(
             instantiated.as_str(),
-            "https://mirror-reader.net/api/v2/chapters/chapter-98422/pages",
+            "https://mirror-reader.example.net/api/v2/chapters/chapter-98422/pages",
             "mirror origin and new chapter ID must substitute accurately"
         );
     }

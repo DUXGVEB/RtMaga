@@ -404,6 +404,130 @@ pub fn inspect_image_bytes(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidat
     Ok(info)
 }
 
+/// Inspects a partial HTTP `Range` prefix (e.g. first 4 KiB / 16 KiB / 64 KiB) for magic bytes
+/// and container dimensions without requiring trailing `IEND` / `EOI` markers.
+///
+/// Unlike [`inspect_image_bytes`], this accepts partial prefix slices for UP5/UP6/UP7 header
+/// probing while still rejecting HTML error pages, non-image payloads, tiny `< 16x16` trackers,
+/// and JPEG prefixes that were truncated before reaching the `SOF` dimension marker (triggering
+/// the UP6 64 KiB retry).
+///
+/// # Errors
+///
+/// Returns [`ImageValidationError`] on non-image payloads, incomplete headers before dimensions,
+/// or tiny `< 16x16` images.
+pub fn inspect_image_header_prefix(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
+    if bytes.is_empty() {
+        return Err(ImageValidationError::EmptyPayload);
+    }
+
+    let info = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+            return Err(ImageValidationError::TruncatedOrCorrupted {
+                format: "png",
+                detail: "truncated PNG IHDR header".to_owned(),
+            });
+        }
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if width == 0 || height == 0 {
+            return Err(ImageValidationError::TruncatedOrCorrupted {
+                format: "png",
+                detail: "PNG declares zero dimensions".to_owned(),
+            });
+        }
+        ImageHeaderInfo {
+            format: DetectedImageFormat::Png,
+            width,
+            height,
+            byte_len: bytes.len(),
+        }
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        inspect_jpeg_header_prefix(bytes)?
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        inspect_webp(bytes)?
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        inspect_gif(bytes)?
+    } else if bytes.starts_with(b"BM") {
+        inspect_bmp(bytes)?
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        inspect_isobmff(bytes)?
+    } else {
+        return Err(ImageValidationError::UnsupportedFormat {
+            hint: sniff_unsupported_hint(bytes),
+        });
+    };
+
+    if (info.width > 0 && info.width < 16) || (info.height > 0 && info.height < 16) {
+        return Err(ImageValidationError::DimensionsTooSmall {
+            width: info.width,
+            height: info.height,
+        });
+    }
+
+    Ok(info)
+}
+
+fn inspect_jpeg_header_prefix(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
+    if bytes.len() < 16 {
+        return Err(ImageValidationError::TruncatedOrCorrupted {
+            format: "jpeg",
+            detail: "truncated JPEG header".to_owned(),
+        });
+    }
+    let mut pos = 2_usize;
+    while pos + 3 < bytes.len() {
+        while pos < bytes.len() && bytes[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0x00 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if pos + 1 >= bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return Err(ImageValidationError::TruncatedOrCorrupted {
+                format: "jpeg",
+                detail: "JPEG segment exceeds prefix before SOF".to_owned(),
+            });
+        }
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) && seg_len >= 7
+        {
+            let height = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
+            let width = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
+            if width > 0 && height > 0 {
+                return Ok(ImageHeaderInfo {
+                    format: DetectedImageFormat::Jpeg,
+                    width,
+                    height,
+                    byte_len: bytes.len(),
+                });
+            }
+        }
+        pos += seg_len;
+    }
+    Err(ImageValidationError::TruncatedOrCorrupted {
+        format: "jpeg",
+        detail: "SOF dimension marker not reached in JPEG prefix".to_owned(),
+    })
+}
+
 fn inspect_png(bytes: &[u8]) -> Result<ImageHeaderInfo, ImageValidationError> {
     if bytes.len() < 33 || &bytes[12..16] != b"IHDR" {
         return Err(ImageValidationError::TruncatedOrCorrupted {

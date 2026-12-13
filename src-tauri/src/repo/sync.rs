@@ -9,7 +9,7 @@ use crate::repo::{Database, now_unix_secs};
 
 /// Serializable chapter record inside a LAN sync bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SyncChapterPayload {
     pub url: String,
     pub name: String,
@@ -20,7 +20,7 @@ pub(crate) struct SyncChapterPayload {
 
 /// Serializable reading history pointer inside a LAN sync bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SyncHistoryPayload {
     pub chapter_url: String,
     pub chapter_name: String,
@@ -32,7 +32,7 @@ pub(crate) struct SyncHistoryPayload {
 
 /// Serializable manga + chapters + history + bookmark record transferred over LAN.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SyncMangaPayload {
     pub url: String,
     pub site: String,
@@ -46,9 +46,9 @@ pub(crate) struct SyncMangaPayload {
     pub history: Option<SyncHistoryPayload>,
 }
 
-/// Root JSON payload exchanged during a confirmed LAN sync session.
+/// Root JSON payload exchanged during a confirmed encrypted LAN sync session (strict allowlist).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SyncBundle {
     pub version: u8,
     pub device_name: String,
@@ -171,7 +171,7 @@ impl Database {
         }
 
         Ok(SyncBundle {
-            version: 2,
+            version: 3,
             device_name: device_name.to_owned(),
             exported_at: now_unix_secs(),
             manga,
@@ -588,4 +588,67 @@ fn norm_url(raw: &str) -> &str {
 
 fn is_valid_sync_http_url(raw: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|u| mangacore::http::validate_public_http_url(&u).is_ok())
+}
+
+#[cfg(test)]
+mod schema_allowlist_tests {
+    use super::SyncBundle;
+
+    #[test]
+    fn valid_allowlisted_bundle_deserializes() {
+        let json = r#"{
+            "version": 3,
+            "deviceName": "Phone-A",
+            "exportedAt": 1700000000,
+            "manga": [{
+                "url": "https://example.invalid/series/demo",
+                "site": "generic:example.invalid",
+                "title": "Demo Series",
+                "coverUrl": null,
+                "latestChapterUrl": null,
+                "latestChapterName": null,
+                "bookmarked": true,
+                "chapters": [{
+                    "url": "https://example.invalid/series/demo/ch-1",
+                    "name": "Ch 1",
+                    "number": 1.0,
+                    "idx": 0,
+                    "read": true
+                }],
+                "history": {
+                    "chapterUrl": "https://example.invalid/series/demo/ch-1",
+                    "chapterName": "Ch 1",
+                    "scrollRatio": 0.5,
+                    "pageIndex": 3,
+                    "readAt": 1700000001
+                }
+            }]
+        }"#;
+        let bundle: SyncBundle =
+            serde_json::from_str(json).expect("allowlisted sync bundle must deserialize");
+        assert_eq!(bundle.version, 3, "version must match");
+        assert_eq!(bundle.manga.len(), 1, "manga item must parse");
+    }
+
+    #[test]
+    fn rejects_forbidden_extra_fields_on_sync_bundle() {
+        let forbidden_fields = ["recipe", "siteProfile", "cookie", "apiKey", "failureReport"];
+        for field in forbidden_fields {
+            let root_json = format!(
+                r#"{{"version":3,"deviceName":"A","exportedAt":1,"manga":[],"{field}":"secret"}}"#
+            );
+            assert!(
+                serde_json::from_str::<SyncBundle>(&root_json).is_err(),
+                "SyncBundle must reject forbidden root field `{field}`"
+            );
+
+            let nested_json = format!(
+                r#"{{"version":3,"deviceName":"A","exportedAt":1,"manga":[{{"url":"https://example.invalid/s/1","site":"generic:example.invalid","title":"T","coverUrl":null,"latestChapterUrl":null,"latestChapterName":null,"bookmarked":false,"chapters":[],"history":null,"{field}":"secret"}}]}}"#
+            );
+            assert!(
+                serde_json::from_str::<SyncBundle>(&nested_json).is_err(),
+                "SyncMangaPayload must reject forbidden nested field `{field}`"
+            );
+        }
+    }
 }

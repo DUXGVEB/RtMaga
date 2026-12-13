@@ -1,81 +1,112 @@
 name: Build APK
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-apk:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
 
-      - name: Setup Rust (Android ARM64)
+      - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
       - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '21'
 
-      - name: Install Android SDK, NDK and CMake
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
+      - name: Setup SDK and NDK
         run: |
           set -euo pipefail
-          ANDROID_SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="$(find "${ANDROID_SDK_ROOT}/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -r | head -n 1)"
-          (yes || true) | "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" --licenses >/dev/null
-          PLATFORM_PKG="$("${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" --list 2>/dev/null | tr -d ' \r' | cut -d'|' -f1 | grep -E '^platforms;android-[0-9]+(\.[0-9]+)?$' | sort -V | tail -n 1 || true)"
-          PLATFORM_PKG="${PLATFORM_PKG:-platforms;android-35}"
-          "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" \
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "${SDK_ROOT}/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -r | head -n1 || true)
+          if [ -z "${SDKMANAGER}" ]; then
+            echo "::error::sdkmanager not found under ${SDK_ROOT}/cmdline-tools"
+            exit 1
+          fi
+          (yes || true) | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null
+          PLATFORM_PKG=$("${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --list 2>/dev/null | grep -oE 'platforms;android-37(\.[0-9]+)?' | head -n1 || true)
+          PLATFORM_PKG="${PLATFORM_PKG:-platforms;android-37.0}"
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" \
             "platform-tools" \
             "${PLATFORM_PKG}" \
-            "build-tools;35.0.0" \
+            "build-tools;36.0.0" \
             "ndk;28.2.13676358" \
             "cmake;3.22.1"
-          NDK_DIR="${ANDROID_SDK_ROOT}/ndk/28.2.13676358"
-          echo "ANDROID_HOME=${ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+          NDK_DIR="${SDK_ROOT}/ndk/28.2.13676358"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: |
           set -euo pipefail
-          npm install
-          npm --prefix ui install
-
-      - name: Generate temporary Android signing key
-        run: |
-          set -euo pipefail
-          keytool -genkeypair -v \
-            -keystore src-tauri/gen/android/rtmaga-release.keystore \
-            -alias rtmaga \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass 123456 -keypass 123456 \
-            -dname "CN=RtMaga, OU=Dev, O=RtMaga, L=Hanoi, S=Hanoi, C=VN"
-          cat <<EOF > src-tauri/gen/android/release-signing.properties
-          storeFile=rtmaga-release.keystore
-          storePassword=123456
-          keyAlias=rtmaga
-          keyPassword=123456
-          EOF
+          npm ci
+          npm --prefix ui ci
 
       - name: Build ARM64 APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           chmod +x src-tauri/gen/android/gradlew
-          npx tauri android build --target aarch64 --apk --ci
+          mkdir -p apk-out
+          if [ -n "${KEYSTORE_BASE64}" ] && [ -n "${STORE_PASSWORD}" ] && [ -n "${KEY_ALIAS}" ] && [ -n "${KEY_PASSWORD}" ]; then
+            printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 -d > src-tauri/gen/android/rtmaga-release.keystore
+            test -s src-tauri/gen/android/rtmaga-release.keystore
+            chmod 600 src-tauri/gen/android/rtmaga-release.keystore
+            cat <<EOF > src-tauri/gen/android/release-signing.properties
+          storeFile=rtmaga-release.keystore
+          storePassword=${STORE_PASSWORD}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASSWORD}
+          EOF
+            chmod 600 src-tauri/gen/android/release-signing.properties
+            npx tauri android build --target aarch64 --apk --ci
+            cp src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk apk-out/
+          else
+            npx tauri android build --target aarch64 --debug --apk --ci
+            cp src-tauri/gen/android/app/build/outputs/apk/*/debug/*.apk apk-out/
+          fi
+          ls -lh apk-out/
 
-      - name: Upload APK Artifact
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: RtMaga-arm64-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk
+          path: apk-out/*.apk
+          if-no-files-found: error

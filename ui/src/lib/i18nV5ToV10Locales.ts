@@ -426,8 +426,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     errGroupUnsupportedFormat: "不支持的技术格式",
     errGroupNetwork: "网络与服务器问题",
 
-    errActionSignIn: "通过网站登录",
-    errActionOpeningLogin: "等待登录中...",
     errActionOpenBrowserReading: "在浏览器阅读模式中打开",
     errActionOpenOriginalSite: "打开原网站",
     errActionNetworkSettings: "网络与代理设置",
@@ -451,8 +449,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     errTechBrowserErrors: "浏览器执行错误",
     errTechEvidence: "检测信号与详情",
 
-    toastLoginSynced: "登录成功！已同步会话并正在重试...",
-    toastLoginExternalOpened: "已在外部浏览器中打开登录页。",
 
     accentColorTitle: "强调色",
     accentColorDesc: "分别为浅色与深色模式保存主题强调色",
@@ -474,8 +470,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     errGroupUnsupportedFormat: "非対応の技術形式",
     errGroupNetwork: "ネットワーク・サーバー障害",
 
-    errActionSignIn: "サイトでサインイン",
-    errActionOpeningLogin: "サインイン待機中...",
     errActionOpenBrowserReading: "ブラウザ閲覧モードで開く",
     errActionOpenOriginalSite: "元サイトを開く",
     errActionNetworkSettings: "ネットワーク・プロキシ設定",
@@ -499,8 +493,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     errTechBrowserErrors: "ブラウザ実行エラー",
     errTechEvidence: "検出シグナル・詳細",
 
-    toastLoginSynced: "サインイン完了！セッションを同期して再試行しています...",
-    toastLoginExternalOpened: "外部ブラウザでサインインページを開きました。",
 
     accentColorTitle: "アクセントカラー",
     accentColorDesc: "ライトモード・ダークモード別に配色を保存します",
@@ -522,8 +514,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     errGroupUnsupportedFormat: "Неподдерживаемый формат",
     errGroupNetwork: "Сетевая или серверная ошибка",
 
-    errActionSignIn: "Войти через сайт",
-    errActionOpeningLogin: "Ожидание входа...",
     errActionOpenBrowserReading: "Открыть в режиме браузера",
     errActionOpenOriginalSite: "Открыть оригинальный сайт",
     errActionNetworkSettings: "Настройки сети и прокси",
@@ -547,8 +537,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     errTechBrowserErrors: "Ошибки браузера",
     errTechEvidence: "Обнаруженные сигналы",
 
-    toastLoginSynced: "Вход выполнен! Сессия синхронизирована, повтор...",
-    toastLoginExternalOpened: "Страница входа открыта во внешнем браузере.",
 
     accentColorTitle: "Акцентный цвет",
     accentColorDesc: "Отдельные цвета для светлой и тёмной тем",
@@ -570,8 +558,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     errGroupUnsupportedFormat: "지원하지 않는 형식",
     errGroupNetwork: "네트워크 및 서버 문제",
 
-    errActionSignIn: "웹사이트로 로그인",
-    errActionOpeningLogin: "로그인 대기 중...",
     errActionOpenBrowserReading: "브라우저 읽기 모드로 열기",
     errActionOpenOriginalSite: "원본 웹사이트 열기",
     errActionNetworkSettings: "네트워크 및 프록시 설정",
@@ -595,8 +581,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     errTechBrowserErrors: "브라우저 실행 오류",
     errTechEvidence: "검사 신호 및 세부 정보",
 
-    toastLoginSynced: "로그인 완료! 세션을 동기화하고 다시 시도합니다...",
-    toastLoginExternalOpened: "외부 브라우저에서 로그인 페이지를 열었습니다.",
 
     accentColorTitle: "강조 색상",
     accentColorDesc: "라이트 모드와 다크 모드 색상을 각각 저장합니다",
@@ -618,8 +602,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     errGroupUnsupportedFormat: "รูปแบบทางเทคนิคที่ไม่รองรับ",
     errGroupNetwork: "ปัญหาเครือข่ายและเซิร์ฟเวอร์",
 
-    errActionSignIn: "เข้าสู่ระบบผ่านเว็บไซต์",
-    errActionOpeningLogin: "กำลังรอการเข้าสู่ระบบ...",
     errActionOpenBrowserReading: "เปิดในโหมดอ่านผ่านเบราว์เซอร์",
     errActionOpenOriginalSite: "เปิดเว็บไซต์ต้นฉบับ",
     errActionNetworkSettings: "ตั้งค่าเครือข่ายและพร็อกซี",
@@ -643,8 +625,6 @@ export const V6_EXTRA_LOCALES: Record<ExtraLocale, V6Dictionary> = {
     errTechBrowserErrors: "ข้อผิดพลาดของเบราว์เซอร์",
     errTechEvidence: "สัญญาณและรายละเอียดที่ตรวจสอบ",
 
-    toastLoginSynced: "เข้าสู่ระบบแล้ว! ซิงก์เซสชันสำเร็จ กำลังลองใหม่...",
-    toastLoginExternalOpened: "เปิดหน้าเข้าสู่ระบบในเบราว์เซอร์ภายนอกแล้ว",
 
     accentColorTitle: "สีเน้น",
     accentColorDesc: "บันทึกสีแยกกันสำหรับโหมดสว่างและโหมดมืด",
@@ -675,7 +655,7 @@ export const V7_EXTRA_LOCALES: Record<ExtraLocale, V7Dictionary> = {
     sourcesSearchEmpty: "已启用的书源未返回匹配结果。",
     sourcesAddModalTitle: "添加漫画书源",
     sourcesAddUrlLabel: "网站网址",
-    sourcesAddUrlPlaceholder: "https://example-comics.com",
+    sourcesAddUrlPlaceholder: "https://example.com",
     sourcesAddNameLabel: "自定义名称（可选）",
     sourcesAddNamePlaceholder: "自动从网站识别",
     sourcesSaveBtn: "保存",
@@ -819,7 +799,7 @@ export const V7_EXTRA_LOCALES: Record<ExtraLocale, V7Dictionary> = {
     sourcesSearchEmpty: "有効なソースから一致する結果が見つかりませんでした。",
     sourcesAddModalTitle: "マンガソースを追加",
     sourcesAddUrlLabel: "サイト URL",
-    sourcesAddUrlPlaceholder: "https://example-comics.com",
+    sourcesAddUrlPlaceholder: "https://example.com",
     sourcesAddNameLabel: "表示名（任意）",
     sourcesAddNamePlaceholder: "サイトから自動取得",
     sourcesSaveBtn: "保存",
@@ -963,7 +943,7 @@ export const V7_EXTRA_LOCALES: Record<ExtraLocale, V7Dictionary> = {
     sourcesSearchEmpty: "Включённые источники не вернули совпадений.",
     sourcesAddModalTitle: "Добавить источник манги",
     sourcesAddUrlLabel: "URL сайта",
-    sourcesAddUrlPlaceholder: "https://example-comics.com",
+    sourcesAddUrlPlaceholder: "https://example.com",
     sourcesAddNameLabel: "Название (необязательно)",
     sourcesAddNamePlaceholder: "Определить автоматически",
     sourcesSaveBtn: "Сохранить",
@@ -1107,7 +1087,7 @@ export const V7_EXTRA_LOCALES: Record<ExtraLocale, V7Dictionary> = {
     sourcesSearchEmpty: "활성화된 소스에서 일치하는 결과가 없습니다.",
     sourcesAddModalTitle: "만화 소스 추가",
     sourcesAddUrlLabel: "웹사이트 URL",
-    sourcesAddUrlPlaceholder: "https://example-comics.com",
+    sourcesAddUrlPlaceholder: "https://example.com",
     sourcesAddNameLabel: "사용자 지정 이름 (선택)",
     sourcesAddNamePlaceholder: "웹사이트에서 자동 감지",
     sourcesSaveBtn: "저장",
@@ -1251,7 +1231,7 @@ export const V7_EXTRA_LOCALES: Record<ExtraLocale, V7Dictionary> = {
     sourcesSearchEmpty: "ไม่พบผลลัพธ์จากแหล่งที่เปิดใช้งาน",
     sourcesAddModalTitle: "เพิ่มแหล่งมังงะ",
     sourcesAddUrlLabel: "URL เว็บไซต์",
-    sourcesAddUrlPlaceholder: "https://example-comics.com",
+    sourcesAddUrlPlaceholder: "https://example.com",
     sourcesAddNameLabel: "ชื่อกำหนดเอง (ไม่บังคับ)",
     sourcesAddNamePlaceholder: "ตรวจจับอัตโนมัติจากเว็บไซต์",
     sourcesSaveBtn: "บันทึก",

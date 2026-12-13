@@ -3214,7 +3214,9 @@ dependencies = [
  "chardetng",
  "dashmap",
  "encoding_rs",
+ "flate2",
  "image",
+ "quick-xml",
  "regex",
  "reqwest 0.12.28",
  "scraper",
@@ -4799,10 +4801,12 @@ dependencies = [
 name = "rtmaga"
 version = "4.1.2-beta.4"
 dependencies = [
+ "aes 0.8.4",
  "async-trait",
  "base64 0.22.1",
  "boa_engine",
  "bytes",
+ "cbc",
  "crc32fast",
  "dashmap",
  "flate2",
@@ -4823,6 +4827,7 @@ dependencies = [
  "rars",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "rmp-serde",
  "serde",
  "serde_json",

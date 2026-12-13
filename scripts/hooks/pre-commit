@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+node scripts/r1-guard.mjs --mode diff --staged --enforce
+
+if [ -f ".agents/skills/git-publishing-guard/scripts/git-guard.ps1" ] && command -v powershell.exe >/dev/null 2>&1; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".agents/skills/git-publishing-guard/scripts/git-guard.ps1" -Mode pre-commit
+fi

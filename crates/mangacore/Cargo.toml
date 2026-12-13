@@ -18,6 +18,7 @@ chardetng.workspace = true
 dashmap.workspace = true
 encoding_rs.workspace = true
 image.workspace = true
+quick-xml.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 scraper.workspace = true
@@ -29,6 +30,9 @@ tokio.workspace = true
 tracing.workspace = true
 unicode-normalization.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
 
 [lints]
 workspace = true

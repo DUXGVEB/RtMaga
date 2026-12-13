@@ -194,36 +194,9 @@ pub(crate) async fn add_saved_source(
         });
     }
     let http = state.registry.http();
-    let mut outcome = detect_site_structure(http, raw_url)
+    let outcome = detect_site_structure(http, raw_url)
         .await
         .map_err(AppError::from)?;
-
-    // Automatic TruyenQQ mirror discovery: if the entered TruyenQQ mirror is unreachable or
-    // blocked (e.g. `truyenqq.com.vn`), probe active TruyenQQ mirrors before saving.
-    if outcome.reachability != mangacore::SiteReachability::Reachable
-        && outcome
-            .base_url
-            .host_str()
-            .is_some_and(mangacore::is_truyenqq_host)
-    {
-        let entered_host = outcome
-            .base_url
-            .host_str()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        for &mirror in mangacore::TRUYENQQ_MIRROR_URLS {
-            if let Ok(parsed_m) = Url::parse(mirror)
-                && parsed_m
-                    .host_str()
-                    .is_some_and(|mh| !mh.eq_ignore_ascii_case(&entered_host))
-                && let Ok(candidate) = detect_site_structure(http, mirror).await
-                && candidate.reachability == mangacore::SiteReachability::Reachable
-            {
-                outcome = candidate;
-                break;
-            }
-        }
-    }
 
     let max_mb = state.current_settings().await.cache.max_mb;
 
@@ -1248,12 +1221,7 @@ fn map_saved_source_view(row: SavedSourceRow, proxy_key: &[u8; 32]) -> SavedSour
 fn build_source_key(_kind: CmsKind, _parser_ref: Option<&str>, base_url: &Url) -> String {
     let bare = base_url
         .host_str()
-        .unwrap_or("unknown")
-        .trim_start_matches("www.")
-        .to_ascii_lowercase();
-    if let Some(family) = mangacore::source::mirror_family_key(&bare) {
-        return family.to_owned();
-    }
+        .map_or_else(|| "unknown".to_owned(), mangacore::normalize_host_key);
     format!("host:{bare}")
 }
 

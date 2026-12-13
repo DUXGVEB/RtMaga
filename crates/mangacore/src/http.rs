@@ -12,8 +12,8 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use reqwest::cookie::{CookieStore as _, Jar};
 use reqwest::header::{
-    ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, REFERER,
-    RETRY_AFTER, USER_AGENT,
+    ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, CONTENT_TYPE, COOKIE, ETAG, HeaderMap, HeaderName,
+    HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, REFERER, RETRY_AFTER, USER_AGENT,
 };
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,15 @@ use url::Url;
 use crate::diagnostics::SourceErrorCode;
 use crate::doh::{DohConfig, DohResolver};
 use crate::error::{ClassifiedFailureDetail, ScrapeError};
+use crate::network_foundation::{
+    CacheTtlClass, ClearanceStore, ConditionalFetchOutcome, HttpValidatorEntry,
+    InMemoryValidatorStore, RobotsDirectives, hash_url_key, parse_cache_control, parse_robots_txt,
+};
 use crate::resolver::{ImageValidationError, inspect_image_bytes};
-use crate::throttle::{BandwidthLimiter, DEFAULT_MAX_CONCURRENT_PER_HOST, HostConcurrencyLimiter};
+use crate::throttle::{
+    BandwidthLimiter, DEFAULT_MAX_CONCURRENT_PER_HOST, DEFAULT_MIN_DOMAIN_INTERVAL_MS,
+    HostConcurrencyLimiter, HostRateLimiter,
+};
 
 /// Realistic desktop browser User-Agent used for page and image requests.
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
@@ -406,6 +413,13 @@ pub struct HttpPolicy {
     pub doh: DohConfig,
     /// Global aggregate download speed limit in KiB/s (`0` = unlimited).
     pub speed_limit_kbps: u32,
+    /// Permit loopback/private/link-local hosts in test and debug builds only (UP1.9).
+    /// Always forced `false` in release builds to preserve strict SSRF protection.
+    pub allow_local_sources: bool,
+    /// Optional per-domain minimum inter-request spacing in milliseconds.
+    /// Defaults to `500 ms` (max 2 req/s) for public hosts; `None` disables pacing on local mocks
+    /// unless explicitly configured.
+    pub min_domain_interval_ms: Option<u64>,
 }
 
 impl Default for HttpPolicy {
@@ -417,6 +431,8 @@ impl Default for HttpPolicy {
             proxy: ProxyConfig::default(),
             doh: DohConfig::default(),
             speed_limit_kbps: 0,
+            allow_local_sources: false,
+            min_domain_interval_ms: None,
         }
     }
 }
@@ -464,17 +480,13 @@ pub enum RequestPriority {
     Background,
 }
 
-/// Controls whether [`HttpClient::fetch_image_with_headers`] validates image magic bytes
-/// immediately on download or defers validation until after XOR unmasking.
+/// Controls binary validation for [`HttpClient::fetch_image_with_headers`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum ImageValidationMode {
     /// Validate image MIME type and binary magic-byte headers immediately during HTTP read.
     #[default]
     StrictMagicBytes,
-    /// Defer binary magic-byte inspection because the payload is XOR-masked and will be unmasked
-    /// and validated via [`inspect_image_bytes`] immediately afterward.
-    DeferredForDescramble,
 }
 
 /// Per-call tuning options for [`HttpClient::fetch_image_with_options`].
@@ -903,6 +915,9 @@ struct HttpClientInner {
     timeout: Duration,
     nav_limiter: HostConcurrencyLimiter,
     img_limiter: HostConcurrencyLimiter,
+    rate_limiter: HostRateLimiter,
+    validators: InMemoryValidatorStore,
+    clearances: ClearanceStore,
     host_cooldowns: DashMap<String, Instant>,
     host_429_until: DashMap<String, Instant>,
     host_429_nav_gates: DashMap<String, Arc<Semaphore>>,
@@ -916,6 +931,13 @@ struct HttpClientInner {
     limiter: BandwidthLimiter,
     inflight_html: InFlightMap<FetchedPage>,
     inflight_bytes: InFlightMap<FetchedBytes>,
+    local_access: LocalSourceAccess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalSourceAccess {
+    PublicOnly,
+    AllowLocal,
 }
 
 struct ForegroundGuard {
@@ -960,11 +982,17 @@ impl HttpClient {
     pub fn with_policy(policy: HttpPolicy) -> Result<Self, ScrapeError> {
         let jar = Arc::new(Jar::default());
         let clean_doh = policy.doh.sanitized();
+        let local_access = if cfg!(debug_assertions) && policy.allow_local_sources {
+            LocalSourceAccess::AllowLocal
+        } else {
+            LocalSourceAccess::PublicOnly
+        };
         let direct_client = match build_direct_client(
             &policy.user_agent,
             policy.timeout,
             Arc::clone(&jar),
             &clean_doh,
+            local_access,
         ) {
             Ok(client) => Ok(client),
             Err(ScrapeError::Proxy(reason)) => {
@@ -980,6 +1008,7 @@ impl HttpClient {
             Arc::clone(&jar),
             &clean_doh,
             HttpProtocol::Http1Only,
+            local_access,
         ) {
             Ok(client) => Ok(client),
             Err(ScrapeError::Proxy(reason)) => Err(reason),
@@ -988,6 +1017,13 @@ impl HttpClient {
 
         let nav_cap = policy.max_conn_per_host.max(1);
         let img_cap = nav_cap.min(DEFAULT_MAX_CONCURRENT_PER_HOST);
+        let default_interval_ms = policy.min_domain_interval_ms.unwrap_or_else(|| {
+            if local_access == LocalSourceAccess::AllowLocal {
+                0
+            } else {
+                DEFAULT_MIN_DOMAIN_INTERVAL_MS
+            }
+        });
 
         Ok(Self {
             inner: Arc::new(HttpClientInner {
@@ -1000,6 +1036,9 @@ impl HttpClient {
                 timeout: policy.timeout,
                 nav_limiter: HostConcurrencyLimiter::new(nav_cap),
                 img_limiter: HostConcurrencyLimiter::new(img_cap),
+                rate_limiter: HostRateLimiter::new(Duration::from_millis(default_interval_ms)),
+                validators: InMemoryValidatorStore::default(),
+                clearances: ClearanceStore::new(),
                 host_cooldowns: DashMap::new(),
                 host_429_until: DashMap::new(),
                 host_429_nav_gates: DashMap::new(),
@@ -1013,6 +1052,7 @@ impl HttpClient {
                 limiter: BandwidthLimiter::new(policy.speed_limit_kbps),
                 inflight_html: DashMap::new(),
                 inflight_bytes: DashMap::new(),
+                local_access,
             }),
             default_priority: RequestPriority::Foreground,
             cancel: None,
@@ -1109,6 +1149,7 @@ impl HttpClient {
             self.inner.timeout,
             Arc::clone(&self.inner.jar),
             &clean,
+            self.inner.local_access,
         ) {
             Ok(next_client) => {
                 debug!(
@@ -1130,6 +1171,7 @@ impl HttpClient {
             Arc::clone(&self.inner.jar),
             &clean,
             HttpProtocol::Http1Only,
+            self.inner.local_access,
         ) {
             Ok(next_client) => Ok(next_client),
             Err(err) => Err(err.to_string()),
@@ -1303,6 +1345,7 @@ impl HttpClient {
             None,
             Some(proxy),
             None,
+            LocalSourceAccess::PublicOnly,
         )
         .map_err(|e| ScrapeError::Proxy(redact_secrets(&e.to_string(), endpoint)))?;
 
@@ -1397,7 +1440,7 @@ impl HttpClient {
         form: &[(&str, &str)],
         referer: Option<&Url>,
     ) -> Result<FetchedPage, ScrapeError> {
-        validate_public_http_url(url)?;
+        self.validate_target_url(url)?;
         race_cancel(self.cancel.as_ref(), async {
             let _permit = self.acquire_host_permit(url).await;
             let ctx = self.fetch_ctx();
@@ -1440,6 +1483,287 @@ impl HttpClient {
         .await
     }
 
+    /// Fetches an HTML page with UP11 conditional-GET validation (`If-None-Match`,
+    /// `If-Modified-Since`, HTTP `304 Not Modified` body reuse, and `Cache-Control: max-age` TTL).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError`] on SSRF block, proxy failure, rate limit, HTTP status, or transport error.
+    pub async fn fetch_html_conditional(
+        &self,
+        url: &Url,
+        ttl_class: CacheTtlClass,
+    ) -> Result<ConditionalFetchOutcome, ScrapeError> {
+        self.validate_target_url(url)?;
+        let now_unix = current_unix_secs_i64();
+        let cached = self.inner.validators.get(url);
+
+        if let Some(ref entry) = cached
+            && ttl_class.default_ttl_secs() > 0
+            && entry.is_fresh_at(now_unix)
+        {
+            return Ok(ConditionalFetchOutcome {
+                page: entry.page.clone(),
+                served_from_cache: true,
+                revalidated_304: false,
+                etag: entry.etag.clone(),
+                last_modified: entry.last_modified.clone(),
+                max_age_secs: entry.cache_max_age_secs,
+            });
+        }
+
+        let _permit = self
+            .acquire_host_permit_with_priority(url, self.default_priority)
+            .await;
+        let client = self.direct_client()?;
+        let empty = BTreeMap::new();
+        let mut headers = resolve_request_headers(url, None, &empty, &self.inner.user_agent);
+        if let Some(cookie) = self.clearance_for_url(url)
+            && let Ok(val) = HeaderValue::from_str(&cookie)
+        {
+            headers.insert(COOKIE, val);
+        }
+        headers.insert(
+            ACCEPT,
+            HeaderValue::from_static(
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            ),
+        );
+        if let Some(ref entry) = cached {
+            if let Some(ref etag) = entry.etag
+                && let Ok(val) = HeaderValue::from_str(etag)
+            {
+                headers.insert(IF_NONE_MATCH, val);
+            }
+            if let Some(ref lm) = entry.last_modified
+                && let Ok(val) = HeaderValue::from_str(lm)
+            {
+                headers.insert(IF_MODIFIED_SINCE, val);
+            }
+        }
+
+        let resp = client
+            .get(url.as_str())
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| map_transport_err(e, None, url, self.inner.timeout.as_secs()))?;
+        let status = resp.status();
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let last_modified = resp
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let (max_age_secs, no_store) = resp
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .map_or((None, false), parse_cache_control);
+
+        if status == StatusCode::NOT_MODIFIED
+            && let Some(prev) = cached
+        {
+            let refreshed = self
+                .inner
+                .validators
+                .mark_revalidated(
+                    url,
+                    now_unix,
+                    etag.clone(),
+                    last_modified.clone(),
+                    max_age_secs,
+                )
+                .unwrap_or(prev);
+            return Ok(ConditionalFetchOutcome {
+                page: refreshed.page,
+                served_from_cache: false,
+                revalidated_304: true,
+                etag: refreshed.etag,
+                last_modified: refreshed.last_modified,
+                max_age_secs: refreshed.cache_max_age_secs,
+            });
+        }
+
+        let retry_after = parse_retry_after_secs(resp.headers());
+        let raw_ct = extract_raw_content_type(resp.headers());
+        let link_headers = extract_link_headers(resp.headers());
+        let content_type = extract_media_type(resp.headers());
+        let final_url = resp.url().clone();
+        let raw_bytes = read_bounded_bytes(
+            resp,
+            MAX_HTML_BYTES,
+            &final_url,
+            &self.inner.limiter,
+            None,
+            self.inner.timeout.as_secs(),
+        )
+        .await?;
+        let response_bytes = raw_bytes.len();
+        let decoded =
+            crate::encoding::decode_html_bytes(&raw_bytes, raw_ct.as_deref(), final_url.host_str());
+        let body = decoded.text;
+
+        if looks_like_challenge(status, &body) {
+            let host = final_url.host_str().unwrap_or("unknown").to_owned();
+            return Err(ScrapeError::Blocked {
+                host,
+                url: final_url,
+            });
+        }
+        if !status.is_success() {
+            let sess = session_state_for(&self.inner.session_domains, &final_url);
+            return Err(map_http_status_err(
+                status,
+                &final_url,
+                retry_after,
+                &body,
+                sess,
+            ));
+        }
+
+        let page = FetchedPage {
+            final_url,
+            html: body,
+            status: status.as_u16(),
+            content_type,
+            response_bytes,
+            link_headers,
+            detected_encoding: Some(decoded.encoding_label.to_owned()),
+        };
+
+        if !no_store && ttl_class.default_ttl_secs() > 0 {
+            self.inner.validators.put(HttpValidatorEntry {
+                url_hash: hash_url_key(url),
+                etag: etag.clone(),
+                last_modified: last_modified.clone(),
+                fetched_at: now_unix,
+                cache_max_age_secs: max_age_secs,
+                ttl_class,
+                page: page.clone(),
+            });
+        }
+
+        Ok(ConditionalFetchOutcome {
+            page,
+            served_from_cache: false,
+            revalidated_304: false,
+            etag,
+            last_modified,
+            max_age_secs,
+        })
+    }
+
+    /// Fetches a URL and returns `(status_code, final_url, decoded_body)` regardless of 4xx status,
+    /// used strictly for UP2.6 soft-404 nonexistent-path baseline probing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError`] on SSRF block or transport failure.
+    pub async fn fetch_html_raw_status(
+        &self,
+        url: &Url,
+    ) -> Result<(u16, Url, String), ScrapeError> {
+        self.validate_target_url(url)?;
+        let _permit = self
+            .acquire_host_permit_with_priority(url, RequestPriority::Background)
+            .await;
+        let client = self.direct_client()?;
+        let empty = BTreeMap::new();
+        let headers = resolve_request_headers(url, None, &empty, &self.inner.user_agent);
+        let resp = client
+            .get(url.as_str())
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| map_transport_err(e, None, url, self.inner.timeout.as_secs()))?;
+        let status = resp.status().as_u16();
+        let raw_ct = extract_raw_content_type(resp.headers());
+        let final_url = resp.url().clone();
+        let raw_bytes = read_bounded_bytes(
+            resp,
+            256 * 1024,
+            &final_url,
+            &self.inner.limiter,
+            None,
+            self.inner.timeout.as_secs(),
+        )
+        .await?;
+        let decoded =
+            crate::encoding::decode_html_bytes(&raw_bytes, raw_ct.as_deref(), final_url.host_str());
+        Ok((status, final_url, decoded.text))
+    }
+
+    /// Fetches `/robots.txt` for `origin`, parses sitemaps & `Crawl-delay`, and applies any
+    /// discovered `Crawl-delay` to the per-domain time-based rate limiter (11.1.2).
+    pub async fn fetch_robots_txt(&self, origin: &Url) -> RobotsDirectives {
+        let Ok(robots_url) = origin.join("/robots.txt") else {
+            return RobotsDirectives::default();
+        };
+        let Ok(outcome) = self
+            .fetch_html_conditional(&robots_url, CacheTtlClass::StaticAsset)
+            .await
+        else {
+            return RobotsDirectives::default();
+        };
+        let directives = parse_robots_txt(origin, &outcome.page.html);
+        if let Some(delay_secs) = directives.crawl_delay_secs
+            && let Some(host) = origin.host_str()
+        {
+            self.inner
+                .rate_limiter
+                .set_crawl_delay(host, Duration::from_secs_f32(delay_secs));
+        }
+        directives
+    }
+
+    /// Records a manual-verification clearance cookie in RAM bound strictly to `(domain, ua)` (A4, B3).
+    pub fn set_clearance(
+        &self,
+        domain: &str,
+        user_agent: &str,
+        cookie_header: &str,
+        ttl: Duration,
+    ) {
+        self.inner
+            .clearances
+            .set(domain, user_agent, cookie_header, ttl);
+    }
+
+    /// Returns the active clearance cookie for `url` ONLY when the client's User-Agent matches.
+    #[must_use]
+    pub fn clearance_for_url(&self, url: &Url) -> Option<String> {
+        let host = url.host_str()?;
+        self.inner.clearances.get_for(host, &self.inner.user_agent)
+    }
+
+    /// Clears in-memory clearances and HTTP validators (for `forget_learned_data`).
+    pub fn clear_learned_http_state(&self, domain: Option<&str>) {
+        self.inner.clearances.clear(domain);
+        match domain {
+            Some(d) => self.inner.validators.clear_domain(d),
+            None => self.inner.validators.clear(),
+        }
+    }
+
+    /// Overrides the per-domain minimum request interval (e.g. from `robots.txt` `Crawl-delay`).
+    pub fn set_domain_crawl_delay(&self, host: &str, delay: Duration) {
+        self.inner.rate_limiter.set_crawl_delay(host, delay);
+    }
+
+    /// Forces the cached UP11 validator entry for `url` to be treated as stale on the next fetch
+    /// while preserving `ETag` / `Last-Modified` for conditional 304 revalidation (test helper).
+    pub fn expire_validator_for_revalidation(&self, url: &Url) {
+        if let Some(mut entry) = self.inner.validators.get(url) {
+            entry.fetched_at = 0;
+            self.inner.validators.put(entry);
+        }
+    }
+
     /// Fetches an HTML page using this client's default [`RequestPriority`] while enforcing
     /// per-host concurrency limits, proxy routing, SSRF checks, and anti-bot challenge detection.
     ///
@@ -1479,7 +1803,7 @@ impl HttpClient {
         url: &Url,
         priority: RequestPriority,
     ) -> Result<FetchedPage, ScrapeError> {
-        validate_public_http_url(url)?;
+        self.validate_target_url(url)?;
         let empty = BTreeMap::new();
         let key = canonical_inflight_key("html", url, None, &empty);
         dedup_inflight(&self.inner.inflight_html, key, self.cancel.as_ref(), || {
@@ -1493,7 +1817,7 @@ impl HttpClient {
         url: &Url,
         priority: RequestPriority,
     ) -> Result<FetchedPage, ScrapeError> {
-        validate_public_http_url(url)?;
+        self.validate_target_url(url)?;
         let _permit = self.acquire_host_permit_with_priority(url, priority).await;
         let ctx = self.fetch_ctx();
 
@@ -1564,7 +1888,7 @@ impl HttpClient {
         user_agent_override: Option<&str>,
         priority: RequestPriority,
     ) -> Result<FetchedPage, ScrapeError> {
-        validate_public_http_url(url)?;
+        self.validate_target_url(url)?;
         let mut extra = BTreeMap::new();
         if let Some(ua) = user_agent_override {
             extra.insert("User-Agent".to_owned(), ua.to_owned());
@@ -1583,7 +1907,7 @@ impl HttpClient {
         user_agent_override: Option<&str>,
         priority: RequestPriority,
     ) -> Result<FetchedPage, ScrapeError> {
-        validate_public_http_url(url)?;
+        self.validate_target_url(url)?;
         let _permit = self.acquire_host_permit_with_priority(url, priority).await;
         let ctx = self.fetch_ctx();
 
@@ -1689,7 +2013,7 @@ impl HttpClient {
         headers: &[(&str, &str)],
         service: &'static str,
     ) -> Result<FetchedPage, ScrapeError> {
-        validate_public_http_url(url)?;
+        self.validate_target_url(url)?;
         let header_map = headers_slice_to_map(headers);
         let key = canonical_inflight_key("text", url, None, &header_map);
         dedup_inflight(&self.inner.inflight_html, key, self.cancel.as_ref(), || {
@@ -1713,7 +2037,8 @@ impl HttpClient {
             let proxy_client = match self.client_for_proxy(&endpoint) {
                 Ok(c) => c,
                 Err(err) if allow_fallback => {
-                    warn!(%err, "proxy unavailable for custom-header request; falling back to direct mode");
+                    let safe_err = crate::diagnostics::redact_error_for_log(&err);
+                    warn!(err = %safe_err, "proxy unavailable for custom-header request; falling back to direct mode");
                     return self
                         .with_direct_http1_fallback(|c| async move {
                             fetch_text_headers_with_client(&c, url, headers, service, None, ctx)
@@ -1735,7 +2060,8 @@ impl HttpClient {
             {
                 Ok(page) => return Ok(page),
                 Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
-                    warn!(%err, "proxied custom-header request failed; falling back to direct mode");
+                    let safe_err = crate::diagnostics::redact_error_for_log(&err);
+                    warn!(err = %safe_err, "proxied custom-header request failed; falling back to direct mode");
                     return self
                         .with_direct_http1_fallback(|c| async move {
                             fetch_text_headers_with_client(&c, url, headers, service, None, ctx)
@@ -1765,7 +2091,7 @@ impl HttpClient {
         headers: &[(&str, &str)],
         service: &'static str,
     ) -> Result<FetchedBytes, ScrapeError> {
-        validate_public_http_url(url)?;
+        self.validate_target_url(url)?;
         let header_map = headers_slice_to_map(headers);
         let key = canonical_inflight_key("api_bytes", url, None, &header_map);
         dedup_inflight(
@@ -1866,7 +2192,7 @@ impl HttpClient {
         referer: Option<&Url>,
         options: ImageFetchOptions,
     ) -> Result<FetchedBytes, ScrapeError> {
-        validate_public_http_url(url)?;
+        self.validate_target_url(url)?;
         let empty = BTreeMap::new();
         let key = canonical_inflight_key("img_strict", url, referer, &empty);
         dedup_inflight(
@@ -1935,10 +2261,7 @@ impl HttpClient {
         .await
     }
 
-    /// Downloads image bytes with explicit custom HTTP headers and an [`ImageValidationMode`].
-    ///
-    /// Use [`ImageValidationMode::DeferredForDescramble`] ONLY when the payload is XOR-masked and
-    /// will be unmasked and validated via [`inspect_image_bytes`] immediately after download.
+    /// Downloads image bytes with explicit custom HTTP headers and strict magic-byte validation.
     ///
     /// # Errors
     ///
@@ -1955,10 +2278,9 @@ impl HttpClient {
         if headers.is_empty() && validation == ImageValidationMode::StrictMagicBytes {
             return self.fetch_image_with_options(url, referer, options).await;
         }
-        validate_public_http_url(url)?;
+        self.validate_target_url(url)?;
         let kind = match validation {
             ImageValidationMode::StrictMagicBytes => "img_strict",
-            ImageValidationMode::DeferredForDescramble => "img_deferred",
         };
         let key = canonical_inflight_key(kind, url, referer, headers);
         dedup_inflight(
@@ -1988,7 +2310,8 @@ impl HttpClient {
             let proxy_client = match self.client_for_proxy(&endpoint) {
                 Ok(c) => c,
                 Err(err) if allow_fallback => {
-                    warn!(%err, "proxy unavailable for custom-header image; falling back to direct mode");
+                    let safe_err = crate::diagnostics::redact_error_for_log(&err);
+                    warn!(err = %safe_err, "proxy unavailable for custom-header image; falling back to direct mode");
                     return self
                         .with_direct_http1_fallback(|c| async move {
                             fetch_image_headers_with_client(
@@ -2015,7 +2338,8 @@ impl HttpClient {
             {
                 Ok(bytes) => return Ok(bytes),
                 Err(err) if allow_fallback && is_proxy_fallback_eligible(&err) => {
-                    warn!(%err, "proxied custom-header image fetch failed; falling back to direct mode");
+                    let safe_err = crate::diagnostics::redact_error_for_log(&err);
+                    warn!(err = %safe_err, "proxied custom-header image fetch failed; falling back to direct mode");
                     return self
                         .with_direct_http1_fallback(|c| async move {
                             fetch_image_headers_with_client(
@@ -2051,7 +2375,7 @@ impl HttpClient {
         referer: Option<&Url>,
         max_bytes: usize,
     ) -> Result<Vec<u8>, ScrapeError> {
-        validate_public_http_url(url)?;
+        self.validate_target_url(url)?;
         race_cancel(self.cancel.as_ref(), async {
             let cap = max_bytes.clamp(1024, 256 * 1024);
             let _permit = self.acquire_img_permit(url).await;
@@ -2126,6 +2450,10 @@ impl HttpClient {
         }
     }
 
+    fn validate_target_url(&self, url: &Url) -> Result<(), ScrapeError> {
+        validate_http_url_for_access(url, self.inner.local_access)
+    }
+
     fn client_for_proxy(&self, endpoint: &ProxyEndpoint) -> Result<Client, ScrapeError> {
         endpoint.validate()?;
         let key = endpoint.cache_key();
@@ -2139,6 +2467,7 @@ impl HttpClient {
             Some(Arc::clone(&self.inner.jar)),
             Some(proxy),
             None,
+            self.inner.local_access,
         )
         .map_err(|e| ScrapeError::Proxy(redact_secrets(&e.to_string(), endpoint)))?;
         self.inner.proxy_clients.insert(key, client.clone());
@@ -2231,6 +2560,7 @@ impl HttpClient {
         };
 
         let permit = self.inner.nav_limiter.acquire(&host).await;
+        self.inner.rate_limiter.wait_turn(&host, priority).await;
         wait_for_host_cooldown(&self.inner.host_cooldowns, url).await;
         PermitBundle {
             _fg: fg_guard,
@@ -2394,6 +2724,14 @@ pub fn resolve_request_headers(
 enum SessionCookieState {
     Present,
     Absent,
+}
+
+fn current_unix_secs_i64() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    i64::try_from(secs).unwrap_or(i64::MAX)
 }
 
 fn has_recorded_session(session_domains: &DashMap<String, usize>, url: &Url) -> bool {
@@ -2665,8 +3003,16 @@ fn build_direct_client(
     timeout: Duration,
     jar: Arc<Jar>,
     doh: &DohConfig,
+    local_access: LocalSourceAccess,
 ) -> Result<Client, ScrapeError> {
-    build_direct_client_with_protocol(user_agent, timeout, jar, doh, HttpProtocol::Auto)
+    build_direct_client_with_protocol(
+        user_agent,
+        timeout,
+        jar,
+        doh,
+        HttpProtocol::Auto,
+        local_access,
+    )
 }
 
 fn build_direct_client_with_protocol(
@@ -2675,6 +3021,7 @@ fn build_direct_client_with_protocol(
     jar: Arc<Jar>,
     doh: &DohConfig,
     protocol: HttpProtocol,
+    local_access: LocalSourceAccess,
 ) -> Result<Client, ScrapeError> {
     let resolver: Option<Arc<DohResolver>> = if doh.enabled {
         let fallback = if doh.allow_system_fallback {
@@ -2701,7 +3048,15 @@ fn build_direct_client_with_protocol(
         None
     };
 
-    build_reqwest_client_with_protocol(user_agent, timeout, Some(jar), None, resolver, protocol)
+    build_reqwest_client_with_protocol(
+        user_agent,
+        timeout,
+        Some(jar),
+        None,
+        resolver,
+        protocol,
+        local_access,
+    )
 }
 
 fn build_reqwest_client(
@@ -2710,6 +3065,7 @@ fn build_reqwest_client(
     jar: Option<Arc<Jar>>,
     proxy: Option<reqwest::Proxy>,
     dns_resolver: Option<Arc<DohResolver>>,
+    local_access: LocalSourceAccess,
 ) -> Result<Client, ScrapeError> {
     build_reqwest_client_with_protocol(
         user_agent,
@@ -2718,6 +3074,7 @@ fn build_reqwest_client(
         proxy,
         dns_resolver,
         HttpProtocol::Auto,
+        local_access,
     )
 }
 
@@ -2728,6 +3085,7 @@ fn build_reqwest_client_with_protocol(
     proxy: Option<reqwest::Proxy>,
     dns_resolver: Option<Arc<DohResolver>>,
     protocol: HttpProtocol,
+    local_access: LocalSourceAccess,
 ) -> Result<Client, ScrapeError> {
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -2743,11 +3101,11 @@ fn build_reqwest_client_with_protocol(
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(90))
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
             }
-            if let Err(err) = validate_public_http_url(attempt.url()) {
+            if let Err(err) = validate_http_url_for_access(attempt.url(), local_access) {
                 return attempt.error(err);
             }
             attempt.follow()
@@ -2841,7 +3199,12 @@ async fn fetch_html_with_client(
                 }
 
                 if status.is_success() {
-                    debug!(%final_url, len = response_bytes, proxied = proxy_ep.is_some(), "fetched html page");
+                    debug!(
+                        domain = %crate::diagnostics::log_domain(&final_url),
+                        len = response_bytes,
+                        proxied = proxy_ep.is_some(),
+                        "fetched html page"
+                    );
                     return Ok(FetchedPage {
                         final_url,
                         html: body,
@@ -3080,7 +3443,12 @@ async fn fetch_json_with_client(
                 let body = String::from_utf8_lossy(&raw_bytes).into_owned();
 
                 if status.is_success() {
-                    debug!(%final_url, len = response_bytes, service, "fetched json api response");
+                    debug!(
+                        domain = %crate::diagnostics::log_domain(&final_url),
+                        len = response_bytes,
+                        service,
+                        "fetched json api response"
+                    );
                     return Ok(FetchedPage {
                         final_url,
                         html: body,
@@ -3560,14 +3928,14 @@ async fn fetch_api_bytes_with_client(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "mirrors fetch_image_with_client with explicit custom headers and XOR pre-validation toggle"
+    reason = "mirrors fetch_image_with_client with explicit custom headers"
 )]
 async fn fetch_image_headers_with_client(
     client: &Client,
     url: &Url,
     referer: Option<&Url>,
     headers: &BTreeMap<String, String>,
-    validation: ImageValidationMode,
+    _validation: ImageValidationMode,
     proxy_ep: Option<&ProxyEndpoint>,
     ctx: FetchCtx<'_>,
     options: ImageFetchOptions,
@@ -3606,10 +3974,9 @@ async fn fetch_image_headers_with_client(
                 let retry_after = parse_retry_after_secs(response.headers());
                 let final_url = response.url().clone();
                 if status.is_success() {
-                    let result = read_image_response_with_mode(
+                    let result = read_and_validate_image(
                         response,
                         url,
-                        validation,
                         ctx.limiter,
                         proxy_ep,
                         effective_timeout_secs,
@@ -3662,40 +4029,6 @@ async fn fetch_image_headers_with_client(
         status: 500,
         url: url.clone(),
     }))
-}
-
-async fn read_image_response_with_mode(
-    response: reqwest::Response,
-    url: &Url,
-    validation: ImageValidationMode,
-    limiter: &BandwidthLimiter,
-    proxy_ep: Option<&ProxyEndpoint>,
-    timeout_secs: u64,
-) -> Result<FetchedBytes, ScrapeError> {
-    if validation == ImageValidationMode::StrictMagicBytes {
-        return read_and_validate_image(response, url, limiter, proxy_ep, timeout_secs).await;
-    }
-    let content_type = extract_image_content_type(response.headers(), url);
-    let ct_lower = content_type.to_ascii_lowercase();
-    if ct_lower.starts_with("text/html") || ct_lower.starts_with("application/xhtml") {
-        return Err(ScrapeError::InvalidImageFormat {
-            url: url.clone(),
-            detail: format!("non-image MIME type '{content_type}'"),
-        });
-    }
-    read_bounded_bytes(
-        response,
-        MAX_IMAGE_BYTES,
-        url,
-        limiter,
-        proxy_ep,
-        timeout_secs,
-    )
-    .await
-    .map(|bytes| FetchedBytes {
-        bytes,
-        content_type,
-    })
 }
 
 fn is_retryable_image_body_err(err: &ScrapeError) -> bool {
@@ -4097,6 +4430,19 @@ fn is_tracking_query_key(raw_key: &str) -> bool {
         lower
     };
     normalized.starts_with("utm_") || normalized == "fbclid" || normalized == "gclid"
+}
+
+fn validate_http_url_for_access(url: &Url, access: LocalSourceAccess) -> Result<(), ScrapeError> {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(ScrapeError::DisallowedHost(url.scheme().to_owned()));
+    }
+    if url.host_str().is_none() {
+        return Err(ScrapeError::InvalidUrl("missing host".to_owned()));
+    }
+    match access {
+        LocalSourceAccess::PublicOnly => validate_public_http_url(url),
+        LocalSourceAccess::AllowLocal => Ok(()),
+    }
 }
 
 /// Rejects non-HTTP(S) schemes and loopback/private/link-local IP addresses to prevent SSRF.
@@ -4508,7 +4854,7 @@ mod tests {
     fn resolve_for_image_inherits_referer_rules_without_overriding_explicit_cdn_rules() {
         let default_ep = ProxyEndpoint {
             protocol: ProxyProtocol::Socks5,
-            host: "global.proxy.net".to_owned(),
+            host: "global.proxy.example.net".to_owned(),
             port: 1080,
             username: None,
             password: None,
@@ -4519,12 +4865,12 @@ mod tests {
             allow_direct_fallback: false,
             domain_rules: vec![
                 DomainProxyRule {
-                    domain: "fast-manga.org".to_owned(),
+                    domain: "fast-reader.example.org".to_owned(),
                     action: DomainRuleAction::ForceDirect,
                     custom_proxy: None,
                 },
                 DomainProxyRule {
-                    domain: "proxied-cdn.net".to_owned(),
+                    domain: "proxied-cdn.example.net".to_owned(),
                     action: DomainRuleAction::ForceProxy,
                     custom_proxy: None,
                 },
@@ -4532,17 +4878,17 @@ mod tests {
         }
         .sanitized();
 
-        // CDN image with no explicit rule inherits `ForceDirect` from its referer `fast-manga.org` even when global proxy is ON!
-        let cdn_img = Url::parse("https://img.unlisted-cdn.net/1.jpg").unwrap();
-        let fast_ref = Url::parse("https://fast-manga.org/ch-1").unwrap();
+        // CDN image with no explicit rule inherits `ForceDirect` from its referer even when global proxy is ON!
+        let cdn_img = Url::parse("https://img.unlisted-cdn.example.net/1.jpg").unwrap();
+        let fast_ref = Url::parse("https://fast-reader.example.org/ch-1").unwrap();
         assert!(
             cfg.resolve_for_image(&cdn_img, Some(&fast_ref)).is_none(),
             "unlisted CDN image must inherit ForceDirect from referer"
         );
 
-        // Image on `fast-manga.org` (which has ForceDirect) must NOT be overridden by a proxied referer!
-        let direct_img = Url::parse("https://cdn.fast-manga.org/1.jpg").unwrap();
-        let proxied_ref = Url::parse("https://other-site.org/ch-1").unwrap();
+        // Image on explicit ForceDirect host must NOT be overridden by a proxied referer!
+        let direct_img = Url::parse("https://cdn.fast-reader.example.org/1.jpg").unwrap();
+        let proxied_ref = Url::parse("https://other-site.example.org/ch-1").unwrap();
         assert!(
             cfg.resolve_for_image(&direct_img, Some(&proxied_ref))
                 .is_none(),
@@ -4550,7 +4896,7 @@ mod tests {
         );
 
         // Explicit ForceProxy on image domain wins even when referer is ForceDirect.
-        let forced_img = Url::parse("https://proxied-cdn.net/1.jpg").unwrap();
+        let forced_img = Url::parse("https://proxied-cdn.example.net/1.jpg").unwrap();
         assert!(
             cfg.resolve_for_image(&forced_img, Some(&fast_ref))
                 .is_some(),
@@ -5211,8 +5557,8 @@ mod tests {
     async fn dedup_inflight_preserves_error_variants_and_keys_custom_headers() {
         let url = Url::parse("https://example.com/api/title#frag").unwrap();
         let url_no_frag = Url::parse("https://example.com/api/title").unwrap();
-        let h1 = headers_slice_to_map(&[("X-From", "https://ganma.jp/web")]);
-        let h2 = headers_slice_to_map(&[("x-from", "https://ganma.jp/web")]);
+        let h1 = headers_slice_to_map(&[("X-From", "https://viewer.example.jp/web")]);
+        let h2 = headers_slice_to_map(&[("x-from", "https://viewer.example.jp/web")]);
         let h3 = headers_slice_to_map(&[("X-From", "https://other.example")]);
 
         assert_eq!(
@@ -5294,11 +5640,11 @@ mod tests {
         );
 
         let generic_url =
-            Url::parse("https://cdn.generic-manga.org/ch1/01.webp").expect("valid url");
+            Url::parse("https://cdn.generic-source.example.org/ch1/01.webp").expect("valid url");
         let generic_headers = resolve_request_headers(&generic_url, None, &BTreeMap::new(), "");
         assert_eq!(
             generic_headers.get(REFERER).and_then(|v| v.to_str().ok()),
-            Some("https://cdn.generic-manga.org/"),
+            Some("https://cdn.generic-source.example.org/"),
             "unknown host must fall back cleanly to origin Referer"
         );
         assert_eq!(
@@ -5317,7 +5663,7 @@ mod tests {
             ..HttpPolicy::default()
         })
         .expect("valid policy");
-        let ext_url = Url::parse("https://images.example-manga.org/p1.jpg").expect("valid url");
+        let ext_url = Url::parse("https://images.source.example.org/p1.jpg").expect("valid url");
         assert_eq!(
             client
                 .inner

@@ -82,7 +82,6 @@ mod tests {
             title: title.to_owned(),
             url_kind: UrlKind::CatalogPage,
             query: None,
-            search_url_template: None,
             entries: Vec::new(),
             categories: Vec::new(),
             pagination: PaginationView {
@@ -90,7 +89,6 @@ mod tests {
                 total_pages: None,
                 prev_url: None,
                 next_url: None,
-                page_url_template: None,
             },
             filter_schema: SiteFilterSchema::default(),
             source_id: Some(7),

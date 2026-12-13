@@ -12,7 +12,6 @@ import type {
   BackupProgressEvent,
   BookmarkItemView,
   BookmarkSort,
-  BrowserAuthOutcome,
   CacheInfo,
   CacheMangaStats,
   CacheSourceStats,
@@ -34,9 +33,6 @@ import type {
   ExtensionPageItem,
   ExtensionRepoView,
   FeedbackReportRequest,
-  FlexCardClipboardResult,
-  FlexCardMediaSaveResult,
-  FlexCardShareResult,
   FormattedAppError,
   FormattedFeedbackReport,
   FoundUpdate,
@@ -185,7 +181,6 @@ export function formatAppError(
     switch (e.kind) {
       case "source_failure": {
         const rep = e.report;
-        const targetUrl = rep.finalUrl || rep.originalUrl;
         const title =
           (isVi ? rep.titleVi : rep.titleEn) ?? rep.titleEn ?? rep.titleVi ?? t.errGenericTitle;
         const detail =
@@ -195,27 +190,11 @@ export function formatAppError(
           e.message;
         const suggestedAction =
           (isVi ? rep.suggestedActionVi : rep.suggestedActionEn) ?? undefined;
-        const blockedUrl =
-          e.code === "VERIFICATION_REQUIRED" ||
-          rep.recoveryActions.includes("complete_verification")
-            ? targetUrl
-            : undefined;
-        const loginUrl =
-          e.code === "LOGIN_REQUIRED" ||
-          e.code === "SESSION_EXPIRED" ||
-          rep.recoveryActions.includes("sign_in_via_browser")
-            ? targetUrl
-            : undefined;
-        const externalUrl =
-          rep.browserReadingAvailable || e.code === "PAYWALL_OR_SUBSCRIPTION_REQUIRED"
-            ? targetUrl
-            : undefined;
         return {
           title,
           detail,
-          blockedUrl,
-          loginUrl,
-          externalUrl,
+          reportId: rep.reportId ?? undefined,
+          reasonCode: rep.reasonCode ?? undefined,
           code: e.code,
           failureGroup: rep.failureGroup ?? undefined,
           suggestedAction,
@@ -463,8 +442,6 @@ export const api = {
   refreshManga: (id: number) => invoke<MangaView>("refresh_manga", { id }),
   openManualVerification: (url: string) =>
     invoke<void>("open_manual_verification", { url }),
-  openBrowserLoginSession: (url: string) =>
-    invoke<BrowserAuthOutcome>("open_browser_login_session", { url }),
   getChapter: (url: string, mangaId?: number | null, priority?: ChapterLoadPriority) =>
     invoke<ChapterView>("get_chapter", { url, mangaId: mangaId ?? null, priority: priority ?? "primary" }),
   getChapterStream: (
@@ -882,12 +859,37 @@ export const api = {
   takePendingReadingNotificationAction: () =>
     invoke<ReadingNotificationDeepLink | null>("take_pending_reading_notification_action"),
 
-  saveFlexCardMedia: (packedEnvelope: Uint8Array | ArrayBuffer) =>
-    invoke<FlexCardMediaSaveResult>("save_flex_card_media", packedEnvelope),
-  copyFlexCardToClipboard: (packedEnvelope: Uint8Array | ArrayBuffer) =>
-    invoke<FlexCardClipboardResult>("copy_flex_card_to_clipboard", packedEnvelope),
-  shareFlexCardMedia: (packedEnvelope: Uint8Array | ArrayBuffer) =>
-    invoke<FlexCardShareResult>("share_flex_card_media", packedEnvelope),
+  forgetLearnedData: (sourceId?: string | null) =>
+    invoke<number>("forget_learned_data", { sourceId: sourceId ?? null }),
+  exportFailureReports: () =>
+    invoke<{ warning: string; count: number; reports: unknown[] }>("export_failure_reports"),
+  forgetFailureReports: () => invoke<number>("forget_failure_reports"),
+  openRecoveryForReport: (reportId: string) =>
+    invoke<void>("open_recovery_for_report", { reportId }),
+  listSourceFallbacks: (sourceKey?: string | null) =>
+    invoke<Array<{ sourceKey: string; fallbackSourceKey: string; createdAt: number }>>(
+      "list_source_fallbacks",
+      { sourceKey: sourceKey ?? null }
+    ),
+  setSourceFallback: (sourceKey: string, fallbackSourceKey: string) =>
+    invoke<void>("set_source_fallback", { sourceKey, fallbackSourceKey }),
+  removeSourceFallback: (sourceKey: string, fallbackSourceKey: string) =>
+    invoke<number>("remove_source_fallback", { sourceKey, fallbackSourceKey }),
+  listMirrorSuggestions: () =>
+    invoke<
+      Array<{
+        sourceA: string;
+        sourceB: string;
+        score: number;
+        signalsJson: string;
+        status: string;
+        updatedAt: number;
+      }>
+    >("list_mirror_suggestions"),
+  confirmMirrorSuggestion: (sourceA: string, sourceB: string) =>
+    invoke<void>("confirm_mirror_suggestion", { sourceA, sourceB }),
+  dismissMirrorSuggestion: (sourceA: string, sourceB: string) =>
+    invoke<void>("dismiss_mirror_suggestion", { sourceA, sourceB }),
 
   onUpdatesFound: (cb: (found: FoundUpdate[]) => void): Promise<UnlistenFn> =>
     listen<FoundUpdate[]>("updates://found", (e) => cb(e.payload)),

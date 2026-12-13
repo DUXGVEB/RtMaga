@@ -15,6 +15,7 @@ use std::sync::LazyLock;
 use url::Url;
 
 use crate::error::ScrapeError;
+use crate::network_foundation::DomainBaseline;
 use crate::recognize::now_unix_secs;
 use crate::url_template::LearnedImageUrlTemplate;
 
@@ -401,6 +402,9 @@ pub struct SiteProfile {
     /// Preferred `Accept-Language` header learned for this host.
     #[serde(default)]
     pub accept_language: Option<String>,
+    /// UP2.6 nonexistent-path baseline fingerprint used for soft-404 classification.
+    #[serde(default)]
+    pub baseline: Option<DomainBaseline>,
 }
 
 impl SiteProfile {
@@ -439,6 +443,7 @@ impl SiteProfile {
             has_signed_urls: false,
             preferred_encoding: None,
             accept_language: None,
+            baseline: None,
         }
     }
 
@@ -550,14 +555,16 @@ impl SiteProfile {
     }
 }
 
-/// Normalizes a hostname for consistent `site_profiles` lookup (lowercase, no `www.` or `m.`).
+/// Normalizes a hostname for consistent storage lookup (lowercase, stripped of `www.`, `m.`,
+/// `mobile.`, and trailing dots).
 #[must_use]
 pub fn normalize_host_key(raw_host: &str) -> String {
-    let lower = raw_host.trim().to_ascii_lowercase();
+    let lower = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
     let without_www = lower.strip_prefix("www.").unwrap_or(&lower);
-    without_www
+    let without_mobile = without_www.strip_prefix("mobile.").unwrap_or(without_www);
+    without_mobile
         .strip_prefix("m.")
-        .unwrap_or(without_www)
+        .unwrap_or(without_mobile)
         .to_owned()
 }
 
@@ -845,6 +852,25 @@ pub trait ProfileStore: Send + Sync + std::fmt::Debug {
 
     /// Touches `last_used_at` on a Tier 0 cache hit (best-effort).
     async fn touch_used(&self, host: &str, now_unix: i64);
+
+    /// Deletes a learned profile for `host` (bulk 404 invalidation or user forget action).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError`] if persistence fails.
+    async fn delete_host(&self, host: &str) -> Result<(), ScrapeError> {
+        let _ = host;
+        Ok(())
+    }
+
+    /// Deletes all learned profiles (user forget-all action).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScrapeError`] if persistence fails.
+    async fn delete_all(&self) -> Result<(), ScrapeError> {
+        Ok(())
+    }
 }
 
 /// Thread-safe in-memory [`ProfileStore`] backed by [`DashMap`] for offline tests and defaults.
@@ -976,6 +1002,17 @@ impl ProfileStore for InMemoryProfileStore {
             }
         }
     }
+
+    async fn delete_host(&self, host: &str) -> Result<(), ScrapeError> {
+        let key = normalize_host_key(host);
+        self.profiles.remove(&key);
+        Ok(())
+    }
+
+    async fn delete_all(&self) -> Result<(), ScrapeError> {
+        self.profiles.clear();
+        Ok(())
+    }
 }
 
 /// Convenience helper returning current Unix timestamp for profile mutations.
@@ -1006,10 +1043,10 @@ mod tests {
               <div class="reader-shell">
                 <h1 class="series-title">Totally Different Mirror Title</h1>
                 <ul class="chapter-list">
-                  <li class="chapter-row"><a href="https://beta-mirror.net/ch-1">Ch 1</a></li>
-                  <li class="chapter-row"><a href="https://beta-mirror.net/ch-2">Ch 2</a></li>
-                  <li class="chapter-row"><a href="https://beta-mirror.net/ch-3">Ch 3</a></li>
-                  <li class="chapter-row"><a href="https://beta-mirror.net/ch-4">Ch 4</a></li>
+                  <li class="chapter-row"><a href="https://beta-mirror.example.net/ch-1">Ch 1</a></li>
+                  <li class="chapter-row"><a href="https://beta-mirror.example.net/ch-2">Ch 2</a></li>
+                  <li class="chapter-row"><a href="https://beta-mirror.example.net/ch-3">Ch 3</a></li>
+                  <li class="chapter-row"><a href="https://beta-mirror.example.net/ch-4">Ch 4</a></li>
                 </ul>
               </div>
             </body></html>
@@ -1037,8 +1074,11 @@ mod tests {
         p.stale = true;
         p.relearn_attempts = 1;
 
-        let cloned = p.clone_for_mirror("www.beta.net", 200);
-        assert_eq!(cloned.host, "beta.net", "new host must be normalized");
+        let cloned = p.clone_for_mirror("www.beta.example.net", 200);
+        assert_eq!(
+            cloned.host, "beta.example.net",
+            "new host must be normalized"
+        );
         assert_eq!(
             cloned.inherited_from_host.as_deref(),
             Some("alpha.example"),
@@ -1046,7 +1086,7 @@ mod tests {
         );
         assert_eq!(
             cloned.search_url_template.as_deref(),
-            Some("https://beta.net/search?q={query}"),
+            Some("https://beta.example.net/search?q={query}"),
             "search template origin must rewrite to mirror host"
         );
         assert!(!cloned.stale, "cloned mirror profile must start fresh");

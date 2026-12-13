@@ -113,7 +113,7 @@ pub struct RecognitionDiagnostic {
     pub url_kind: UrlKind,
     /// Human-readable website or host identifier.
     pub website: Option<String>,
-    /// Selected website adapter ID (`"mangadex"`, `"truyenqq"`, `"moetruyen"`, `"generic"`).
+    /// Selected extraction engine ID (e.g. `"generic"`).
     pub adapter: Option<String>,
     /// Raw URL submitted by the user (sensitive query params redacted).
     pub submitted_url: String,

@@ -3,7 +3,6 @@ import { saveBootAppearance } from "../bootAppearance";
 import { getDict, getLocale } from "../i18n";
 import { setReducedMotion } from "../motion";
 import {
-  computeAccentTokens,
   DEFAULT_DARK_ACCENT,
   DEFAULT_LIGHT_ACCENT,
   DEFAULT_NAV_ORDER,
@@ -295,29 +294,37 @@ class SettingsStore {
   private inFlightSaves = 0;
   private pendingExternalSettings: Settings | null = null;
   private lastAppearanceKey = "";
+  private themeFadeTimer: number | null = null;
 
   private applyAppearance(settings: Settings) {
     const resolved = resolveTheme(settings.theme);
-    const activeAccentHex =
-      resolved === "dark" ? settings.ui.darkAccent : settings.ui.lightAccent;
-    const tokens = computeAccentTokens(activeAccentHex, resolved);
     const oneHanded = settings.accessibility?.oneHandedMode ?? "default";
     const reduceMotion = settings.accessibility?.reduceMotion ?? false;
     setReducedMotion(reduceMotion);
     saveBootAppearance(settings);
-    const key = `${resolved}|${settings.language}|${tokens.accent}|${oneHanded}|${reduceMotion ? 1 : 0}`;
+    const key = `${resolved}|${settings.language}|${oneHanded}|${reduceMotion ? 1 : 0}`;
+    const prevTheme = this.resolvedTheme;
+    const themeChanged = this.lastAppearanceKey !== "" && prevTheme !== resolved;
     this.resolvedTheme = resolved;
     if (key === this.lastAppearanceKey) return;
     this.lastAppearanceKey = key;
 
     const root = document.documentElement;
+    if (themeChanged && !reduceMotion) {
+      root.dataset.themeTransition = "true";
+      if (this.themeFadeTimer !== null) window.clearTimeout(this.themeFadeTimer);
+      this.themeFadeTimer = window.setTimeout(() => {
+        delete root.dataset.themeTransition;
+        this.themeFadeTimer = null;
+      }, 210);
+    }
     root.setAttribute("data-theme", resolved);
     root.setAttribute("lang", settings.language);
     root.setAttribute("data-one-handed", oneHanded);
-    root.style.setProperty("--accent", tokens.accent);
-    root.style.setProperty("--accent-hover", tokens.accentHover);
-    root.style.setProperty("--accent-soft", tokens.accentSoft);
-    root.style.setProperty("--accent-fg", tokens.accentFg);
+    root.style.removeProperty("--accent");
+    root.style.removeProperty("--accent-hover");
+    root.style.removeProperty("--accent-soft");
+    root.style.removeProperty("--accent-fg");
   }
 
   async init() {

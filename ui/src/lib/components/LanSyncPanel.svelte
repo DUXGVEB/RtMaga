@@ -425,14 +425,10 @@
   {:else if status?.phase === "completed"}
     <div
       in:viewReveal|local={{ duration: 175, y: 6 }}
-      class="flex flex-col gap-2.5 rounded-xl border p-4"
-      style="border-color: var(--success, #10b981); background-color: var(--surface-subtle);"
+      class="inset-field flex flex-col gap-2.5 p-4"
     >
       <div class="flex items-center justify-between gap-2">
-        <div
-          class="flex items-center gap-2 text-sm font-semibold"
-          style="color: var(--success, #10b981);"
-        >
+        <div class="flex items-center gap-2 text-[14px] font-bold" style="color: var(--text);">
           <CheckCircle2 size={16} />
           <span>{t.syncCompletedTitle}</span>
         </div>
@@ -495,26 +491,23 @@
         type="button"
         disabled={busy}
         onclick={cancelOrReset}
-        class="gpu-press rounded-lg border px-3.5 py-1.5 text-xs font-medium"
-        style="border-color: var(--border); background-color: var(--surface); color: var(--danger);"
+        class="btn-destructive-text gpu-press h-9 rounded-[10px] px-3.5 text-[12px]"
       >
         {t.syncCancelBtn}
       </button>
     </div>
   {:else}
-    <!-- Terminal notice banner if expired / locked / cancelled / error -->
     {#if status && status.phase !== "idle" && status.message}
       <div
         transition:collapseReveal|local
-        class="flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
-        style="border-color: var(--danger); color: var(--danger);"
+        class="inset-field flex items-center justify-between gap-2 px-3 py-2 text-[12px] font-medium"
+        style="color: var(--red-text);"
       >
         <span>{status.message}</span>
         <button
           type="button"
           onclick={cancelOrReset}
-          class="gpu-press rounded border px-2 py-0.5 text-[11px]"
-          style="border-color: var(--border); color: var(--text);"
+          class="btn-secondary gpu-press h-7 rounded-[8px] px-2 text-[11px]"
         >
           {t.syncResetBtn}
         </button>
@@ -573,8 +566,7 @@
                   <button
                     type="button"
                     onclick={stopCamera}
-                    class="gpu-press inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-semibold"
-                    style="border-color: var(--danger); color: var(--danger); background-color: var(--surface);"
+                    class="btn-destructive-text gpu-press h-9 rounded-[10px] px-3.5 text-[12px]"
                   >
                     <XCircle size={14} />
                     <span>{t.syncStopCamera}</span>
@@ -617,7 +609,7 @@
                   <div class="pointer-events-none absolute inset-4 overflow-hidden" aria-hidden="true">
                     <div
                       class="qr-scan-beam h-0.5 w-full rounded-full"
-                      style="background-color: var(--accent); box-shadow: 0 0 8px var(--accent);"
+                      style="background-color: var(--primary-fill);"
                     ></div>
                   </div>
                   <canvas bind:this={canvasEl} class="hidden"></canvas>
@@ -625,7 +617,7 @@
               {/if}
 
               {#if cameraError}
-                <div transition:collapseReveal|local class="text-xs" style="color: var(--danger);">
+                <div transition:collapseReveal|local class="text-[12px] font-medium" style="color: var(--red-text);">
                   {cameraError}
                 </div>
               {/if}
@@ -657,8 +649,7 @@
                 type="button"
                 disabled={busy || isActiveFlow}
                 onclick={startSender}
-                class="btn-3d btn-3d-accent gpu-press inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-45"
-                style="background-color: var(--accent); color: var(--accent-fg);"
+                class="btn-primary gpu-press h-10 rounded-[12px] px-4 text-[12.5px] disabled:opacity-45"
               >
                 <Wifi size={15} />
                 <span>{t.syncStartPinBtn}</span>
@@ -672,8 +663,8 @@
   {#if errorMsg}
     <div
       transition:collapseReveal|local
-      class="rounded-lg border px-3 py-2 text-xs"
-      style="border-color: var(--danger); color: var(--danger);"
+      class="inset-field px-3 py-2 text-[12px] font-medium"
+      style="color: var(--red-text);"
     >
       {errorMsg}
     </div>

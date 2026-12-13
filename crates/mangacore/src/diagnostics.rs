@@ -398,6 +398,42 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "hash",
 ];
 
+/// Extracts only the normalized host/domain from `url` for ordinary operational logs (Part 14).
+///
+/// Ordinary logs must never include full URLs, paths, query parameters, or credentials.
+#[must_use]
+pub fn log_domain(url: &Url) -> String {
+    url.host_str()
+        .map_or_else(|| "unknown".to_owned(), crate::profile::normalize_host_key)
+}
+
+/// Extracts only the normalized host/domain from a raw URL string for ordinary operational logs.
+#[must_use]
+pub fn log_domain_str(raw: &str) -> String {
+    Url::parse(raw.trim()).map_or_else(|_| "unknown".to_owned(), |u| log_domain(&u))
+}
+
+/// Scrubs full URLs (reducing them to domain-only) and credential tokens from error `Display` text
+/// before emitting ordinary operational log lines (Part 14 / R11).
+#[must_use]
+pub fn redact_error_for_log(err: &dyn std::fmt::Display) -> String {
+    let raw = err.to_string();
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.as_str();
+    while let Some(pos) = rest.find("http://").or_else(|| rest.find("https://")) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+            .unwrap_or(after.len());
+        let candidate = &after[..end];
+        out.push_str(&log_domain_str(candidate));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Redacts URL credentials (`user:pass@`) and sensitive query parameters (`token`, `sig`, `session`,
 /// `password`, etc.) before logging or displaying URLs in diagnostic reports.
 #[must_use]
@@ -955,5 +991,416 @@ fn describe_request_cancelled_code() -> ErrorCodeDescriptor {
         retryable: true,
         user_interaction_required: false,
         actions: vec![RecoveryActionKind::Retry],
+    }
+}
+
+/// Hard per-report JSON byte cap (8 KiB) enforced by R11.
+pub const MAX_FAILURE_REPORT_BYTES: usize = 8 * 1024;
+
+/// Maximum number of retained failure reports before oldest-first rotation (R11).
+pub const MAX_FAILURE_REPORTS: usize = 200;
+
+/// Maximum aggregate bytes retained across all stored failure reports (2 MiB, R11).
+pub const MAX_FAILURE_REPORTS_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+/// Default secret query-parameter keys redacted by [`mask_url_secrets`] (R11).
+const DEFAULT_SECRET_QUERY_KEYS: &[&str] = &[
+    "token",
+    "access_token",
+    "refresh_token",
+    "auth",
+    "auth_token",
+    "signature",
+    "sig",
+    "key",
+    "api_key",
+    "apikey",
+    "password",
+    "passwd",
+    "pwd",
+    "session",
+    "session_id",
+    "sess",
+    "sid",
+    "secret",
+    "cookie",
+    "jwt",
+    "nonce",
+    "hash",
+    "expires",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+];
+
+/// Canonical 12-code terminal failure taxonomy required by workflow R11 / Part 15.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum ReasonCode {
+    /// Pipeline completed all eligible layers without finding any valid candidates.
+    NoCandidates,
+    /// Candidates were discovered, but none passed acceptance or quality gates.
+    AcceptanceFailed,
+    /// Render kind could not be determined across alternation rounds.
+    RenderUnknown,
+    /// Canvas rendering was detected, but pixels could not be extracted cleanly.
+    CanvasUnreadable,
+    /// DRM, encrypted stream, or anti-extraction protection prevented lawful capture.
+    ProtectedContent,
+    /// Target requires signing in with a user account or active session.
+    GatedLogin,
+    /// Target presented an interactive human verification or CAPTCHA gate.
+    GatedCaptcha,
+    /// Target denied access (HTTP 403 / paywall / explicit block).
+    Blocked,
+    /// Target is unavailable in the user's network region (HTTP 451 / geo wall).
+    GeoRestricted,
+    /// Upstream rate-limited requests (HTTP 429).
+    RateLimited,
+    /// Upstream network or `WebView` operation timed out.
+    Timeout,
+    /// General transport, DNS, TLS, 5xx, or connectivity failure.
+    Network,
+}
+
+impl ReasonCode {
+    /// Returns all 12 canonical [`ReasonCode`] variants in stable order.
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::NoCandidates,
+            Self::AcceptanceFailed,
+            Self::RenderUnknown,
+            Self::CanvasUnreadable,
+            Self::ProtectedContent,
+            Self::GatedLogin,
+            Self::GatedCaptcha,
+            Self::Blocked,
+            Self::GeoRestricted,
+            Self::RateLimited,
+            Self::Timeout,
+            Self::Network,
+        ]
+    }
+
+    /// Canonical `SCREAMING_SNAKE_CASE` storage/wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoCandidates => "NO_CANDIDATES",
+            Self::AcceptanceFailed => "ACCEPTANCE_FAILED",
+            Self::RenderUnknown => "RENDER_UNKNOWN",
+            Self::CanvasUnreadable => "CANVAS_UNREADABLE",
+            Self::ProtectedContent => "PROTECTED_CONTENT",
+            Self::GatedLogin => "GATED_LOGIN",
+            Self::GatedCaptcha => "GATED_CAPTCHA",
+            Self::Blocked => "BLOCKED",
+            Self::GeoRestricted => "GEO_RESTRICTED",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::Timeout => "TIMEOUT",
+            Self::Network => "NETWORK",
+        }
+    }
+
+    /// Exhaustive mapping from all 28 [`SourceErrorCode`] variants to the 12 canonical [`ReasonCode`]s.
+    #[must_use]
+    pub const fn from_source_error(code: SourceErrorCode) -> Self {
+        match code {
+            SourceErrorCode::InvalidUrl
+            | SourceErrorCode::UnsupportedWebsite
+            | SourceErrorCode::NotAComicPage
+            | SourceErrorCode::SourceDetectionFailed
+            | SourceErrorCode::ChapterNotFound
+            | SourceErrorCode::ChapterContentNotLoaded => Self::NoCandidates,
+            SourceErrorCode::UnsupportedApiFormat
+            | SourceErrorCode::UnsupportedImageFormat
+            | SourceErrorCode::ImageDecodeFailed
+            | SourceErrorCode::AdapterOutdated
+            | SourceErrorCode::AdapterExecutionFailed => Self::AcceptanceFailed,
+            SourceErrorCode::JavascriptRenderRequired
+            | SourceErrorCode::BrowserEngineUnavailable => Self::RenderUnknown,
+            SourceErrorCode::DrmProtectedContent | SourceErrorCode::ExtractionNotPermitted => {
+                Self::ProtectedContent
+            }
+            SourceErrorCode::LoginRequired | SourceErrorCode::SessionExpired => Self::GatedLogin,
+            SourceErrorCode::VerificationRequired => Self::GatedCaptcha,
+            SourceErrorCode::AccessDenied | SourceErrorCode::PaywallOrSubscriptionRequired => {
+                Self::Blocked
+            }
+            SourceErrorCode::GeoRestriction => Self::GeoRestricted,
+            SourceErrorCode::RateLimited => Self::RateLimited,
+            SourceErrorCode::NetworkTimeout => Self::Timeout,
+            SourceErrorCode::ImageRequestFailed
+            | SourceErrorCode::ImageSourceChanged
+            | SourceErrorCode::ServerError
+            | SourceErrorCode::RequestCancelled
+            | SourceErrorCode::UnknownSourceError => Self::Network,
+        }
+    }
+}
+
+/// Masks secret query parameter values (`token`, `signature`, `key`, `password`, `session`, etc.)
+/// while preserving host, path, and non-secret parameters for user-exported R11 failure reports.
+#[must_use]
+pub fn mask_url_secrets(raw_url: &str, extra_secret_keys: &[&str]) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw_url.trim()) else {
+        return "[invalid-url]".to_owned();
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_fragment(None);
+
+    let Some(raw_query) = parsed.query().map(str::to_owned) else {
+        return parsed.into();
+    };
+    let mut masked_pairs = Vec::new();
+    for seg in raw_query.split('&') {
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = seg.split_once('=') {
+            let lk = k.to_ascii_lowercase();
+            let is_secret = DEFAULT_SECRET_QUERY_KEYS.contains(&lk.as_str())
+                || lk.contains("token")
+                || lk.contains("secret")
+                || lk.contains("passwd")
+                || lk.contains("password")
+                || lk.contains("signature")
+                || lk.contains("session")
+                || extra_secret_keys
+                    .iter()
+                    .any(|ek| ek.eq_ignore_ascii_case(k));
+            if is_secret {
+                masked_pairs.push(format!("{k}=[REDACTED]"));
+            } else {
+                masked_pairs.push(format!("{k}={v}"));
+            }
+        } else {
+            masked_pairs.push(seg.to_owned());
+        }
+    }
+    if masked_pairs.is_empty() {
+        parsed.set_query(None);
+    } else {
+        parsed.set_query(Some(&masked_pairs.join("&")));
+    }
+    parsed.into()
+}
+
+/// Single layer/adapter attempt recorded inside an R11 [`FailureReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureAttemptTrace {
+    /// Neutral layer or adapter identifier (e.g. `"l1_static_html"`, `"a1.to_blob"`).
+    pub layer_or_adapter: String,
+    /// Short bounded outcome status (`"no_candidates"`, `"probe_failed"`, `"timeout"`).
+    pub outcome: String,
+    /// Elapsed wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Single Part 7A alternation round summary recorded inside an R11 [`FailureReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlternationRoundTrace {
+    /// Round index (`0..=3`).
+    pub round: u8,
+    /// Render kind detected in this round.
+    pub render_kind: String,
+    /// Outcome label (`"failed"`, `"canvas_unreadable"`, `"protected_content"`).
+    pub outcome: String,
+    /// Elapsed duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Self-contained R11 failure report persisted locally for user-initiated manual export only.
+///
+/// Strictly contains NO page HTML, NO cookies, NO credentials, and NO recipe selectors/templates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureReport {
+    /// Unique opaque report identifier surfaced to the UI alongside `reason_code`.
+    pub id: String,
+    /// Creation timestamp (Unix seconds).
+    pub timestamp: i64,
+    /// Target URL with secret query parameters redacted via [`mask_url_secrets`].
+    pub url_masked: String,
+    /// Semantic URL kind (`chapter_page`, `manga_detail`, `catalog`, etc.).
+    pub url_kind: String,
+    /// Observed render kind (`img`, `canvas`, `mixed`, `unknown`).
+    pub render_kind: String,
+    /// Ordered neutral layer/adapter traces.
+    pub attempts: Vec<FailureAttemptTrace>,
+    /// Ordered 7A alternation round outcomes (if canvas/mixed alternation ran).
+    pub alternation_rounds: Vec<AlternationRoundTrace>,
+    /// Canonical 12-code terminal reason.
+    pub reason_code: ReasonCode,
+    /// Acquisition pipeline version (`PIPELINE_VERSION`).
+    pub pipeline_version: u32,
+    /// Application version string (e.g. `"4.1.2-beta.4"`).
+    pub app_version: String,
+}
+
+impl FailureReport {
+    /// Constructs a new secret-masked [`FailureReport`] from terminal pipeline diagnostics.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "direct constructor mapping all required R11 Part 15 FailureReport fields"
+    )]
+    pub fn from_diagnostic(
+        id: impl Into<String>,
+        raw_url: &str,
+        report: &SourceDiagnosticReport,
+        render_kind: &str,
+        reason_override: Option<ReasonCode>,
+        pipeline_version: u32,
+        app_version: impl Into<String>,
+        now_unix: i64,
+    ) -> Self {
+        let reason_code = reason_override.unwrap_or_else(|| {
+            ReasonCode::from_source_error(
+                report
+                    .error_code
+                    .unwrap_or(SourceErrorCode::UnknownSourceError),
+            )
+        });
+        let attempts = report
+            .strategies_attempted
+            .iter()
+            .take(24)
+            .map(|t| FailureAttemptTrace {
+                layer_or_adapter: t
+                    .adapter_id
+                    .clone()
+                    .unwrap_or_else(|| format!("{:?}", t.strategy)),
+                outcome: t.outcome.chars().take(96).collect(),
+                duration_ms: t.duration_ms,
+            })
+            .collect();
+        Self {
+            id: id.into(),
+            timestamp: now_unix,
+            url_masked: mask_url_secrets(raw_url, &[]),
+            url_kind: format!("{:?}", report.detected_page_type),
+            render_kind: render_kind.to_owned(),
+            attempts,
+            alternation_rounds: Vec::new(),
+            reason_code,
+            pipeline_version,
+            app_version: app_version.into(),
+        }
+    }
+
+    /// Serializes this report into JSON guaranteed not to exceed [`MAX_FAILURE_REPORT_BYTES`] (8 KiB).
+    #[must_use]
+    pub fn to_capped_json(&self) -> String {
+        let mut copy = self.clone();
+        copy.url_masked = copy.url_masked.chars().take(1024).collect();
+        if let Ok(json) = serde_json::to_string(&copy)
+            && json.len() <= MAX_FAILURE_REPORT_BYTES
+        {
+            return json;
+        }
+        while !copy.attempts.is_empty() || !copy.alternation_rounds.is_empty() {
+            if copy.attempts.is_empty() {
+                copy.alternation_rounds.pop();
+            } else {
+                copy.attempts.pop();
+            }
+            if let Ok(json) = serde_json::to_string(&copy)
+                && json.len() <= MAX_FAILURE_REPORT_BYTES
+            {
+                return json;
+            }
+        }
+        serde_json::to_string(&copy).unwrap_or_else(|_| "{}".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod reason_code_and_report_tests {
+    use super::*;
+
+    #[test]
+    fn all_28_source_error_codes_map_to_one_of_12_reason_codes() {
+        let all_src = SourceErrorCode::all();
+        assert_eq!(
+            all_src.len(),
+            28,
+            "expected all 28 SourceErrorCode variants"
+        );
+        assert_eq!(
+            ReasonCode::all().len(),
+            12,
+            "expected exact 12 ReasonCode variants"
+        );
+        for code in all_src {
+            let mapped = ReasonCode::from_source_error(*code);
+            assert!(
+                ReasonCode::all().contains(&mapped),
+                "mapped reason code must belong to canonical 12-code set"
+            );
+        }
+    }
+
+    #[test]
+    fn mask_url_secrets_redacts_sensitive_params_and_preserves_safe_params() {
+        let raw = "https://alice:secretpw@reader.example.invalid/ch/42?page=3&token=abc123&signature=deadbeef&key=xyz&password=p1&session=s1&lang=ja#frag";
+        let masked = mask_url_secrets(raw, &["custom_auth"]);
+        assert!(
+            masked.contains("page=3") && masked.contains("lang=ja"),
+            "non-secret parameters must stay readable: {masked}"
+        );
+        for secret in [
+            "abc123", "deadbeef", "xyz", "p1", "s1", "alice", "secretpw", "#frag",
+        ] {
+            assert!(
+                !masked.contains(secret),
+                "secret value `{secret}` must be redacted from masked URL: {masked}"
+            );
+        }
+        assert!(
+            masked.contains("token=%5BREDACTED%5D") || masked.contains("token=[REDACTED]"),
+            "token parameter must be marked redacted: {masked}"
+        );
+    }
+
+    #[test]
+    fn failure_report_capped_json_never_exceeds_8kb() {
+        let mut r = FailureReport {
+            id: "rep-1".to_owned(),
+            timestamp: 1_700_000_000,
+            url_masked: mask_url_secrets("https://reader.example.invalid/read/1?token=secret", &[]),
+            url_kind: "ChapterPage".to_owned(),
+            render_kind: "canvas".to_owned(),
+            attempts: (0..200)
+                .map(|i| FailureAttemptTrace {
+                    layer_or_adapter: format!("layer_{i}"),
+                    outcome: "x".repeat(80),
+                    duration_ms: 100,
+                })
+                .collect(),
+            alternation_rounds: Vec::new(),
+            reason_code: ReasonCode::CanvasUnreadable,
+            pipeline_version: 1,
+            app_version: "4.1.2-beta.4".to_owned(),
+        };
+        let json = r.to_capped_json();
+        assert!(
+            json.len() <= MAX_FAILURE_REPORT_BYTES,
+            "capped failure report must stay <= 8 KiB (got {})",
+            json.len()
+        );
+        assert!(
+            !json.contains("secret"),
+            "failure report JSON must never contain raw secret token"
+        );
+        r.attempts.clear();
+        assert!(
+            r.to_capped_json().contains("CANVAS_UNREADABLE"),
+            "reason code must serialize as SCREAMING_SNAKE_CASE"
+        );
     }
 }

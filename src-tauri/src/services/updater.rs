@@ -375,14 +375,18 @@ async fn check_host_bucket(
                         | mangacore::ScrapeError::Blocked { .. }
                 ) {
                     warn!(
-                        url = %effective_url,
-                        %err,
+                        domain = %mangacore::log_domain_str(&effective_url),
+                        err = %mangacore::redact_error_for_log(&err),
                         remaining = bucket_len.saturating_sub(idx + 1),
                         "host rate-limited or blocked during update check; aborting remaining bucket titles"
                     );
                     halt_host_bucket = true;
                 } else {
-                    warn!(url = %effective_url, %err, "failed to check manga for updates");
+                    warn!(
+                        domain = %mangacore::log_domain_str(&effective_url),
+                        err = %mangacore::redact_error_for_log(&err),
+                        "failed to check manga for updates"
+                    );
                 }
             }
         }

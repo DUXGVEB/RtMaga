@@ -390,11 +390,7 @@
   }
 </script>
 
-<section
-  class="flex flex-col gap-3 rounded-2xl border p-3.5"
-  style="background-color: var(--surface); border-color: var(--border);"
->
-  <!-- Compact Unified Header -->
+<section class="card-surface flex flex-col gap-3 p-3.5">
   <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
     <button
       type="button"
@@ -404,25 +400,16 @@
       class="flex min-w-0 flex-1 items-center gap-2.5 text-left"
       aria-expanded={expanded}
     >
-      <div
-        class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border"
-        style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--accent);"
-      >
-        <Package size={15} />
+      <div class="icon-tile">
+        <Package size={16} />
       </div>
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-1.5">
-          <span class="truncate text-xs font-semibold sm:text-sm">{t.extSectionTitle}</span>
-          <span
-            class="shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium"
-            style="background-color: var(--surface-hover); color: var(--text-muted);"
-          >
+          <span class="truncate text-xs font-bold sm:text-sm">{t.extSectionTitle}</span>
+          <span class="chip-neutral shrink-0 whitespace-nowrap px-2 py-0.5 text-[10px]">
             {t.extRepoCountLabel(repos.length)}
           </span>
-          <span
-            class="shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium"
-            style="background-color: var(--surface-hover); color: var(--text-muted);"
-          >
+          <span class="chip-neutral shrink-0 whitespace-nowrap px-2 py-0.5 text-[10px]">
             {t.extInstalledCountLabel(extensions.length)}
           </span>
         </div>
@@ -440,8 +427,7 @@
         type="button"
         use:pressable
         onclick={() => openImportModal("repo")}
-        class="btn-3d btn-3d-subtle inline-flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-semibold"
-        style="color: var(--text);"
+        class="btn-secondary inline-flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs"
       >
         <FolderGit2 size={13} class="shrink-0" />
         <span class="truncate">{t.extAddRepoBtn}</span>
@@ -451,7 +437,7 @@
         type="button"
         use:pressable
         onclick={() => openImportModal("url")}
-        class="btn-3d btn-3d-accent inline-flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-semibold"
+        class="btn-primary inline-flex min-h-[36px] items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs"
       >
         <Plus size={13} class="shrink-0" />
         <span class="truncate">{t.extInstallBtn}</span>
@@ -459,18 +445,17 @@
     </div>
   </div>
 
-  <!-- Explicit Panel-Level Error Banner -->
   {#if panelError}
     <div
       transition:collapseReveal|local
       role="alert"
       class="flex items-start justify-between gap-2 rounded-xl border px-3 py-2.5 text-xs"
-      style="border-color: color-mix(in srgb, var(--danger) 42%, var(--border)); background-color: rgba(239, 68, 68, 0.1);"
+      style="border-color: var(--border); background-color: var(--chip-bg);"
     >
       <div class="flex min-w-0 items-start gap-2">
-        <AlertTriangle size={15} class="mt-0.5 shrink-0" style="color: var(--danger);" />
+        <AlertTriangle size={15} class="mt-0.5 shrink-0" style="color: var(--red-text);" />
         <div class="min-w-0">
-          <div class="font-semibold" style="color: var(--danger);">{panelError.title}</div>
+          <div class="font-semibold" style="color: var(--red-text);">{panelError.title}</div>
           {#if panelError.detail}
             <div class="mt-0.5 break-words" style="color: var(--text-muted);">{panelError.detail}</div>
           {/if}
@@ -487,18 +472,17 @@
     </div>
   {/if}
 
-  <!-- Collapsible Repositories & Installed Extensions Body -->
   {#if expanded}
-    <div transition:collapseReveal|local class="flex flex-col gap-3 border-t pt-3" style="border-color: var(--border);">
+    <div transition:collapseReveal|local class="flex flex-col gap-3 border-t pt-3" style="border-color: var(--divider);">
       <div class="flex items-center gap-1.5">
         <button
           type="button"
           onclick={() => (activeTab = "extensions")}
           class="rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors"
           style="background-color: {activeTab === 'extensions'
-            ? 'var(--accent-soft)'
-            : 'var(--surface-subtle)'}; color: {activeTab === 'extensions'
-            ? 'var(--accent)'
+            ? 'var(--primary-fill)'
+            : 'var(--chip-bg)'}; color: {activeTab === 'extensions'
+            ? 'var(--primary-fg)'
             : 'var(--text-muted)'};"
         >
           {t.extInstalledHeading} ({extensions.length})
@@ -508,9 +492,9 @@
           onclick={() => (activeTab = "repos")}
           class="rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors"
           style="background-color: {activeTab === 'repos'
-            ? 'var(--accent-soft)'
-            : 'var(--surface-subtle)'}; color: {activeTab === 'repos'
-            ? 'var(--accent)'
+            ? 'var(--primary-fill)'
+            : 'var(--chip-bg)'}; color: {activeTab === 'repos'
+            ? 'var(--primary-fg)'
             : 'var(--text-muted)'};"
         >
           {t.extRepositoriesHeading} ({repos.length})
@@ -524,8 +508,8 @@
       {:else if activeTab === "repos"}
         {#if repos.length === 0}
           <div
-            class="rounded-xl border border-dashed py-6 text-center text-xs"
-            style="border-color: var(--border); color: var(--text-muted);"
+            class="inset-field py-6 text-center text-xs"
+            style="color: var(--text-muted);"
           >
             {t.extEmptyRepos}
           </div>
@@ -534,19 +518,13 @@
             {#each repos as repo (repo.id)}
               {@const isRefreshing = refreshingRepoId === repo.id}
               {@const isRepoExpanded = expandedRepoId === repo.id}
-              <article
-                class="flex flex-col gap-2 rounded-xl border p-3"
-                style="background-color: var(--surface-subtle); border-color: var(--border);"
-              >
+              <article class="inset-field flex flex-col gap-2 p-3">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-1.5">
-                      <Globe size={13} class="shrink-0" style="color: var(--accent);" />
-                      <h4 class="truncate text-xs font-semibold sm:text-sm">{repo.name}</h4>
-                      <span
-                        class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                        style="background-color: var(--surface-hover); color: var(--text-muted);"
-                      >
+                      <Globe size={13} class="shrink-0" style="color: var(--text);" />
+                      <h4 class="truncate text-xs font-bold sm:text-sm">{repo.name}</h4>
+                      <span class="chip-neutral px-1.5 py-0.5 text-[10px]">
                         {t.extInstalledCountLabel(repo.extensionCount)}
                       </span>
                     </div>
@@ -566,7 +544,7 @@
                         onclick={() => {
                           expandedRepoId = isRepoExpanded ? null : repo.id;
                         }}
-                        class="btn-3d btn-3d-subtle inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium"
+                        class="btn-secondary inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 py-1 text-[11px]"
                       >
                         <span>{isRepoExpanded ? t.extHideEntriesBtn : t.extBrowseEntriesBtn}</span>
                       </button>
@@ -577,9 +555,7 @@
                       use:pressable
                       disabled={refreshingRepoId !== null}
                       onclick={() => void handleRefreshRepo(repo)}
-                      class="btn-3d btn-3d-subtle flex h-8 w-8 items-center justify-center rounded-lg disabled:opacity-50"
-                      style="color: var(--accent);"
-                      title={t.extRefreshRepoBtn}
+                      class="btn-secondary flex h-8 w-8 items-center justify-center rounded-lg disabled:opacity-50"
                       aria-label={t.extRefreshRepoBtn}
                     >
                       <RefreshCw size={13} class={isRefreshing ? "animate-spin" : ""} />
@@ -591,7 +567,7 @@
                           type="button"
                           use:pressable
                           onclick={() => void handleRemoveRepo(repo.id)}
-                          class="btn-3d btn-3d-danger inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold"
+                          class="btn-destructive-text inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 py-1 text-[11px]"
                         >
                           <Check size={12} />
                           <span>{t.extRemoveBtn}</span>
@@ -600,7 +576,7 @@
                           type="button"
                           use:pressable
                           onclick={() => (confirmDeleteRepoId = null)}
-                          class="btn-3d btn-3d-subtle flex h-8 w-8 items-center justify-center rounded-lg"
+                          class="btn-secondary flex h-8 w-8 items-center justify-center rounded-lg"
                           aria-label={t.cancel}
                         >
                           <X size={12} />
@@ -611,9 +587,7 @@
                         type="button"
                         use:pressable
                         onclick={() => (confirmDeleteRepoId = repo.id)}
-                        class="btn-3d btn-3d-subtle flex h-8 w-8 items-center justify-center rounded-lg"
-                        style="color: var(--danger);"
-                        title={t.extRemoveBtn}
+                        class="btn-destructive-text flex h-8 w-8 items-center justify-center rounded-lg"
                         aria-label={t.extRemoveBtn}
                       >
                         <Trash2 size={13} />
@@ -626,7 +600,7 @@
                   <div
                     transition:collapseReveal|local
                     class="flex max-h-56 flex-col gap-1.5 overflow-y-auto border-t pt-2"
-                    style="border-color: var(--border);"
+                    style="border-color: var(--divider);"
                   >
                     {#each repo.entries as entry (entry.id)}
                       {@const entryKey = `${repo.id}:${entry.id}`}
@@ -638,23 +612,14 @@
                         <div class="min-w-0 flex-1">
                           <div class="flex flex-wrap items-center gap-1.5">
                             <span class="truncate font-semibold">{entry.name}</span>
-                            <span
-                              class="rounded px-1.5 py-0.5 text-[10px]"
-                              style="background-color: var(--surface-hover); color: var(--text-muted);"
-                            >
+                            <span class="chip-neutral px-1.5 py-0.5 text-[10px]">
                               v{entry.version}
                             </span>
-                            <span
-                              class="rounded px-1.5 py-0.5 text-[10px] uppercase"
-                              style="background-color: var(--surface-hover); color: var(--text-muted);"
-                            >
+                            <span class="chip-neutral px-1.5 py-0.5 text-[10px] uppercase">
                               {entry.language}
                             </span>
                             {#if !entry.hostSupported}
-                              <span
-                                class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                                style="background-color: rgba(239, 68, 68, 0.14); color: var(--danger);"
-                              >
+                              <span class="chip-red-text px-1.5 py-0.5 text-[10px]">
                                 {t.extUnsupportedOsBadge}
                               </span>
                             {/if}
@@ -667,8 +632,7 @@
                             use:pressable
                             disabled={installingEntryKey !== null}
                             onclick={() => void handleInstallRepoEntry(repo, entry)}
-                            class="btn-3d btn-3d-subtle inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold disabled:opacity-50"
-                            style="color: var(--accent);"
+                            class="btn-primary inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] disabled:opacity-50"
                           >
                             {#if isInstalling}
                               <LatticeLoader size="xs" tone="inherit" inline />
@@ -688,10 +652,7 @@
         {/if}
       {:else}
         {#if extensions.length === 0}
-          <div
-            class="rounded-xl border border-dashed py-6 text-center text-xs"
-            style="border-color: var(--border); color: var(--text-muted);"
-          >
+          <div class="inset-field py-6 text-center text-xs" style="color: var(--text-muted);">
             {t.extEmptyInstalled}
           </div>
         {:else}
@@ -700,38 +661,26 @@
               {@const isBrowsing = activeBrowseExtId === ext.id}
               {@const canRun = ext.enabled && ext.hostStatus === "supported"}
               <article
-                class="flex flex-col gap-2 rounded-xl border px-3 py-2.5 transition-opacity"
-                style="background-color: var(--surface-subtle); border-color: var(--border); opacity: {ext.enabled ? 1 : 0.65};"
+                class="inset-field flex flex-col gap-2 px-3 py-2.5 transition-opacity"
+                style="opacity: {ext.enabled ? 1 : 0.65};"
               >
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="min-w-0 flex-1">
                     <div class="flex flex-wrap items-center gap-1.5">
-                      <h4 class="truncate text-xs font-semibold sm:text-sm">{ext.name}</h4>
-                      <span
-                        class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                        style="background-color: var(--surface-hover); color: var(--text-muted);"
-                      >
+                      <h4 class="truncate text-xs font-bold sm:text-sm">{ext.name}</h4>
+                      <span class="chip-neutral px-1.5 py-0.5 text-[10px]">
                         v{ext.version}
                       </span>
-                      <span
-                        class="rounded px-1.5 py-0.5 text-[10px] uppercase"
-                        style="background-color: var(--surface-hover); color: var(--text-muted);"
-                      >
+                      <span class="chip-neutral px-1.5 py-0.5 text-[10px] uppercase">
                         {ext.language}
                       </span>
                       {#if ext.hostStatus === "unsupported_os"}
-                        <span
-                          class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                          style="background-color: rgba(239, 68, 68, 0.14); color: var(--danger);"
-                        >
+                        <span class="chip-red-text px-1.5 py-0.5 text-[10px]">
                           {t.extUnsupportedOsBadge}
                         </span>
                       {/if}
                       {#if !ext.enabled}
-                        <span
-                          class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                          style="background-color: var(--surface-hover); color: var(--text-muted);"
-                        >
+                        <span class="chip-neutral px-1.5 py-0.5 text-[10px]">
                           {t.extDisabledBadge}
                         </span>
                       {/if}
@@ -756,8 +705,7 @@
                             void loadExtensionCatalog(ext.id, 1, "");
                           }
                         }}
-                        class="btn-3d btn-3d-subtle inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
-                        style="color: var(--accent);"
+                        class="btn-secondary inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 py-1 text-[11px]"
                       >
                         <BookOpen size={12} />
                         <span>{isBrowsing ? t.extHideEntriesBtn : t.browseTitle}</span>
@@ -778,7 +726,7 @@
                           type="button"
                           use:pressable
                           onclick={() => void handleUninstallExtension(ext.id)}
-                          class="btn-3d btn-3d-danger inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold"
+                          class="btn-destructive-text inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 py-1 text-[11px]"
                         >
                           <Check size={12} />
                           <span>{t.extUninstallBtn}</span>
@@ -787,7 +735,7 @@
                           type="button"
                           use:pressable
                           onclick={() => (confirmDeleteExtId = null)}
-                          class="btn-3d btn-3d-subtle flex h-8 w-8 items-center justify-center rounded-lg"
+                          class="btn-secondary flex h-8 w-8 items-center justify-center rounded-lg"
                           aria-label={t.cancel}
                         >
                           <X size={12} />
@@ -798,9 +746,7 @@
                         type="button"
                         use:pressable
                         onclick={() => (confirmDeleteExtId = ext.id)}
-                        class="btn-3d btn-3d-subtle flex h-8 w-8 items-center justify-center rounded-lg"
-                        style="color: var(--danger);"
-                        title={t.extUninstallBtn}
+                        class="btn-destructive-text flex h-8 w-8 items-center justify-center rounded-lg"
                         aria-label={t.extUninstallBtn}
                       >
                         <Trash2 size={13} />
@@ -813,7 +759,7 @@
                   <div
                     transition:collapseReveal|local
                     class="flex flex-col gap-2.5 border-t pt-2.5"
-                    style="border-color: var(--border);"
+                    style="border-color: var(--divider);"
                   >
                     <form
                       onsubmit={(e) => {
@@ -826,14 +772,13 @@
                         type="search"
                         bind:value={browseQuery}
                         placeholder={t.browseSearchPlaceholder}
-                        class="min-h-[34px] min-w-0 flex-1 rounded-lg border px-2.5 py-1 text-xs outline-none"
-                        style="background-color: var(--surface); border-color: var(--border); color: var(--text);"
+                        class="url-input-surface min-h-[34px] min-w-0 flex-1 px-2.5 py-1 text-xs outline-none"
                       />
                       <button
                         type="submit"
                         use:pressable
                         disabled={browseLoading}
-                        class="btn-3d btn-3d-accent inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-lg px-3 py-1 text-xs font-semibold disabled:opacity-50"
+                        class="btn-primary inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-lg px-3 py-1 text-xs disabled:opacity-50"
                       >
                         <Search size={12} />
                         <span>{t.browseSearchBtn}</span>
@@ -844,11 +789,11 @@
                       <div
                         role="alert"
                         class="flex items-start gap-2 rounded-lg border px-2.5 py-2 text-xs"
-                        style="border-color: color-mix(in srgb, var(--danger) 42%, var(--border)); background-color: rgba(239, 68, 68, 0.1);"
+                        style="border-color: var(--border); background-color: var(--surface);"
                       >
-                        <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--danger);" />
+                        <AlertTriangle size={14} class="mt-0.5 shrink-0" style="color: var(--red-text);" />
                         <div class="min-w-0 flex-1">
-                          <div class="font-semibold" style="color: var(--danger);">{browseError.title}</div>
+                          <div class="font-semibold" style="color: var(--red-text);">{browseError.title}</div>
                           {#if browseError.detail}
                             <div class="mt-0.5 break-words" style="color: var(--text-muted);">{browseError.detail}</div>
                           {/if}
@@ -861,7 +806,7 @@
                         <LatticeLoader size="sm" />
                       </div>
                     {:else if selectedDetails}
-                      <div class="flex flex-col gap-2 rounded-lg border p-2.5" style="background-color: var(--surface); border-color: var(--border);">
+                      <div class="flex flex-col gap-2 rounded-xl border p-2.5" style="background-color: var(--surface); border-color: var(--border);">
                         <div class="flex items-center justify-between gap-2">
                           <button
                             type="button"
@@ -869,8 +814,8 @@
                               selectedDetails = null;
                               selectedChapters = [];
                             }}
-                            class="inline-flex items-center gap-1 text-[11px] font-semibold"
-                            style="color: var(--accent);"
+                            class="inline-flex items-center gap-1 text-[11px] font-bold"
+                            style="color: var(--text);"
                           >
                             <ArrowLeft size={12} />
                             <span>{t.back}</span>
@@ -879,7 +824,7 @@
                             <button
                               type="button"
                               onclick={() => void openExtensionHttpTarget(selectedDetails!.url)}
-                              class="btn-3d btn-3d-accent rounded-lg px-2.5 py-1 text-[11px] font-semibold"
+                              class="btn-primary rounded-lg px-2.5 py-1 text-[11px]"
                             >
                               {t.open}
                             </button>
@@ -889,12 +834,12 @@
                         <div class="flex flex-wrap items-center gap-1.5">
                           <h5 class="text-xs font-bold">{selectedDetails.title}</h5>
                           {#if selectedDetails.ageRating}
-                            <span class="rounded px-1.5 py-0.5 text-[10px] font-medium" style="background-color: var(--surface-hover); color: var(--text-muted);">
+                            <span class="chip-neutral px-1.5 py-0.5 text-[10px]">
                               {selectedDetails.ageRating}
                             </span>
                           {/if}
                           {#if selectedDetails.scanlationGroup}
-                            <span class="rounded px-1.5 py-0.5 text-[10px]" style="background-color: var(--surface-hover); color: var(--text-muted);">
+                            <span class="chip-neutral px-1.5 py-0.5 text-[10px]">
                               {selectedDetails.scanlationGroup}
                             </span>
                           {/if}
@@ -906,28 +851,24 @@
                           </p>
                         {/if}
 
-                        <div class="text-[11px] font-semibold">
+                        <div class="text-[11px] font-bold">
                           {t.chaptersHeading} ({selectedChapters.length})
                         </div>
                         <div class="flex max-h-48 flex-col gap-1 overflow-y-auto">
                           {#each selectedChapters as ch (ch.id)}
-                            <div
-                              class="flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5 text-[11px]"
-                              style="background-color: var(--surface-subtle); border-color: var(--border);"
-                            >
+                            <div class="inset-field flex items-center justify-between gap-2 px-2 py-1.5 text-[11px]">
                               <span class="min-w-0 flex-1 truncate font-medium">{ch.name}</span>
                               <div class="flex shrink-0 items-center gap-1.5">
                                 {#if ch.accessState === "locked"}
-                                  <Lock size={11} style="color: var(--danger);" />
+                                  <Lock size={11} style="color: var(--red-text);" />
                                 {:else if ch.accessState === "wait_free"}
-                                  <Clock size={11} style="color: var(--accent);" />
+                                  <Clock size={11} style="color: var(--text-muted);" />
                                 {/if}
                                 {#if /^https?:\/\//i.test(ch.url) && ch.accessState === "free"}
                                   <button
                                     type="button"
                                     onclick={() => void openExtensionHttpTarget(ch.url)}
-                                    class="rounded px-2 py-0.5 text-[10px] font-semibold"
-                                    style="background-color: var(--accent-soft); color: var(--accent);"
+                                    class="btn-primary rounded-md px-2 py-0.5 text-[10px]"
                                   >
                                     {t.open}
                                   </button>
@@ -939,8 +880,8 @@
                       </div>
                     {:else if browseCatalog}
                       {#if browseCatalog.items.length === 0}
-                        <div class="rounded-lg border border-dashed py-4 text-center text-xs" style="border-color: var(--border); color: var(--text-muted);">
-                          <div class="font-medium">{t.browseEmptyTitle}</div>
+                        <div class="rounded-xl border py-4 text-center text-xs" style="border-color: var(--border); color: var(--text-muted);">
+                          <div class="font-semibold" style="color: var(--text);">{t.browseEmptyTitle}</div>
                           <div class="mt-0.5 text-[11px]">{t.browseEmptyDesc}</div>
                         </div>
                       {:else}
@@ -949,7 +890,7 @@
                             <button
                               type="button"
                               onclick={() => void openExtensionItem(ext.id, item)}
-                              class="flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors hover:opacity-90"
+                              class="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left text-xs transition-colors hover:opacity-90"
                               style="background-color: var(--surface); border-color: var(--border);"
                             >
                               <div class="min-w-0 flex-1">
@@ -959,7 +900,7 @@
                                     <span>{item.latestChapter}</span>
                                   {/if}
                                   {#if item.ageRating}
-                                    <span class="rounded px-1 py-0.5" style="background-color: var(--surface-hover);">{item.ageRating}</span>
+                                    <span class="chip-neutral px-1 py-0.5">{item.ageRating}</span>
                                   {/if}
                                   {#if item.scanlationGroup}
                                     <span>{item.scanlationGroup}</span>
@@ -975,7 +916,7 @@
                             type="button"
                             disabled={browsePage <= 1 || browseLoading}
                             onclick={() => void loadExtensionCatalog(ext.id, browsePage - 1, browseQuery)}
-                            class="btn-3d btn-3d-subtle rounded-lg px-2.5 py-1 disabled:opacity-40"
+                            class="btn-secondary rounded-lg px-2.5 py-1 disabled:opacity-40"
                           >
                             {t.browsePrevPage}
                           </button>
@@ -986,7 +927,7 @@
                             type="button"
                             disabled={!browseCatalog.hasNext || browseLoading}
                             onclick={() => void loadExtensionCatalog(ext.id, browsePage + 1, browseQuery)}
-                            class="btn-3d btn-3d-subtle rounded-lg px-2.5 py-1 disabled:opacity-40"
+                            class="btn-secondary rounded-lg px-2.5 py-1 disabled:opacity-40"
                           >
                             {t.browseNextPage}
                           </button>
@@ -1004,7 +945,6 @@
   {/if}
 </section>
 
-<!-- Unified Import Modal (Repository URL | Direct URL | Local File) -->
 {#if importModalOpen}
   <div
     use:bodyPortal={{ zIndex: 65 }}
@@ -1014,20 +954,20 @@
     aria-modal="true"
     aria-labelledby="ext-import-modal-title"
   >
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
+    <button
+      type="button"
       transition:backdropFade|local={{ duration: 180 }}
       onclick={closeImportModal}
-      class="modal-backdrop fixed inset-0"
-    ></div>
+      class="modal-backdrop fixed inset-0 border-0 p-0"
+      aria-label={t.cancel}
+    ></button>
 
     <div
-      transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact", duration: 180 }}
-      class="modal-cq relative z-10 flex max-h-[calc(100dvh-1.5rem-var(--safe-top))] w-full max-w-md flex-col gap-4 overflow-y-auto overscroll-contain rounded-t-3xl border-t p-5 sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-2xl sm:border"
-      style="background-color: var(--surface); border-color: var(--border); box-shadow: var(--shadow-lg); padding-bottom: max(1.25rem, var(--safe-bottom)); transform-origin: center center;"
+      transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact", duration: 240 }}
+      class="glass-sheet relative z-10 flex max-h-[calc(100dvh-1.5rem-var(--safe-top))] w-full max-w-md flex-col gap-4 overflow-y-auto overscroll-contain p-5 sm:max-h-[calc(100dvh-2rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-3xl"
+      style="padding-bottom: max(1.25rem, var(--safe-bottom)); transform-origin: center center;"
     >
-      <div class="sheet-handle -mt-2 sm:hidden" aria-hidden="true"></div>
+      <div class="sheet-grabber -mt-2 sm:hidden" aria-hidden="true"></div>
 
       <div class="flex items-center justify-between gap-2">
         <h3 id="ext-import-modal-title" class="text-base font-bold">{t.extImportModalTitle}</h3>
@@ -1035,19 +975,14 @@
           type="button"
           disabled={submitting}
           onclick={closeImportModal}
-          class="gpu-press flex h-9 w-9 items-center justify-center rounded-xl opacity-70 hover:opacity-100 disabled:opacity-40"
+          class="btn-secondary flex h-9 w-9 items-center justify-center rounded-xl disabled:opacity-40"
           aria-label={t.cancel}
         >
           <X size={16} />
         </button>
       </div>
 
-      <!-- 3-Way Unified Input Mode Switcher -->
-      <div
-        class="grid grid-cols-3 gap-1 rounded-xl border p-1"
-        style="background-color: var(--surface-subtle); border-color: var(--border);"
-        role="tablist"
-      >
+      <div class="inset-field grid grid-cols-3 gap-1 p-1" role="tablist">
         <button
           type="button"
           role="tab"
@@ -1056,11 +991,11 @@
             importMode = "repo";
             modalError = null;
           }}
-          class="flex items-center justify-center gap-1 rounded-lg px-2 py-2 text-[11px] font-semibold transition-colors"
+          class="flex items-center justify-center gap-1 rounded-xl px-2 py-2 text-[11px] font-semibold transition-colors"
           style="background-color: {importMode === 'repo'
-            ? 'var(--surface)'
+            ? 'var(--primary-fill)'
             : 'transparent'}; color: {importMode === 'repo'
-            ? 'var(--accent)'
+            ? 'var(--primary-fg)'
             : 'var(--text-muted)'};"
         >
           <FolderGit2 size={13} />
@@ -1075,11 +1010,11 @@
             importMode = "url";
             modalError = null;
           }}
-          class="flex items-center justify-center gap-1 rounded-lg px-2 py-2 text-[11px] font-semibold transition-colors"
+          class="flex items-center justify-center gap-1 rounded-xl px-2 py-2 text-[11px] font-semibold transition-colors"
           style="background-color: {importMode === 'url'
-            ? 'var(--surface)'
+            ? 'var(--primary-fill)'
             : 'transparent'}; color: {importMode === 'url'
-            ? 'var(--accent)'
+            ? 'var(--primary-fg)'
             : 'var(--text-muted)'};"
         >
           <Link2 size={13} />
@@ -1094,11 +1029,11 @@
             importMode = "file";
             modalError = null;
           }}
-          class="flex items-center justify-center gap-1 rounded-lg px-2 py-2 text-[11px] font-semibold transition-colors"
+          class="flex items-center justify-center gap-1 rounded-xl px-2 py-2 text-[11px] font-semibold transition-colors"
           style="background-color: {importMode === 'file'
-            ? 'var(--surface)'
+            ? 'var(--primary-fill)'
             : 'transparent'}; color: {importMode === 'file'
-            ? 'var(--accent)'
+            ? 'var(--primary-fg)'
             : 'var(--text-muted)'};"
         >
           <FileUp size={13} />
@@ -1106,16 +1041,15 @@
         </button>
       </div>
 
-      <!-- Explicit Modal Error Banner -->
       {#if modalError}
         <div
           role="alert"
           class="flex items-start gap-2 rounded-xl border px-3 py-2.5 text-xs"
-          style="border-color: color-mix(in srgb, var(--danger) 42%, var(--border)); background-color: rgba(239, 68, 68, 0.1);"
+          style="border-color: var(--border); background-color: var(--chip-bg);"
         >
-          <AlertTriangle size={15} class="mt-0.5 shrink-0" style="color: var(--danger);" />
+          <AlertTriangle size={15} class="mt-0.5 shrink-0" style="color: var(--red-text);" />
           <div class="min-w-0 flex-1">
-            <div class="font-semibold" style="color: var(--danger);">{modalError.title}</div>
+            <div class="font-semibold" style="color: var(--red-text);">{modalError.title}</div>
             {#if modalError.detail}
               <div class="mt-0.5 break-words" style="color: var(--text-muted);">{modalError.detail}</div>
             {/if}
@@ -1131,36 +1065,34 @@
           }}
           class="flex flex-col gap-3"
         >
-          <label class="flex flex-col gap-1 text-xs">
-            <span class="font-medium">{t.extRepoUrlLabel}</span>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="font-semibold">{t.extRepoUrlLabel}</span>
             <input
               type="url"
               required
               bind:value={repoUrlInput}
               placeholder={t.extRepoUrlPlaceholder}
-              class="min-h-[42px] rounded-xl border px-3 py-2 text-xs outline-none"
-              style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text);"
+              class="inset-field min-h-[42px] px-3 py-2 text-xs outline-none"
             />
           </label>
 
-          <label class="flex flex-col gap-1 text-xs">
-            <span class="font-medium">{t.extRepoNameLabel}</span>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="font-semibold">{t.extRepoNameLabel}</span>
             <input
               type="text"
               bind:value={repoNameInput}
               placeholder={t.extRepoNamePlaceholder}
-              class="min-h-[42px] rounded-xl border px-3 py-2 text-xs outline-none"
-              style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text);"
+              class="inset-field min-h-[42px] px-3 py-2 text-xs outline-none"
             />
           </label>
 
-          <div class="modal-footer-stack flex justify-end gap-2 pt-1">
+          <div class="flex justify-end gap-2 pt-1">
             <button
               type="button"
               use:pressable
               disabled={submitting}
               onclick={closeImportModal}
-              class="btn-3d btn-3d-subtle min-h-[42px] rounded-xl px-4 py-2 text-xs font-medium"
+              class="btn-secondary min-h-[42px] rounded-xl px-4 py-2 text-xs"
             >
               {t.cancel}
             </button>
@@ -1168,7 +1100,7 @@
               type="submit"
               use:pressable
               disabled={submitting || !repoUrlInput.trim()}
-              class="btn-3d btn-3d-accent inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
+              class="btn-primary inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs disabled:opacity-50"
             >
               {#if submitting}
                 <LatticeLoader size="xs" tone="inherit" inline />
@@ -1185,26 +1117,25 @@
           }}
           class="flex flex-col gap-3"
         >
-          <label class="flex flex-col gap-1 text-xs">
-            <span class="font-medium">{t.extDirectUrlLabel}</span>
+          <label class="flex flex-col gap-1.5 text-xs">
+            <span class="font-semibold">{t.extDirectUrlLabel}</span>
             <input
               type="text"
               inputmode="url"
               required
               bind:value={directUrlInput}
               placeholder={t.extDirectUrlPlaceholder}
-              class="min-h-[42px] rounded-xl border px-3 py-2 text-xs outline-none"
-              style="background-color: var(--surface-subtle); border-color: var(--border); color: var(--text);"
+              class="inset-field min-h-[42px] px-3 py-2 text-xs outline-none"
             />
           </label>
 
-          <div class="modal-footer-stack flex justify-end gap-2 pt-1">
+          <div class="flex justify-end gap-2 pt-1">
             <button
               type="button"
               use:pressable
               disabled={submitting}
               onclick={closeImportModal}
-              class="btn-3d btn-3d-subtle min-h-[42px] rounded-xl px-4 py-2 text-xs font-medium"
+              class="btn-secondary min-h-[42px] rounded-xl px-4 py-2 text-xs"
             >
               {t.cancel}
             </button>
@@ -1212,7 +1143,7 @@
               type="submit"
               use:pressable
               disabled={submitting || !directUrlInput.trim()}
-              class="btn-3d btn-3d-accent inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
+              class="btn-primary inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs disabled:opacity-50"
             >
               {#if submitting}
                 <LatticeLoader size="xs" tone="inherit" inline />
@@ -1224,10 +1155,9 @@
       {:else}
         <div
           role="region"
-          class="flex flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed px-4 py-7 text-center transition-colors"
-          style="border-color: var(--border); background-color: var(--surface-subtle);"
+          class="inset-field flex flex-col items-center justify-center gap-3 px-4 py-7 text-center"
         >
-          <FileUp size={24} style="color: var(--accent);" />
+          <FileUp size={24} style="color: var(--text);" />
           <div class="text-xs font-medium">{t.extLocalFileHint}</div>
 
           <button
@@ -1235,7 +1165,7 @@
             use:pressable
             disabled={submitting}
             onclick={() => pickLocalPackage()}
-            class="btn-3d btn-3d-accent inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
+            class="btn-primary inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs disabled:opacity-50"
           >
             {#if submitting}
               <LatticeLoader size="xs" tone="inherit" inline />
@@ -1260,7 +1190,7 @@
             use:pressable
             disabled={submitting}
             onclick={closeImportModal}
-            class="btn-3d btn-3d-subtle min-h-[40px] rounded-xl px-4 py-2 text-xs font-medium"
+            class="btn-secondary min-h-[40px] rounded-xl px-4 py-2 text-xs"
           >
             {t.cancel}
           </button>

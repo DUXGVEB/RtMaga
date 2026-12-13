@@ -1,10 +1,8 @@
 //! Domain-agnostic structural CMS classification, minimal generic catalog/search execution,
 //! and learned JSON catalog API fallback.
 //!
-//! Zero domain names or site-specific API endpoints are hardcoded in this module. Legacy
-//! `source_kind` strings persisted in SQLite (`"builtin_adapter"`, `"mangadex_api"`,
-//! `"comick_api"`) deserialize cleanly into [`CmsKind::UniversalHeuristic`] for backward
-//! compatibility.
+//! Zero domain names or site-specific API endpoints are hardcoded in this module. Any unrecognized
+//! stored `source_kind` deserializes into [`CmsKind::Unknown`] so the source re-learns at runtime.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -36,20 +34,6 @@ use crate::profile::{CatalogApiTemplate, SiteProfile, normalize_host_key};
 use crate::recognize::UrlKind;
 use crate::source::generic::{GenericSource, discover_search_template};
 
-static MADARA_ITEM_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse(".page-item-detail, .c-tabs-item__content, .manga-item")
-        .expect("static selector is valid")
-});
-static THEMESIA_ITEM_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse(".listupd .bsx, .utao .uta, .bs .bsx").expect("static selector is valid")
-});
-static WPCOMICS_ITEM_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse(".ModuleContent .items .item, .items .item").expect("static selector is valid")
-});
-static GALLERY_CARD_SEL: LazyLock<Selector> = LazyLock::new(|| {
-    Selector::parse(".gallery, .gallery-item, .thumb-item, .doujin-item")
-        .expect("static selector is valid")
-});
 static LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a[href]").expect("static selector is valid"));
 static IMG_SEL: LazyLock<Selector> =
@@ -89,6 +73,9 @@ pub enum CmsKind {
     UniversalHeuristic,
     /// Site requires browser rendering or interactive verification.
     BrowserOnly,
+    /// Unrecognized or reset stored classification; re-learned at runtime (A9).
+    #[serde(other)]
+    Unknown,
 }
 
 impl CmsKind {
@@ -103,23 +90,37 @@ impl CmsKind {
             Self::FoolSlide => "fool_slide",
             Self::UniversalHeuristic => "universal_heuristic",
             Self::BrowserOnly => "browser_only",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Mechanism-neutral structural ID from `signatures.v1.json` (P6.3, A12).
+    #[must_use]
+    pub const fn mechanism_id(self) -> Option<&'static str> {
+        match self {
+            Self::Madara => Some("layout.card_grid.a"),
+            Self::MangaThemesia => Some("layout.card_grid.b"),
+            Self::WpComics => Some("layout.card_grid.c"),
+            Self::FlatGallery => Some("layout.card_grid.d"),
+            Self::FoolSlide | Self::UniversalHeuristic | Self::BrowserOnly | Self::Unknown => None,
         }
     }
 
     /// Parses a stored database identifier string back into [`CmsKind`].
     ///
-    /// Legacy domain-pinned storage values (`"builtin_adapter"`, `"mangadex_api"`, `"comick_api"`)
-    /// gracefully map to [`Self::UniversalHeuristic`] so existing SQLite rows keep working.
+    /// Accepts both legacy `snake_case` tokens and neutral mechanism IDs (`layout.card_grid.*`).
+    /// Unrecognized storage values map to [`Self::Unknown`] so sources re-learn at runtime.
     #[must_use]
     pub fn from_storage_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "madara" => Self::Madara,
-            "manga_themesia" => Self::MangaThemesia,
-            "wp_comics" => Self::WpComics,
-            "flat_gallery" => Self::FlatGallery,
+            "madara" | "layout.card_grid.a" => Self::Madara,
+            "manga_themesia" | "layout.card_grid.b" => Self::MangaThemesia,
+            "wp_comics" | "layout.card_grid.c" => Self::WpComics,
+            "flat_gallery" | "layout.card_grid.d" => Self::FlatGallery,
             "fool_slide" => Self::FoolSlide,
+            "universal_heuristic" => Self::UniversalHeuristic,
             "browser_only" => Self::BrowserOnly,
-            _ => Self::UniversalHeuristic,
+            _ => Self::Unknown,
         }
     }
 }
@@ -166,28 +167,7 @@ pub struct SiteDetectionOutcome {
     pub filter_schema: SiteFilterSchema,
 }
 
-/// Known rotating `TruyenQQ` Vietnamese mirror domains sharing identical structure and URL slugs.
-pub const TRUYENQQ_MIRROR_URLS: &[&str] = &[
-    "https://truyenqqgo.com",
-    "https://truyenqqto.com",
-    "https://truyenqqno.com",
-    "https://truyenqqviet.com",
-    "https://truyenqq.com.vn",
-];
-
-/// Returns `true` when `host` belongs to the `TruyenQQ` mirror domain family.
-#[must_use]
-pub fn is_truyenqq_host(host: &str) -> bool {
-    let bare = host
-        .trim()
-        .trim_start_matches("www.")
-        .trim_start_matches("m.")
-        .to_ascii_lowercase();
-    let label = bare.split('.').next().unwrap_or("");
-    label == "truyenqq" || label.starts_with("truyenqq")
-}
-
-/// Normalizes a website URL down to its root origin (`https://host`) for source deduplication.
+/// Normalizes a website URL down to its root origin (`scheme://origin-host`) for source deduplication.
 ///
 /// # Errors
 ///
@@ -354,12 +334,17 @@ fn classify_fetched_site_html(
 pub fn detect_cms_from_html(doc: &Html, html: &str) -> Option<CmsKind> {
     let lower = html.to_ascii_lowercase();
 
-    let has_gallery_cards = doc.select(&GALLERY_CARD_SEL).count() >= 4;
+    let sigs = crate::signatures::embedded_signatures();
+    let has_gallery_cards = sigs
+        .card_selector_for_cms(CmsKind::FlatGallery)
+        .is_some_and(|sel| doc.select(sel).count() >= 4);
     if has_gallery_cards || looks_like_gallery_page(doc, html) {
         return Some(CmsKind::FlatGallery);
     }
 
-    let has_madara_dom = doc.select(&MADARA_ITEM_SEL).count() >= 2;
+    let has_madara_dom = sigs
+        .card_selector_for_cms(CmsKind::Madara)
+        .is_some_and(|sel| doc.select(sel).count() >= 2);
     if lower.contains("wp-content/themes/madara")
         || lower.contains("wp-manga")
         || (lower.contains("tab-summary") && lower.contains("wp-content"))
@@ -368,7 +353,9 @@ pub fn detect_cms_from_html(doc: &Html, html: &str) -> Option<CmsKind> {
         return Some(CmsKind::Madara);
     }
 
-    let has_themesia_dom = doc.select(&THEMESIA_ITEM_SEL).count() >= 2;
+    let has_themesia_dom = sigs
+        .card_selector_for_cms(CmsKind::MangaThemesia)
+        .is_some_and(|sel| doc.select(sel).count() >= 2);
     if lower.contains("wp-content/themes/mangastream")
         || lower.contains("wp-content/themes/mangareader")
         || lower.contains("ts_reader.run")
@@ -377,7 +364,9 @@ pub fn detect_cms_from_html(doc: &Html, html: &str) -> Option<CmsKind> {
         return Some(CmsKind::MangaThemesia);
     }
 
-    let has_wpcomics_dom = doc.select(&WPCOMICS_ITEM_SEL).count() >= 3;
+    let has_wpcomics_dom = sigs
+        .card_selector_for_cms(CmsKind::WpComics)
+        .is_some_and(|sel| doc.select(sel).count() >= 3);
     if has_wpcomics_dom || lower.contains("ctl00_divcenter") {
         return Some(CmsKind::WpComics);
     }
@@ -497,17 +486,6 @@ pub async fn browse_or_filter_cms(
         .as_deref()
         .map(str::trim)
         .filter(|q| !q.is_empty());
-
-    // Dedicated API/portal fast paths for SPA and web-magazine domains (if any).
-    if let Some(res) =
-        crate::source::try_browse_catalog_dedicated_adapter(http, base_url, clean_query, page_num)
-            .await
-    {
-        let mut cat = res?;
-        cat.filter_schema = merge_filter_schemas(cached_schema, cat.filter_schema);
-        return Ok(cat);
-    }
-
     let default_schema = SiteFilterSchema::default();
     let active_schema = cached_schema.unwrap_or(&default_schema);
     let (target_url, unhandled) = build_filtered_catalog_url(
@@ -538,7 +516,7 @@ pub async fn browse_or_filter_cms(
             )
             .await?
         }
-        CmsKind::UniversalHeuristic | CmsKind::BrowserOnly => {
+        CmsKind::UniversalHeuristic | CmsKind::BrowserOnly | CmsKind::Unknown => {
             fetch_and_parse_generic_url(
                 http,
                 &target_url,
@@ -1028,13 +1006,7 @@ fn parse_cms_catalog_html(
 }
 
 fn extract_cms_cards(kind: CmsKind, doc: &Html, base: &Url) -> Option<Vec<CatalogEntry>> {
-    let item_sel = match kind {
-        CmsKind::Madara => &*MADARA_ITEM_SEL,
-        CmsKind::MangaThemesia => &*THEMESIA_ITEM_SEL,
-        CmsKind::WpComics => &*WPCOMICS_ITEM_SEL,
-        CmsKind::FlatGallery => &*GALLERY_CARD_SEL,
-        _ => return None,
-    };
+    let item_sel = crate::signatures::embedded_signatures().card_selector_for_cms(kind)?;
 
     let mut entries = Vec::new();
     let mut seen = HashSet::new();

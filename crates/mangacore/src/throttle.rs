@@ -11,11 +11,18 @@ use dashmap::DashMap;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use crate::http::RequestPriority;
+use crate::network_foundation::registrable_domain;
+use crate::profile::normalize_host_key;
+
 /// Maximum configurable speed limit in KiB/s (100 MiB/s).
 pub const MAX_SPEED_LIMIT_KBPS: u32 = 102_400;
 
 /// Conservative default maximum concurrent fetches per general external host.
 pub const DEFAULT_MAX_CONCURRENT_PER_HOST: usize = 4;
+
+/// Default minimum inter-request spacing per registrable domain (500 ms = max 2 req/s, UP2/11.1.2).
+pub const DEFAULT_MIN_DOMAIN_INTERVAL_MS: u64 = 500;
 
 /// Maximum burst credit window (200ms) so idle connections start responsively without spikes.
 const MAX_BURST_WINDOW: Duration = Duration::from_millis(200);
@@ -222,12 +229,105 @@ impl HostConcurrencyLimiter {
     }
 }
 
-fn normalize_host_key(host: &str) -> String {
-    let trimmed = host.trim();
-    if trimmed.is_empty() {
-        "default".to_owned()
-    } else {
-        trimmed.to_ascii_lowercase()
+/// Per-registrable-domain time-based request pacer enforcing minimum spacing (default 500 ms = max
+/// 2 req/s), optional `robots.txt` `Crawl-delay` overrides, `Retry-After` pauses, and foreground
+/// priority preference over background/prefetch traffic.
+#[derive(Debug, Clone)]
+pub struct HostRateLimiter {
+    default_interval: Duration,
+    domain_intervals: Arc<DashMap<String, Duration>>,
+    domain_next_slot: Arc<DashMap<String, Arc<Mutex<Instant>>>>,
+}
+
+impl Default for HostRateLimiter {
+    fn default() -> Self {
+        Self::new(Duration::from_millis(DEFAULT_MIN_DOMAIN_INTERVAL_MS))
+    }
+}
+
+impl HostRateLimiter {
+    /// Creates a new [`HostRateLimiter`] with the specified default per-domain spacing.
+    #[must_use]
+    pub fn new(default_interval: Duration) -> Self {
+        Self {
+            default_interval,
+            domain_intervals: Arc::new(DashMap::new()),
+            domain_next_slot: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Overrides minimum request spacing for `host`'s registrable domain (e.g. from `robots.txt`
+    /// `Crawl-delay`, clamped to 500 ms ..= 30 s).
+    pub fn set_crawl_delay(&self, host: &str, delay: Duration) {
+        let key = registrable_domain(host);
+        if key.is_empty() {
+            return;
+        }
+        let clamped = delay.clamp(Duration::from_millis(500), Duration::from_secs(30));
+        self.domain_intervals.insert(key, clamped);
+    }
+
+    /// Pushes the next allowed request slot for `host`'s registrable domain forward by `pause`
+    /// (e.g. upon receiving HTTP 429 `Retry-After`).
+    pub async fn record_retry_after(&self, host: &str, pause: Duration) {
+        let slot_lock = self.slot_lock_for(host);
+        let mut slot = slot_lock.lock().await;
+        let deadline = Instant::now() + pause;
+        if *slot < deadline {
+            *slot = deadline;
+        }
+    }
+
+    /// Returns the effective pacing interval for `host` and `priority`.
+    #[must_use]
+    pub fn effective_interval(&self, host: &str, priority: RequestPriority) -> Duration {
+        let key = registrable_domain(host);
+        let base = self
+            .domain_intervals
+            .get(&key)
+            .map_or(self.default_interval, |e| *e.value());
+        if base.is_zero() {
+            return Duration::ZERO;
+        }
+        match priority {
+            RequestPriority::Foreground => base,
+            RequestPriority::Prefetch => base.saturating_mul(3) / 2,
+            RequestPriority::Background => base.saturating_mul(2),
+        }
+    }
+
+    /// Waits for the next time-paced slot for `host`, dropping map guards before sleeping.
+    pub async fn wait_turn(&self, host: &str, priority: RequestPriority) {
+        let spacing = self.effective_interval(host, priority);
+        if spacing.is_zero() {
+            return;
+        }
+        let slot_lock = self.slot_lock_for(host);
+        let wait_until = {
+            let mut next_slot = slot_lock.lock().await;
+            let now = Instant::now();
+            let scheduled = (*next_slot).max(now);
+            *next_slot = scheduled + spacing;
+            scheduled
+        };
+        if wait_until > Instant::now() {
+            tokio::time::sleep_until(wait_until).await;
+        }
+    }
+
+    fn slot_lock_for(&self, host: &str) -> Arc<Mutex<Instant>> {
+        let key = registrable_domain(host);
+        let lookup = if key.is_empty() {
+            "default".to_owned()
+        } else {
+            key
+        };
+        Arc::clone(
+            self.domain_next_slot
+                .entry(lookup)
+                .or_insert_with(|| Arc::new(Mutex::new(Instant::now())))
+                .value(),
+        )
     }
 }
 

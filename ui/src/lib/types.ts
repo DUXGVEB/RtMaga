@@ -459,30 +459,14 @@ export interface StrategyAttemptTrace {
 }
 
 export interface SourceDiagnosticReport {
-  originalUrl: string;
-  finalUrl: string | null;
-  domain: string | null;
-  detectedPageType: UrlKind;
-  detectionConfidence: number;
-  extractionConfidence: number;
-  selectedStrategy: ExtractionStrategyKind | null;
-  strategiesAttempted: StrategyAttemptTrace[];
-  failedStage: string | null;
-  httpStatus: number | null;
-  contentType: string | null;
-  responseBytes: number | null;
-  imageCandidatesCount: number;
-  validatedImagesCount: number;
-  adapterName: string | null;
-  adapterVersion: string | null;
-  browserErrors: string[];
+  reportId?: string | null;
+  reasonCode?: string | null;
   errorCode: SourceErrorCode | null;
   failureGroup: FailureCategoryGroup | null;
   titleVi: string | null;
   explanationVi: string | null;
   titleEn: string | null;
   explanationEn: string | null;
-  evidence: string[];
   retryable: boolean;
   userInteractionRequired: boolean;
   browserReadingAvailable: boolean;
@@ -492,11 +476,6 @@ export interface SourceDiagnosticReport {
   timestampUnix: number;
 }
 
-export interface BrowserAuthOutcome {
-  mode: "integrated_session" | "external_browser" | string;
-  cookiesSynced: boolean;
-}
-
 export type ChapterLoadPriority = "primary" | "prefetch";
 
 export interface FormattedAppError {
@@ -504,7 +483,8 @@ export interface FormattedAppError {
   detail: string;
   blockedUrl?: string;
   externalUrl?: string;
-  loginUrl?: string;
+  reportId?: string;
+  reasonCode?: string;
   code?: SourceErrorCode;
   failureGroup?: FailureCategoryGroup;
   suggestedAction?: string;
@@ -690,7 +670,7 @@ export interface PaginationView {
   totalPages: number | null;
   prevUrl: string | null;
   nextUrl: string | null;
-  pageUrlTemplate: string | null;
+  pageUrlTemplate?: string | null;
 }
 
 export interface CatalogPageView {
@@ -700,7 +680,7 @@ export interface CatalogPageView {
   title: string;
   urlKind: UrlKind;
   query: string | null;
-  searchUrlTemplate: string | null;
+  searchUrlTemplate?: string | null;
   entries: CatalogEntryView[];
   categories: NavLinkView[];
   pagination: PaginationView;
@@ -1281,17 +1261,3 @@ export interface ExtensionPageItem {
   referer: string | null;
   mimeHint: string | null;
 }
-
-export type {
-  FlexCardAspectRatio,
-  FlexCardClipboardResult,
-  FlexCardCoverTransform,
-  FlexCardInfoBgMode,
-  FlexCardInkTheme,
-  FlexCardLayoutDirection,
-  FlexCardMediaSaveResult,
-  FlexCardShareResult,
-  FlexCardStaticPreset,
-  FlexCardSurfacePalette,
-  FlexCardVariantGroup,
-} from "./flexCard";

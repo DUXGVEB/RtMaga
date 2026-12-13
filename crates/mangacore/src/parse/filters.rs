@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
-use regex::Regex;
 use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -29,22 +28,6 @@ static LABEL_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("label").expect("valid selector"));
 static LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a[href]").expect("valid selector"));
-
-static RELATIVE_TIME_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(\d+)\s*(giây|phút|giờ|tiếng|ngày|tuần|tháng|năm|sec|second|min|minute|hour|hr|day|week|month|year|秒|分钟|分鐘|分|小时|小時|時間|天|日|週間|週|周|个月|個月|ヶ月|か月|月|年|초|분|시간|일|주|개월|달|년)s?",
-    )
-    .expect("valid relative time regex")
-});
-static CJK_YMD_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(\d{4})\s*(?:年|년)\s*(\d{1,2})\s*(?:月|월)\s*(\d{1,2})\s*(?:日|일)?")
-        .expect("valid cjk ymd regex")
-});
-static DMY_DATE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b").expect("valid dmy regex")
-});
-static YMD_DATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").expect("valid ymd regex"));
 
 /// Single genre/tag option belonging to a specific website's filter catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -791,58 +774,22 @@ pub(crate) fn extract_select_axes(doc: &Html) -> Vec<FilterAxis> {
 }
 
 fn ensure_default_madara_axes(axes: &mut Vec<FilterAxis>) {
-    if !axes.iter().any(|a| a.key.contains("status")) {
-        axes.push(FilterAxis {
-            key: "status[]".to_owned(),
-            label: "Status".to_owned(),
-            kind: FilterAxisKind::MultiSelect,
-            options: vec![
-                FilterOptionItem {
-                    value: String::new(),
-                    label: "All".to_owned(),
-                },
-                FilterOptionItem {
-                    value: "on-going".to_owned(),
-                    label: "Ongoing".to_owned(),
-                },
-                FilterOptionItem {
-                    value: "end".to_owned(),
-                    label: "Completed".to_owned(),
-                },
-                FilterOptionItem {
-                    value: "on-hold".to_owned(),
-                    label: "On Hold".to_owned(),
-                },
-            ],
-        });
-    }
-    if !axes
-        .iter()
-        .any(|a| a.key.contains("order") || a.key.contains("sort"))
+    for default_axis in
+        crate::signatures::embedded_signatures().default_filter_axes("filter.default_axes.a")
     {
-        axes.push(FilterAxis {
-            key: "m_orderby".to_owned(),
-            label: "Order By".to_owned(),
-            kind: FilterAxisKind::SingleSelect,
-            options: vec![
-                FilterOptionItem {
-                    value: "latest".to_owned(),
-                    label: "Latest".to_owned(),
-                },
-                FilterOptionItem {
-                    value: "views".to_owned(),
-                    label: "Most Views".to_owned(),
-                },
-                FilterOptionItem {
-                    value: "rating".to_owned(),
-                    label: "Rating".to_owned(),
-                },
-                FilterOptionItem {
-                    value: "new-manga".to_owned(),
-                    label: "New".to_owned(),
-                },
-            ],
-        });
+        let is_status = default_axis.key.contains("status");
+        let is_order = default_axis.key.contains("order") || default_axis.key.contains("sort");
+        let already_present = if is_status {
+            axes.iter().any(|a| a.key.contains("status"))
+        } else if is_order {
+            axes.iter()
+                .any(|a| a.key.contains("order") || a.key.contains("sort"))
+        } else {
+            axes.iter().any(|a| a.key == default_axis.key)
+        };
+        if !already_present {
+            axes.push(default_axis);
+        }
     }
 }
 
@@ -1418,103 +1365,10 @@ const fn fold_latin_diacritic(ch: char) -> char {
     }
 }
 
-/// Estimates age in hours from common Vietnamese, English, or `DD/MM/YYYY` / `YYYY-MM-DD` update strings.
+/// Estimates age in hours from multilingual relative or absolute update strings (delegates to [`crate::parse::dates`]).
 #[must_use]
 pub fn estimate_age_hours_from_label(raw: &str) -> Option<u64> {
-    let lower = crate::encoding::normalize_nfkc_for_matching(raw.trim()).to_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    if lower.contains("vừa xong")
-        || lower.contains("just now")
-        || lower.contains("hôm nay")
-        || lower.contains("today")
-        || lower.contains("今日")
-        || lower.contains("今天")
-        || lower.contains("刚刚")
-        || lower.contains("剛剛")
-        || lower.contains("たった今")
-        || lower.contains("오늘")
-        || lower.contains("방금")
-    {
-        return Some(1);
-    }
-    if lower.contains("hôm qua")
-        || lower.contains("yesterday")
-        || lower.contains("昨日")
-        || lower.contains("昨天")
-        || lower.contains("어제")
-    {
-        return Some(24);
-    }
-    if let Some(caps) = RELATIVE_TIME_RE.captures(&lower) {
-        let num = caps.get(1)?.as_str().parse::<u64>().ok()?;
-        let unit = caps.get(2)?.as_str();
-        let hours = match unit {
-            "giây" | "sec" | "second" | "phút" | "min" | "minute" | "秒" | "초" | "分钟"
-            | "分鐘" | "分" | "분" => 0,
-            "giờ" | "tiếng" | "hour" | "hr" | "小时" | "小時" | "時間" | "시간" => num,
-            "ngày" | "day" | "天" | "日" | "일" => num.saturating_mul(24),
-            "tuần" | "week" | "周" | "週" | "週間" | "주" => num.saturating_mul(24 * 7),
-            "tháng" | "month" | "个月" | "個月" | "ヶ月" | "か月" | "개월" | "달" | "月" => {
-                num.saturating_mul(24 * 30)
-            }
-            "năm" | "year" | "年" | "년" => num.saturating_mul(24 * 365),
-            _ => return None,
-        };
-        return Some(hours);
-    }
-
-    let now_days = unix_days_now();
-    if let Some(caps) = CJK_YMD_DATE_RE.captures(&lower) {
-        let y = caps.get(1)?.as_str().parse::<i32>().ok()?;
-        let m = caps.get(2)?.as_str().parse::<u32>().ok()?;
-        let d = caps.get(3)?.as_str().parse::<u32>().ok()?;
-        let target_days = civil_to_days(y, m, d)?;
-        return Some(now_days.saturating_sub(target_days).saturating_mul(24));
-    }
-    if let Some(caps) = DMY_DATE_RE.captures(&lower) {
-        let d = caps.get(1)?.as_str().parse::<u32>().ok()?;
-        let m = caps.get(2)?.as_str().parse::<u32>().ok()?;
-        let mut y = caps.get(3)?.as_str().parse::<i32>().ok()?;
-        if y < 100 {
-            y += 2000;
-        }
-        let target_days = civil_to_days(y, m, d)?;
-        return Some(now_days.saturating_sub(target_days).saturating_mul(24));
-    }
-    if let Some(caps) = YMD_DATE_RE.captures(&lower) {
-        let y = caps.get(1)?.as_str().parse::<i32>().ok()?;
-        let m = caps.get(2)?.as_str().parse::<u32>().ok()?;
-        let d = caps.get(3)?.as_str().parse::<u32>().ok()?;
-        let target_days = civil_to_days(y, m, d)?;
-        return Some(now_days.saturating_sub(target_days).saturating_mul(24));
-    }
-
-    None
-}
-
-fn unix_days_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        / 86_400
-}
-
-/// Howard Hinnant's civil-from-epoch day formula (`1970-01-01` = day 0).
-fn civil_to_days(year: i32, month: u32, day: u32) -> Option<u64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1970 {
-        return None;
-    }
-    let y = i64::from(year) - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(month);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    u64::try_from(days.max(0)).ok()
+    crate::parse::dates::estimate_age_hours_from_label(raw)
 }
 
 #[cfg(test)]

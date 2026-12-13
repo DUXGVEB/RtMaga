@@ -62,16 +62,8 @@
     return `${(bytes / 1024).toFixed(1)} KB`;
   }
 
-  function levelColor(level: string): string {
-    switch (level) {
-      case "panic":
-      case "error":
-        return "var(--danger)";
-      case "warn":
-        return "#f59e0b";
-      default:
-        return "var(--accent)";
-    }
+  function isErrorLevel(level: string): boolean {
+    return level === "panic" || level === "error" || level === "crash";
   }
 
   async function copyLogs() {
@@ -137,8 +129,8 @@
 
 <div class="flex flex-col gap-3">
   <div class="flex flex-wrap items-center justify-between gap-2">
-    <div class="flex items-center gap-2 text-xs" style="color: var(--text-muted);">
-      <Terminal size={14} style="color: var(--accent);" />
+    <div class="flex items-center gap-2 text-[12px]" style="color: var(--text-muted);">
+      <Terminal size={14} style="color: var(--text);" />
       <span>{t.diagnosticsCount(logs.length)}</span>
     </div>
 
@@ -147,8 +139,7 @@
         type="button"
         onclick={loadLogs}
         disabled={loading}
-        class="gpu-press inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium"
-        style="border-color: var(--border); background-color: var(--surface-subtle);"
+        class="btn-secondary gpu-press h-8 rounded-[10px] px-2.5 text-[12px]"
       >
         <RefreshCw size={12} class={loading ? "animate-spin" : ""} />
         <span>{t.diagnosticsRefreshBtn}</span>
@@ -157,8 +148,7 @@
         type="button"
         onclick={copyLogs}
         disabled={exporting}
-        class="gpu-press inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium"
-        style="border-color: var(--border); background-color: var(--surface-subtle);"
+        class="btn-secondary gpu-press h-8 rounded-[10px] px-2.5 text-[12px]"
       >
         <Copy size={12} />
         <span>{t.diagnosticsCopyBtn}</span>
@@ -167,8 +157,7 @@
         type="button"
         onclick={saveLogsToFile}
         disabled={exporting}
-        class="btn-3d btn-3d-accent gpu-press inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50"
-        style="background-color: var(--accent); color: var(--accent-fg);"
+        class="btn-primary gpu-press h-8 rounded-[10px] px-3 text-[12px] disabled:opacity-45"
       >
         <Download size={12} />
         <span>{t.diagnosticsExportBtn}</span>
@@ -179,8 +168,7 @@
             type="button"
             onclick={clearLogs}
             disabled={clearing}
-            class="gpu-press inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium"
-            style="border-color: var(--border); color: var(--danger);"
+            class="btn-destructive-text gpu-press h-8 rounded-[10px] px-2.5 text-[12px]"
           >
             <Trash2 size={12} />
             <span>{t.diagnosticsClearBtn}</span>
@@ -190,39 +178,29 @@
     </div>
   </div>
 
-  <!-- Explicit Exported File Path Feedback (Part 6) -->
   {#if savedFile}
-    <div
-      transition:collapseReveal|local
-      class="flex flex-col gap-2 rounded-xl border p-3 text-xs"
-      style="background-color: rgba(16, 185, 129, 0.08); border-color: rgba(16, 185, 129, 0.4);"
-    >
+    <div transition:collapseReveal|local class="inset-field flex flex-col gap-2 p-3 text-[12px]">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5 font-semibold" style="color: #10b981;">
+        <div class="flex items-center gap-1.5 font-semibold" style="color: var(--text);">
           <CheckCircle2 size={14} />
           <span>{t.diagnosticsSavedTitle}</span>
-          <span class="font-normal opacity-80">({formatSize(savedFile.bytes)})</span>
+          <span style="color: var(--text-muted);">({formatSize(savedFile.bytes)})</span>
         </div>
         <button
           type="button"
           onclick={copySavedPath}
-          class="gpu-press inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium"
-          style="border-color: rgba(16, 185, 129, 0.45); background-color: var(--surface); color: var(--text);"
+          class="btn-secondary gpu-press h-7 rounded-[8px] px-2.5 text-[11px]"
         >
-          {#key copiedPath}
-            <span in:badgePop|local={{ duration: 140, start: 0.65 }} class="inline-flex">
-              {#if copiedPath}
-                <Check size={12} style="color: #10b981;" />
-              {:else}
-                <Copy size={12} />
-              {/if}
-            </span>
-          {/key}
+          {#if copiedPath}
+            <Check size={12} />
+          {:else}
+            <Copy size={12} />
+          {/if}
           <span>{t.diagnosticsCopyPathBtn}</span>
         </button>
       </div>
       <div
-        class="rounded-lg border px-2.5 py-1.5 font-mono text-[11px] break-all select-all"
+        class="rounded-[10px] border px-2.5 py-1.5 font-mono text-[11px] break-all select-all"
         style="background-color: var(--surface); border-color: var(--border); color: var(--text);"
       >
         {savedFile.path}
@@ -233,8 +211,8 @@
   {#if exportError}
     <div
       transition:collapseReveal|local
-      class="flex items-start gap-2 rounded-xl border p-3 text-xs"
-      style="background-color: rgba(239, 68, 68, 0.08); border-color: var(--danger); color: var(--danger);"
+      class="inset-field flex items-start gap-2 p-3 text-[12px]"
+      style="color: var(--red-text);"
     >
       <AlertCircle size={15} class="mt-0.5 shrink-0" />
       <span class="break-words">{exportError}</span>
@@ -244,56 +222,46 @@
   {#if logs.length === 0}
     <div
       in:viewReveal|local={{ duration: 150, y: 4 }}
-      class="flex items-center gap-2 rounded-xl border border-dashed px-4 py-5 text-xs"
-      style="border-color: var(--border); color: var(--text-muted);"
+      class="inset-field flex items-center gap-2 px-4 py-5 text-[12px]"
+      style="color: var(--text-muted);"
     >
       <AlertCircle size={15} />
       <span>{t.diagnosticsEmpty}</span>
     </div>
   {:else}
-    <div
-      class="flex max-h-72 flex-col gap-1.5 overflow-y-auto rounded-xl border p-2"
-      style="border-color: var(--border); background-color: var(--surface-subtle);"
-    >
+    <div class="inset-field flex max-h-72 flex-col gap-1.5 overflow-y-auto p-2">
       {#each logs as entry (entry.id)}
         {@const open = !!expandedIds[entry.id]}
         <div
-          class="rounded-lg border text-xs"
+          class="rounded-[12px] border text-[12px]"
           style="border-color: var(--border); background-color: var(--surface);"
         >
           <button
             type="button"
             onclick={() => toggleExpanded(entry.id)}
             aria-expanded={open}
-            class="gpu-press flex w-full items-start gap-2 px-2.5 py-2 text-left"
+            class="gpu-press flex w-full items-start gap-2 px-3 py-2.5 text-left"
           >
             <span class="mt-0.5 shrink-0" style="color: var(--text-muted);">
-              <ChevronRight size={13} class="chevron-rot-90" data-open={open ? "true" : "false"} />
+              <ChevronRight size={13} class="transition-transform {open ? 'rotate-90' : ''}" />
             </span>
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-1.5">
                 <span
-                  class="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase text-white"
-                  style="background-color: {levelColor(entry.level)};"
+                  class="{isErrorLevel(entry.level) ? 'chip-red-text' : 'chip-neutral'} px-1.5 py-0.5 text-[10px] uppercase"
                 >
                   {entry.level}
                 </span>
-                <span
-                  class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                  style="background-color: var(--surface-hover); color: var(--text-muted);"
-                >
+                <span class="chip-neutral px-1.5 py-0.5 text-[10px]">
                   {entry.category}
                 </span>
                 {#if entry.httpStatus !== null}
-                  <span
-                    class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
-                    style="background-color: var(--surface-hover); color: var(--danger);"
-                  >
+                  <span class="chip-red-text px-1.5 py-0.5 text-[10px]">
                     HTTP {entry.httpStatus}
                   </span>
                 {/if}
                 {#if entry.adapter}
-                  <span class="truncate text-[10px]" style="color: var(--accent);">
+                  <span class="truncate text-[10px] font-semibold" style="color: var(--text);">
                     {entry.adapter}
                   </span>
                 {:else if entry.source}
@@ -301,7 +269,7 @@
                     {entry.source}
                   </span>
                 {/if}
-                <span class="ml-auto text-[10px]" style="color: var(--text-muted);">
+                <span class="ml-auto text-[10px]" style="color: var(--text-subtle);">
                   {formatTimestamp(entry.createdAt)}
                 </span>
               </div>

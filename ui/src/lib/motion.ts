@@ -8,19 +8,26 @@ import {
 
 export const MOTION_EASING = {
   snappyCss: "cubic-bezier(0.2, 0, 0, 1)",
-  tactileCss: "cubic-bezier(0.22, 1.35, 0.36, 1)",
+  springCss: "cubic-bezier(0.22, 1.16, 0.36, 1)",
+  sheetCss: "cubic-bezier(0.22, 1.08, 0.36, 1)",
+  tactileCss: "cubic-bezier(0.22, 1.24, 0.36, 1)",
+  dismissCss: "cubic-bezier(0.32, 0, 0.67, 0)",
   heroCss: "cubic-bezier(0.22, 1, 0.36, 1)",
 } as const;
 
 export const MOTION_DURATION = {
-  press: 120,
-  fast: 140,
-  base: 175,
-  overlay: 190,
-  slow: 200,
+  press: 110,
+  rebound: 180,
+  fast: 150,
+  base: 220,
+  overlay: 230,
+  sheet: 290,
+  fab: 280,
+  dismiss: 165,
+  slow: 240,
   heroFlight: 260,
   flipMax: 200,
-  staggerStep: 18,
+  staggerStep: 26,
   staggerMaxTotal: 180,
   staggerMaxItems: 12,
   longListSkipThreshold: 36,
@@ -29,11 +36,13 @@ export const MOTION_DURATION = {
 
 let reduceMotion = false;
 
-/**
- * Applies the in-app motion preference. This is the single source of truth for
- * motion gating: the OS media query is deliberately ignored so a platform
- * setting can never silently disable animations with no way back in the app.
- */
+function osPrefersReducedMotion(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
 export function setReducedMotion(value: boolean): void {
   reduceMotion = value;
   if (typeof document !== "undefined") {
@@ -42,19 +51,12 @@ export function setReducedMotion(value: boolean): void {
 }
 
 export function prefersReducedMotion(): boolean {
-  return reduceMotion;
+  return reduceMotion || osPrefersReducedMotion();
 }
 
-/**
- * Exact solver for CSS `cubic-bezier(0.2, 0, 0, 1)` (snappy UI decelerate curve).
- * Uses 4 Newton-Raphson iterations — zero allocations, sub-1e-5 accuracy.
- */
 export function easeSnappy(x: number): number {
   if (x <= 0) return 0;
   if (x >= 1) return 1;
-  // P1 = (0.2, 0), P2 = (0, 1)
-  // Bx(t) = 3*(1-t)^2*t*0.2 + 3*(1-t)*t^2*0 + t^3 = 0.6*t*(1-t)^2 + t^3
-  // By(t) = 3*(1-t)^2*t*0   + 3*(1-t)*t^2*1 + t^3 = 3*t^2 - 2*t^3
   let t = x;
   for (let i = 0; i < 5; i += 1) {
     const inv = 1 - t;
@@ -66,22 +68,23 @@ export function easeSnappy(x: number): number {
   return 3 * t * t - 2 * t * t * t;
 }
 
-/** Smooth decelerating curve (easeOutQuart) for UI entries and panels. */
+export function easeSpringSoft(t: number): number {
+  const x = Math.max(0, Math.min(1, t));
+  if (x === 0 || x === 1) return x;
+  const decay = Math.exp(-6.2 * x);
+  return 1 - decay * (Math.cos(4.6 * x) + 0.52 * Math.sin(4.6 * x));
+}
+
 export function easeOutQuart(t: number): number {
   const clamped = Math.max(0, Math.min(1, t));
   return 1 - Math.pow(1 - clamped, 4);
 }
 
-/** Gentle overshoot-free curve (easeOutQuint) for page/card reveals. */
 export function easeOutQuint(t: number): number {
   const clamped = Math.max(0, Math.min(1, t));
   return 1 - Math.pow(1 - clamped, 5);
 }
 
-/**
- * Bounded FLIP duration (<= 200ms, 0ms under reduced motion or on long lists
- * so sorting large libraries never stalls mid-range Android WebViews).
- */
 export function flipDuration(ms = 180, totalCount?: number): number {
   if (prefersReducedMotion()) return 0;
   if (totalCount !== undefined && totalCount > MOTION_DURATION.flipSkipThreshold) {
@@ -90,17 +93,12 @@ export function flipDuration(ms = 180, totalCount?: number): number {
   return Math.max(0, Math.min(ms, MOTION_DURATION.flipMax));
 }
 
-/**
- * Long-list guard: caps stagger count at first 12 visible items and skips stagger
- * completely when total list length exceeds the mid-range Android budget.
- */
 export function shouldStaggerItem(index: number, totalCount: number): boolean {
   if (prefersReducedMotion()) return false;
   if (totalCount > MOTION_DURATION.longListSkipThreshold) return false;
   return index >= 0 && index < MOTION_DURATION.staggerMaxItems;
 }
 
-/** Capped stagger delay (<= 180ms total, 0ms under reduced motion or beyond cap). */
 export function staggerDelay(
   index: number,
   stepMs: number = MOTION_DURATION.staggerStep,
@@ -113,12 +111,11 @@ export function staggerDelay(
   return Math.min(index * stepMs, Math.min(maxTotalMs, MOTION_DURATION.staggerMaxTotal));
 }
 
-/** GPU-only opacity fade for modal/drawer backdrops. */
 export function backdropFade(
   _node: Element,
   params: { duration?: number } = {}
 ): TransitionConfig {
-  const duration = prefersReducedMotion() ? 0 : (params.duration ?? 150);
+  const duration = prefersReducedMotion() ? 0 : (params.duration ?? 180);
   return {
     duration,
     easing: easeSnappy,
@@ -126,7 +123,6 @@ export function backdropFade(
   };
 }
 
-/** GPU-only scale + translate3d + opacity transition for centered dialogs/modals. */
 export function modalScale(
   _node: Element,
   params: { duration?: number; y?: number; start?: number } = {}
@@ -134,24 +130,82 @@ export function modalScale(
   if (prefersReducedMotion()) {
     return { duration: 0 };
   }
-  const duration = Math.min(200, Math.max(120, params.duration ?? 180));
-  const y = params.y ?? 10;
-  const start = params.start ?? 0.968;
+  const duration = Math.min(240, Math.max(120, params.duration ?? 210));
+  const y = params.y ?? 8;
+  const start = params.start ?? 0.955;
   return {
     duration,
-    easing: easeSnappy,
+    easing: easeSpringSoft,
     css: (t, u) => {
       const scale = start + (1 - start) * t;
       const ty = u * y;
-      return `opacity: ${t}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+      return `opacity: ${Math.min(1, t * 1.4).toFixed(3)}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
     },
   };
 }
 
-/**
- * Adaptive GPU-only modal/bottom-sheet transition:
- * slides smoothly up from the bottom edge on compact mobile, or scales in on desktop.
- */
+export function glassMenu(
+  _node: Element,
+  params: { duration?: number; origin?: string; start?: number; y?: number } = {}
+): TransitionConfig {
+  if (prefersReducedMotion()) {
+    return { duration: 0 };
+  }
+  const duration = Math.min(260, Math.max(120, params.duration ?? 220));
+  const origin = params.origin ?? "top right";
+  const start = params.start ?? 0.88;
+  const y = params.y ?? -4;
+  return {
+    duration,
+    easing: easeSpringSoft,
+    css: (t, u) => {
+      const scale = start + (1 - start) * t;
+      const ty = u * y;
+      return `opacity: ${Math.min(1, t * 1.5).toFixed(3)}; transform-origin: ${origin}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+    },
+  };
+}
+
+export function glassSheet(
+  _node: Element,
+  params: { duration?: number; distance?: number } = {}
+): TransitionConfig {
+  if (prefersReducedMotion()) {
+    return { duration: 0 };
+  }
+  const duration = Math.min(320, Math.max(150, params.duration ?? 280));
+  const distance = params.distance ?? 42;
+  return {
+    duration,
+    easing: easeSpringSoft,
+    css: (t, u) => {
+      const scale = 0.985 + 0.015 * t;
+      const ty = u * distance;
+      return `opacity: ${Math.min(1, t * 1.5).toFixed(3)}; transform-origin: center bottom; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+    },
+  };
+}
+
+export function fabPillMorph(
+  _node: Element,
+  params: { duration?: number } = {}
+): TransitionConfig {
+  if (prefersReducedMotion()) {
+    return { duration: 0 };
+  }
+  const duration = Math.min(300, Math.max(140, params.duration ?? 270));
+  return {
+    duration,
+    easing: easeSpringSoft,
+    css: (t, u) => {
+      const sx = 0.86 + 0.14 * t;
+      const sy = 0.3 + 0.7 * t;
+      const ty = u * 10;
+      return `opacity: ${Math.min(1, t * 1.8).toFixed(3)}; transform-origin: center bottom; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)});`;
+    },
+  };
+}
+
 export function adaptiveOverlay(
   _node: Element,
   params: { isMobile?: boolean; duration?: number } = {}
@@ -159,20 +213,12 @@ export function adaptiveOverlay(
   if (prefersReducedMotion()) {
     return { duration: 0 };
   }
-  const duration = Math.min(200, Math.max(120, params.duration ?? 185));
   if (params.isMobile) {
-    const distance = 28;
-    return {
-      duration,
-      easing: easeSnappy,
-      css: (t, u) =>
-        `opacity: ${Math.min(1, t * 1.25).toFixed(3)}; transform: translate3d(0, ${(u * distance).toFixed(2)}px, 0);`,
-    };
+    return glassSheet(_node, { duration: params.duration ?? 270, distance: 38 });
   }
-  return modalScale(_node, { duration, y: 10, start: 0.968 });
+  return modalScale(_node, { duration: params.duration ?? 210, y: 8, start: 0.955 });
 }
 
-/** GPU-only translate3d + opacity slide for side drawers and mobile sheets. */
 export function drawerSlide(
   _node: Element,
   params: { side?: "right" | "left" | "bottom" | "top"; duration?: number; distance?: number } = {}
@@ -180,12 +226,12 @@ export function drawerSlide(
   if (prefersReducedMotion()) {
     return { duration: 0 };
   }
-  const side = params.side ?? "right";
-  const duration = Math.min(200, Math.max(120, params.duration ?? 190));
-  const distance = params.distance ?? 28;
+  const side = params.side ?? "bottom";
+  const duration = Math.min(280, Math.max(140, params.duration ?? 260));
+  const distance = params.distance ?? 38;
   return {
     duration,
-    easing: easeSnappy,
+    easing: easeSpringSoft,
     css: (t, u) => {
       const offset = u * distance;
       let tx = 0;
@@ -194,12 +240,11 @@ export function drawerSlide(
       else if (side === "left") tx = -offset;
       else if (side === "bottom") ty = offset;
       else ty = -offset;
-      return `opacity: ${Math.min(1, t * 1.25).toFixed(3)}; transform: translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0);`;
+      return `opacity: ${Math.min(1, t * 1.45).toFixed(3)}; transform: translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0);`;
     },
   };
 }
 
-/** GPU-only popover reveal (subtle vertical shift + scale + opacity). */
 export function popoverPop(
   _node: Element,
   params: { duration?: number; y?: number; start?: number } = {}
@@ -207,21 +252,20 @@ export function popoverPop(
   if (prefersReducedMotion()) {
     return { duration: 0 };
   }
-  const duration = Math.min(200, Math.max(120, params.duration ?? 150));
+  const duration = Math.min(200, Math.max(120, params.duration ?? 180));
   const y = params.y ?? 6;
-  const start = params.start ?? 0.965;
+  const start = params.start ?? 0.955;
   return {
     duration,
-    easing: easeSnappy,
+    easing: easeSpringSoft,
     css: (t, u) => {
       const scale = start + (1 - start) * t;
       const ty = u * y;
-      return `opacity: ${t}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+      return `opacity: ${Math.min(1, t * 1.4).toFixed(3)}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
     },
   };
 }
 
-/** Crisp GPU-only entrance for page/tab transitions (in-only to avoid rapid-nav outro locks). */
 export function viewReveal(
   _node: Element,
   params: { duration?: number; y?: number } = {}
@@ -229,7 +273,7 @@ export function viewReveal(
   if (prefersReducedMotion()) {
     return { duration: 0 };
   }
-  const duration = Math.min(200, Math.max(120, params.duration ?? 160));
+  const duration = Math.min(200, Math.max(120, params.duration ?? 165));
   const y = params.y ?? 6;
   return {
     duration,
@@ -238,11 +282,6 @@ export function viewReveal(
   };
 }
 
-/**
- * Adaptive GPU-only reader panel transition:
- * slides up from bottom edge as a sheet on compact mobile, or reveals with crisp
- * vertical glide + scale + opacity as a frosted popover on desktop/tablet.
- */
 export function adaptiveReaderPanel(
   _node: Element,
   params: { isMobile?: boolean; duration?: number } = {}
@@ -254,21 +293,16 @@ export function adaptiveReaderPanel(
     return drawerSlide(_node, {
       side: "bottom",
       distance: 48,
-      duration: params.duration ?? 200,
+      duration: params.duration ?? 240,
     });
   }
   return popoverPop(_node, {
-    duration: params.duration ?? 175,
-    y: -10,
-    start: 0.968,
+    duration: params.duration ?? 180,
+    y: -8,
+    start: 0.96,
   });
 }
 
-/**
- * Directional GPU-only slide transition for switching between the 5 main tabs
- * (`home`, `sources`, `bookmarks`, `history`, `settings`), aligned with the user's tab order.
- * Runs identically across Desktop PC and Mobile (honoring `prefers-reduced-motion`).
- */
 export function tabSlide(
   _node: Element,
   params: { dir?: -1 | 0 | 1; axis?: "x" | "y"; duration?: number; distance?: number } = {}
@@ -281,7 +315,7 @@ export function tabSlide(
     return viewReveal(_node, { duration: params.duration ?? 155, y: 6 });
   }
   const axis = params.axis ?? "x";
-  const duration = Math.min(220, Math.max(140, params.duration ?? 190));
+  const duration = Math.min(220, Math.max(140, params.duration ?? 180));
   const distance = params.distance ?? (axis === "y" ? 28 : 40);
   return {
     duration,
@@ -298,7 +332,6 @@ export function tabSlide(
   };
 }
 
-/** GPU-only slide + scale entrance/exit for toast notifications. */
 export function toastSlide(
   _node: Element,
   params: { duration?: number } = {}
@@ -306,18 +339,17 @@ export function toastSlide(
   if (prefersReducedMotion()) {
     return { duration: 0 };
   }
-  const duration = Math.min(200, Math.max(120, params.duration ?? 175));
+  const duration = Math.min(240, Math.max(120, params.duration ?? 220));
   return {
     duration,
-    easing: easeSnappy,
+    easing: easeSpringSoft,
     css: (t, u) => {
-      const scale = 0.965 + 0.035 * t;
-      return `opacity: ${t}; transform: translate3d(0, ${(u * 12).toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+      const scale = 0.95 + 0.05 * t;
+      return `opacity: ${Math.min(1, t * 1.45).toFixed(3)}; transform: translate3d(0, ${(u * 16).toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
     },
   };
 }
 
-/** GPU-only crisp scale + opacity pop for badges, chips, icon swaps, and floating action controls. */
 export function badgePop(
   _node: Element,
   params: { duration?: number; start?: number } = {}
@@ -326,21 +358,17 @@ export function badgePop(
     return { duration: 0 };
   }
   const duration = Math.min(200, Math.max(100, params.duration ?? 150));
-  const start = Math.min(0.98, Math.max(0.5, params.start ?? 0.76));
+  const start = Math.min(0.98, Math.max(0.5, params.start ?? 0.8));
   return {
     duration,
-    easing: easeSnappy,
+    easing: easeSpringSoft,
     css: (t) => {
       const scale = start + (1 - start) * t;
-      return `opacity: ${t}; transform: scale(${scale.toFixed(4)});`;
+      return `opacity: ${t.toFixed(3)}; transform: scale(${scale.toFixed(4)});`;
     },
   };
 }
 
-/**
- * GPU-only reveal for accordions, inline filter drawers, diagnostics, and conditional form panels.
- * Uses pure transform + opacity (zero height layout thrashing) to keep Android WebView locked at 60/120fps.
- */
 export function collapseReveal(
   _node: Element,
   params: { duration?: number; y?: number; startScale?: number } = {}
@@ -348,7 +376,7 @@ export function collapseReveal(
   if (prefersReducedMotion()) {
     return { duration: 0 };
   }
-  const duration = Math.min(200, Math.max(120, params.duration ?? 165));
+  const duration = Math.min(200, Math.max(120, params.duration ?? 170));
   const y = params.y ?? 6;
   const startScale = Math.min(1, Math.max(0.92, params.startScale ?? 0.985));
   return {
@@ -362,7 +390,6 @@ export function collapseReveal(
   };
 }
 
-/** GPU-only fade + slight scale-down for list/grid item removals paired with `animate:flip`. */
 export function itemExit(
   _node: Element,
   params: { duration?: number; scale?: number; y?: number } = {}
@@ -383,11 +410,6 @@ export function itemExit(
   };
 }
 
-/**
- * Svelte action for tactile pointerdown press feedback (`scale(0.97)`) with strict VRAM hygiene:
- * delays touch press confirmation briefly (`PRESS_CONFIRM_DELAY_MS`), cancels if pointer exceeds
- * `TOUCH_SLOP_PX`, and clears `will-change: transform` right after release.
- */
 export function pressable(
   node: HTMLElement,
   enabled = true
@@ -423,7 +445,7 @@ export function pressable(
     pressed = false;
     delete node.dataset.pressed;
     if (clearTimer !== null) window.clearTimeout(clearTimer);
-    clearTimer = window.setTimeout(clearWillChange, MOTION_DURATION.fast + 40);
+    clearTimer = window.setTimeout(clearWillChange, MOTION_DURATION.rebound + 40);
   };
 
   const engagePress = () => {
@@ -499,10 +521,6 @@ export function pressable(
   };
 }
 
-/**
- * Crisp WAAPI highlight pulse (compositor-only `transform` + `opacity`) for settled cards.
- * Returns a cancel callback for strict `onDestroy` cleanup.
- */
 export function pulseHighlight(node: HTMLElement | null): () => void {
   if (!node || prefersReducedMotion() || typeof node.animate !== "function") {
     return () => {};
@@ -510,12 +528,12 @@ export function pulseHighlight(node: HTMLElement | null): () => void {
   const anim = node.animate(
     [
       { transform: "scale(1)", opacity: 1 },
-      { transform: "scale(1.032)", opacity: 1, offset: 0.36 },
+      { transform: "scale(1.028)", opacity: 1, offset: 0.36 },
       { transform: "scale(1)", opacity: 1 },
     ],
     {
-      duration: 280,
-      easing: MOTION_EASING.snappyCss,
+      duration: 260,
+      easing: MOTION_EASING.springCss,
       fill: "none",
     }
   );
@@ -523,15 +541,10 @@ export function pulseHighlight(node: HTMLElement | null): () => void {
     try {
       anim.cancel();
     } catch {
-      // Ignore already finished/cancelled animations.
     }
   };
 }
 
-/**
- * Rapid-click/tap guard for overlays (modals, drawers, popovers).
- * Prevents a second close/open action mid-transition from leaving orphaned backdrops.
- */
 export function createOverlayGuard(cooldownMs = 170) {
   let lockedUntil = 0;
   return {

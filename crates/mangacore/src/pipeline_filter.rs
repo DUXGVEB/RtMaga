@@ -3,15 +3,29 @@
 
 //! 8-step comic image candidate screening pipeline, ad scoring, Referer ladder, and layer pass criteria.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
+use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 use url::Url;
 
 use crate::http::HttpClient;
 use crate::model::PageImage;
+use crate::network_foundation::url_comparison_key;
 use crate::parse::dom::url_pattern_key;
 use crate::profile::RefererPolicy;
-use crate::resolver::inspect_image_bytes;
+use crate::resolver::inspect_image_header_prefix;
+
+/// Initial HTTP Range probe size (16 KiB) for UP6 image header verification.
+pub const UP6_INITIAL_RANGE_BYTES: usize = 16_384;
+
+/// Expanded HTTP Range probe size (64 KiB) used when a JPEG has large EXIF/APP headers before SOF.
+pub const UP6_JPEG_RETRY_RANGE_BYTES: usize = 65_536;
+
+/// Minimum occurrences of an identical first-16KB SHA-256 hash across distinct URLs in one chapter
+/// to classify the asset as a repeated placeholder image and drop it (UP6).
+pub const UP6_PLACEHOLDER_REPEAT_THRESHOLD: usize = 3;
 
 const MIN_COMIC_WIDTH_PX: u32 = 300;
 const MIN_PASS_SCORE: i32 = 4;
@@ -349,10 +363,25 @@ pub async fn verify_sample_pages_with_referer_ladder(
                     .or_else(|| manga_url.cloned()),
                 RefererPolicy::None | RefererPolicy::Custom => None,
             };
-            if let Ok(bytes) = http
-                .fetch_image_header_bytes(&url, ref_url.as_ref(), 16_384)
+            let bytes_opt = match http
+                .fetch_image_header_bytes(&url, ref_url.as_ref(), UP6_INITIAL_RANGE_BYTES)
                 .await
-                && let Ok(info) = inspect_image_bytes(&bytes)
+            {
+                Ok(b) if inspect_image_header_prefix(&b).is_ok() => Some(b),
+                Ok(b) if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xD8 => {
+                    // UP6: JPEG with oversized EXIF/APP segments before SOF -> retry with 64 KiB.
+                    http.fetch_image_header_bytes(
+                        &url,
+                        ref_url.as_ref(),
+                        UP6_JPEG_RETRY_RANGE_BYTES,
+                    )
+                    .await
+                    .ok()
+                }
+                _ => None,
+            };
+            if let Some(bytes) = bytes_opt
+                && let Ok(info) = inspect_image_header_prefix(&bytes)
             {
                 if info.width > 0 && info.width < MIN_COMIC_WIDTH_PX {
                     break;
@@ -417,6 +446,212 @@ pub fn is_nearly_solid_color_image(raw_bytes: &[u8]) -> bool {
     samples.iter().all(|&v| v.abs_diff(first) <= 4)
 }
 
+/// Computes the SHA-256 hash of up to the first 16 KiB of `bytes` for UP6 placeholder detection.
+#[must_use]
+pub fn first_16k_sha256(bytes: &[u8]) -> [u8; 32] {
+    let slice = &bytes[..bytes.len().min(UP6_INITIAL_RANGE_BYTES)];
+    let mut hasher = Sha256::new();
+    hasher.update(slice);
+    let digest = hasher.finalize();
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// UP6: Identifies repeated identical placeholder image hashes appearing across at least
+/// [`UP6_PLACEHOLDER_REPEAT_THRESHOLD`] (3) distinct page URLs in the same chapter and returns
+/// the comparison keys of placeholder URLs to reject.
+#[must_use]
+pub fn detect_repeated_placeholder_urls(samples: &[(Url, [u8; 32])]) -> HashSet<String> {
+    let mut by_hash: HashMap<[u8; 32], HashSet<String>> = HashMap::new();
+    for (url, hash) in samples {
+        by_hash
+            .entry(*hash)
+            .or_default()
+            .insert(url_comparison_key(url));
+    }
+    let mut rejected = HashSet::new();
+    for urls in by_hash.values() {
+        if urls.len() >= UP6_PLACEHOLDER_REPEAT_THRESHOLD {
+            rejected.extend(urls.iter().cloned());
+        }
+    }
+    rejected
+}
+
+/// UP6 full-chapter probe & placeholder filter: probes pages with Referer ladder (`PageUrl` ->
+/// `Origin` -> `None`), retries oversized JPEG EXIF headers with 64 KiB, drops tiny/invalid assets,
+/// and drops any repeated placeholder image whose first-16KB SHA-256 matches `>= 3` distinct URLs.
+pub async fn filter_pages_with_up6_probes(
+    http: &HttpClient,
+    pages: Vec<PageImage>,
+    chapter_url: &Url,
+    manga_url: Option<&Url>,
+) -> (Vec<PageImage>, Option<RefererPolicy>, usize) {
+    let mut probed_hashes: Vec<(Url, [u8; 32])> = Vec::new();
+    let mut valid_pages: Vec<PageImage> = Vec::new();
+    let mut winning_policy: Option<RefererPolicy> = None;
+
+    let policies = [
+        RefererPolicy::PageUrl,
+        RefererPolicy::Origin,
+        RefererPolicy::None,
+    ];
+
+    for mut page in pages {
+        let mut accepted = None;
+        let ordered_policies: Vec<RefererPolicy> = winning_policy.map_or_else(
+            || policies.to_vec(),
+            |w| {
+                let mut v = vec![w];
+                for &p in &policies {
+                    if p != w {
+                        v.push(p);
+                    }
+                }
+                v
+            },
+        );
+
+        for policy in ordered_policies {
+            let ref_url = match policy {
+                RefererPolicy::PageUrl => Some(chapter_url.clone()),
+                RefererPolicy::Origin => chapter_url
+                    .origin()
+                    .ascii_serialization()
+                    .parse::<Url>()
+                    .ok()
+                    .or_else(|| manga_url.cloned()),
+                RefererPolicy::None | RefererPolicy::Custom => None,
+            };
+
+            let bytes_opt = match http
+                .fetch_image_header_bytes(&page.url, ref_url.as_ref(), UP6_INITIAL_RANGE_BYTES)
+                .await
+            {
+                Ok(b) if inspect_image_header_prefix(&b).is_ok() => Some(b),
+                Ok(b) if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xD8 => http
+                    .fetch_image_header_bytes(
+                        &page.url,
+                        ref_url.as_ref(),
+                        UP6_JPEG_RETRY_RANGE_BYTES,
+                    )
+                    .await
+                    .ok(),
+                _ => None,
+            };
+
+            if let Some(bytes) = bytes_opt
+                && let Ok(info) = inspect_image_header_prefix(&bytes)
+            {
+                if info.width < MIN_COMIC_WIDTH_PX || info.height < 100 {
+                    break;
+                }
+                page.width = Some(info.width);
+                page.height = Some(info.height);
+                if let Some(ref r) = ref_url {
+                    page.referer = r.clone();
+                }
+                winning_policy = Some(policy);
+                accepted = Some(first_16k_sha256(&bytes));
+                break;
+            }
+        }
+
+        if let Some(h) = accepted {
+            probed_hashes.push((page.url.clone(), h));
+            valid_pages.push(page);
+        }
+    }
+
+    let rejected_keys = detect_repeated_placeholder_urls(&probed_hashes);
+    let rejected_count = rejected_keys.len();
+    let kept = valid_pages
+        .into_iter()
+        .filter(|p| !rejected_keys.contains(&url_comparison_key(&p.url)))
+        .collect();
+    (kept, winning_policy, rejected_count)
+}
+
+/// Part 13.11: Normalizes a filesystem path segment to Unicode NFC, strips path separators and
+/// unsafe characters, and bounds length so Android/Windows/Linux storage paths never collide.
+#[must_use]
+pub fn format_nfc_safe_segment(raw: &str) -> String {
+    let nfc: String = raw.nfc().collect();
+    let cleaned: String = nfc
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    let truncated: String = trimmed.chars().take(64).collect();
+    if truncated.is_empty() {
+        "item".to_owned()
+    } else {
+        truncated
+    }
+}
+
+/// Part 9: Formats a zero-padded page filename (`001.jpg`, `0001.webp`, minimum width 3).
+#[must_use]
+pub fn format_zero_padded_page_filename(
+    page_index_1based: usize,
+    total_pages: usize,
+    ext: &str,
+) -> String {
+    let digits = total_pages.max(1).to_string().len().max(3);
+    let clean_ext = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let final_ext = if clean_ext.is_empty() {
+        "jpg".to_owned()
+    } else {
+        clean_ext
+    };
+    format!("{page_index_1based:0digits$}.{final_ext}")
+}
+
+/// Part 9: Writes `bytes` to `target` atomically via a sibling temporary file + rename, supporting
+/// resume when `target` already exists with non-empty valid content.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if creating parent directories, writing the temp file, or
+/// renaming fails.
+pub fn write_page_file_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    if let Ok(meta) = std::fs::metadata(target)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return Ok(false);
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("page"),
+        std::process::id()
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, bytes)?;
+    std::fs::rename(&tmp_path, target)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,11 +668,23 @@ mod tests {
     #[test]
     fn keeps_webtoon_slice_in_dominant_cluster_and_drops_external_ad_banner() {
         let pages = vec![
-            mk_page("https://cdn.site.com/ch1/001.jpg", Some(728), Some(90)),
-            mk_page("https://cdn.site.com/ch1/002.jpg", Some(728), Some(1200)),
-            mk_page("https://cdn.site.com/ch1/003.jpg", Some(728), Some(90)),
             mk_page(
-                "https://other-ad.net/promo/banner_728x90.jpg",
+                "https://cdn.site.example.com/ch1/001.jpg",
+                Some(728),
+                Some(90),
+            ),
+            mk_page(
+                "https://cdn.site.example.com/ch1/002.jpg",
+                Some(728),
+                Some(1200),
+            ),
+            mk_page(
+                "https://cdn.site.example.com/ch1/003.jpg",
+                Some(728),
+                Some(90),
+            ),
+            mk_page(
+                "https://other-ad.example.net/promo/banner_728x90.jpg",
                 Some(728),
                 Some(90),
             ),
@@ -450,9 +697,9 @@ mod tests {
     #[test]
     fn preserves_japanese_double_spread_and_detects_sequence_gap() {
         let pages = vec![
-            mk_page("https://cdn.jp/m/001.jpg", Some(1600), Some(1200)),
-            mk_page("https://cdn.jp/m/003.jpg", Some(800), Some(1200)),
-            mk_page("https://cdn.jp/m/004.jpg", Some(800), Some(1200)),
+            mk_page("https://cdn.example.jp/m/001.jpg", Some(1600), Some(1200)),
+            mk_page("https://cdn.example.jp/m/003.jpg", Some(800), Some(1200)),
+            mk_page("https://cdn.example.jp/m/004.jpg", Some(800), Some(1200)),
         ];
         let res = screen_pages_offline(pages, &[], 3);
         assert_eq!(res.pages.len(), 3);

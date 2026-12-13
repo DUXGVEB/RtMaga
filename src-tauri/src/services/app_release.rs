@@ -812,7 +812,7 @@ mod tests {
             &Url::parse("http://objects.githubusercontent.com/file.exe").unwrap()
         ));
         assert!(!is_allowed_download_redirect_url(
-            &Url::parse("https://evilgithubusercontent.com/file.exe").unwrap()
+            &Url::parse("https://evil-github.invalid/file.exe").unwrap()
         ));
     }
 

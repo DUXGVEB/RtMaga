@@ -1,26 +1,24 @@
 ﻿<script lang="ts">
   import {
-    ArrowLeft,
-    Bookmark,
+    Bug,
     Check,
     ChevronDown,
     ChevronLeft,
     ChevronRight,
+    Copy,
     Download,
     ExternalLink,
-    Hand,
     Image as ImageIcon,
-    List,
     Loader2,
+    MoreHorizontal,
     PanelLeft,
     PanelRight,
     RotateCcw,
+    RotateCw,
     Search,
-    SlidersHorizontal,
+    ShieldCheck,
     Smartphone,
-    Sparkles,
     X,
-    ZoomOut,
   } from "lucide-svelte";
   import { flushSync, tick, untrack } from "svelte";
   import {
@@ -37,27 +35,26 @@
   } from "../lib/chapterLoadRace";
   import ChapterAccessBadge from "../lib/components/ChapterAccessBadge.svelte";
   import ChapterLockState from "../lib/components/ChapterLockState.svelte";
-  import FloatingControls from "../lib/components/FloatingControls.svelte";
+  import GlassSheet from "../lib/components/GlassSheet.svelte";
+  import GlassTopBar from "../lib/components/GlassTopBar.svelte";
   import LatticeLoader from "../lib/components/LatticeLoader.svelte";
+  import NavFab from "../lib/components/NavFab.svelte";
   import PageImage from "../lib/components/PageImage.svelte";
-  import SourceDiagnosticCard from "../lib/components/SourceDiagnosticCard.svelte";
+  import ReaderErrorCard from "../lib/components/ReaderErrorCard.svelte";
   import SquishSwitch from "../lib/components/SquishSwitch.svelte";
   import {
-    adaptiveReaderPanel,
     backdropFade,
-    badgePop,
     collapseReveal,
     createOverlayGuard,
-    drawerSlide,
-    popoverPop,
+    glassMenu,
     prefersReducedMotion,
+    pressable,
     viewReveal,
   } from "../lib/motion";
   import {
     captureIntraPageFocalRatio,
     clampZoomPan,
     computeAnchoredVerticalScrollTop,
-    computeAnchoredZoom,
     computeFocusedZoom,
     computePageLoadMode,
     computeResponsiveVerticalMarginPx,
@@ -75,6 +72,7 @@
   } from "../lib/smoothReaderScroll";
   import { coverCache } from "../lib/stores/coverCache.svelte";
   import { deviceEnv } from "../lib/stores/deviceEnv.svelte";
+  import { feedbackDraft } from "../lib/stores/feedbackDraft.svelte";
   import { libraryCache } from "../lib/stores/libraryCache.svelte";
   import { readingNotificationStore } from "../lib/stores/readingNotification.svelte";
   import { router } from "../lib/stores/router.svelte";
@@ -83,7 +81,6 @@
   import type {
     ChapterAccessState,
     ChapterView,
-    FloatingEdge,
     FloatingScreenKey,
     FormattedAppError,
     MangaView,
@@ -113,12 +110,12 @@
   let loadingInitial = $state(true);
   let appendingNext = $state(false);
   let verifyingBlocked = $state(false);
-  let loggingIn = $state(false);
   let errorState = $state<FormattedAppError | null>(null);
   let toolbarVisible = $state(true);
   let quickSettingsOpen = $state(false);
   let openQuickCat = $state<"layout" | "display" | "controls" | null>(null);
   let quickFloatConfig = $state<"scrollToTop" | "orientationLock" | null>(null);
+  let readerMenuOpen = $state(false);
   let chapterJumpOpen = $state(false);
   let chapterJumpQuery = $state("");
   let imageMenuTarget = $state<{
@@ -140,6 +137,7 @@
     quickSettingsOpen = false;
     openQuickCat = null;
     quickFloatConfig = null;
+    readerMenuOpen = false;
     imageMenuTarget = null;
   }
   let showScrollTopBtn = $state(false);
@@ -528,9 +526,12 @@
   });
 
   const readerBackdrop = $derived(() => {
+    if (loadingInitial || Boolean(errorState) || Boolean(lockedChapterInfo)) {
+      return "var(--bg)";
+    }
     const bg: ReaderBg = readerSettings.readerBg;
-    if (bg === "dark") return "#0b0b0d";
-    if (bg === "light") return "#f7f7f8";
+    if (bg === "dark") return "#0a0a0a";
+    if (bg === "light") return "#ededed";
     return "var(--bg)";
   });
 
@@ -2720,26 +2721,6 @@
     }
   }
 
-  async function handleBrowserLogin(targetUrl: string) {
-    const target = targetUrl || chapterUrl;
-    if (!target || loggingIn) return;
-    loggingIn = true;
-    try {
-      toasts.push(t.errActionOpeningLogin, "info", 4500);
-      const outcome = await api.openBrowserLoginSession(target);
-      if (outcome.cookiesSynced) {
-        toasts.push(t.toastLoginSynced, "success");
-        await loadInitial(chapterUrl, initialScrollRatio, initialPageIndex);
-      } else {
-        toasts.push(t.toastLoginExternalOpened, "info", 4500);
-      }
-    } catch (err) {
-      errorState = formatAppError(err, settingsStore.value.language);
-    } finally {
-      loggingIn = false;
-    }
-  }
-
   async function handleOpenExternalUrl(targetUrl?: string) {
     const target = targetUrl || errorState?.externalUrl || chapterUrl;
     if (!target) return;
@@ -3137,778 +3118,168 @@
       r.readerBg = bg;
     });
   }
+
+  function handleReloadChapter() {
+    readerMenuOpen = false;
+    void loadInitial(activeUrl || chapterUrl, initialScrollRatio, initialPageIndex, 0, true);
+  }
+
+  function handleReportIssue() {
+    readerMenuOpen = false;
+    const err = errorState;
+    const codeLabel = err ? (err.reasonCode ?? err.code ?? t.errGenericTitle) : "READER";
+    const idLine = err?.reportId ? `\nReport ID: ${err.reportId}` : "";
+    const detailText = err
+      ? `${t.errTechCode}: ${codeLabel}${idLine}\n${t.feedbackDescLabel}: ${err.detail}`
+      : `Chapter: ${activeChapter?.name ?? activeChapterRef?.name ?? ""}\nURL: ${activeUrl || chapterUrl}`;
+    feedbackDraft.setPrefill({
+      kind: "bug",
+      title: err
+        ? `[${t.diagSourceReportPrefix}] ${codeLabel}: ${err.title}`
+        : `[${t.diagSourceReportPrefix}] ${manga?.title ?? t.readingFallback}`,
+      description: detailText,
+      attachLogs: false,
+    });
+    router.goSettings("sources", "feedback");
+  }
+
+  async function copyDiagnosticReport() {
+    readerMenuOpen = false;
+    const err = errorState;
+    const payload = [
+      `title=${manga?.title ?? ""}`,
+      `chapter=${activeChapter?.name ?? activeChapterRef?.name ?? ""}`,
+      `url=${activeUrl || chapterUrl}`,
+      err ? `code=${err.reasonCode ?? err.code ?? ""}` : "",
+      err?.reportId ? `report_id=${err.reportId}` : "",
+      err?.detail ? `detail=${err.detail}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    try {
+      await navigator.clipboard.writeText(payload);
+      toasts.push(t.syncCopied, "info", 1800);
+    } catch {
+    }
+  }
+
+  const showChrome = $derived(
+    toolbarVisible || loadingInitial || Boolean(errorState) || Boolean(lockedChapterInfo)
+  );
+  const readerSubtitle = $derived(activeChapter?.name ?? activeChapterRef?.name ?? "");
+  const externalTargetUrl = $derived(
+    errorState?.externalUrl || errorState?.blockedUrl || activeUrl || chapterUrl
+  );
 </script>
 
 <div
   class="relative flex h-full w-full flex-col overflow-hidden"
   style="background-color: {readerBackdrop()};"
 >
-  <!-- Top Auto-Hide Toolbar (frosted glass, GPU transform/opacity only; Back tracks active One-Handed thumb side) -->
-  <header
-    data-hud-hidden={!toolbarVisible ? "true" : undefined}
-    class="reader-top-bar reader-chrome-transition glass-chrome fixed top-0 right-0 left-0 z-30 flex items-center justify-between gap-2 border-b px-3 py-2 sm:px-4 {oneHandedMode === 'right'
-      ? 'flex-row-reverse'
-      : ''}"
-    style="padding-top: calc(0.5rem + var(--safe-top)); padding-left: max(0.75rem, var(--safe-left)); padding-right: max(0.75rem, var(--safe-right)); border-color: var(--border); opacity: {toolbarVisible
-      ? 1
-      : 0}; visibility: {toolbarVisible ? 'visible' : 'hidden'}; pointer-events: {toolbarVisible
+  <div
+    class="fixed top-0 right-0 left-0 z-30 transition-all duration-200"
+    style="opacity: {showChrome ? 1 : 0}; visibility: {showChrome
+      ? 'visible'
+      : 'hidden'}; pointer-events: {showChrome
       ? 'auto'
-      : 'none'}; transform: translate3d(0, {toolbarVisible ? '0px' : '-10px'}, 0);"
+      : 'none'}; transform: translate3d(0, {showChrome ? '0px' : '-12px'}, 0);"
   >
-    <div class="flex min-w-0 items-center gap-1.5 sm:gap-2 {oneHandedMode === 'right' ? 'flex-row-reverse' : ''}">
-      <button
-        type="button"
-        onclick={exitReader}
-        class="reader-top-btn gpu-press touch-target inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-sm font-medium hover:opacity-80 sm:px-2.5"
-        title={t.backTooltip}
-      >
-        <ArrowLeft size={17} />
-        <span class="hidden sm:inline">{t.back}</span>
-      </button>
+    <GlassTopBar
+      title={manga?.title ?? t.readingFallback}
+      subtitle={readerSubtitle}
+      onBack={exitReader}
+      backLabel={t.back}
+    >
+      {#snippet actions()}
+        <button
+          type="button"
+          use:pressable
+          onclick={handleReloadChapter}
+          aria-label={t.retry}
+          class="press-spring flex h-9 w-9 items-center justify-center rounded-full"
+          style={errorState
+            ? "background-color: var(--primary-fill); color: var(--primary-fg);"
+            : "color: var(--text);"}
+        >
+          <RotateCw size={16} strokeWidth={2.1} class={loadingInitial ? "animate-spin" : ""} />
+        </button>
 
-      <div
-        class="min-w-0 {oneHandedMode === 'right' ? 'border-r pr-2 text-right sm:pr-2.5' : 'border-l pl-2 sm:pl-2.5'}"
-        style="border-color: var(--border);"
-      >
-        <div class="flex items-center gap-1.5 {oneHandedMode === 'right' ? 'justify-end' : ''}">
-          <div class="truncate text-sm font-semibold">{manga?.title ?? t.readingFallback}</div>
-          {#if isAutoWebtoonActive}
-            <span
-              transition:badgePop|local
-              class="hidden shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium sm:inline-flex"
-              style="background-color: var(--accent-soft); color: var(--accent);"
-              title={t.autoWebtoonBadge}
-            >
-              <Sparkles size={10} />
-              Webtoon
-            </span>
-          {:else if isAutoMangaActive}
-            <span
-              transition:badgePop|local
-              class="hidden shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium sm:inline-flex"
-              style="background-color: var(--accent-soft); color: var(--accent);"
-            >
-              <Sparkles size={10} />
-              {t.a11yAutoMangaBadge}
-            </span>
-          {/if}
-        </div>
-        <div class="flex items-center gap-1.5 truncate text-xs" style="color: var(--text-muted);">
-          <span class="truncate">
-            {activeChapter?.name ?? activeChapterRef?.name ?? ""}
-            {#if totalPages > 0}
-              Â· {focusedPageIdx + 1} / {totalPages}
-            {/if}
-          </span>
-          <ChapterAccessBadge
-            accessState={activeChapter?.accessState ?? activeChapterRef?.accessState}
-            waitFreeAt={activeChapter?.waitFreeAt ?? activeChapterRef?.waitFreeAt}
-            compact
-          />
-        </div>
-      </div>
-    </div>
+        <button
+          type="button"
+          use:pressable
+          onclick={handleReportIssue}
+          aria-label={t.feedbackReportSourceShortcut}
+          class="press-spring flex h-9 w-9 items-center justify-center rounded-full"
+          style="color: var(--text);"
+        >
+          <Bug size={16} strokeWidth={2} />
+        </button>
 
-    <div class="flex shrink-0 items-center gap-1 {oneHandedMode === 'right' ? 'flex-row-reverse' : ''}">
-      {#if zoomScale > 1.01}
-        <span transition:badgePop|local class="inline-flex">
+        <div class="relative">
           <button
             type="button"
-            onclick={() => resetZoom()}
-            class="reader-top-btn gpu-press touch-target inline-flex min-h-[38px] items-center gap-1 rounded-xl border px-2 py-1.5 text-xs font-semibold sm:px-2.5"
-            style="border-color: var(--accent); background-color: var(--accent-soft); color: var(--accent);"
-            title={t.readerResetZoom}
+            use:pressable
+            onclick={() => {
+              readerMenuOpen = !readerMenuOpen;
+            }}
+            aria-label="Menu"
+            aria-expanded={readerMenuOpen}
+            class="press-spring flex h-9 w-9 items-center justify-center rounded-full"
+            style="color: var(--text);"
           >
-            <ZoomOut size={14} />
-            <span>1x</span>
+            <MoreHorizontal size={17} strokeWidth={2.1} />
           </button>
-        </span>
-      {/if}
 
-      {#if manga && manga.chapters.length > 0}
-        <button
-          type="button"
-          onclick={toggleChapterJump}
-          class="reader-top-btn gpu-press touch-target inline-flex min-h-[38px] items-center justify-center gap-1 rounded-xl border px-2 py-1.5 text-xs font-medium sm:px-2.5"
-          style="border-color: {chapterJumpOpen
-            ? 'var(--accent)'
-            : 'var(--border)'}; background-color: {chapterJumpOpen
-            ? 'var(--accent-soft)'
-            : 'var(--surface)'}; color: {chapterJumpOpen ? 'var(--accent)' : 'var(--text)'};"
-          title={t.quickChapterJump}
-        >
-          <List size={15} />
-          <span class="hidden sm:inline">{t.chaptersBtn}</span>
-        </button>
-      {/if}
-
-      {#if manga}
-        <button
-          type="button"
-          onclick={toggleBookmark}
-          class="reader-top-btn gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border"
-          style="border-color: var(--border); background-color: {manga.bookmarked
-            ? 'var(--accent-soft)'
-            : 'var(--surface)'}; color: {manga.bookmarked ? 'var(--accent)' : 'var(--text)'};"
-          title={manga.bookmarked ? t.bookmarkRemove : t.bookmarkAdd}
-          aria-label={manga.bookmarked ? t.bookmarkRemove : t.bookmarkAdd}
-        >
-          {#key manga.bookmarked}
-            <span in:badgePop|local={{ duration: 150, start: 0.68 }} class="inline-flex">
-              <Bookmark size={16} fill={manga.bookmarked ? "currentColor" : "none"} />
-            </span>
-          {/key}
-        </button>
-      {/if}
-
-      <button
-        type="button"
-        onclick={toggleQuickSettings}
-        class="reader-top-btn gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border"
-        style="border-color: var(--border); background-color: {quickSettingsOpen
-          ? 'var(--accent-soft)'
-          : 'var(--surface)'}; color: {quickSettingsOpen ? 'var(--accent)' : 'var(--text)'};"
-        title={t.quickSettingsTooltip}
-        aria-label={t.quickSettingsTooltip}
-      >
-        <SlidersHorizontal size={16} />
-      </button>
-    </div>
-  </header>
-
-  <!-- Reader Overlay Backdrop (PC + Mobile visual parity; GPU-only scrim above chrome z-30) -->
-  {#if chapterJumpOpen || quickSettingsOpen || quickFloatConfig !== null}
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
-      transition:backdropFade|local={{ duration: isCompactMobile ? 200 : 175 }}
-      onclick={closeReaderOverlays}
-      class={isCompactMobile
-        ? "modal-backdrop fixed inset-0 z-[38]"
-        : "fixed inset-0 z-[38] bg-black/22"}
-    ></div>
-  {/if}
-
-  <!-- Quick Chapter Jump (Thumb-Reachable Bottom Sheet on <768px, Frosted Popover on >=768px) -->
-  {#if chapterJumpOpen && manga}
-    <div
-      transition:adaptiveReaderPanel|local={{ isMobile: isCompactMobile }}
-      class={isCompactMobile
-        ? "glass-chrome fixed right-0 bottom-0 left-0 z-40 flex max-h-[min(78dvh,calc(var(--app-height,100dvh)-1rem-var(--safe-top)-var(--ime-bottom)))] w-full flex-col gap-2.5 overscroll-contain rounded-t-3xl border-t px-4 pt-1 pb-4 text-xs"
-        : "reader-quick-popover glass-chrome fixed z-40 flex max-h-[calc(var(--app-height,100dvh)-4.75rem-var(--safe-top)-var(--safe-bottom)-var(--ime-bottom))] w-80 max-w-[calc(100dvw-1.5rem-var(--safe-left)-var(--safe-right))] flex-col gap-2.5 overscroll-contain rounded-2xl border p-3.5 text-xs"}
-      style={isCompactMobile
-        ? "padding-bottom: max(1rem, var(--safe-bottom)); padding-left: max(1rem, var(--safe-left)); padding-right: max(1rem, var(--safe-right)); border-color: var(--border); box-shadow: var(--shadow-lg);"
-        : `top: calc(3.75rem + var(--safe-top)); ${oneHandedMode === "left" ? "left: max(0.75rem, var(--safe-left));" : "right: max(0.75rem, var(--safe-right));"} border-color: var(--border); box-shadow: var(--shadow-lg);`}
-    >
-      {#if isCompactMobile}
-        <div class="sheet-handle" aria-hidden="true"></div>
-      {/if}
-      <div class="flex items-center justify-between font-semibold">
-        <span>{t.quickChapterJump}</span>
-        <div class="flex items-center gap-2">
-          <span style="color: var(--text-muted);">{t.chapterCount(manga.chapters.length)}</span>
-          {#if isCompactMobile}
+          {#if readerMenuOpen}
             <button
               type="button"
-              onclick={closeReaderOverlays}
-              class="gpu-press flex h-8 w-8 items-center justify-center rounded-xl opacity-75 hover:opacity-100"
               aria-label={t.cancel}
+              onclick={() => {
+                readerMenuOpen = false;
+              }}
+              class="fixed inset-0 z-30 bg-transparent"
+            ></button>
+
+            <div
+              transition:glassMenu|local={{ origin: "top right", duration: 210 }}
+              role="menu"
+              class="glass-menu absolute top-full right-0 z-40 mt-2 min-w-[208px] overflow-hidden rounded-[20px] py-1.5"
             >
-              <X size={16} />
-            </button>
-          {/if}
-        </div>
-      </div>
-      <div
-        class="flex min-h-[40px] shrink-0 items-center gap-2 rounded-xl border px-3 py-1.5"
-        style="background-color: var(--surface-subtle); border-color: var(--border);"
-      >
-        <Search size={14} style="color: var(--text-muted);" />
-        <input
-          type="text"
-          bind:value={chapterJumpQuery}
-          placeholder={t.filterChapters}
-          class="w-full bg-transparent text-xs outline-none"
-        />
-      </div>
-      <div class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
-        {#each filteredJumpChapters() as ch (ch.url)}
-          {@const isCurrent = normUrl(ch.url) === normUrl(activeUrl)}
-          {@const isRestricted = (ch.accessState ?? "free") !== "free"}
-          <button
-            type="button"
-            onclick={() => jumpToChapter(ch.url)}
-            class="gpu-press flex min-h-[44px] items-center justify-between gap-2 rounded-xl px-3 py-2 text-left hover:opacity-95 sm:min-h-[36px]"
-            style="background-color: {isCurrent
-              ? 'var(--accent-soft)'
-              : 'var(--surface-subtle)'}; color: {isCurrent
-              ? 'var(--accent)'
-              : ch.read || isRestricted
-                ? 'var(--text-muted)'
-                : 'var(--text)'}; opacity: {!isCurrent && ch.read ? 0.58 : 1};"
-          >
-            <span class="min-w-0 truncate font-medium">{ch.name}</span>
-            <div class="flex shrink-0 items-center gap-1.5">
-              <ChapterAccessBadge
-                accessState={ch.accessState}
-                waitFreeAt={ch.waitFreeAt}
-                compact
-              />
-              {#if ch.read}
-                <Check size={14} class="shrink-0 opacity-75" />
+              <button
+                type="button"
+                role="menuitem"
+                onclick={() => void copyDiagnosticReport()}
+                class="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium"
+                style="color: var(--text);"
+              >
+                <Copy size={15} strokeWidth={1.9} />
+                <span>Copy diagnostic report</span>
+              </button>
+
+              {#if errorState?.blockedUrl || errorState?.code === "VERIFICATION_REQUIRED"}
+                <div class="mx-3 my-1 h-px" style="background-color: var(--divider);"></div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={verifyingBlocked}
+                  onclick={() => {
+                    readerMenuOpen = false;
+                    void handleManualVerify(errorState?.blockedUrl || externalTargetUrl);
+                  }}
+                  class="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium disabled:opacity-45"
+                  style="color: var(--text);"
+                >
+                  <ShieldCheck size={15} strokeWidth={1.9} />
+                  <span>{verifyingBlocked ? t.waitingVerification : t.openVerification}</span>
+                </button>
               {/if}
             </div>
-          </button>
-        {/each}
-      </div>
-    </div>
-  {/if}
-
-  <!-- Quick Reader Settings (Thumb-Reachable Bottom Sheet on <768px, Frosted Popover on >=768px) -->
-  {#if quickSettingsOpen}
-    <div
-      transition:adaptiveReaderPanel|local={{ isMobile: isCompactMobile }}
-      role="dialog"
-      tabindex="-1"
-      onpointerdown={(e) => e.stopPropagation()}
-      ontouchstart={(e) => {
-        e.stopPropagation();
-        wakeFloatingControls();
-      }}
-      onwheel={(e) => e.stopPropagation()}
-      class={isCompactMobile
-        ? "glass-chrome fixed right-0 bottom-0 left-0 z-40 flex max-h-[min(82dvh,calc(var(--app-height,100dvh)-1rem-var(--safe-top)-var(--ime-bottom)))] w-full flex-col gap-2.5 overflow-y-auto overscroll-contain touch-pan-y rounded-t-3xl border-t px-4 pt-1 pb-4 text-xs"
-        : "reader-quick-popover glass-chrome fixed z-40 flex max-h-[calc(var(--app-height,100dvh)-4.75rem-var(--safe-top)-var(--safe-bottom)-var(--ime-bottom))] w-80 max-w-[calc(100dvw-1.5rem-var(--safe-left)-var(--safe-right))] flex-col gap-2.5 overflow-y-auto overscroll-contain touch-pan-y rounded-2xl border p-3.5 text-xs"}
-      style={isCompactMobile
-        ? "padding-bottom: max(1rem, var(--safe-bottom)); padding-left: max(1rem, var(--safe-left)); padding-right: max(1rem, var(--safe-right)); border-color: var(--border); box-shadow: var(--shadow-lg); -webkit-overflow-scrolling: touch;"
-        : `top: calc(3.75rem + var(--safe-top)); ${oneHandedMode === "left" ? "left: max(0.75rem, var(--safe-left));" : "right: max(0.75rem, var(--safe-right));"} border-color: var(--border); box-shadow: var(--shadow-lg); -webkit-overflow-scrolling: touch;`}
-    >
-      {#if isCompactMobile}
-        <div class="sheet-handle" aria-hidden="true"></div>
-      {/if}
-      <div class="flex shrink-0 items-center justify-between gap-2 pb-0.5">
-        <span class="font-semibold">{t.readerSection}</span>
-        <div class="flex items-center gap-1.5">
-          <button
-            type="button"
-            onclick={() => openFullSettings("reader")}
-            class="gpu-press inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium hover:opacity-85"
-            style="background-color: var(--accent-soft); color: var(--accent);"
-          >
-            <ExternalLink size={11} />
-            <span>{t.openFullSettingsBtn}</span>
-          </button>
-          {#if isCompactMobile}
-            <button
-              type="button"
-              onclick={closeReaderOverlays}
-              class="gpu-press flex h-8 w-8 items-center justify-center rounded-xl opacity-75 hover:opacity-100"
-              aria-label={t.cancel}
-            >
-              <X size={16} />
-            </button>
           {/if}
         </div>
-      </div>
+      {/snippet}
+    </GlassTopBar>
+  </div>
 
-      {#if hasCustomMangaSettings || isAutoWebtoonActive || isAutoMangaActive || effectiveOverride !== null}
-        <div
-          transition:collapseReveal|local
-          class="flex shrink-0 items-center justify-between gap-2 rounded-xl border px-3 py-2"
-          style="background-color: var(--surface-subtle); border-color: var(--border);"
-        >
-          <span class="font-medium" style="color: var(--text);">
-            {hasCustomMangaSettings || effectiveOverride !== null
-              ? t.perMangaSettingsBadge
-              : isAutoWebtoonActive
-                ? t.autoWebtoonBadge
-                : t.a11yAutoMangaBadge}
-          </span>
-          {#if hasCustomMangaSettings || effectiveOverride !== null}
-            <button
-              type="button"
-              onclick={resetToAutoMode}
-              class="gpu-press inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium"
-              style="background-color: var(--accent-soft); color: var(--accent);"
-            >
-              <RotateCcw size={11} />
-              {t.resetMangaSettingsBtn}
-            </button>
-          {/if}
-        </div>
-      {/if}
-
-      <!-- Category 1: Layout & Spacing -->
-      <div class="shrink-0 overflow-hidden rounded-xl border" style="border-color: var(--border); background-color: var(--surface-subtle);">
-        <button
-          type="button"
-          onclick={() => (openQuickCat = openQuickCat === "layout" ? null : "layout")}
-          aria-expanded={openQuickCat === "layout"}
-          class="gpu-press flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left font-medium"
-        >
-          <div class="min-w-0">
-            <div class="font-semibold">{t.readerCatLayout}</div>
-            <div class="truncate text-[10px]" style="color: var(--text-muted);">
-              {effectiveNoGap ? t.noGapModeLabel : `${effectiveVerticalGapPx}px`}
-            </div>
-          </div>
-          <ChevronDown
-            size={15}
-            class="chevron-rot shrink-0 opacity-70"
-            data-open={openQuickCat === "layout" ? "true" : "false"}
-          />
-        </button>
-
-        {#if openQuickCat === "layout"}
-          <div
-            transition:collapseReveal|local
-            class="flex flex-col gap-3 border-t p-3"
-            style="border-color: var(--border); background-color: var(--surface);"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-1.5">
-                <span class="font-medium">{t.noGapModeLabel}</span>
-                {#if isAutoWebtoonActive && !vCfg.noGapMode}
-                  <span
-                    class="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                    style="background-color: var(--accent-soft); color: var(--accent);"
-                  >
-                    {t.noGapWebtoonHint}
-                  </span>
-                {/if}
-              </div>
-              <SquishSwitch
-                size="sm"
-                checked={effectiveNoGap}
-                ariaLabel={t.noGapModeLabel}
-                onchange={toggleNoGap}
-              />
-            </div>
-
-            {#if !effectiveNoGap}
-              <div transition:collapseReveal|local class="flex flex-col gap-1">
-                <div class="flex items-center justify-between">
-                  <span class="font-medium">{t.gapLabel(vCfg.pageGapPx)}</span>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="48"
-                  step="2"
-                  value={vCfg.pageGapPx}
-                  oninput={(e) => setVerticalGapPx(Number(e.currentTarget.value))}
-                  class="w-full"
-                />
-              </div>
-            {/if}
-
-            <div class="flex items-center justify-between">
-              <span class="font-medium">{t.autoAppendNext}</span>
-              <SquishSwitch
-                size="sm"
-                checked={readerSettings.autoNextChapter}
-                ariaLabel={t.autoAppendNext}
-                onchange={toggleAutoNext}
-              />
-            </div>
-          </div>
-        {/if}
-      </div>
-
-      <!-- Category 2: Display & Visuals -->
-      <div class="shrink-0 overflow-hidden rounded-xl border" style="border-color: var(--border); background-color: var(--surface-subtle);">
-        <button
-          type="button"
-          onclick={() => (openQuickCat = openQuickCat === "display" ? null : "display")}
-          aria-expanded={openQuickCat === "display"}
-          class="gpu-press flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left font-medium"
-        >
-          <div class="min-w-0">
-            <div class="font-semibold">{t.readerCatDisplay}</div>
-            <div class="truncate text-[10px]" style="color: var(--text-muted);">
-              {readerSettings.readerBg === "dark"
-                ? t.bgDark
-                : readerSettings.readerBg === "light"
-                  ? t.bgLight
-                  : t.bgAppTheme}
-            </div>
-          </div>
-          <ChevronDown
-            size={15}
-            class="chevron-rot shrink-0 opacity-70"
-            data-open={openQuickCat === "display" ? "true" : "false"}
-          />
-        </button>
-
-        {#if openQuickCat === "display"}
-          <div
-            transition:collapseReveal|local
-            class="flex flex-col gap-3 border-t p-3"
-            style="border-color: var(--border); background-color: var(--surface);"
-          >
-            <div class="flex flex-col gap-1.5">
-              <span class="font-medium">{t.readerBg}</span>
-              <div class="grid grid-cols-3 gap-1.5">
-                {#each [["dark", t.bgDark], ["light", t.bgLight], ["follow_theme", t.bgAppTheme]] as [val, label] (val)}
-                  <button
-                    type="button"
-                    onclick={() => setReaderBg(val as ReaderBg)}
-                    class="gpu-press min-w-0 truncate rounded-lg border px-1.5 py-1.5 font-medium"
-                    style="border-color: {readerSettings.readerBg === val
-                      ? 'var(--accent)'
-                      : 'var(--border)'}; background-color: {readerSettings.readerBg === val
-                      ? 'var(--accent-soft)'
-                      : 'var(--surface-subtle)'}; color: {readerSettings.readerBg === val
-                      ? 'var(--accent)'
-                      : 'var(--text)'};"
-                  >
-                    {label}
-                  </button>
-                {/each}
-              </div>
-            </div>
-
-            <div class="flex flex-col gap-1.5">
-              <div class="flex items-center justify-between">
-                <span class="font-medium">{t.dimUnfocusedLabel}</span>
-                <SquishSwitch
-                  size="sm"
-                  checked={vCfg.dimUnfocused}
-                  ariaLabel={t.dimUnfocusedLabel}
-                  onchange={toggleDim}
-                />
-              </div>
-              {#if vCfg.dimUnfocused}
-                {@const dimPct = vCfg.dimLevel}
-                <div transition:collapseReveal|local class="flex items-center gap-2">
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="5"
-                    value={dimPct}
-                    oninput={(e) => setDimLevel(Number(e.currentTarget.value))}
-                    class="w-full"
-                  />
-                  <span class="w-9 text-right" style="color: var(--text-muted);">{dimPct}%</span>
-                </div>
-              {/if}
-            </div>
-          </div>
-        {/if}
-      </div>
-
-      <!-- Category 3: Controls & Behavior -->
-      <div class="shrink-0 overflow-hidden rounded-xl border" style="border-color: var(--border); background-color: var(--surface-subtle);">
-        <button
-          type="button"
-          onclick={() => (openQuickCat = openQuickCat === "controls" ? null : "controls")}
-          aria-expanded={openQuickCat === "controls"}
-          class="gpu-press flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left font-medium"
-        >
-          <div class="min-w-0">
-            <div class="font-semibold">{t.readerCatControls}</div>
-            <div class="truncate text-[10px]" style="color: var(--text-muted);">
-              {behavior.keepScreenOn ? t.keepScreenOnLabel : t.skipBrokenImagesLabel}
-            </div>
-          </div>
-          <ChevronDown
-            size={15}
-            class="chevron-rot shrink-0 opacity-70"
-            data-open={openQuickCat === "controls" ? "true" : "false"}
-          />
-        </button>
-
-        {#if openQuickCat === "controls"}
-          <div
-            transition:collapseReveal|local
-            class="flex flex-col gap-3 border-t p-3"
-            style="border-color: var(--border); background-color: var(--surface);"
-          >
-            {#if deviceEnv.isMobile}
-              <div class="flex flex-col gap-1.5">
-                <div class="flex items-center gap-1.5 font-medium">
-                  <Hand size={13} style="color: var(--accent);" />
-                  <span>{t.a11yOneHandedTitle}</span>
-                </div>
-                <div class="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label={t.a11yOneHandedTitle}>
-                  {#each [
-                    ["left", t.a11yOneHandedLeft],
-                    ["right", t.a11yOneHandedRight],
-                    ["default", t.a11yOneHandedDefault],
-                  ] as [mode, label] (mode)}
-                    {@const active = settingsStore.value.accessibility.oneHandedMode === mode}
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      onclick={() =>
-                        settingsStore.update((d) => {
-                          d.accessibility.oneHandedMode = mode as OneHandedMode;
-                        })}
-                      class="gpu-press flex min-h-[36px] items-center justify-center gap-1 rounded-lg border px-2 py-1 font-medium"
-                      style="border-color: {active ? 'var(--accent)' : 'var(--border)'}; background-color: {active
-                        ? 'var(--accent-soft)'
-                        : 'var(--surface-subtle)'}; color: {active ? 'var(--accent)' : 'var(--text)'};"
-                    >
-                      {#if mode === "left"}
-                        <PanelLeft size={12} />
-                      {:else if mode === "right"}
-                        <PanelRight size={12} />
-                      {:else}
-                        <Smartphone size={12} />
-                      {/if}
-                      <span class="truncate">{label}</span>
-                    </button>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <div class="flex items-center justify-between">
-              <span class="font-medium">{t.keepScreenOnLabel}</span>
-              <SquishSwitch
-                size="sm"
-                checked={behavior.keepScreenOn}
-                ariaLabel={t.keepScreenOnLabel}
-                onchange={(checked) => {
-                  updateMangaReaderSettings((r) => {
-                    r.behavior.keepScreenOn = checked;
-                  });
-                }}
-              />
-            </div>
-
-            <div class="flex items-center justify-between">
-              <span class="font-medium">{t.skipBrokenImagesLabel}</span>
-              <SquishSwitch
-                size="sm"
-                checked={behavior.skipBrokenImages}
-                ariaLabel={t.skipBrokenImagesLabel}
-                onchange={(checked) => {
-                  updateMangaReaderSettings((r) => {
-                    r.behavior.skipBrokenImages = checked;
-                  });
-                }}
-              />
-            </div>
-
-            <div class="flex flex-col gap-1">
-              <div class="flex items-center justify-between">
-                <span class="font-medium">{t.navigationSpeedLabel(behavior.navigationSpeed)}</span>
-              </div>
-              <input
-                type="range"
-                min="1"
-                max="10"
-                step="1"
-                value={behavior.navigationSpeed}
-                oninput={(e) => setNavigationSpeed(Number(e.currentTarget.value))}
-                class="w-full"
-              />
-            </div>
-          </div>
-        {/if}
-      </div>
-    </div>
-  {/if}
-
-  <!-- Long-Press Contextual Configuration Panel (Bottom Sheet on <768px, Frosted Popover on >=768px) -->
-  {#if quickFloatConfig !== null}
-    <div
-      transition:adaptiveReaderPanel|local={{ isMobile: isCompactMobile }}
-      role="dialog"
-      tabindex="-1"
-      onpointerdown={(e) => e.stopPropagation()}
-      ontouchstart={(e) => {
-        e.stopPropagation();
-        wakeFloatingControls();
-      }}
-      onwheel={(e) => e.stopPropagation()}
-      class={isCompactMobile
-        ? "glass-chrome fixed right-0 bottom-0 left-0 z-40 flex max-h-[min(80dvh,calc(var(--app-height,100dvh)-1rem-var(--safe-top)-var(--ime-bottom)))] w-full flex-col gap-3 overflow-y-auto overscroll-contain touch-pan-y rounded-t-3xl border-t px-4 pt-1 pb-4 text-xs"
-        : "reader-quick-popover glass-chrome fixed z-40 flex max-h-[calc(var(--app-height,100dvh)-4.75rem-var(--safe-top)-var(--safe-bottom)-var(--ime-bottom))] w-80 max-w-[calc(100dvw-1.5rem-var(--safe-left)-var(--safe-right))] flex-col gap-3 overflow-y-auto overscroll-contain touch-pan-y rounded-2xl border p-4 text-xs"}
-      style={isCompactMobile
-        ? "padding-bottom: max(1rem, var(--safe-bottom)); padding-left: max(1rem, var(--safe-left)); padding-right: max(1rem, var(--safe-right)); border-color: var(--border); box-shadow: var(--shadow-lg); -webkit-overflow-scrolling: touch;"
-        : `top: calc(3.75rem + var(--safe-top)); ${oneHandedMode === "left" ? "left: max(0.75rem, var(--safe-left));" : "right: max(0.75rem, var(--safe-right));"} border-color: var(--border); box-shadow: var(--shadow-lg); -webkit-overflow-scrolling: touch;`}
-    >
-      {#if isCompactMobile}
-        <div class="sheet-handle" aria-hidden="true"></div>
-      {/if}
-      <div class="flex shrink-0 items-center justify-between gap-2">
-        <span class="font-semibold">
-          {quickFloatConfig === "scrollToTop"
-            ? t.scrollTopQuickConfigTitle
-            : t.orientationQuickConfigTitle}
-        </span>
-        <button
-          type="button"
-          onclick={() => (quickFloatConfig = null)}
-          class="gpu-press rounded-lg p-1 opacity-70 hover:opacity-100"
-          aria-label={t.cancel}
-        >
-          <X size={14} />
-        </button>
-      </div>
-
-      {#if quickFloatConfig === "orientationLock"}
-        <div class="flex shrink-0 flex-col gap-1.5">
-          <span class="font-medium">{t.orientationCurrentMode}</span>
-          <div class="grid grid-cols-3 gap-1.5">
-            {#each [["auto", t.orientationAuto], ["portrait", t.orientationPortrait], ["landscape", t.orientationLandscape]] as [val, label] (val)}
-              <button
-                type="button"
-                onclick={() => void setOrientationLockDirect(val as OrientationLockMode)}
-                class="gpu-press rounded-lg border py-1.5 font-medium"
-                style="border-color: {readerSettings.orientationLock === val
-                  ? 'var(--accent)'
-                  : 'var(--border)'}; background-color: {readerSettings.orientationLock === val
-                  ? 'var(--accent-soft)'
-                  : 'var(--surface-subtle)'}; color: {readerSettings.orientationLock === val
-                  ? 'var(--accent)'
-                  : 'var(--text)'};"
-              >
-                {label}
-              </button>
-            {/each}
-          </div>
-        </div>
-
-        <div class="flex shrink-0 items-center justify-between">
-          <span class="font-medium">{t.buttonVisibilityLabel}</span>
-          <SquishSwitch
-            size="sm"
-            checked={settingsStore.value.floating.showOrientationLock}
-            ariaLabel={t.buttonVisibilityLabel}
-            onchange={(checked) => {
-              settingsStore.update((d) => (d.floating.showOrientationLock = checked));
-            }}
-          />
-        </div>
-
-        <div class="flex shrink-0 flex-col gap-1.5">
-          <span class="font-medium">{t.floatingPositionLabel}</span>
-          <div class="flex min-w-0 items-center gap-2">
-            {#each [["left", t.floatingEdgeLeft], ["right", t.floatingEdgeRight]] as [edge, label] (edge)}
-              <button
-                type="button"
-                onclick={() =>
-                  settingsStore.update((d) => (d.floating.orientationLock.edge = edge as FloatingEdge))}
-                class="gpu-press shrink-0 rounded-lg border px-2 py-1 font-medium"
-                style="border-color: {settingsStore.value.floating.orientationLock.edge === edge
-                  ? 'var(--accent)'
-                  : 'var(--border)'}; background-color: {settingsStore.value.floating.orientationLock.edge === edge
-                  ? 'var(--accent-soft)'
-                  : 'var(--surface-subtle)'}; color: {settingsStore.value.floating.orientationLock.edge === edge
-                  ? 'var(--accent)'
-                  : 'var(--text)'};"
-              >
-                {label}
-              </button>
-            {/each}
-            <input
-              type="range"
-              min="15"
-              max="88"
-              step="1"
-              value={settingsStore.value.floating.orientationLock.verticalPercent}
-              oninput={(e) => {
-                const v = Number(e.currentTarget.value);
-                settingsStore.update((d) => (d.floating.orientationLock.verticalPercent = v), 100);
-              }}
-              class="min-w-0 flex-1"
-            />
-            <span class="w-8 shrink-0 text-right tabular-nums" style="color: var(--text-muted);">
-              {settingsStore.value.floating.orientationLock.verticalPercent}%
-            </span>
-          </div>
-        </div>
-      {:else}
-        <div class="flex shrink-0 flex-col gap-1.5">
-          <span class="font-medium">{t.floatingScrollTopScreens}</span>
-          <div class="flex flex-wrap gap-1.5">
-            {#each allFloatingScreens as screen (screen)}
-              {@const active = settingsStore.value.floating.scrollToTopScreens.includes(screen)}
-              <button
-                type="button"
-                onclick={() => toggleScrollTopScreen(screen)}
-                class="gpu-press rounded-lg border px-2.5 py-1 font-medium"
-                style="border-color: {active
-                  ? 'var(--accent)'
-                  : 'var(--border)'}; background-color: {active
-                  ? 'var(--accent-soft)'
-                  : 'var(--surface-subtle)'}; color: {active ? 'var(--accent)' : 'var(--text)'};"
-              >
-                {floatingScreenLabel(screen)}
-              </button>
-            {/each}
-          </div>
-        </div>
-
-        <div class="flex shrink-0 flex-col gap-1.5">
-          <span class="font-medium">{t.floatingPositionLabel}</span>
-          <div class="flex min-w-0 items-center gap-2">
-            {#each [["left", t.floatingEdgeLeft], ["right", t.floatingEdgeRight]] as [edge, label] (edge)}
-              <button
-                type="button"
-                onclick={() =>
-                  settingsStore.update((d) => (d.floating.scrollToTop.edge = edge as FloatingEdge))}
-                class="gpu-press shrink-0 rounded-lg border px-2 py-1 font-medium"
-                style="border-color: {settingsStore.value.floating.scrollToTop.edge === edge
-                  ? 'var(--accent)'
-                  : 'var(--border)'}; background-color: {settingsStore.value.floating.scrollToTop.edge === edge
-                  ? 'var(--accent-soft)'
-                  : 'var(--surface-subtle)'}; color: {settingsStore.value.floating.scrollToTop.edge === edge
-                  ? 'var(--accent)'
-                  : 'var(--text)'};"
-              >
-                {label}
-              </button>
-            {/each}
-            <input
-              type="range"
-              min="15"
-              max="88"
-              step="1"
-              value={settingsStore.value.floating.scrollToTop.verticalPercent}
-              oninput={(e) => {
-                const v = Number(e.currentTarget.value);
-                settingsStore.update((d) => (d.floating.scrollToTop.verticalPercent = v), 100);
-              }}
-              class="min-w-0 flex-1"
-            />
-            <span class="w-8 shrink-0 text-right tabular-nums" style="color: var(--text-muted);">
-              {settingsStore.value.floating.scrollToTop.verticalPercent}%
-            </span>
-          </div>
-        </div>
-
-        <div class="flex shrink-0 items-center justify-between">
-          <span class="font-medium">{t.floatingAutoDimLabel}</span>
-          <SquishSwitch
-            size="sm"
-            checked={settingsStore.value.floating.autoDimInReader}
-            ariaLabel={t.floatingAutoDimLabel}
-            onchange={(checked) => {
-              settingsStore.update((d) => (d.floating.autoDimInReader = checked));
-            }}
-          />
-        </div>
-      {/if}
-
-      <button
-        type="button"
-        onclick={() => openFullSettings("floating")}
-        class="gpu-press inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 py-2 font-medium hover:opacity-85"
-        style="border-color: var(--border); background-color: var(--surface-subtle); color: var(--accent);"
-      >
-        <ExternalLink size={12} />
-        <span>{t.openFullSettingsBtn}</span>
-      </button>
-    </div>
-  {/if}
-
-  <!-- Reading Viewport Container -->
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
@@ -3932,17 +3303,14 @@
         : 'touch-action: pan-y;'} overflow-anchor: {resizeAnchorActive ? 'none' : 'auto'};"
   >
     {#if loadingInitial}
-      <div
-        class="flex h-full w-full flex-col items-center justify-center gap-3 text-sm"
-        style="color: var(--text-muted);"
-      >
+      <div class="flex h-full w-full flex-col items-center justify-center px-6">
         <LatticeLoader size="lg" label={t.loadingPages} showTimer />
       </div>
     {:else if lockedChapterInfo}
       <div
         in:backdropFade|local={{ duration: 150 }}
-        class="flex h-full w-full items-center justify-center overflow-y-auto px-4 pt-16 pb-8"
-        style="padding-top: calc(4.25rem + var(--safe-top)); padding-bottom: calc(2rem + var(--safe-bottom));"
+        class="flex h-full w-full items-center justify-center overflow-y-auto px-4"
+        style="padding-top: calc(76px + var(--safe-top)); padding-bottom: calc(80px + var(--safe-bottom));"
       >
         <ChapterLockState
           accessState={lockedChapterInfo.accessState}
@@ -3964,56 +3332,31 @@
     {:else if errorState}
       <div
         in:backdropFade|local={{ duration: 150 }}
-        class="flex h-full w-full flex-col items-center justify-center gap-4 overflow-y-auto px-4 py-6"
-        style="padding-top: calc(4.5rem + var(--safe-top)); padding-bottom: calc(2rem + var(--safe-bottom)); padding-left: max(1rem, var(--safe-left)); padding-right: max(1rem, var(--safe-right));"
+        class="flex h-full w-full items-center justify-center overflow-y-auto px-5"
+        style="padding-top: calc(76px + var(--safe-top)); padding-bottom: calc(84px + var(--safe-bottom));"
       >
-        <div class="w-full max-w-xl">
-          <SourceDiagnosticCard
-            error={errorState}
-            fallbackUrl={chapterUrl}
-            verifying={verifyingBlocked}
-            {loggingIn}
-            onRetry={() => void loadInitial(chapterUrl, initialScrollRatio, initialPageIndex, 0, true)}
-            onVerify={(u) => void handleManualVerify(u)}
-            onLogin={(u) => void handleBrowserLogin(u)}
-            onOpenExternal={(u) => void handleOpenExternalUrl(u)}
-            onOpenNetworkSettings={() => router.goSettings("network")}
-          />
-        </div>
-        <button
-          type="button"
-          onclick={exitReader}
-          class="gpu-press rounded-xl border px-4 py-2 text-xs font-medium"
-          style="border-color: var(--border); background-color: var(--surface);"
-        >
-          {t.back}
-        </button>
+        <ReaderErrorCard error={errorState} fallbackUrl={activeUrl || chapterUrl} />
       </div>
     {:else}
-      <!-- VERTICAL READING MODE (Continuous Vertical Scroll + Chapter Dividers) -->
       {#key verticalChapterTransitionKey}
         <div
           bind:this={verticalContentEl}
-          in:backdropFade|local={{ duration: 175 }}
-          class="mx-auto flex w-full max-w-[900px] flex-col items-center pt-14"
-          style="padding-left: max({effectiveVerticalMarginPx}px, var(--safe-left)); padding-right: max({effectiveVerticalMarginPx}px, var(--safe-right)); padding-bottom: calc(7rem + {verticalZoomExtraBottomPx}px); {verticalZoomStyle}"
+          in:backdropFade|local={{ duration: 170 }}
+          class="mx-auto flex w-full max-w-[900px] flex-col items-center pt-16"
+          style="padding-left: max({effectiveVerticalMarginPx}px, var(--safe-left)); padding-right: max({effectiveVerticalMarginPx}px, var(--safe-right)); padding-bottom: calc(7.5rem + {verticalZoomExtraBottomPx}px); {verticalZoomStyle}"
         >
           {#each strip as chap, chapIdx (chap.url)}
             {@const isActiveChap = normUrl(chap.url) === normUrl(activeUrl)}
             <section data-chapter-url={chap.url} class="flex w-full flex-col">
               {#if chapIdx > 0}
-                <!-- Continuous Chapter Divider -->
-                <div
-                  class="my-7 flex flex-col items-center gap-1.5 rounded-xl border px-4 py-3 text-center"
-                  style="background-color: var(--surface); border-color: var(--border);"
-                >
+                <div class="card-surface my-7 flex flex-col items-center gap-1.5 px-4 py-3 text-center">
                   <div class="text-[11px]" style="color: var(--text-muted);">
                     {t.chapterDividerFinished(strip[chapIdx - 1]?.name ?? "")}
                   </div>
-                  <div class="flex w-full items-center gap-3 text-xs font-semibold">
-                    <div class="h-px flex-1" style="background-color: var(--border);"></div>
-                    <span style="color: var(--accent);">{chap.name}</span>
-                    <div class="h-px flex-1" style="background-color: var(--border);"></div>
+                  <div class="flex w-full items-center gap-3 text-[12px] font-bold">
+                    <div class="h-px flex-1" style="background-color: var(--divider);"></div>
+                    <span style="color: var(--text);">{chap.name}</span>
+                    <div class="h-px flex-1" style="background-color: var(--divider);"></div>
                   </div>
                 </div>
               {/if}
@@ -4065,34 +3408,25 @@
             style="overflow-anchor: none;"
           >
             {#if appendingNext}
-              <div
-                in:viewReveal|local={{ duration: 150, y: 4 }}
-                class="flex items-center gap-2 text-xs"
-                style="color: var(--text-muted);"
-              >
+              <div in:viewReveal|local={{ duration: 150, y: 4 }}>
                 <LatticeLoader size="sm" label={t.loadingNextChapter} inline />
               </div>
             {:else if lastChapter?.next}
-              <div in:viewReveal|local={{ duration: 150, y: 4 }}>
-                <button
-                  type="button"
-                  onclick={() => {
-                    if (lastChapter?.next) {
-                      jumpToChapter(lastChapter.next);
-                    }
-                  }}
-                  class="gpu-press inline-flex min-h-[44px] items-center gap-2 rounded-2xl px-6 py-3 text-sm font-semibold shadow-sm hover:opacity-90"
-                  style="background-color: var(--accent); color: var(--accent-fg);"
-                >
-                  <span>{t.nextChapter}</span>
-                  <ChevronRight size={17} />
-                </button>
-              </div>
+              <button
+                type="button"
+                use:pressable
+                onclick={() => {
+                  if (lastChapter?.next) jumpToChapter(lastChapter.next);
+                }}
+                class="btn-primary press-spring h-11 rounded-[14px] px-6 text-[14px]"
+              >
+                <span>{t.nextChapter}</span>
+                <ChevronRight size={16} />
+              </button>
             {:else}
               <div
-                in:viewReveal|local={{ duration: 150, y: 4 }}
-                class="rounded-xl border px-5 py-3 text-xs font-medium"
-                style="background-color: var(--surface); border-color: var(--border); color: var(--text-muted);"
+                class="card-surface px-5 py-3 text-[12px] font-medium"
+                style="color: var(--text-muted);"
               >
                 {t.reachedLatest}
               </div>
@@ -4103,209 +3437,35 @@
     {/if}
   </div>
 
-  <!-- Reader Page Image Action Sheet (Touch Long-Press) / Context Menu (Desktop Right-Click) -->
-  {#if imageMenuTarget}
-    {@const menu = imageMenuTarget}
-    {@const useBottomSheet = isCompactMobile || !menu.isContextMenu}
-    {@const minL = Math.max(12, deviceEnv.info.insets.cutoutLeft + 8)}
-    {@const maxL = Math.max(minL, deviceEnv.viewportWidth - Math.max(12, deviceEnv.info.insets.cutoutRight + 8) - 256)}
-    {@const clampedLeft = Math.max(minL, Math.min(maxL, menu.clientX))}
-    {@const minT = Math.max(12, deviceEnv.info.insets.cutoutTop + 8)}
-    {@const maxT = Math.max(minT, deviceEnv.viewportHeight - Math.max(12, deviceEnv.info.insets.cutoutBottom + 8) - 156)}
-    {@const clampedTop = Math.max(minT, Math.min(maxT, menu.clientY))}
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
+  {#if !loadingInitial && !errorState && !lockedChapterInfo && activeChapter && totalPages > 0}
     <div
-      transition:backdropFade|local={{ duration: useBottomSheet ? 200 : 140 }}
-      onclick={() => {
-        if (!imageActionBusy) imageMenuTarget = null;
-      }}
-      oncontextmenu={(e) => {
-        e.preventDefault();
-        if (!imageActionBusy) imageMenuTarget = null;
-      }}
-      class="fixed inset-0 z-50 {useBottomSheet ? 'modal-backdrop' : 'bg-transparent'}"
-    ></div>
-
-    {#if useBottomSheet}
-      <div
-        transition:drawerSlide|local={{ side: "bottom", distance: 48, duration: 200 }}
-        role="menu"
-        tabindex="-1"
-        onpointerdown={(e) => e.stopPropagation()}
-        class="glass-chrome fixed right-0 bottom-0 left-0 z-50 flex w-full flex-col gap-2.5 rounded-t-3xl border-t px-4 pt-1 pb-4"
-        style="padding-bottom: max(1.1rem, var(--safe-bottom)); padding-left: max(1rem, var(--safe-left)); padding-right: max(1rem, var(--safe-right)); border-color: var(--border); box-shadow: var(--shadow-lg);"
-      >
-        <div class="sheet-handle" aria-hidden="true"></div>
-        <div class="flex items-center justify-between gap-2 pb-0.5">
-          <span class="text-sm font-bold">{t.readerImgActionTitle(menu.pageIndex + 1)}</span>
-          <button
-            type="button"
-            disabled={imageActionBusy !== null}
-            onclick={() => (imageMenuTarget = null)}
-            class="gpu-press flex h-8 w-8 items-center justify-center rounded-xl opacity-75 hover:opacity-100"
-            aria-label={t.cancel}
-          >
-            <X size={16} />
-          </button>
-        </div>
-
-        <button
-          type="button"
-          role="menuitem"
-          disabled={imageActionBusy !== null}
-          onclick={() => void handleDownloadImageAction()}
-          class="gpu-press flex min-h-[52px] w-full items-center gap-3 rounded-2xl border px-3.5 py-2.5 text-left disabled:opacity-55"
-          style="border-color: var(--border); background-color: var(--surface-subtle);"
-        >
-          <span
-            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
-            style="background-color: var(--accent-soft); color: var(--accent);"
-          >
-            {#if imageActionBusy === "download"}
-              <Loader2 size={17} class="animate-spin" />
-            {:else}
-              <Download size={17} />
-            {/if}
-          </span>
-          <div class="min-w-0">
-            <div class="text-sm font-semibold">{t.readerImgDownloadBtn}</div>
-            <div class="truncate text-[11px]" style="color: var(--text-muted);">
-              {t.readerImgDownloadDesc}
-            </div>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          role="menuitem"
-          disabled={imageActionBusy !== null}
-          onclick={() => void handleSetCoverAction()}
-          class="gpu-press flex min-h-[52px] w-full items-center gap-3 rounded-2xl border px-3.5 py-2.5 text-left disabled:opacity-55"
-          style="border-color: var(--border); background-color: var(--surface-subtle);"
-        >
-          <span
-            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
-            style="background-color: var(--accent-soft); color: var(--accent);"
-          >
-            {#if imageActionBusy === "cover"}
-              <Loader2 size={17} class="animate-spin" />
-            {:else}
-              <ImageIcon size={17} />
-            {/if}
-          </span>
-          <div class="min-w-0">
-            <div class="text-sm font-semibold">{t.readerImgSetCoverBtn}</div>
-            <div class="truncate text-[11px]" style="color: var(--text-muted);">
-              {t.readerImgSetCoverDesc}
-            </div>
-          </div>
-        </button>
-      </div>
-    {:else}
-      <div
-        transition:popoverPop|local={{ duration: 140, y: -4 }}
-        role="menu"
-        tabindex="-1"
-        onpointerdown={(e) => e.stopPropagation()}
-        oncontextmenu={(e) => e.preventDefault()}
-        class="glass-chrome fixed z-50 flex w-64 flex-col gap-1 rounded-2xl border p-1.5 shadow-xl"
-        style="left: {clampedLeft}px; top: {clampedTop}px; border-color: var(--border); box-shadow: var(--shadow-lg);"
-      >
-        <div
-          class="px-2.5 py-1 text-[11px] font-semibold"
-          style="color: var(--text-muted);"
-        >
-          {t.readerImgActionTitle(menu.pageIndex + 1)}
-        </div>
-        <button
-          type="button"
-          role="menuitem"
-          disabled={imageActionBusy !== null}
-          onclick={() => void handleDownloadImageAction()}
-          class="gpu-press flex min-h-[38px] w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-semibold hover:opacity-90 disabled:opacity-55"
-          style="background-color: var(--surface-subtle); color: var(--text);"
-        >
-          {#if imageActionBusy === "download"}
-            <Loader2 size={14} class="shrink-0 animate-spin" style="color: var(--accent);" />
-          {:else}
-            <Download size={14} class="shrink-0" style="color: var(--accent);" />
-          {/if}
-          <span>{t.readerImgDownloadBtn}</span>
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          disabled={imageActionBusy !== null}
-          onclick={() => void handleSetCoverAction()}
-          class="gpu-press flex min-h-[38px] w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs font-semibold hover:opacity-90 disabled:opacity-55"
-          style="background-color: var(--surface-subtle); color: var(--text);"
-        >
-          {#if imageActionBusy === "cover"}
-            <Loader2 size={14} class="shrink-0 animate-spin" style="color: var(--accent);" />
-          {:else}
-            <ImageIcon size={14} class="shrink-0" style="color: var(--accent);" />
-          {/if}
-          <span>{t.readerImgSetCoverBtn}</span>
-        </button>
-      </div>
-    {/if}
-  {/if}
-
-  <!-- Bottom Reading Progress Bar with Seek Support & One-Handed Thumb Clustering -->
-  {#if !loadingInitial && !errorState && activeChapter && totalPages > 0}
-    <footer
-      data-hud-hidden={!toolbarVisible ? "true" : undefined}
-      class="reader-bottom-bar reader-chrome-transition glass-chrome fixed right-0 bottom-0 left-0 z-30 flex items-center gap-2 border-t px-3 py-2.5 sm:gap-3 sm:px-5"
-      style="padding-bottom: calc(0.625rem + var(--safe-bottom)); padding-left: max(0.75rem, var(--safe-left)); padding-right: max(0.75rem, var(--safe-right)); border-color: var(--border); opacity: {toolbarVisible
+      class="fixed bottom-0 left-0 z-30 transition-all duration-200"
+      style="right: calc(max(16px, var(--safe-right)) + 60px); padding-bottom: calc(16px + var(--safe-bottom)); padding-left: max(12px, var(--safe-left)); opacity: {toolbarVisible
         ? 1
         : 0}; visibility: {toolbarVisible ? 'visible' : 'hidden'}; pointer-events: {toolbarVisible
         ? 'auto'
-        : 'none'}; transform: translate3d(0, {toolbarVisible ? '0px' : '10px'}, 0);"
+        : 'none'}; transform: translate3d(0, {toolbarVisible ? '0px' : '12px'}, 0);"
     >
-      {#if oneHandedMode === "left"}
-        <div class="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            disabled={!activeChapter.prev}
-            onclick={() => activeChapter?.prev && jumpToChapter(activeChapter.prev)}
-            class="btn-3d btn-3d-surface gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border disabled:opacity-35"
-            style="border-color: var(--border); background-color: var(--surface);"
-            title={t.prevChapterTooltip}
-            aria-label={t.prevChapterTooltip}
-          >
-            <ChevronLeft size={16} />
-          </button>
-          <button
-            type="button"
-            disabled={!activeChapter.next}
-            onclick={() => activeChapter?.next && jumpToChapter(activeChapter.next)}
-            class="btn-3d btn-3d-surface gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border disabled:opacity-35"
-            style="border-color: var(--border); background-color: var(--surface);"
-            title={t.nextChapterTooltip}
-            aria-label={t.nextChapterTooltip}
-          >
-            <ChevronRight size={16} />
-          </button>
-        </div>
-      {:else if oneHandedMode === "default"}
+      <div class="glass-strong flex h-12 items-center gap-2 rounded-full px-2.5">
         <button
           type="button"
+          use:pressable
           disabled={!activeChapter.prev}
           onclick={() => activeChapter?.prev && jumpToChapter(activeChapter.prev)}
-          class="btn-3d btn-3d-surface gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border disabled:opacity-35"
-          style="border-color: var(--border); background-color: var(--surface);"
-          title={t.prevChapterTooltip}
           aria-label={t.prevChapterTooltip}
+          class="press-spring flex h-8 w-8 shrink-0 items-center justify-center rounded-full disabled:opacity-30"
+          style="color: var(--text);"
         >
           <ChevronLeft size={16} />
         </button>
-      {/if}
 
-      <div class="flex min-w-0 flex-1 items-center gap-3">
-        <span class="shrink-0 text-xs font-semibold tabular-nums" style="color: var(--accent);">
-          {focusedPageIdx + 1} / {totalPages}
+        <span
+          class="shrink-0 text-[11.5px] font-bold tabular-nums"
+          style="color: var(--text);"
+        >
+          {focusedPageIdx + 1}/{totalPages}
         </span>
+
         <input
           type="range"
           min="1"
@@ -4330,94 +3490,454 @@
             scrubbing = false;
             scheduleToolbarAutoHide();
           }}
-          class="h-1.5 w-full cursor-pointer"
+          class="min-w-0 flex-1"
           aria-label={t.readerProgressSeek}
         />
-        <span class="hidden shrink-0 text-[11px] tabular-nums sm:inline" style="color: var(--text-muted);">
-          {Math.round(((focusedPageIdx + 1) / Math.max(1, totalPages)) * 100)}%
-        </span>
-      </div>
 
-      {#if oneHandedMode === "right"}
-        <div class="flex shrink-0 items-center gap-1.5">
-          <button
-            type="button"
-            disabled={!activeChapter.prev}
-            onclick={() => activeChapter?.prev && jumpToChapter(activeChapter.prev)}
-            class="btn-3d btn-3d-surface gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border disabled:opacity-35"
-            style="border-color: var(--border); background-color: var(--surface);"
-            title={t.prevChapterTooltip}
-            aria-label={t.prevChapterTooltip}
-          >
-            <ChevronLeft size={16} />
-          </button>
-          <button
-            type="button"
-            disabled={!activeChapter.next}
-            onclick={() => activeChapter?.next && jumpToChapter(activeChapter.next)}
-            class="btn-3d btn-3d-surface gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border disabled:opacity-35"
-            style="border-color: var(--border); background-color: var(--surface);"
-            title={t.nextChapterTooltip}
-            aria-label={t.nextChapterTooltip}
-          >
-            <ChevronRight size={16} />
-          </button>
-        </div>
-      {:else if oneHandedMode === "default"}
         <button
           type="button"
+          use:pressable
           disabled={!activeChapter.next}
           onclick={() => activeChapter?.next && jumpToChapter(activeChapter.next)}
-          class="btn-3d btn-3d-surface gpu-press touch-target flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border disabled:opacity-35"
-          style="border-color: var(--border); background-color: var(--surface);"
-          title={t.nextChapterTooltip}
           aria-label={t.nextChapterTooltip}
+          class="press-spring flex h-8 w-8 shrink-0 items-center justify-center rounded-full disabled:opacity-30"
+          style="color: var(--text);"
         >
           <ChevronRight size={16} />
         </button>
-      {/if}
-    </footer>
+      </div>
+    </div>
   {/if}
 
-  <FloatingControls
-    screen="reader"
-    inReader={true}
-    showScrollTop={showScrollTopBtn}
-    onScrollTop={() => scrollToStartOfContainer(true)}
-    onLongPressScrollTop={() => {
-      quickFloatConfig = "scrollToTop";
-      quickSettingsOpen = false;
-      openQuickCat = null;
-      chapterJumpOpen = false;
-      wakeFloatingControls();
-    }}
-    onToggleReaderSettings={toggleQuickSettings}
-    onLongPressReaderSettings={() => openFullSettings("reader")}
-    readerSettingsActive={quickSettingsOpen || quickFloatConfig !== null}
-    onCycleOrientationLock={cycleOrientationLock}
-    onLongPressOrientationLock={() => {
-      quickFloatConfig = "orientationLock";
-      quickSettingsOpen = false;
-      openQuickCat = null;
-      chapterJumpOpen = false;
-      wakeFloatingControls();
-    }}
-    orientationLock={readerSettings.orientationLock}
-    dimmed={controlsDimmed}
-    fadedOut={!toolbarVisible &&
-      !quickSettingsOpen &&
-      quickFloatConfig === null &&
-      !chapterJumpOpen}
+  <NavFab
+    mode="reader"
+    visible={showChrome}
+    bookmarked={Boolean(manga?.bookmarked)}
+    onChapters={toggleChapterJump}
+    onBookmark={() => void toggleBookmark()}
+    onReaderSettings={toggleQuickSettings}
+    onOpenExternal={() => void handleOpenExternalUrl(externalTargetUrl)}
   />
-</div>
 
-<style>
-  @media (max-height: 520px) {
-    .reader-quick-popover {
-      top: calc(0.65rem + var(--safe-top)) !important;
-      max-height: calc(100dvh - 1.3rem - var(--safe-top) - var(--safe-bottom)) !important;
-      padding: 0.65rem;
-      gap: 0.45rem;
-    }
-  }
-</style>
+  <GlassSheet open={chapterJumpOpen && Boolean(manga)} onClose={closeReaderOverlays} maxHeight="80dvh">
+    {#if manga}
+      <div
+        class="flex items-center justify-between gap-2 border-b px-4 pt-1 pb-3"
+        style="border-color: var(--divider);"
+      >
+        <div class="flex items-center gap-2">
+          <h2 class="text-[16px] font-bold" style="color: var(--text);">{t.chaptersHeading}</h2>
+          <span class="chip-neutral px-2 py-0.5 tabular-nums">{manga.chapters.length}</span>
+        </div>
+        <button
+          type="button"
+          use:pressable
+          onclick={closeReaderOverlays}
+          aria-label={t.cancel}
+          class="press-spring flex h-9 w-9 items-center justify-center rounded-full"
+          style="background-color: var(--chip-bg); color: var(--text);"
+        >
+          <X size={16} />
+        </button>
+      </div>
+
+      <div class="px-4 pt-3 pb-2">
+        <div class="inset-field flex h-10 items-center gap-2 px-3">
+          <Search size={14} style="color: var(--text-muted);" />
+          <input
+            type="text"
+            bind:value={chapterJumpQuery}
+            placeholder={t.filterChapters}
+            class="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-[var(--text-subtle)]"
+            style="color: var(--text);"
+          />
+        </div>
+      </div>
+
+      <div class="min-h-0 flex-1 overflow-y-auto px-4 pb-3">
+        <div class="card-surface overflow-hidden">
+          {#each filteredJumpChapters() as ch, idx (ch.url)}
+            {@const isCurrent = normUrl(ch.url) === normUrl(activeUrl)}
+            {#if idx > 0}
+              <div class="mx-4 h-px" style="background-color: var(--divider);"></div>
+            {/if}
+            <button
+              type="button"
+              use:pressable
+              onclick={() => jumpToChapter(ch.url)}
+              class="press-spring flex min-h-[48px] w-full items-center justify-between gap-2 px-4 py-2.5 text-left"
+              style={isCurrent
+                ? "background-color: var(--primary-fill); color: var(--primary-fg);"
+                : `color: ${ch.read ? 'var(--text-muted)' : 'var(--text)'};`}
+            >
+              <span class="min-w-0 truncate text-[13.5px] font-semibold">{ch.name}</span>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <ChapterAccessBadge accessState={ch.accessState} waitFreeAt={ch.waitFreeAt} compact />
+                {#if ch.read}
+                  <Check size={14} class="shrink-0" />
+                {/if}
+              </div>
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
+  </GlassSheet>
+
+  <GlassSheet open={quickSettingsOpen} onClose={closeReaderOverlays} maxHeight="84dvh">
+    <div
+      class="flex items-center justify-between gap-2 border-b px-4 pt-1 pb-3"
+      style="border-color: var(--divider);"
+    >
+      <h2 class="text-[16px] font-bold" style="color: var(--text);">{t.readerSection}</h2>
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          use:pressable
+          onclick={() => openFullSettings("reader")}
+          class="btn-secondary press-spring h-8 rounded-full px-3 text-[12px]"
+        >
+          <ExternalLink size={12} />
+          <span>{t.openFullSettingsBtn}</span>
+        </button>
+        <button
+          type="button"
+          use:pressable
+          onclick={closeReaderOverlays}
+          aria-label={t.cancel}
+          class="press-spring flex h-9 w-9 items-center justify-center rounded-full"
+          style="background-color: var(--chip-bg); color: var(--text);"
+        >
+          <X size={16} />
+        </button>
+      </div>
+    </div>
+
+    <div class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-3 text-[13px]">
+      {#if hasCustomMangaSettings || effectiveOverride !== null}
+        <div class="card-surface flex items-center justify-between gap-2 px-4 py-3">
+          <span class="font-semibold" style="color: var(--text);">{t.perMangaSettingsBadge}</span>
+          <button
+            type="button"
+            use:pressable
+            onclick={resetToAutoMode}
+            class="btn-secondary press-spring h-8 rounded-full px-3 text-[12px]"
+          >
+            <RotateCcw size={12} />
+            <span>{t.resetMangaSettingsBtn}</span>
+          </button>
+        </div>
+      {/if}
+
+      <div class="card-surface overflow-hidden">
+        <button
+          type="button"
+          onclick={() => (openQuickCat = openQuickCat === "layout" ? null : "layout")}
+          aria-expanded={openQuickCat === "layout"}
+          class="flex min-h-[52px] w-full items-center justify-between gap-2 px-4 py-3 text-left"
+        >
+          <span class="font-bold" style="color: var(--text);">{t.readerCatLayout}</span>
+          <ChevronDown
+            size={15}
+            class="chevron-rot"
+            data-open={openQuickCat === "layout"}
+            style="color: var(--text-muted);"
+          />
+        </button>
+
+        {#if openQuickCat === "layout"}
+          <div
+            transition:collapseReveal|local
+            class="flex flex-col gap-3.5 border-t px-4 py-3.5"
+            style="border-color: var(--divider);"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium" style="color: var(--text);">{t.noGapModeLabel}</span>
+              <SquishSwitch
+                size="sm"
+                checked={effectiveNoGap}
+                ariaLabel={t.noGapModeLabel}
+                onchange={toggleNoGap}
+              />
+            </div>
+
+            {#if !effectiveNoGap}
+              <div class="flex flex-col gap-1.5">
+                <span class="font-medium" style="color: var(--text);">{t.gapLabel(vCfg.pageGapPx)}</span>
+                <input
+                  type="range"
+                  min="0"
+                  max="48"
+                  step="2"
+                  value={vCfg.pageGapPx}
+                  oninput={(e) => setVerticalGapPx(Number(e.currentTarget.value))}
+                  class="w-full"
+                />
+              </div>
+            {/if}
+
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium" style="color: var(--text);">{t.autoAppendNext}</span>
+              <SquishSwitch
+                size="sm"
+                checked={readerSettings.autoNextChapter}
+                ariaLabel={t.autoAppendNext}
+                onchange={toggleAutoNext}
+              />
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      <div class="card-surface overflow-hidden">
+        <button
+          type="button"
+          onclick={() => (openQuickCat = openQuickCat === "display" ? null : "display")}
+          aria-expanded={openQuickCat === "display"}
+          class="flex min-h-[52px] w-full items-center justify-between gap-2 px-4 py-3 text-left"
+        >
+          <span class="font-bold" style="color: var(--text);">{t.readerCatDisplay}</span>
+          <ChevronDown
+            size={15}
+            class="chevron-rot"
+            data-open={openQuickCat === "display"}
+            style="color: var(--text-muted);"
+          />
+        </button>
+
+        {#if openQuickCat === "display"}
+          <div
+            transition:collapseReveal|local
+            class="flex flex-col gap-3.5 border-t px-4 py-3.5"
+            style="border-color: var(--divider);"
+          >
+            <div class="flex flex-col gap-2">
+              <span class="font-medium" style="color: var(--text);">{t.readerBg}</span>
+              <div class="grid grid-cols-3 gap-1.5">
+                {#each [["dark", t.bgDark], ["light", t.bgLight], ["follow_theme", t.bgAppTheme]] as [val, label] (val)}
+                  {@const active = readerSettings.readerBg === val}
+                  <button
+                    type="button"
+                    use:pressable
+                    onclick={() => setReaderBg(val as ReaderBg)}
+                    class="press-spring h-9 truncate rounded-[10px] px-2 text-[12px] font-semibold"
+                    style={active
+                      ? "background-color: var(--primary-fill); color: var(--primary-fg);"
+                      : "background-color: var(--surface-inset); color: var(--text);"}
+                  >
+                    {label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            <div class="flex flex-col gap-2">
+              <div class="flex items-center justify-between">
+                <span class="font-medium" style="color: var(--text);">{t.dimUnfocusedLabel}</span>
+                <SquishSwitch
+                  size="sm"
+                  checked={vCfg.dimUnfocused}
+                  ariaLabel={t.dimUnfocusedLabel}
+                  onchange={toggleDim}
+                />
+              </div>
+              {#if vCfg.dimUnfocused}
+                <div class="flex items-center gap-2.5">
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="5"
+                    value={vCfg.dimLevel}
+                    oninput={(e) => setDimLevel(Number(e.currentTarget.value))}
+                    class="min-w-0 flex-1"
+                  />
+                  <span class="w-9 text-right tabular-nums" style="color: var(--text-muted);">
+                    {vCfg.dimLevel}%
+                  </span>
+                </div>
+              {/if}
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      <div class="card-surface overflow-hidden">
+        <button
+          type="button"
+          onclick={() => (openQuickCat = openQuickCat === "controls" ? null : "controls")}
+          aria-expanded={openQuickCat === "controls"}
+          class="flex min-h-[52px] w-full items-center justify-between gap-2 px-4 py-3 text-left"
+        >
+          <span class="font-bold" style="color: var(--text);">{t.readerCatControls}</span>
+          <ChevronDown
+            size={15}
+            class="chevron-rot"
+            data-open={openQuickCat === "controls"}
+            style="color: var(--text-muted);"
+          />
+        </button>
+
+        {#if openQuickCat === "controls"}
+          <div
+            transition:collapseReveal|local
+            class="flex flex-col gap-3.5 border-t px-4 py-3.5"
+            style="border-color: var(--divider);"
+          >
+            {#if deviceEnv.isMobile}
+              <div class="flex flex-col gap-2">
+                <span class="font-medium" style="color: var(--text);">{t.a11yOneHandedTitle}</span>
+                <div class="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label={t.a11yOneHandedTitle}>
+                  {#each [
+                    ["left", t.a11yOneHandedLeft],
+                    ["right", t.a11yOneHandedRight],
+                    ["default", t.a11yOneHandedDefault],
+                  ] as [mode, label] (mode)}
+                    {@const active = settingsStore.value.accessibility.oneHandedMode === mode}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      use:pressable
+                      onclick={() =>
+                        settingsStore.update((d) => {
+                          d.accessibility.oneHandedMode = mode as OneHandedMode;
+                        })}
+                      class="press-spring flex h-9 items-center justify-center gap-1 rounded-[10px] px-2 text-[12px] font-semibold"
+                      style={active
+                        ? "background-color: var(--primary-fill); color: var(--primary-fg);"
+                        : "background-color: var(--surface-inset); color: var(--text);"}
+                    >
+                      {#if mode === "left"}
+                        <PanelLeft size={12} />
+                      {:else if mode === "right"}
+                        <PanelRight size={12} />
+                      {:else}
+                        <Smartphone size={12} />
+                      {/if}
+                      <span class="truncate">{label}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium" style="color: var(--text);">{t.keepScreenOnLabel}</span>
+              <SquishSwitch
+                size="sm"
+                checked={behavior.keepScreenOn}
+                ariaLabel={t.keepScreenOnLabel}
+                onchange={(checked) => {
+                  updateMangaReaderSettings((r) => {
+                    r.behavior.keepScreenOn = checked;
+                  });
+                }}
+              />
+            </div>
+
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium" style="color: var(--text);">{t.skipBrokenImagesLabel}</span>
+              <SquishSwitch
+                size="sm"
+                checked={behavior.skipBrokenImages}
+                ariaLabel={t.skipBrokenImagesLabel}
+                onchange={(checked) => {
+                  updateMangaReaderSettings((r) => {
+                    r.behavior.skipBrokenImages = checked;
+                  });
+                }}
+              />
+            </div>
+
+            <div class="flex flex-col gap-1.5">
+              <span class="font-medium" style="color: var(--text);">
+                {t.navigationSpeedLabel(behavior.navigationSpeed)}
+              </span>
+              <input
+                type="range"
+                min="1"
+                max="10"
+                step="1"
+                value={behavior.navigationSpeed}
+                oninput={(e) => setNavigationSpeed(Number(e.currentTarget.value))}
+                class="w-full"
+              />
+            </div>
+          </div>
+        {/if}
+      </div>
+    </div>
+  </GlassSheet>
+
+  <GlassSheet
+    open={Boolean(imageMenuTarget)}
+    onClose={() => {
+      if (!imageActionBusy) imageMenuTarget = null;
+    }}
+  >
+    {#if imageMenuTarget}
+      <div class="flex flex-col gap-2.5 px-4 pt-1 pb-2">
+        <div class="flex items-center justify-between gap-2 pb-1">
+          <span class="text-[15px] font-bold" style="color: var(--text);">
+            {t.readerImgActionTitle(imageMenuTarget.pageIndex + 1)}
+          </span>
+          <button
+            type="button"
+            disabled={imageActionBusy !== null}
+            onclick={() => {
+              imageMenuTarget = null;
+            }}
+            aria-label={t.cancel}
+            class="flex h-9 w-9 items-center justify-center rounded-full"
+            style="background-color: var(--chip-bg); color: var(--text);"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div class="card-surface overflow-hidden">
+          <button
+            type="button"
+            disabled={imageActionBusy !== null}
+            use:pressable
+            onclick={() => void handleDownloadImageAction()}
+            class="press-spring flex min-h-[56px] w-full items-center gap-3 px-4 py-3 text-left disabled:opacity-50"
+          >
+            <span class="icon-tile">
+              {#if imageActionBusy === "download"}
+                <Loader2 size={16} class="animate-spin" />
+              {:else}
+                <Download size={16} />
+              {/if}
+            </span>
+            <span class="text-[14px] font-semibold" style="color: var(--text);">
+              {t.readerImgDownloadBtn}
+            </span>
+          </button>
+
+          <div class="ml-[64px] mr-4 h-px" style="background-color: var(--divider);"></div>
+
+          <button
+            type="button"
+            disabled={imageActionBusy !== null}
+            use:pressable
+            onclick={() => void handleSetCoverAction()}
+            class="press-spring flex min-h-[56px] w-full items-center gap-3 px-4 py-3 text-left disabled:opacity-50"
+          >
+            <span class="icon-tile">
+              {#if imageActionBusy === "cover"}
+                <Loader2 size={16} class="animate-spin" />
+              {:else}
+                <ImageIcon size={16} />
+              {/if}
+            </span>
+            <span class="text-[14px] font-semibold" style="color: var(--text);">
+              {t.readerImgSetCoverBtn}
+            </span>
+          </button>
+        </div>
+      </div>
+    {/if}
+  </GlassSheet>
+</div>

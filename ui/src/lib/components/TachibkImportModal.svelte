@@ -211,31 +211,27 @@
     aria-modal="true"
     aria-labelledby="tachibk-modal-title"
   >
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div
+    <button
+      type="button"
       transition:backdropFade|local
       onclick={handleCancel}
-      class="modal-backdrop fixed inset-0"
-    ></div>
+      class="modal-backdrop fixed inset-0 border-0 p-0"
+      aria-label={t.cancel}
+    ></button>
 
     <div
       transition:adaptiveOverlay|local={{ isMobile: deviceEnv.layoutTier === "compact" }}
-      class="modal-cq relative z-10 flex max-h-[calc(100dvh-1rem-var(--safe-top))] w-full max-w-3xl flex-col overflow-hidden rounded-t-3xl border-t sm:max-h-[calc(100dvh-2.5rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-2xl sm:border"
-      style="background-color: var(--surface); border-color: var(--border); color: var(--text); box-shadow: var(--shadow-lg); padding-bottom: var(--safe-bottom);"
+      class="glass-sheet relative z-10 flex max-h-[calc(100dvh-1rem-var(--safe-top))] w-full max-w-3xl flex-col overflow-hidden sm:max-h-[calc(100dvh-2.5rem-var(--safe-top)-var(--safe-bottom))] sm:rounded-3xl"
+      style="color: var(--text); padding-bottom: var(--safe-bottom);"
     >
-      <div class="sheet-handle sm:hidden" aria-hidden="true"></div>
-      <!-- Header -->
+      <div class="sheet-grabber sm:hidden" aria-hidden="true"></div>
       <div
         class="flex shrink-0 items-start justify-between gap-3 border-b px-5 py-4"
-        style="border-color: var(--border);"
+        style="border-color: var(--divider);"
       >
         <div class="flex min-w-0 items-center gap-3">
-          <div
-            class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
-            style="background-color: var(--accent-soft); color: var(--accent);"
-          >
-            <Database size={19} />
+          <div class="icon-tile">
+            <Database size={18} />
           </div>
           <div class="min-w-0">
             <h2 id="tachibk-modal-title" class="truncate text-base font-bold leading-snug">
@@ -256,43 +252,31 @@
           <button
             type="button"
             onclick={handleCancel}
-            class="gpu-press rounded-lg p-1.5 opacity-70 hover:opacity-100"
+            class="btn-secondary flex h-9 w-9 items-center justify-center rounded-xl"
             aria-label={t.cancel}
           >
-            <X size={17} />
+            <X size={16} />
           </button>
         {/if}
       </div>
 
-      <!-- Body -->
       <div class="flex min-h-0 flex-1 flex-col gap-3.5 overflow-hidden px-5 py-4">
-        <!-- Metadata-only clarification badge/note -->
-        <div
-          class="flex shrink-0 items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs"
-          style="background-color: var(--surface-subtle); border-color: var(--border);"
-        >
-          <Info size={15} class="mt-0.5 shrink-0" style="color: var(--accent);" />
+        <div class="inset-field flex shrink-0 items-start gap-2.5 px-3.5 py-2.5 text-xs">
+          <Info size={15} class="mt-0.5 shrink-0" style="color: var(--text-muted);" />
           <p class="leading-relaxed" style="color: var(--text-muted);">
             {t.tachibkMetadataNote}
           </p>
         </div>
 
-        <!-- Backup Stats -->
         <div class="grid shrink-0 grid-cols-2 gap-2 sm:grid-cols-4">
-          <div
-            class="rounded-xl border px-3 py-2"
-            style="background-color: var(--surface-subtle); border-color: var(--border);"
-          >
+          <div class="inset-field px-3 py-2">
             <div class="text-[11px]" style="color: var(--text-muted);">{t.tachibkStatTitles}</div>
             <div class="text-base font-bold">{preview.totalManga}</div>
           </div>
-          <div
-            class="rounded-xl border px-3 py-2"
-            style="background-color: var(--surface-subtle); border-color: var(--border);"
-          >
+          <div class="inset-field px-3 py-2">
             <div class="text-[11px]" style="color: var(--text-muted);">{t.tachibkStatMatched}</div>
             <div class="flex items-baseline gap-1.5">
-              <span class="text-base font-bold" style="color: #10b981;">
+              <span class="text-base font-bold" style="color: var(--text);">
                 {preview.matchedExistingCount}
               </span>
               {#if preview.matchedLocalCount > 0}
@@ -302,19 +286,13 @@
               {/if}
             </div>
           </div>
-          <div
-            class="rounded-xl border px-3 py-2"
-            style="background-color: var(--surface-subtle); border-color: var(--border);"
-          >
+          <div class="inset-field px-3 py-2">
             <div class="text-[11px]" style="color: var(--text-muted);">
               {t.tachibkStatCategories}
             </div>
             <div class="text-base font-bold">{preview.categories.length}</div>
           </div>
-          <div
-            class="rounded-xl border px-3 py-2"
-            style="background-color: var(--surface-subtle); border-color: var(--border);"
-          >
+          <div class="inset-field px-3 py-2">
             <div class="text-[11px]" style="color: var(--text-muted);">
               {t.tachibkStatReadChapters}
             </div>
@@ -327,84 +305,59 @@
           </div>
         </div>
 
-        <!-- Import Option Toggles -->
         <div class="flex shrink-0 flex-wrap items-center gap-2">
           <label
-            class="inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors"
+            class="inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors"
             style="background-color: {syncReadingProgress
-              ? 'var(--accent-soft)'
-              : 'var(--surface-subtle)'}; border-color: {syncReadingProgress
-              ? 'var(--accent)'
-              : 'var(--border)'}; color: {syncReadingProgress ? 'var(--accent)' : 'var(--text)'};"
+              ? 'var(--primary-fill)'
+              : 'var(--chip-bg)'}; border-color: {syncReadingProgress
+              ? 'var(--primary-fill)'
+              : 'var(--border)'}; color: {syncReadingProgress ? 'var(--primary-fg)' : 'var(--text)'};"
           >
-            <input
-              type="checkbox"
-              bind:checked={syncReadingProgress}
-              disabled={importing}
-              class="accent-[var(--accent)]"
-            />
+            <input type="checkbox" bind:checked={syncReadingProgress} disabled={importing} />
             <span>{t.tachibkOptSyncProgress}</span>
           </label>
 
           <label
-            class="inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors"
+            class="inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors"
             style="background-color: {importMetadataOnly
-              ? 'var(--accent-soft)'
-              : 'var(--surface-subtle)'}; border-color: {importMetadataOnly
-              ? 'var(--accent)'
-              : 'var(--border)'}; color: {importMetadataOnly ? 'var(--accent)' : 'var(--text)'};"
+              ? 'var(--primary-fill)'
+              : 'var(--chip-bg)'}; border-color: {importMetadataOnly
+              ? 'var(--primary-fill)'
+              : 'var(--border)'}; color: {importMetadataOnly ? 'var(--primary-fg)' : 'var(--text)'};"
           >
-            <input
-              type="checkbox"
-              bind:checked={importMetadataOnly}
-              disabled={importing}
-              class="accent-[var(--accent)]"
-            />
+            <input type="checkbox" bind:checked={importMetadataOnly} disabled={importing} />
             <span>{t.tachibkOptImportCatalog}</span>
           </label>
 
           <label
-            class="inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors"
+            class="inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors"
             style="background-color: {importCategories
-              ? 'var(--accent-soft)'
-              : 'var(--surface-subtle)'}; border-color: {importCategories
-              ? 'var(--accent)'
-              : 'var(--border)'}; color: {importCategories ? 'var(--accent)' : 'var(--text)'};"
+              ? 'var(--primary-fill)'
+              : 'var(--chip-bg)'}; border-color: {importCategories
+              ? 'var(--primary-fill)'
+              : 'var(--border)'}; color: {importCategories ? 'var(--primary-fg)' : 'var(--text)'};"
           >
-            <input
-              type="checkbox"
-              bind:checked={importCategories}
-              disabled={importing}
-              class="accent-[var(--accent)]"
-            />
+            <input type="checkbox" bind:checked={importCategories} disabled={importing} />
             <span>{t.tachibkOptImportCategories}</span>
           </label>
 
           <label
-            class="inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors"
+            class="inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors"
             style="background-color: {importBookmarks
-              ? 'var(--accent-soft)'
-              : 'var(--surface-subtle)'}; border-color: {importBookmarks
-              ? 'var(--accent)'
-              : 'var(--border)'}; color: {importBookmarks ? 'var(--accent)' : 'var(--text)'};"
+              ? 'var(--primary-fill)'
+              : 'var(--chip-bg)'}; border-color: {importBookmarks
+              ? 'var(--primary-fill)'
+              : 'var(--border)'}; color: {importBookmarks ? 'var(--primary-fg)' : 'var(--text)'};"
           >
-            <input
-              type="checkbox"
-              bind:checked={importBookmarks}
-              disabled={importing}
-              class="accent-[var(--accent)]"
-            />
+            <input type="checkbox" bind:checked={importBookmarks} disabled={importing} />
             <span>{t.tachibkOptImportBookmarks}</span>
           </label>
         </div>
 
-        <!-- Search & Match / Category Filters -->
         <div class="flex shrink-0 flex-col gap-2">
           <div class="flex flex-wrap items-center gap-2">
-            <div
-              class="flex min-w-44 flex-1 items-center gap-2 rounded-xl border px-3 py-1.5 text-xs"
-              style="background-color: var(--surface-subtle); border-color: var(--border);"
-            >
+            <div class="inset-field flex min-w-44 flex-1 items-center gap-2 px-3 py-1.5 text-xs">
               <Search size={14} style="color: var(--text-muted);" />
               <input
                 type="text"
@@ -414,10 +367,7 @@
               />
             </div>
 
-            <div
-              class="inline-flex rounded-xl border p-0.5 text-[11px] font-medium"
-              style="background-color: var(--surface-subtle); border-color: var(--border);"
-            >
+            <div class="inset-field inline-flex p-0.5 text-[11px] font-semibold">
               {#each [
                 { key: "all", label: t.tachibkFilterAll },
                 { key: "matched", label: `${t.tachibkFilterMatched} (${preview.matchedExistingCount})` },
@@ -430,9 +380,9 @@
                   }}
                   class="gpu-press rounded-lg px-2.5 py-1 transition-colors"
                   style="background-color: {matchFilter === tab.key
-                    ? 'var(--accent)'
+                    ? 'var(--primary-fill)'
                     : 'transparent'}; color: {matchFilter === tab.key
-                    ? 'var(--accent-fg)'
+                    ? 'var(--primary-fg)'
                     : 'var(--text-muted)'};"
                 >
                   {tab.label}
@@ -445,8 +395,7 @@
                 type="button"
                 onclick={selectAllVisible}
                 disabled={importing}
-                class="gpu-press rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:opacity-85"
-                style="border-color: var(--border); background-color: var(--surface-subtle);"
+                class="btn-secondary rounded-lg px-2.5 py-1 text-[11px]"
               >
                 {t.tachibkSelectVisible}
               </button>
@@ -454,8 +403,8 @@
                 type="button"
                 onclick={clearAllVisible}
                 disabled={importing}
-                class="gpu-press rounded-lg border px-2.5 py-1 text-[11px] font-medium hover:opacity-85"
-                style="border-color: var(--border); background-color: var(--surface-subtle); color: var(--text-muted);"
+                class="btn-secondary rounded-lg px-2.5 py-1 text-[11px]"
+                style="color: var(--text-muted);"
               >
                 {t.tachibkClearVisible}
               </button>
@@ -470,13 +419,13 @@
                 onclick={() => {
                   activeCategory = "__all__";
                 }}
-                class="gpu-press rounded-lg border px-2 py-0.5 text-[11px] font-medium transition-colors"
+                class="gpu-press rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition-colors"
                 style="border-color: {activeCategory === '__all__'
-                  ? 'var(--accent)'
+                  ? 'var(--primary-fill)'
                   : 'var(--border)'}; background-color: {activeCategory === '__all__'
-                  ? 'var(--accent-soft)'
-                  : 'var(--surface-subtle)'}; color: {activeCategory === '__all__'
-                  ? 'var(--accent)'
+                  ? 'var(--primary-fill)'
+                  : 'var(--chip-bg)'}; color: {activeCategory === '__all__'
+                  ? 'var(--primary-fg)'
                   : 'var(--text-muted)'};"
               >
                 {t.tachibkFilterAll}
@@ -487,13 +436,13 @@
                   onclick={() => {
                     activeCategory = cat.name;
                   }}
-                  class="gpu-press rounded-lg border px-2 py-0.5 text-[11px] font-medium transition-colors"
+                  class="gpu-press rounded-lg border px-2 py-0.5 text-[11px] font-semibold transition-colors"
                   style="border-color: {activeCategory === cat.name
-                    ? 'var(--accent)'
+                    ? 'var(--primary-fill)'
                     : 'var(--border)'}; background-color: {activeCategory === cat.name
-                    ? 'var(--accent-soft)'
-                    : 'var(--surface-subtle)'}; color: {activeCategory === cat.name
-                    ? 'var(--accent)'
+                    ? 'var(--primary-fill)'
+                    : 'var(--chip-bg)'}; color: {activeCategory === cat.name
+                    ? 'var(--primary-fg)'
                     : 'var(--text-muted)'};"
                 >
                   {cat.name} ({cat.mangaCount})
@@ -503,11 +452,7 @@
           {/if}
         </div>
 
-        <!-- Scrollable Manga Selection List -->
-        <div
-          class="flex min-h-40 flex-1 flex-col gap-1.5 overflow-y-auto overscroll-contain rounded-xl border p-2"
-          style="background-color: var(--surface-subtle); border-color: var(--border);"
-        >
+        <div class="inset-field flex min-h-40 flex-1 flex-col gap-1.5 overflow-y-auto overscroll-contain p-2">
           {#if filteredEntries().length === 0}
             <div
               in:viewReveal|local={{ duration: 150, y: 4 }}
@@ -526,21 +471,20 @@
                 type="button"
                 disabled={importing}
                 onclick={() => toggleIndex(entry.index)}
-                class="gpu-press flex w-full items-start gap-3 rounded-xl border px-3 py-2.5 text-left hover:opacity-95"
+                class="gpu-press flex w-full items-start gap-3 rounded-xl border px-3 py-2.5 text-left"
                 style="background-color: {checked && !skippedByOpt
                   ? 'var(--surface)'
                   : 'transparent'}; border-color: {checked && !skippedByOpt
-                  ? 'var(--accent)'
+                  ? 'var(--text)'
                   : 'var(--border)'}; opacity: {skippedByOpt ? 0.52 : 1};"
               >
-                <!-- Selection checkbox visual -->
                 <span
                   class="mt-1 flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-md border transition-colors"
                   style="border-color: {checked
-                    ? 'var(--accent)'
-                    : 'var(--border)'}; background-color: {checked
-                    ? 'var(--accent)'
-                    : 'var(--surface)'}; color: var(--accent-fg);"
+                    ? 'var(--primary-fill)'
+                    : 'var(--border-strong)'}; background-color: {checked
+                    ? 'var(--primary-fill)'
+                    : 'var(--surface)'}; color: var(--primary-fg);"
                 >
                   {#if checked}
                     <span in:badgePop|local={{ duration: 120, start: 0.55 }} class="inline-flex">
@@ -549,10 +493,9 @@
                   {/if}
                 </span>
 
-                <!-- Cover thumbnail -->
                 <div
                   class="h-14 w-10 shrink-0 overflow-hidden rounded-lg border"
-                  style="background-color: var(--surface-hover); border-color: var(--border);"
+                  style="background-color: var(--surface-inset); border-color: var(--border);"
                 >
                   {#if entry.coverToken && !failedCovers[entry.index]}
                     <img
@@ -575,47 +518,31 @@
                   {/if}
                 </div>
 
-                <!-- Details -->
                 <div class="flex min-w-0 flex-1 flex-col gap-1">
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="truncate text-xs font-semibold sm:text-sm">{entry.title}</span>
+                    <span class="truncate text-xs font-bold sm:text-sm">{entry.title}</span>
 
                     {#if entry.matchKind === "local_library"}
-                      <span
-                        class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                        style="background-color: rgba(16, 185, 129, 0.14); color: #10b981;"
-                      >
+                      <span class="chip-neutral px-2 py-0.5 text-[10px]">
                         <Link2 size={10} />
                         {t.tachibkMatchLocalBadge}
                       </span>
                     {:else if entry.matchKind === "web_library"}
-                      <span
-                        class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                        style="background-color: var(--accent-soft); color: var(--accent);"
-                      >
+                      <span class="chip-neutral px-2 py-0.5 text-[10px]" style="color: var(--text);">
                         <Link2 size={10} />
                         {t.tachibkMatchLibraryBadge}
                       </span>
                     {:else if entry.matchKind === "catalog_entry"}
-                      <span
-                        class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                        style="background-color: var(--accent-soft); color: var(--accent);"
-                      >
+                      <span class="chip-neutral px-2 py-0.5 text-[10px]" style="color: var(--text);">
                         <FolderGit2 size={10} />
                         {t.tachibkMatchCatalogBadge}
                       </span>
                     {:else if skippedByOpt}
-                      <span
-                        class="rounded-full px-2 py-0.5 text-[10px] font-medium"
-                        style="background-color: var(--surface-hover); color: var(--text-muted);"
-                      >
+                      <span class="chip-neutral px-2 py-0.5 text-[10px]">
                         {t.tachibkSkippedHint}
                       </span>
                     {:else}
-                      <span
-                        class="rounded-full px-2 py-0.5 text-[10px] font-medium"
-                        style="background-color: var(--surface-hover); color: var(--text-muted);"
-                      >
+                      <span class="chip-neutral px-2 py-0.5 text-[10px]">
                         {t.tachibkMetadataOnlyBadge}
                       </span>
                     {/if}
@@ -648,10 +575,7 @@
                   {#if entry.categories.length > 0}
                     <div class="flex flex-wrap items-center gap-1 pt-0.5">
                       {#each entry.categories as cat (cat)}
-                        <span
-                          class="rounded-md px-1.5 py-0.5 text-[10px] font-medium"
-                          style="background-color: var(--surface-hover); color: var(--text-muted);"
-                        >
+                        <span class="chip-neutral px-1.5 py-0.5 text-[10px]">
                           {cat}
                         </span>
                       {/each}
@@ -664,10 +588,9 @@
         </div>
       </div>
 
-      <!-- Footer -->
       <div
         class="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t px-5 py-3.5"
-        style="border-color: var(--border);"
+        style="border-color: var(--divider);"
       >
         <div class="text-xs font-medium" style="color: var(--text-muted);">
           {t.tachibkImportSummary(effectiveSelection().matched, effectiveSelection().catalog)}
@@ -678,8 +601,7 @@
             type="button"
             disabled={importing}
             onclick={handleCancel}
-            class="gpu-press rounded-xl border px-4 py-2 text-xs font-medium hover:opacity-85 disabled:opacity-50"
-            style="border-color: var(--border); background-color: var(--surface-subtle);"
+            class="btn-secondary rounded-xl px-4 py-2 text-xs disabled:opacity-50"
           >
             {t.cancel}
           </button>
@@ -688,8 +610,7 @@
             type="button"
             disabled={importing || effectiveSelection().indices.length === 0}
             onclick={() => void handleConfirmImport()}
-            class="gpu-press inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-45"
-            style="background-color: var(--accent); color: var(--accent-fg);"
+            class="btn-primary inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs disabled:opacity-45"
           >
             {#if importing}
               <LatticeLoader size="xs" status="loading" tone="inherit" inline />

@@ -7,7 +7,7 @@ import type { FilterAxis, SiteFilterSchema } from "../src/lib/types.ts";
 
 const wf = await import("../src/lib/stores/webFilter.svelte.ts");
 
-const truyenqqStatusAxis: FilterAxis = {
+const demoStatusAxis: FilterAxis = {
   key: "status",
   label: "Tình trạng",
   kind: "single_select",
@@ -18,7 +18,7 @@ const truyenqqStatusAxis: FilterAxis = {
   ],
 };
 
-const truyenqqCountryAxis: FilterAxis = {
+const demoCountryAxis: FilterAxis = {
   key: "country",
   label: "Quốc gia",
   kind: "single_select",
@@ -29,18 +29,18 @@ const truyenqqCountryAxis: FilterAxis = {
 };
 
 const sampleSchema: SiteFilterSchema = {
-  filterEndpoint: "https://truyenqq.com.vn/tim-kiem-nang-cao.html",
+  filterEndpoint: "https://catalog.example.vn/tim-kiem-nang-cao.html",
   includeTagParam: "category",
   excludeTagParam: "notcategory",
   commaJoinedTags: true,
   minChaptersParam: "minchapter",
   keywordParam: null,
   tags: [
-    { id: "26", label: "Action", url: "https://truyenqq.com.vn/the-loai/action-26.html" },
-    { id: "28", label: "Comedy", url: "https://truyenqq.com.vn/the-loai/comedy-28.html" },
-    { id: "44", label: "Horror", url: "https://truyenqq.com.vn/the-loai/horror-44.html" },
+    { id: "26", label: "Action", url: "https://catalog.example.vn/the-loai/action-26.html" },
+    { id: "28", label: "Comedy", url: "https://catalog.example.vn/the-loai/comedy-28.html" },
+    { id: "44", label: "Horror", url: "https://catalog.example.vn/the-loai/horror-44.html" },
   ],
-  extraAxes: [truyenqqStatusAxis, truyenqqCountryAxis],
+  extraAxes: [demoStatusAxis, demoCountryAxis],
 };
 
 test("tag selection, multi-tag selection, exclude cycling, and deselection update immutably", () => {
@@ -79,24 +79,24 @@ test("tag selection, multi-tag selection, exclude cycling, and deselection updat
   assert.equal(wf.hasActiveFilters(cleared, sampleSchema), false);
 });
 
-test("TruyenQQ status='0' (Ongoing) remains active while default sentinel options clear cleanly", () => {
+test("Generic status='0' (Ongoing) remains active while default sentinel options clear cleanly", () => {
   const base = wf.emptyFilterQuery();
 
   // Selecting status="0" (Ongoing) where option[0] is "-1" MUST be preserved!
-  const ongoing = wf.setAxisFilterValue(base, truyenqqStatusAxis, "status", "0");
+  const ongoing = wf.setAxisFilterValue(base, demoStatusAxis, "status", "0");
   assert.equal(ongoing.extra.status, "0");
   assert.equal(wf.countActiveFilters(ongoing, sampleSchema), 1);
   assert.equal(wf.hasActiveFilters(ongoing, sampleSchema), true);
 
   // Returning status to "-1" ("Tất cả") clears status cleanly
-  const resetStatus = wf.setAxisFilterValue(ongoing, truyenqqStatusAxis, "status", "-1");
+  const resetStatus = wf.setAxisFilterValue(ongoing, demoStatusAxis, "status", "-1");
   assert.equal(resetStatus.extra.status, undefined);
   assert.equal(wf.hasActiveFilters(resetStatus, sampleSchema), false);
 
   // Country option[0] IS "0" ("Tất cả"), so "0" clears country while "4" activates it
-  const japan = wf.setAxisFilterValue(base, truyenqqCountryAxis, "country", "4");
+  const japan = wf.setAxisFilterValue(base, demoCountryAxis, "country", "4");
   assert.equal(japan.extra.country, "4");
-  const allCountries = wf.setAxisFilterValue(japan, truyenqqCountryAxis, "country", "0");
+  const allCountries = wf.setAxisFilterValue(japan, demoCountryAxis, "country", "0");
   assert.equal(allCountries.extra.country, undefined);
 });
 
@@ -129,7 +129,7 @@ test("mergeFilterSchemas preserves previously discovered tags when filtered page
 
 test("resolveUnfilteredBaseUrl restores unfiltered catalog when deselecting last tag", () => {
   assert.equal(
-    wf.isFilteredOrTagUrl("https://truyenqq.com.vn/tim-kiem-nang-cao.html?category=26"),
+    wf.isFilteredOrTagUrl("https://catalog.example.vn/tim-kiem-nang-cao.html?category=26"),
     true
   );
   assert.equal(wf.isFilteredOrTagUrl("https://example.com/genre/action"), true);
@@ -138,10 +138,10 @@ test("resolveUnfilteredBaseUrl restores unfiltered catalog when deselecting last
   // Uses stored unfiltered base URL when available
   assert.equal(
     wf.resolveUnfilteredBaseUrl(
-      "https://truyenqq.com.vn/tim-kiem-nang-cao.html?category=26",
-      "https://truyenqq.com.vn"
+      "https://catalog.example.vn/tim-kiem-nang-cao.html?category=26",
+      "https://catalog.example.vn"
     ),
-    "https://truyenqq.com.vn"
+    "https://catalog.example.vn"
   );
   // Falls back to origin root if no unfiltered base URL was stored
   assert.equal(
@@ -151,17 +151,17 @@ test("resolveUnfilteredBaseUrl restores unfiltered catalog when deselecting last
 });
 
 test("webFilterStore persists queries, merges schemas monotonically, and protects base URLs", () => {
-  const key = wf.filterKeyFor(42, "https://truyenqq.com.vn");
+  const key = wf.filterKeyFor(42, "https://catalog.example.vn");
   assert.equal(key, "src:42");
 
-  wf.webFilterStore.setBaseUrl(key, "https://truyenqq.com.vn");
+  wf.webFilterStore.setBaseUrl(key, "https://catalog.example.vn");
   wf.webFilterStore.setBaseUrl(
     key,
-    "https://truyenqq.com.vn/tim-kiem-nang-cao.html?category=26"
+    "https://catalog.example.vn/tim-kiem-nang-cao.html?category=26"
   );
   assert.equal(
     wf.webFilterStore.getBaseUrl(key),
-    "https://truyenqq.com.vn",
+    "https://catalog.example.vn",
     "filtered URL must never overwrite the stored unfiltered base URL"
   );
 

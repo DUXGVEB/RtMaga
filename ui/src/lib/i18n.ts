@@ -1,4 +1,3 @@
-import { FLEX_CARD_DICTIONARIES, type FlexCardDictionary } from "./flexCard";
 import {
   V5_EXTRA_LOCALES,
   V6_EXTRA_LOCALES,
@@ -3436,8 +3435,6 @@ export interface V6Dictionary {
   errGroupUnsupportedFormat: string;
   errGroupNetwork: string;
 
-  errActionSignIn: string;
-  errActionOpeningLogin: string;
   errActionOpenBrowserReading: string;
   errActionOpenOriginalSite: string;
   errActionNetworkSettings: string;
@@ -3461,8 +3458,6 @@ export interface V6Dictionary {
   errTechBrowserErrors: string;
   errTechEvidence: string;
 
-  toastLoginSynced: string;
-  toastLoginExternalOpened: string;
 
   accentColorTitle: string;
   accentColorDesc: string;
@@ -3485,8 +3480,6 @@ const V6_EN: V6Dictionary = {
   errGroupUnsupportedFormat: "Unsupported technical format",
   errGroupNetwork: "Network & server issue",
 
-  errActionSignIn: "Sign in via website",
-  errActionOpeningLogin: "Waiting for sign-in...",
   errActionOpenBrowserReading: "Open in browser reading mode",
   errActionOpenOriginalSite: "Open original website",
   errActionNetworkSettings: "Network & Proxy Settings",
@@ -3510,8 +3503,6 @@ const V6_EN: V6Dictionary = {
   errTechBrowserErrors: "Browser execution errors",
   errTechEvidence: "Inspected signals & details",
 
-  toastLoginSynced: "Signed in! Session cookies synced, retrying...",
-  toastLoginExternalOpened: "Opened sign-in page in external browser.",
 
   accentColorTitle: "Accent color",
   accentColorDesc: "Separate saved colors for Light and Dark modes",
@@ -3534,8 +3525,6 @@ const V6_VI: V6Dictionary = {
   errGroupUnsupportedFormat: "Định dạng kỹ thuật không hỗ trợ",
   errGroupNetwork: "Lỗi mạng & máy chủ",
 
-  errActionSignIn: "Đăng nhập qua trang nguồn",
-  errActionOpeningLogin: "Đang chờ đăng nhập...",
   errActionOpenBrowserReading: "Đọc qua trình duyệt",
   errActionOpenOriginalSite: "Mở trang nguồn gốc",
   errActionNetworkSettings: "Cài đặt mạng & Máy chủ trung gian",
@@ -3559,8 +3548,6 @@ const V6_VI: V6Dictionary = {
   errTechBrowserErrors: "Lỗi thực thi trình duyệt",
   errTechEvidence: "Tín hiệu & chi tiết đã quét",
 
-  toastLoginSynced: "Đã đăng nhập và đồng bộ phiên trình duyệt, đang thử lại...",
-  toastLoginExternalOpened: "Đã mở trang đăng nhập trên trình duyệt ngoài.",
 
   accentColorTitle: "Màu chủ đạo",
   accentColorDesc: "Lưu màu riêng biệt cho chế độ Sáng và Tối",
@@ -3737,7 +3724,7 @@ const V7_EN: V7Dictionary = {
   sourcesSearchEmpty: "No matching results returned from enabled sources.",
   sourcesAddModalTitle: "Add Manga Source",
   sourcesAddUrlLabel: "Website URL",
-  sourcesAddUrlPlaceholder: "https://example-comics.com",
+  sourcesAddUrlPlaceholder: "https://example.com",
   sourcesAddNameLabel: "Custom Name (optional)",
   sourcesAddNamePlaceholder: "Auto-detect from website",
   sourcesSaveBtn: "Save",
@@ -5760,115 +5747,27 @@ const V13_DICTIONARIES: Record<Language, V13Dictionary> = {
 };
 
 export interface V14Dictionary {
-  jpPortalsSectionTitle: string;
-  jpPortalsSectionDesc: string;
-  jpPortalsCountLabel: (n: number) => string;
-  jpPortalsSearchPlaceholder: string;
-  jpPortalsLangFilterAll: string;
-  jpPortalsLangFilterJa: string;
-  jpPortalsBrowseBtn: string;
-  jpPortalsPinBtn: string;
-  jpPortalsPinnedBadge: string;
-  jpPortalsPinnedToast: (name: string) => string;
-  jpPortalsEmptySearch: string;
 }
 
 const V14_EN: V14Dictionary = {
-  jpPortalsSectionTitle: "Japanese Official Portals",
-  jpPortalsSectionDesc: "Built-in free Japanese publisher web portals with automatic URL support",
-  jpPortalsCountLabel: (n: number) => `${n} portals`,
-  jpPortalsSearchPlaceholder: "Filter Japanese portals...",
-  jpPortalsLangFilterAll: "All",
-  jpPortalsLangFilterJa: "JA · 日本語",
-  jpPortalsBrowseBtn: "Browse",
-  jpPortalsPinBtn: "Pin",
-  jpPortalsPinnedBadge: "Pinned",
-  jpPortalsPinnedToast: (name: string) => `Pinned to Sources: ${name}`,
-  jpPortalsEmptySearch: "No Japanese portals match your filter.",
 };
 
 const V14_VI: V14Dictionary = {
-  jpPortalsSectionTitle: "Cổng truyện Nhật miễn phí",
-  jpPortalsSectionDesc: "Cổng truyện chính thức miễn phí của Nhật Bản, hỗ trợ nhận diện liên kết tự động",
-  jpPortalsCountLabel: (n: number) => `${n} cổng`,
-  jpPortalsSearchPlaceholder: "Lọc cổng truyện Nhật...",
-  jpPortalsLangFilterAll: "Tất cả",
-  jpPortalsLangFilterJa: "JA · 日本語",
-  jpPortalsBrowseBtn: "Duyệt",
-  jpPortalsPinBtn: "Ghim",
-  jpPortalsPinnedBadge: "Đã ghim",
-  jpPortalsPinnedToast: (name: string) => `Đã ghim vào Nguồn: ${name}`,
-  jpPortalsEmptySearch: "Không có cổng truyện Nhật nào khớp với bộ lọc.",
 };
 
 const V14_ZH: V14Dictionary = {
-  jpPortalsSectionTitle: "日本官方免费漫画平台",
-  jpPortalsSectionDesc: "内置日本出版社官方免费漫画网站，支持粘贴链接自动解析",
-  jpPortalsCountLabel: (n: number) => `${n} 个平台`,
-  jpPortalsSearchPlaceholder: "筛选日本官方平台...",
-  jpPortalsLangFilterAll: "全部",
-  jpPortalsLangFilterJa: "JA · 日本語",
-  jpPortalsBrowseBtn: "浏览",
-  jpPortalsPinBtn: "固定",
-  jpPortalsPinnedBadge: "已固定",
-  jpPortalsPinnedToast: (name: string) => `已固定到书源：${name}`,
-  jpPortalsEmptySearch: "没有符合条件的日本漫画平台。",
 };
 
 const V14_JA: V14Dictionary = {
-  jpPortalsSectionTitle: "日本の公式無料マンガ",
-  jpPortalsSectionDesc: "URLの自動認識に対応した日本公式Webマンガポータル",
-  jpPortalsCountLabel: (n: number) => `${n} サイト`,
-  jpPortalsSearchPlaceholder: "公式ポータルを検索...",
-  jpPortalsLangFilterAll: "すべて",
-  jpPortalsLangFilterJa: "JA · 日本語",
-  jpPortalsBrowseBtn: "開く",
-  jpPortalsPinBtn: "ピン留め",
-  jpPortalsPinnedBadge: "登録済み",
-  jpPortalsPinnedToast: (name: string) => `ソースにピン留めしました: ${name}`,
-  jpPortalsEmptySearch: "一致する公式ポータルが見つかりません。",
 };
 
 const V14_RU: V14Dictionary = {
-  jpPortalsSectionTitle: "Официальные японские порталы",
-  jpPortalsSectionDesc: "Встроенные официальные бесплатные веб-порталы манги Японии",
-  jpPortalsCountLabel: (n: number) => `Порталов: ${n}`,
-  jpPortalsSearchPlaceholder: "Поиск японских порталов...",
-  jpPortalsLangFilterAll: "Все",
-  jpPortalsLangFilterJa: "JA · 日本語",
-  jpPortalsBrowseBtn: "Открыть",
-  jpPortalsPinBtn: "Закрепить",
-  jpPortalsPinnedBadge: "Закреплено",
-  jpPortalsPinnedToast: (name: string) => `Закреплено в источниках: ${name}`,
-  jpPortalsEmptySearch: "Подходящие японские порталы не найдены.",
 };
 
 const V14_KO: V14Dictionary = {
-  jpPortalsSectionTitle: "일본 공식 무료 만화 포털",
-  jpPortalsSectionDesc: "URL 자동 인식을 지원하는 일본 공식 웹 만화 포털",
-  jpPortalsCountLabel: (n: number) => `${n}개 포털`,
-  jpPortalsSearchPlaceholder: "일본 포털 검색...",
-  jpPortalsLangFilterAll: "전체",
-  jpPortalsLangFilterJa: "JA · 日本語",
-  jpPortalsBrowseBtn: "탐색",
-  jpPortalsPinBtn: "고정",
-  jpPortalsPinnedBadge: "고정됨",
-  jpPortalsPinnedToast: (name: string) => `소스에 고정됨: ${name}`,
-  jpPortalsEmptySearch: "일치하는 일본 포털이 없습니다.",
 };
 
 const V14_TH: V14Dictionary = {
-  jpPortalsSectionTitle: "พอร์ทัลมังงะญี่ปุ่นทางการฟรี",
-  jpPortalsSectionDesc: "เว็บมังงะญี่ปุ่นทางการฟรีในตัว รองรับการวางลิงก์อัตโนมัติ",
-  jpPortalsCountLabel: (n: number) => `${n} พอร์ทัล`,
-  jpPortalsSearchPlaceholder: "ค้นหาพอร์ทัลญี่ปุ่น...",
-  jpPortalsLangFilterAll: "ทั้งหมด",
-  jpPortalsLangFilterJa: "JA · 日本語",
-  jpPortalsBrowseBtn: "เรียกดู",
-  jpPortalsPinBtn: "ปักหมุด",
-  jpPortalsPinnedBadge: "ปักหมุดแล้ว",
-  jpPortalsPinnedToast: (name: string) => `ปักหมุดไปยังแหล่งที่มาแล้ว: ${name}`,
-  jpPortalsEmptySearch: "ไม่พบพอร์ทัลมังงะญี่ปุ่นที่ตรงกัน",
 };
 
 const V14_DICTIONARIES: Record<Language, V14Dictionary> = {
@@ -6624,8 +6523,7 @@ export type FullDictionary = Dictionary &
   V12Dictionary &
   V13Dictionary &
   V14Dictionary &
-  V15Dictionary &
-  FlexCardDictionary;
+  V15Dictionary;
 
 const DICTIONARIES: Record<Language, Dictionary> = { en, vi, zh, ja, ru, ko, th };
 
@@ -6644,7 +6542,6 @@ export function getDict(lang: Language): FullDictionary {
     ...(V13_DICTIONARIES[lang] ?? V13_EN),
     ...(V14_DICTIONARIES[lang] ?? V14_EN),
     ...(V15_DICTIONARIES[lang] ?? V15_EN),
-    ...(FLEX_CARD_DICTIONARIES[lang] ?? FLEX_CARD_DICTIONARIES.en),
   };
 }
 

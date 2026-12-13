@@ -537,6 +537,96 @@ fn looks_like_verification_gate(lower_html: &str, img_count: usize, chapter_coun
         || (lower_html.contains("g-recaptcha") && lower_html.contains("challenge"))
 }
 
+/// Classification of how a chapter reader renders its pages (Part 7A.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RenderKind {
+    /// Standard `<img>` reader (`>= 80%` image area share; canvas hook stays OFF).
+    Img,
+    /// `<canvas>` / `OffscreenCanvas` / `WebGL` reader (`>= 80%` canvas area share).
+    Canvas,
+    /// Both `<img>` and `<canvas>` contribute `>= 20%` of visible page area.
+    Mixed,
+    /// Rendering mechanism could not be determined statically (triggers 3-round alternation).
+    #[default]
+    Unknown,
+}
+
+impl RenderKind {
+    /// Stable lowercase identifier for backend recipes and failure reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Img => "img",
+            Self::Canvas => "canvas",
+            Self::Mixed => "mixed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Returns `true` when document-start canvas hooks should be injected (`false` for pure `Img`).
+    #[must_use]
+    pub const fn should_enable_canvas_hook(self) -> bool {
+        !matches!(self, Self::Img)
+    }
+}
+
+/// Classifies [`RenderKind`] from visible main-column pixel areas using the 80% / 20% thresholds
+/// specified in workflow Part 7A.1.
+#[must_use]
+pub fn classify_render_kind_from_areas(img_area_px: u64, canvas_area_px: u64) -> RenderKind {
+    let total = img_area_px.saturating_add(canvas_area_px);
+    if total == 0 {
+        return RenderKind::Unknown;
+    }
+    if img_area_px.saturating_mul(100) >= total.saturating_mul(80) {
+        RenderKind::Img
+    } else if canvas_area_px.saturating_mul(100) >= total.saturating_mul(80) {
+        RenderKind::Canvas
+    } else if img_area_px.saturating_mul(100) >= total.saturating_mul(20)
+        && canvas_area_px.saturating_mul(100) >= total.saturating_mul(20)
+    {
+        RenderKind::Mixed
+    } else {
+        RenderKind::Unknown
+    }
+}
+
+/// Statically estimates [`RenderKind`] from raw HTML markup and script signals before running
+/// `WebView`, determining whether document-start canvas hooks need to be enabled (7A.1, 7A.4).
+#[must_use]
+pub fn detect_render_kind_static(doc: &Html, html: &str) -> RenderKind {
+    let lower = html.to_ascii_lowercase();
+    let img_count = doc
+        .select(&IMG_SEL)
+        .filter(|el| !is_hidden_or_chrome_subtree(*el))
+        .count();
+    let canvas_count = doc
+        .select(&CANVAS_SEL)
+        .filter(|el| !is_hidden_or_chrome_subtree(*el))
+        .count();
+    let has_canvas_js = lower.contains("offscreencanvas")
+        || lower.contains("createimagebitmap")
+        || lower.contains("src=\"blob:")
+        || lower.contains("src='blob:")
+        || ((lower.contains("getcontext('2d')")
+            || lower.contains("getcontext(\"2d\")")
+            || lower.contains("getcontext('webgl")
+            || lower.contains("getcontext(\"webgl"))
+            && (lower.contains("drawimage") || lower.contains("teximage2d")));
+
+    if canvas_count >= 1 && img_count >= 2 {
+        RenderKind::Mixed
+    } else if canvas_count >= 1 || (has_canvas_js && img_count < 3) {
+        RenderKind::Canvas
+    } else if img_count >= 3 && !has_canvas_js {
+        RenderKind::Img
+    } else {
+        RenderKind::Unknown
+    }
+}
+
 fn detect_canvas_or_scramble(doc: &Html, lower_html: &str, img_count: usize) -> bool {
     if img_count >= 3 {
         return false;

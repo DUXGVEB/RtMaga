@@ -33,8 +33,6 @@ pub const MAX_CANVAS_PAGE_BYTES: usize = 16 * 1024 * 1024;
 pub enum InteractiveSessionMode {
     /// Wait for anti-bot / human verification challenge markers to clear.
     ManualVerification,
-    /// Wait for ordinary user account sign-in (redirect off login/password form + session cookies).
-    UserAuthentication,
 }
 
 /// Execution mode requested from a Tier 3 ephemeral browser session.
@@ -65,12 +63,22 @@ pub struct Tier3Request {
     pub canvas_selector: Option<String>,
     /// Realistic browser `User-Agent` string.
     pub user_agent: String,
+    /// Whether document-start canvas hooks (`drawImage`/`getContext`/`toBlob`/`createObjectURL`)
+    /// should be injected (strictly `false` for pure `IMG` pages, `true` for `CANVAS`/`MIXED`/`UNKNOWN`).
+    pub hook_enabled: bool,
+    /// When `true` (Alternation Round 3), uses `LOAD_NO_CACHE` without calling `clearCache()`.
+    pub no_cache: bool,
+    /// When `true` (Alternation Round 2+), runs slower incremental scroll for lazy canvas triggers.
+    pub slow_scroll: bool,
+    /// Settle delay in milliseconds after scroll (`1000` ms in Round 2+).
+    pub stability_wait_ms: u64,
 }
 
 impl Tier3Request {
     /// Constructs a [`Tier3Request`] with default 50s hard timeout and realistic desktop UA.
     #[must_use]
     pub fn new(url: Url, mode: Tier3Mode) -> Self {
+        let hook_enabled = matches!(mode, Tier3Mode::CanvasStream);
         Self {
             url,
             mode,
@@ -79,6 +87,10 @@ impl Tier3Request {
             headers: BTreeMap::new(),
             canvas_selector: None,
             user_agent: DEFAULT_USER_AGENT.to_owned(),
+            hook_enabled,
+            no_cache: false,
+            slow_scroll: false,
+            stability_wait_ms: 250,
         }
     }
 }
@@ -477,7 +489,11 @@ mod tests {
             "video streams must be aborted"
         );
         assert!(
-            should_abort_tier3_resource("https://other-cdn.net/theme.css", "Stylesheet", origin),
+            should_abort_tier3_resource(
+                "https://other-cdn.example.net/theme.css",
+                "Stylesheet",
+                origin
+            ),
             "third-party CSS must be aborted"
         );
         assert!(

@@ -71,6 +71,10 @@ class StartExtractArgs {
   var canvasSelector: String? = null
   var timeoutMs: Long = 48_000L
   var stagingDir: String = ""
+  var hookEnabled: Boolean = false
+  var noCache: Boolean = false
+  var slowScroll: Boolean = false
+  var stabilityWaitMs: Long = 250L
 }
 
 @Keep
@@ -90,7 +94,6 @@ class CancelExtractArgs {
 @InvokeArg
 class InteractiveSessionArgs {
   var url: String = ""
-  var mode: String = "verification"
   var userAgent: String = ""
   var cookies: String? = null
   var proxyUrl: String? = null
@@ -120,6 +123,9 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
     val stagingDir: File,
     val mode: String,
     val canvasSelector: String?,
+    val hookEnabled: Boolean = false,
+    val slowScroll: Boolean = false,
+    val stabilityWaitMs: Long = 250L,
     val createdAtMs: Long = System.currentTimeMillis(),
     val events: LinkedBlockingQueue<JSONObject> = LinkedBlockingQueue(256),
     val finished: AtomicBoolean = AtomicBoolean(false),
@@ -250,6 +256,9 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
           stagingDir = staging,
           mode = args.mode,
           canvasSelector = args.canvasSelector?.takeIf { it.isNotBlank() },
+          hookEnabled = args.hookEnabled,
+          slowScroll = args.slowScroll,
+          stabilityWaitMs = args.stabilityWaitMs.coerceIn(100L, 5_000L),
         )
         sessions[session.sessionId] = session
         activeSession.set(session)
@@ -587,7 +596,8 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
       blockNetworkImage = false
       mediaPlaybackRequiresUserGesture = true
       mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-      cacheMode = WebSettings.LOAD_DEFAULT
+      // Round 3 alternation uses LOAD_NO_CACHE without ever calling clearCache().
+      cacheMode = if (args.noCache) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
       if (args.userAgent.isNotBlank()) {
         userAgentString = args.userAgent
       }
@@ -620,8 +630,8 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
       }
     }
 
-    // Inject lightweight fetch/XHR hook before any page script executes.
-    val hookScript = buildDocumentStartHookJs(session.sessionId)
+    // Inject lightweight fetch/XHR hook (plus optional removable canvas API hook when hookEnabled=true).
+    val hookScript = buildDocumentStartHookJs(session.sessionId, session.hookEnabled)
     if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
       WebViewCompat.addDocumentStartJavaScript(wv, hookScript, setOf("*"))
     }
@@ -782,6 +792,19 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
                   try { c.toBlob(b => resolve(b), 'image/webp', 0.92); } catch (e) { reject(e); }
                 });
                 if (!blob || blob.size < 64) {
+                  // Part 7A.2 A1 fallback: try toDataURL when toBlob returns null/empty.
+                  try {
+                    const dataUrl = c.toDataURL('image/webp', 0.92);
+                    if (dataUrl && dataUrl.startsWith('data:image/')) {
+                      const b64 = dataUrl.split(',')[1] || '';
+                      const bin = atob(b64);
+                      const bytes = new Uint8Array(bin.length);
+                      for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+                      blob = new Blob([bytes], { type: 'image/webp' });
+                    }
+                  } catch (_) {}
+                }
+                if (!blob || blob.size < 64) {
                   window.$JS_BRIDGE_NAME.onCanvasTainted(sid, idx, total);
                   continue;
                 }
@@ -811,19 +834,21 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
           }
 
           // Otherwise perform bounded lazy-load scroll and capture rendered HTML snapshot.
-          const step = Math.max(window.innerHeight || 960, 800);
+          const step = ${if (session.slowScroll) "Math.max(Math.floor((window.innerHeight || 960) * 0.5), 400)" else "Math.max(window.innerHeight || 960, 800)"};
+          const scrollDelayMs = ${if (session.slowScroll) "180" else "60"};
+          const settleDelayMs = ${session.stabilityWaitMs};
           let y = 0;
           for (let s = 0; s < 40; s++) {
             if (window.__rtmagaCancel) break;
             const h = Math.max(document.body ? document.body.scrollHeight : 0, 1920);
             window.scrollTo(0, y);
             window.dispatchEvent(new Event('scroll'));
-            await new Promise(r => setTimeout(r, 60));
+            await new Promise(r => setTimeout(r, scrollDelayMs));
             if (y >= Math.min(h, 120000)) break;
             y += step;
           }
           window.scrollTo(0, 0);
-          await new Promise(r => setTimeout(r, 250));
+          await new Promise(r => setTimeout(r, settleDelayMs));
           const html = document.documentElement ? document.documentElement.outerHTML : '';
           window.$JS_BRIDGE_NAME.onDriverDone(sid, '', html);
         } catch (err) {
@@ -1013,6 +1038,37 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
     ) {
       if (sessionId != session.sessionId || session.finished.get()) return
       captureElementCropFallback(session, left, top, width, height, dpr, totalHint)
+    }
+
+    @JavascriptInterface
+    fun onCanvasDrawTrace(
+      sessionId: String,
+      eventKind: String,
+      srcUrl: String,
+      sx: Int,
+      sy: Int,
+      sw: Int,
+      sh: Int,
+      dx: Int,
+      dy: Int,
+      dw: Int,
+      dh: Int,
+      canvasId: String,
+      canvasW: Int,
+      canvasH: Int,
+    ) {
+      if (sessionId != session.sessionId || session.finished.get()) return
+      // Part 7A.4: backend-only draw metadata (never sent to frontend; no cookies/page content).
+      session.events.offer(JSONObject().apply {
+        put("kind", "canvas_trace")
+        put("sessionId", sessionId)
+        put("event", eventKind)
+        put("srcUrl", srcUrl.take(512))
+        put("sx", sx); put("sy", sy); put("sw", sw); put("sh", sh)
+        put("dx", dx); put("dy", dy); put("dw", dw); put("dh", dh)
+        put("canvasId", canvasId.take(64))
+        put("canvasW", canvasW); put("canvasH", canvasH)
+      })
     }
 
     @JavascriptInterface
@@ -1262,13 +1318,81 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
     return true
   }
 
-  private fun buildDocumentStartHookJs(sessionId: String): String {
+  private fun buildDocumentStartHookJs(sessionId: String, hookEnabled: Boolean = false): String {
     val sid = JSONObject.quote(sessionId)
+    val canvasHookSnippet = if (!hookEnabled) "" else """
+        // Part 7A.4 removable canvas API hook (disabled on IMG pages, zero cookies/storage/DOM content).
+        const MAX_TRACE = 2048;
+        let traceCount = 0;
+        const emitTrace = (ev, src, sx, sy, sw, sh, dx, dy, dw, dh, cv) => {
+          if (traceCount >= MAX_TRACE) return;
+          traceCount++;
+          try {
+            const cid = (cv && (cv.id || cv.dataset && cv.dataset.rtId)) || '';
+            const cw = cv ? (cv.width || 0) : 0;
+            const ch = cv ? (cv.height || 0) : 0;
+            window.$JS_BRIDGE_NAME.onCanvasDrawTrace(
+              SID, ev, String(src || '').slice(0, 512),
+              sx | 0, sy | 0, sw | 0, sh | 0,
+              dx | 0, dy | 0, dw | 0, dh | 0,
+              String(cid), cw | 0, ch | 0
+            );
+          } catch (_) {}
+        };
+        const origDrawImage = CanvasRenderingContext2D && CanvasRenderingContext2D.prototype && CanvasRenderingContext2D.prototype.drawImage;
+        if (typeof origDrawImage === 'function') {
+          CanvasRenderingContext2D.prototype.drawImage = function(img) {
+            try {
+              const src = (img && (img.currentSrc || img.src)) || '';
+              const iw = (img && (img.naturalWidth || img.width)) || 0;
+              const ih = (img && (img.naturalHeight || img.height)) || 0;
+              if (arguments.length >= 9) {
+                emitTrace('drawImage', src, arguments[1], arguments[2], arguments[3], arguments[4], arguments[5], arguments[6], arguments[7], arguments[8], this.canvas);
+              } else if (arguments.length >= 5) {
+                emitTrace('drawImage', src, 0, 0, iw, ih, arguments[1], arguments[2], arguments[3], arguments[4], this.canvas);
+              } else if (arguments.length >= 3) {
+                emitTrace('drawImage', src, 0, 0, iw, ih, arguments[1], arguments[2], iw, ih, this.canvas);
+              }
+            } catch (_) {}
+            return origDrawImage.apply(this, arguments);
+          };
+        }
+        const origGetCtx = HTMLCanvasElement && HTMLCanvasElement.prototype && HTMLCanvasElement.prototype.getContext;
+        if (typeof origGetCtx === 'function') {
+          HTMLCanvasElement.prototype.getContext = function(type) {
+            emitTrace('getContext:' + String(type || ''), '', 0, 0, 0, 0, 0, 0, 0, 0, this);
+            return origGetCtx.apply(this, arguments);
+          };
+        }
+        const origCreateObjUrl = URL && URL.createObjectURL;
+        if (typeof origCreateObjUrl === 'function') {
+          URL.createObjectURL = function(obj) {
+            const out = origCreateObjUrl.apply(this, arguments);
+            try {
+              if (obj && typeof obj.type === 'string' && obj.type.startsWith('image/')) {
+                emitTrace('createObjectURL', out, 0, 0, 0, 0, 0, 0, 0, 0, null);
+              }
+            } catch (_) {}
+            return out;
+          };
+        }
+        const origCreateBitmap = window.createImageBitmap;
+        if (typeof origCreateBitmap === 'function') {
+          window.createImageBitmap = function(src) {
+            try {
+              const u = (src && (src.currentSrc || src.src)) || '';
+              emitTrace('createImageBitmap', u, 0, 0, 0, 0, 0, 0, 0, 0, null);
+            } catch (_) {}
+            return origCreateBitmap.apply(this, arguments);
+          };
+        }
+    """
     return """
       (function() {
         if (window.__rtmagaAndroidXhrHooked) return;
         window.__rtmagaAndroidXhrHooked = true;
         const SID = $sid;
+        $canvasHookSnippet
         const MAX_BYTES = $MAX_XHR_BYTES;
         const stripAuth = (headers) => {
           const out = {};

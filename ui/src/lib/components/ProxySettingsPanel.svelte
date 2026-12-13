@@ -313,8 +313,7 @@
             type="button"
             onclick={runConnectionTest}
             disabled={testing || !proxy.defaultProxy.host.trim()}
-            class="btn-3d btn-3d-accent gpu-press inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-45"
-            style="background-color: var(--accent); color: var(--accent-fg);"
+            class="btn-primary gpu-press h-9 shrink-0 whitespace-nowrap rounded-[10px] px-3 text-[12px] disabled:opacity-45"
           >
             <Activity size={13} class={testing ? "animate-pulse" : ""} />
             <span>{testing ? t.proxyTesting : t.proxyTestBtn}</span>
@@ -324,12 +323,8 @@
         {#if testResult}
           <div
             transition:collapseReveal|local
-            class="flex items-start gap-2 rounded-lg border px-3 py-2 text-xs"
-            style="border-color: {testResult.ok
-              ? 'var(--success, #10b981)'
-              : 'var(--danger)'}; color: {testResult.ok
-              ? 'var(--success, #10b981)'
-              : 'var(--danger)'};"
+            class="inset-field flex items-start gap-2 px-3 py-2 text-[12px] font-medium"
+            style="color: {testResult.ok ? 'var(--text)' : 'var(--red-text)'};"
           >
             {#if testResult.ok}
               <CheckCircle2 size={14} class="mt-0.5 shrink-0" />
@@ -378,9 +373,9 @@
             <button
               type="button"
               onclick={() => removeDomainRule(rule.domain)}
-              class="gpu-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:opacity-80"
-              style="color: var(--danger);"
-              title={t.proxyRemoveRule}
+              class="gpu-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold"
+              style="color: var(--red-text);"
+              aria-label={t.proxyRemoveRule}
             >
               <Trash2 size={12} />
               <span>{t.proxyRemoveRule}</span>
