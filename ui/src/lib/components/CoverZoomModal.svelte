@@ -1,7 +1,7 @@
 <script lang="ts">
   import { X } from "lucide-svelte";
   import { imgProxyUrl } from "../api";
-  import { backdropFade, modalScale, pressable } from "../motion";
+  import { backdropFade, modalDismiss, modalScale, pressable } from "../motion";
   import { bodyPortal } from "../portal";
   import { router } from "../stores/router.svelte";
   import LatticeLoader from "./LatticeLoader.svelte";
@@ -19,10 +19,15 @@
   } = $props();
 
   let fullLoaded = $state(false);
+  let fullFailed = $state(false);
+  let thumbFailed = $state(false);
 
   $effect(() => {
     void coverToken;
+    void open;
     fullLoaded = false;
+    fullFailed = false;
+    thumbFailed = false;
   });
 
   $effect(() => {
@@ -50,24 +55,33 @@
     <div
       role="dialog"
       aria-modal="true"
-      transition:modalScale|local
+      in:modalScale|local
+      out:modalDismiss|local
       class="relative z-10 flex max-h-[88dvh] max-w-[92vw] flex-col items-center gap-3"
     >
       <div class="relative overflow-hidden rounded-[22px] border" style="border-color: var(--glass-border); background-color: var(--surface);">
+        {#if !thumbFailed}
+          <img
+            src={imgProxyUrl(coverToken)}
+            alt={title}
+            onerror={() => {
+              thumbFailed = true;
+            }}
+            class="max-h-[78dvh] max-w-[88vw] object-contain {fullLoaded ? 'hidden' : 'block'}"
+          />
+        {/if}
         <img
-          src={imgProxyUrl(coverToken)}
-          alt={title}
-          class="max-h-[78dvh] max-w-[88vw] object-contain {fullLoaded ? 'hidden' : 'block'}"
-        />
-        <img
-          src={imgProxyUrl(coverToken)}
+          src={imgProxyUrl(coverToken, false, { full: true })}
           alt={title}
           onload={() => {
             fullLoaded = true;
           }}
-          class="max-h-[78dvh] max-w-[88vw] object-contain {fullLoaded ? 'block' : 'hidden'}"
+          onerror={() => {
+            fullFailed = true;
+          }}
+          class="max-h-[78dvh] max-w-[88vw] object-contain {fullLoaded || thumbFailed ? 'block' : 'hidden'}"
         />
-        {#if !fullLoaded}
+        {#if !fullLoaded && !fullFailed}
           <div class="glass-surface absolute right-3 bottom-3 flex h-8 w-8 items-center justify-center rounded-full">
             <LatticeLoader size="xs" />
           </div>

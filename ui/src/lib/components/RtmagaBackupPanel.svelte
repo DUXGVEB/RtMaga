@@ -16,12 +16,9 @@
   import { onMount } from "svelte";
   import { api, formatAppError } from "../api";
   import { getLocale } from "../i18n";
-  import {
-    adaptiveOverlay,
-    backdropFade,
-    collapseReveal,
-    createOverlayGuard,
-  } from "../motion";
+  import { adaptiveOverlay, backdropFade, collapseReveal, createOverlayGuard, pressable } from "../motion";
+  import CollapsiblePanel from "./CollapsiblePanel.svelte";
+  import { bodyPortal } from "../portal";
   import { deviceEnv } from "../stores/deviceEnv.svelte";
   import { libraryCache } from "../stores/libraryCache.svelte";
   import { notificationsStore } from "../stores/notifications.svelte";
@@ -185,8 +182,7 @@
 
 <section
   id="settings-rtmaga-backup"
-  class="flex flex-col gap-3.5 rounded-2xl border p-4 shadow-sm sm:p-5"
-  style="background-color: var(--surface); border-color: var(--border);"
+  class="card-surface flex flex-col gap-3.5 p-4 sm:p-5"
 >
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div class="flex min-w-0 items-start gap-2.5">
@@ -197,23 +193,15 @@
         <Archive size={15} />
       </span>
       <div class="min-w-0">
-        <div class="flex flex-wrap items-center gap-1.5">
-          <h2 class="text-sm font-semibold">{t.rtmagaBackupTitle}</h2>
-          <span
-            class="rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold"
-            style="background-color: var(--surface-subtle); color: var(--text-muted);"
-          >
-            .rtmaga · LZ4 · CRC32
-          </span>
-        </div>
+        <h2 class="text-sm font-semibold">{t.rtmagaBackupTitle}</h2>
       </div>
     </div>
   </div>
 
   <!-- Block Selection Checkboxes -->
-  <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+  <div class="grid grid-cols-3 gap-1.5">
     <label
-      class="flex cursor-pointer items-center gap-2.5 rounded-xl border p-3 transition-colors"
+      class="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-2 py-2.5 transition-colors"
       style="border-color: {selection.manga
         ? 'var(--accent)'
         : 'var(--border)'}; background-color: {selection.manga
@@ -226,14 +214,14 @@
         disabled={busy}
         class="h-4 w-4 shrink-0 accent-[var(--accent)]"
       />
-      <div class="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
+      <div class="flex min-w-0 items-center gap-1 text-xs font-semibold">
         <BookOpen size={13} class="shrink-0" style="color: var(--accent);" />
         <span class="truncate">{t.rtmagaBackupBlockManga}</span>
       </div>
     </label>
 
     <label
-      class="flex cursor-pointer items-center gap-2.5 rounded-xl border p-3 transition-colors"
+      class="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-2 py-2.5 transition-colors"
       style="border-color: {selection.trackers
         ? 'var(--accent)'
         : 'var(--border)'}; background-color: {selection.trackers
@@ -246,14 +234,14 @@
         disabled={busy}
         class="h-4 w-4 shrink-0 accent-[var(--accent)]"
       />
-      <div class="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
+      <div class="flex min-w-0 items-center gap-1 text-xs font-semibold">
         <Compass size={13} class="shrink-0" style="color: var(--accent);" />
         <span class="truncate">{t.rtmagaBackupBlockTrackers}</span>
       </div>
     </label>
 
     <label
-      class="flex cursor-pointer items-center gap-2.5 rounded-xl border p-3 transition-colors"
+      class="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border px-2 py-2.5 transition-colors"
       style="border-color: {selection.prefs
         ? 'var(--accent)'
         : 'var(--border)'}; background-color: {selection.prefs
@@ -266,7 +254,7 @@
         disabled={busy}
         class="h-4 w-4 shrink-0 accent-[var(--accent)]"
       />
-      <div class="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
+      <div class="flex min-w-0 items-center gap-1 text-xs font-semibold">
         <SlidersHorizontal size={13} class="shrink-0" style="color: var(--accent);" />
         <span class="truncate">{t.rtmagaBackupBlockPrefs}</span>
       </div>
@@ -276,7 +264,7 @@
   <!-- Non-blocking Tauri Channel Progress Bar -->
   {#if progress}
     <div
-      transition:collapseReveal|local
+      in:collapseReveal|local
       class="flex flex-col gap-1.5 rounded-xl border px-3 py-2.5 text-xs"
       style="border-color: var(--border); background-color: var(--surface-subtle);"
     >
@@ -301,9 +289,10 @@
   <div class="flex flex-wrap items-center gap-2">
     <button
       type="button"
+      use:pressable
       onclick={handleExport}
       disabled={busy || !anySelected}
-      class="btn-primary gpu-press h-11 flex-1 rounded-[12px] px-4 text-[13px] disabled:opacity-45 sm:flex-initial"
+      class="btn-primary press-spring h-11 flex-1 rounded-[12px] px-4 text-[13px] disabled:opacity-45 sm:flex-initial"
     >
       {#if exporting}
         <Loader2 size={14} class="animate-spin" />
@@ -316,9 +305,10 @@
 
     <button
       type="button"
+      use:pressable
       onclick={handlePickImport}
       disabled={busy}
-      class="btn-secondary gpu-press h-11 flex-1 rounded-[12px] px-4 text-[13px] disabled:opacity-45 sm:flex-initial"
+      class="btn-secondary press-spring h-11 flex-1 rounded-[12px] px-4 text-[13px] disabled:opacity-45 sm:flex-initial"
     >
       {#if pickingImport}
         <Loader2 size={14} class="animate-spin" />
@@ -333,6 +323,7 @@
 
 {#if preview}
   <div
+    use:bodyPortal={{ zIndex: 65 }}
     class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
     style="padding-top: max(1rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
     role="dialog"
@@ -465,20 +456,19 @@
           </button>
         </div>
 
-        {#if importMode === "overwrite"}
+        <CollapsiblePanel open={importMode === "overwrite"}>
           <div
-            transition:collapseReveal|local
             class="inset-field flex items-start gap-2 px-3 py-2 text-[11.5px] font-medium"
             style="color: var(--red-text);"
           >
             <AlertTriangle size={14} class="mt-0.5 shrink-0" />
             <span>{t.rtmagaBackupOverwriteWarning}</span>
           </div>
-        {/if}
+        </CollapsiblePanel>
       </div>
 
       {#if importing && progress}
-        <div transition:collapseReveal|local class="inset-field flex flex-col gap-1.5 px-3 py-2 text-[12px]">
+        <div in:collapseReveal|local class="inset-field flex flex-col gap-1.5 px-3 py-2 text-[12px]">
           <div class="flex items-center justify-between gap-2">
             <span class="truncate font-medium">{progress.detail}</span>
             <span class="font-mono text-[11px] tabular-nums">{progress.percent}%</span>

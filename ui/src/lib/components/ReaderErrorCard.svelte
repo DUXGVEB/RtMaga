@@ -1,15 +1,23 @@
 <script lang="ts">
-  import { AlertCircle, ChevronRight } from "lucide-svelte";
-  import { collapseReveal, viewReveal } from "../motion";
+  import { AlertCircle, ChevronRight, ExternalLink, RotateCw, ShieldCheck } from "lucide-svelte";
+  import { collapseReveal, pressable, viewReveal } from "../motion";
   import { settingsStore } from "../stores/settings.svelte";
   import type { FailureCategoryGroup, FormattedAppError } from "../types";
 
   let {
     error,
     fallbackUrl = "",
+    onReload,
+    onOpenExternal,
+    onVerify,
+    verifying = false,
   }: {
     error: FormattedAppError;
     fallbackUrl?: string;
+    onReload?: () => void;
+    onOpenExternal?: (url: string) => void;
+    onVerify?: (url: string) => void;
+    verifying?: boolean;
   } = $props();
 
   let expanded = $state(false);
@@ -38,6 +46,10 @@
 
   const codeLabel = $derived(error.reasonCode ?? error.code ?? "");
   const displayUrl = $derived(error.externalUrl || error.blockedUrl || fallbackUrl);
+  const canVerify = $derived(
+    Boolean(onVerify && (error.blockedUrl || error.code === "VERIFICATION_REQUIRED"))
+  );
+  const hasActions = $derived(Boolean(onReload || canVerify || (onOpenExternal && displayUrl)));
 </script>
 
 <div
@@ -71,6 +83,45 @@
     <p class="mt-2.5 text-[12.5px] font-medium leading-relaxed" style="color: var(--text);">
       {error.suggestedAction}
     </p>
+  {/if}
+
+  {#if hasActions}
+    <div class="mt-4 flex flex-wrap items-center gap-2">
+      {#if onReload}
+        <button
+          type="button"
+          use:pressable
+          onclick={onReload}
+          class="btn-primary press-spring h-10 flex-1 rounded-[12px] px-4 text-[13px]"
+        >
+          <RotateCw size={14} strokeWidth={2.1} />
+          <span>{t.retry}</span>
+        </button>
+      {/if}
+
+      {#if canVerify && onVerify}
+        <button
+          type="button"
+          use:pressable
+          disabled={verifying}
+          onclick={() => onVerify(error.blockedUrl || displayUrl)}
+          class="btn-secondary press-spring h-10 flex-1 rounded-[12px] px-3.5 text-[12.5px] disabled:opacity-45"
+        >
+          <ShieldCheck size={14} strokeWidth={2} />
+          <span>{verifying ? t.waitingVerification : t.openVerification}</span>
+        </button>
+      {:else if onOpenExternal && displayUrl}
+        <button
+          type="button"
+          use:pressable
+          onclick={() => onOpenExternal(displayUrl)}
+          class="btn-secondary press-spring h-10 rounded-[12px] px-3.5 text-[12.5px]"
+        >
+          <ExternalLink size={14} strokeWidth={2} />
+          <span>{t.openInBrowserBtn}</span>
+        </button>
+      {/if}
+    </div>
   {/if}
 
   <div class="my-3.5 h-px w-full" style="background-color: var(--divider);"></div>

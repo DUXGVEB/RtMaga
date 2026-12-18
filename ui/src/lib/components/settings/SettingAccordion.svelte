@@ -1,7 +1,8 @@
 <script lang="ts">
   import { ChevronDown } from "lucide-svelte";
   import type { Snippet } from "svelte";
-  import { collapseReveal } from "../../motion";
+  import { pressable } from "../../motion";
+  import CollapsiblePanel from "../CollapsiblePanel.svelte";
 
   interface Props {
     id?: string;
@@ -27,68 +28,50 @@
 </script>
 
 <section {id} class="card-surface scroll-mt-4 overflow-hidden">
-  <div class="flex min-h-[56px] items-center justify-between gap-2 px-4 py-2.5">
-    <div class="flex min-w-0 flex-1 items-center gap-2.5">
-      <button
-        type="button"
-        onclick={() => {
-          open = !open;
-        }}
-        aria-expanded={open}
-        aria-controls={panelId}
-        class="min-w-0 flex-1 py-1 text-left"
-      >
-        <div class="truncate text-[14px] font-bold" style="color: var(--text);">
-          {title}
-        </div>
-      </button>
-
-      {#if headerAction}
-        <div class="flex shrink-0 items-center">
-          {@render headerAction()}
-        </div>
-      {/if}
-    </div>
-
+  <div class="setting-accordion-header flex min-h-[54px] items-center justify-between gap-2 px-2 py-1.5">
     <button
       type="button"
+      use:pressable
       onclick={() => {
         open = !open;
       }}
       aria-expanded={open}
       aria-controls={panelId}
-      aria-label={title}
-      class="flex shrink-0 items-center gap-2 py-1.5 pl-2"
+      class="setting-accordion-lead press-spring press-row flex min-w-0 flex-1 items-center justify-between gap-2.5 rounded-[14px] px-2.5 py-2 text-left"
     >
-      {#if badge}
-        <span class="chip-neutral max-w-[10rem] truncate px-2.5 py-0.5">
-          {badge}
-        </span>
-      {/if}
-      <ChevronDown
-        size={16}
-        aria-hidden="true"
-        class="chevron-rot shrink-0"
-        data-open={open}
-        style="color: var(--text-muted);"
-      />
+      <span class="min-w-0 flex-1 truncate text-[14px] font-bold leading-snug" style="color: var(--text);">
+        {title}
+      </span>
+
+      <span class="flex shrink-0 items-center gap-2">
+        {#if badge}
+          <span class="chip-neutral max-w-[8rem] truncate px-2.5 py-0.5">
+            {badge}
+          </span>
+        {/if}
+        <ChevronDown
+          size={16}
+          aria-hidden="true"
+          class="chevron-rot shrink-0"
+          data-open={open ? "true" : "false"}
+          style="color: var(--text-muted);"
+        />
+      </span>
     </button>
+
+    {#if headerAction}
+      <div class="flex shrink-0 items-center pr-1.5">
+        {@render headerAction()}
+      </div>
+    {/if}
   </div>
 
-  {#if open}
-    <div
-      id={panelId}
-      transition:collapseReveal|local
-      class="border-t {flush ? 'accordion-rows' : 'p-4'}"
-      style="border-color: var(--divider);"
-    >
-      {@render children()}
-    </div>
-  {/if}
+  <CollapsiblePanel
+    {open}
+    id={panelId}
+    contentClass="border-t {flush ? 'accordion-rows' : 'p-4'}"
+    contentStyle="border-color: var(--divider);"
+  >
+    {@render children()}
+  </CollapsiblePanel>
 </section>
-
-<style>
-  .accordion-rows > :global(* + *) {
-    border-top: 1px solid var(--divider);
-  }
-</style>

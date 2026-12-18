@@ -309,7 +309,7 @@ const en: Dictionary = {
   refreshChapters: "Refresh chapters",
   refreshing: "Refreshing...",
   toastChaptersUpdated: "Chapter list updated.",
-  chapterCount: (n) => `${n} chapters`,
+  chapterCount: (n) => (n === 1 ? "1 chapter" : `${n} chapters`),
   continueChapter: (name) => `Continue · ${name}`,
   startReading: "Start reading",
   readFromFirst: "Read from Chapter 1",
@@ -2720,6 +2720,7 @@ export interface V4Dictionary {
   resetAllBtn: string;
   resetAllConfirmTitle: string;
   resetAllConfirmDesc: string;
+  resetSectionConfirmDesc: (section: string) => string;
 
   // Second-pass polish: DNS disabled banner, collapsible reader categories, floating long-press
   netSystemDnsActiveNote: string;
@@ -2844,6 +2845,7 @@ const V4_EN: V4Dictionary = {
   resetAllConfirmTitle: "Reset all settings to defaults?",
   resetAllConfirmDesc:
     "All appearance, reader, floating controls, network, and source preferences will be reset to defaults. Your manga library, chapters, reading history, bookmarks, and image cache will NOT be deleted.",
+  resetSectionConfirmDesc: (section) => `Restore "${section}" settings to defaults?`,
 
   netSystemDnsActiveNote:
     "System DNS is active — custom encrypted DNS is disabled. Switch to Encrypted DNS to choose a provider.",
@@ -2969,6 +2971,7 @@ const V4_VI: V4Dictionary = {
   resetAllConfirmTitle: "Khôi phục toàn bộ cài đặt về mặc định?",
   resetAllConfirmDesc:
     "Mọi tùy chọn giao diện, trình đọc, nút nổi, mạng và nguồn sẽ trở về mặc định. Thư viện truyện, danh sách chương, lịch sử đọc, đánh dấu và bộ nhớ đệm ảnh sẽ KHÔNG bị xóa.",
+  resetSectionConfirmDesc: (section) => `Khôi phục cài đặt mục "${section}" về mặc định?`,
 
   netSystemDnsActiveNote:
     "Đang dùng DNS hệ thống — DNS mã hóa tùy chỉnh đang tắt. Chuyển sang DNS mã hóa để chọn nhà cung cấp.",
@@ -3440,6 +3443,20 @@ export interface V6Dictionary {
   errActionNetworkSettings: string;
   errActionCopyDiagnostics: string;
   errDiagnosticsCopied: string;
+  downloadProgressLabel: (done: number, total: number) => string;
+  downloadImagesProgress: (done: number, total: number) => string;
+  downloadStatusDownloading: string;
+  downloadStatusDone: string;
+  downloadStatusPartial: string;
+  downloadStatusFailed: string;
+  downloadStatusCancelled: string;
+  downloadStatusPending: string;
+  downloadCancelBtn: string;
+  downloadResumeBtn: string;
+  downloadRetryChapterBtn: string;
+  chapterNotDownloadedToast: string;
+  errLoginOrPaidUnsupported: string;
+  errInsufficientStorage: string;
 
   errTechDetailsToggle: string;
   errTechCode: string;
@@ -3472,6 +3489,20 @@ export interface V6Dictionary {
 }
 
 const V6_EN: V6Dictionary = {
+  downloadProgressLabel: (done, total) => `Downloaded ${done} / ${total} chapters`,
+  downloadImagesProgress: (done, total) => `${done} / ${total} pages`,
+  downloadStatusDownloading: "Downloading",
+  downloadStatusDone: "Downloaded",
+  downloadStatusPartial: "Partially downloaded",
+  downloadStatusFailed: "Download failed",
+  downloadStatusCancelled: "Paused",
+  downloadStatusPending: "Queued",
+  downloadCancelBtn: "Cancel",
+  downloadResumeBtn: "Resume",
+  downloadRetryChapterBtn: "Retry",
+  chapterNotDownloadedToast: "This chapter is not downloaded yet.",
+  errLoginOrPaidUnsupported: "This site requires login or payment and is not supported.",
+  errInsufficientStorage: "Not enough free storage (need at least 150 MB).",
   errGroupSourceDetection: "Source detection failure",
   errGroupChapterId: "Chapter identification failure",
   errGroupContentLoading: "Content loading failure",
@@ -3517,6 +3548,20 @@ const V6_EN: V6Dictionary = {
 };
 
 const V6_VI: V6Dictionary = {
+  downloadProgressLabel: (done, total) => `Đã tải ${done} / ${total} chương`,
+  downloadImagesProgress: (done, total) => `${done} / ${total} ảnh`,
+  downloadStatusDownloading: "Đang tải",
+  downloadStatusDone: "Đã tải xong",
+  downloadStatusPartial: "Tải một phần",
+  downloadStatusFailed: "Tải lỗi",
+  downloadStatusCancelled: "Đã tạm dừng",
+  downloadStatusPending: "Chờ tải",
+  downloadCancelBtn: "Hủy tải",
+  downloadResumeBtn: "Tiếp tục tải",
+  downloadRetryChapterBtn: "Thử lại",
+  chapterNotDownloadedToast: "Chương này chưa tải xong, vui lòng đợi.",
+  errLoginOrPaidUnsupported: "Trang này yêu cầu đăng nhập hoặc trả phí nên không hỗ trợ.",
+  errInsufficientStorage: "Bộ nhớ trống không đủ (cần ít nhất 150 MB).",
   errGroupSourceDetection: "Lỗi nhận diện nguồn",
   errGroupChapterId: "Lỗi xác định chương",
   errGroupContentLoading: "Lỗi tải nội dung",
@@ -5747,27 +5792,43 @@ const V13_DICTIONARIES: Record<Language, V13Dictionary> = {
 };
 
 export interface V14Dictionary {
+  edgeScrollLabel: string;
+  edgeScrollSpeedLabel: string;
 }
 
 const V14_EN: V14Dictionary = {
+  edgeScrollLabel: "Edge tap & hold scroll",
+  edgeScrollSpeedLabel: "Hold scroll speed",
 };
 
 const V14_VI: V14Dictionary = {
+  edgeScrollLabel: "Chạm cạnh để lật trang, giữ để cuộn",
+  edgeScrollSpeedLabel: "Tốc độ cuộn khi giữ",
 };
 
 const V14_ZH: V14Dictionary = {
+  edgeScrollLabel: "边缘点按翻页，长按滚动",
+  edgeScrollSpeedLabel: "长按滚动速度",
 };
 
 const V14_JA: V14Dictionary = {
+  edgeScrollLabel: "端タップでページ送り、長押しでスクロール",
+  edgeScrollSpeedLabel: "長押しスクロール速度",
 };
 
 const V14_RU: V14Dictionary = {
+  edgeScrollLabel: "Края: касание — страница, удержание — прокрутка",
+  edgeScrollSpeedLabel: "Скорость прокрутки при удержании",
 };
 
 const V14_KO: V14Dictionary = {
+  edgeScrollLabel: "가장자리 탭으로 페이지 이동, 길게 눌러 스크롤",
+  edgeScrollSpeedLabel: "길게 누르기 스크롤 속도",
 };
 
 const V14_TH: V14Dictionary = {
+  edgeScrollLabel: "แตะขอบเพื่อเลื่อนหน้า กดค้างเพื่อเลื่อนต่อเนื่อง",
+  edgeScrollSpeedLabel: "ความเร็วเลื่อนเมื่อกดค้าง",
 };
 
 const V14_DICTIONARIES: Record<Language, V14Dictionary> = {
@@ -6511,6 +6572,199 @@ export function localizeDohProfileLabel(
   }
 }
 
+interface V16Dictionary {
+  bgChooseTitle: string;
+  bgChooseBtn: string;
+  bgRemoveBtn: string;
+  bgBlurLightLabel: string;
+  bgBlurDarkLabel: string;
+  bgVideoMutedLabel: string;
+  bgWarningTitle: string;
+  bgWarningMessage: string;
+  bgWarningContinue: string;
+  bgCropTitle: string;
+  bgCropApply: string;
+  bgCropZoomLabel: string;
+  bgUnsupportedError: string;
+  bgSizeExceededError: string;
+  bgAppliedToast: string;
+  bgRemovedToast: string;
+  bgTypeImage: string;
+  bgTypeVideo: string;
+  bgTypeNone: string;
+}
+
+const V16_EN: V16Dictionary = {
+  bgChooseTitle: "Choose background",
+  bgChooseBtn: "Choose photo / video",
+  bgRemoveBtn: "Remove background",
+  bgBlurLightLabel: "Blur (Light mode)",
+  bgBlurDarkLabel: "Blur (Dark mode)",
+  bgVideoMutedLabel: "Mute video",
+  bgWarningTitle: "Performance warning",
+  bgWarningMessage: "May affect experience",
+  bgWarningContinue: "Continue",
+  bgCropTitle: "Crop background",
+  bgCropApply: "Apply",
+  bgCropZoomLabel: "Zoom",
+  bgUnsupportedError:
+    "Only common image (JPG, PNG, WebP, AVIF, HEIC) and video (MP4, WebM, MOV, MKV) formats are supported. GIF is not supported.",
+  bgSizeExceededError: "File exceeds the 200 MB limit.",
+  bgAppliedToast: "Background updated.",
+  bgRemovedToast: "Background removed.",
+  bgTypeImage: "Image",
+  bgTypeVideo: "Video",
+  bgTypeNone: "Default",
+};
+
+const V16_VI: V16Dictionary = {
+  bgChooseTitle: "Chọn hình nền",
+  bgChooseBtn: "Chọn ảnh / video",
+  bgRemoveBtn: "Xóa hình nền",
+  bgBlurLightLabel: "Độ mờ (Chế độ sáng)",
+  bgBlurDarkLabel: "Độ mờ (Chế độ tối)",
+  bgVideoMutedLabel: "Tắt tiếng video",
+  bgWarningTitle: "Cảnh báo hiệu năng",
+  bgWarningMessage: "Có thể làm ảnh hưởng trải nghiệm",
+  bgWarningContinue: "Tiếp tục",
+  bgCropTitle: "Cắt ảnh nền",
+  bgCropApply: "Áp dụng",
+  bgCropZoomLabel: "Thu phóng",
+  bgUnsupportedError:
+    "Chỉ hỗ trợ định dạng ảnh (JPG, PNG, WebP, AVIF, HEIC) và video phổ biến (MP4, WebM, MOV, MKV), không hỗ trợ GIF.",
+  bgSizeExceededError: "Tệp vượt quá giới hạn tối đa 200 MB.",
+  bgAppliedToast: "Đã cập nhật hình nền.",
+  bgRemovedToast: "Đã xóa hình nền.",
+  bgTypeImage: "Ảnh nền",
+  bgTypeVideo: "Video nền",
+  bgTypeNone: "Mặc định",
+};
+
+const V16_ZH: V16Dictionary = {
+  bgChooseTitle: "选择背景",
+  bgChooseBtn: "选择图片 / 视频",
+  bgRemoveBtn: "移除背景",
+  bgBlurLightLabel: "模糊度（浅色模式）",
+  bgBlurDarkLabel: "模糊度（深色模式）",
+  bgVideoMutedLabel: "视频静音",
+  bgWarningTitle: "性能提示",
+  bgWarningMessage: "可能会影响使用体验",
+  bgWarningContinue: "继续",
+  bgCropTitle: "裁剪背景图片",
+  bgCropApply: "应用",
+  bgCropZoomLabel: "缩放",
+  bgUnsupportedError:
+    "仅支持常见图片（JPG、PNG、WebP、AVIF、HEIC）和视频（MP4、WebM、MOV、MKV）格式，不支持 GIF。",
+  bgSizeExceededError: "文件超过 200 MB 上限。",
+  bgAppliedToast: "背景已更新。",
+  bgRemovedToast: "已恢复默认背景。",
+  bgTypeImage: "图片",
+  bgTypeVideo: "视频",
+  bgTypeNone: "默认",
+};
+
+const V16_JA: V16Dictionary = {
+  bgChooseTitle: "背景を選択",
+  bgChooseBtn: "画像 / 動画を選択",
+  bgRemoveBtn: "背景を削除",
+  bgBlurLightLabel: "ぼかし（ライト）",
+  bgBlurDarkLabel: "ぼかし（ダーク）",
+  bgVideoMutedLabel: "動画をミュート",
+  bgWarningTitle: "パフォーマンス警告",
+  bgWarningMessage: "動作や体験に影響する可能性があります",
+  bgWarningContinue: "続行",
+  bgCropTitle: "背景画像をトリミング",
+  bgCropApply: "適用",
+  bgCropZoomLabel: "ズーム",
+  bgUnsupportedError:
+    "一般的な画像（JPG、PNG、WebP、AVIF、HEIC）および動画（MP4、WebM、MOV、MKV）形式のみ対応しています。GIF は非対応です。",
+  bgSizeExceededError: "ファイルサイズが 200 MB の上限を超えています。",
+  bgAppliedToast: "背景を更新しました。",
+  bgRemovedToast: "背景を削除しました。",
+  bgTypeImage: "画像",
+  bgTypeVideo: "動画",
+  bgTypeNone: "デフォルト",
+};
+
+const V16_RU: V16Dictionary = {
+  bgChooseTitle: "Выбрать фон",
+  bgChooseBtn: "Выбрать фото / видео",
+  bgRemoveBtn: "Удалить фон",
+  bgBlurLightLabel: "Размытие (светлая тема)",
+  bgBlurDarkLabel: "Размытие (тёмная тема)",
+  bgVideoMutedLabel: "Без звука",
+  bgWarningTitle: "Предупреждение",
+  bgWarningMessage: "Может повлиять на плавность работы",
+  bgWarningContinue: "Продолжить",
+  bgCropTitle: "Обрезка фона",
+  bgCropApply: "Применить",
+  bgCropZoomLabel: "Масштаб",
+  bgUnsupportedError:
+    "Поддерживаются только популярные форматы изображений (JPG, PNG, WebP, AVIF, HEIC) и видео (MP4, WebM, MOV, MKV). GIF не поддерживается.",
+  bgSizeExceededError: "Размер файла превышает лимит 200 МБ.",
+  bgAppliedToast: "Фон обновлён.",
+  bgRemovedToast: "Фон удалён.",
+  bgTypeImage: "Изображение",
+  bgTypeVideo: "Видео",
+  bgTypeNone: "По умолчанию",
+};
+
+const V16_KO: V16Dictionary = {
+  bgChooseTitle: "배경 선택",
+  bgChooseBtn: "사진 / 동영상 선택",
+  bgRemoveBtn: "배경 제거",
+  bgBlurLightLabel: "흐림 효과 (라이트 모드)",
+  bgBlurDarkLabel: "흐림 효과 (다크 모드)",
+  bgVideoMutedLabel: "동영상 음소거",
+  bgWarningTitle: "성능 경고",
+  bgWarningMessage: "사용 경험에 영향을 줄 수 있습니다",
+  bgWarningContinue: "계속",
+  bgCropTitle: "배경 이미지 자르기",
+  bgCropApply: "적용",
+  bgCropZoomLabel: "확대/축소",
+  bgUnsupportedError:
+    "일반 이미지(JPG, PNG, WebP, AVIF, HEIC) 및 동영상(MP4, WebM, MOV, MKV) 형식만 지원합니다. GIF는 지원하지 않습니다.",
+  bgSizeExceededError: "파일 크기가 200 MB 제한을 초과했습니다.",
+  bgAppliedToast: "배경이 업데이트되었습니다.",
+  bgRemovedToast: "배경이 제거되었습니다.",
+  bgTypeImage: "이미지",
+  bgTypeVideo: "동영상",
+  bgTypeNone: "기본값",
+};
+
+const V16_TH: V16Dictionary = {
+  bgChooseTitle: "เลือกพื้นหลัง",
+  bgChooseBtn: "เลือกรูปภาพ / วิดีโอ",
+  bgRemoveBtn: "ลบพื้นหลัง",
+  bgBlurLightLabel: "ความเบลอ (โหมดสว่าง)",
+  bgBlurDarkLabel: "ความเบลอ (โหมดมืด)",
+  bgVideoMutedLabel: "ปิดเสียงวิดีโอ",
+  bgWarningTitle: "คำเตือนประสิทธิภาพ",
+  bgWarningMessage: "อาจส่งผลต่อประสบการณ์การใช้งาน",
+  bgWarningContinue: "ดำเนินการต่อ",
+  bgCropTitle: "ครอบตัดภาพพื้นหลัง",
+  bgCropApply: "ใช้งาน",
+  bgCropZoomLabel: "ซูม",
+  bgUnsupportedError:
+    "รองรับเฉพาะไฟล์รูปภาพยอดนิยม (JPG, PNG, WebP, AVIF, HEIC) และวิดีโอ (MP4, WebM, MOV, MKV) เท่านั้น ไม่รองรับ GIF",
+  bgSizeExceededError: "ไฟล์มีขนาดเกินขีดจำกัด 200 MB",
+  bgAppliedToast: "อัปเดตพื้นหลังแล้ว",
+  bgRemovedToast: "ลบพื้นหลังแล้ว",
+  bgTypeImage: "รูปภาพ",
+  bgTypeVideo: "วิดีโอ",
+  bgTypeNone: "ค่าเริ่มต้น",
+};
+
+const V16_DICTIONARIES: Record<Language, V16Dictionary> = {
+  en: V16_EN,
+  vi: V16_VI,
+  zh: V16_ZH,
+  ja: V16_JA,
+  ru: V16_RU,
+  ko: V16_KO,
+  th: V16_TH,
+};
+
 export type FullDictionary = Dictionary &
   V3Dictionary &
   V4Dictionary &
@@ -6523,7 +6777,8 @@ export type FullDictionary = Dictionary &
   V12Dictionary &
   V13Dictionary &
   V14Dictionary &
-  V15Dictionary;
+  V15Dictionary &
+  V16Dictionary;
 
 const DICTIONARIES: Record<Language, Dictionary> = { en, vi, zh, ja, ru, ko, th };
 
@@ -6542,6 +6797,7 @@ export function getDict(lang: Language): FullDictionary {
     ...(V13_DICTIONARIES[lang] ?? V13_EN),
     ...(V14_DICTIONARIES[lang] ?? V14_EN),
     ...(V15_DICTIONARIES[lang] ?? V15_EN),
+    ...(V16_DICTIONARIES[lang] ?? V16_EN),
   };
 }
 

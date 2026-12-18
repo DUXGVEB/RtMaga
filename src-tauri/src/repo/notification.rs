@@ -49,10 +49,10 @@ pub(crate) fn format_chapter_range(chapters: &[ChapterRef]) -> String {
 
     let first_num = first
         .number
-        .or_else(|| mangacore::parse::chapters::extract_chapter_number(&first.name));
+        .or_else(|| mangacore::extract_chapter_number(&first.name));
     let last_num = last
         .number
-        .or_else(|| mangacore::parse::chapters::extract_chapter_number(&last.name));
+        .or_else(|| mangacore::extract_chapter_number(&last.name));
 
     if let (Some(a), Some(b)) = (first_num, last_num) {
         let low = a.min(b);

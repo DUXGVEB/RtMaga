@@ -47,8 +47,22 @@
     }
   }
 
+  let lastRefreshSeq = -1;
+
   onMount(() => {
+    lastRefreshSeq = router.transitionSeq;
     void load(!libraryCache.historyLoaded);
+  });
+
+  $effect(() => {
+    const seq = router.transitionSeq;
+    const isHome = router.current.name === "home";
+    const loaded = libraryCache.historyLoaded;
+    if (!isHome) return;
+    if (seq !== lastRefreshSeq || !loaded) {
+      lastRefreshSeq = seq;
+      void load(!loaded);
+    }
   });
 
   $effect(() => {

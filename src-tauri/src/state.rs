@@ -8,7 +8,7 @@ use mangacore::{CancellationToken, Registry};
 use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinHandle;
 
-use crate::cache::{CatalogCache, ChapterCache, ImageCache};
+use crate::cache::{CatalogCache, ImageCache};
 use crate::repo::Database;
 use crate::repo::site_profiles::SqliteProfileStore;
 use crate::services::app_release::AppReleaseInfo;
@@ -29,8 +29,6 @@ pub(crate) struct AppState {
     pub registry: Registry,
     /// Disk-backed LRU image cache.
     pub images: ImageCache,
-    /// Short-lived in-memory chapter metadata cache.
-    pub chapters: ChapterCache,
     /// Short-lived in-memory catalog & filter page cache.
     pub catalogs: CatalogCache,
     /// Live user settings synchronized with SQLite.
@@ -53,14 +51,10 @@ pub(crate) struct AppState {
     pub latest_release: RwLock<Option<AppReleaseInfo>>,
     /// Serverless peer-to-peer LAN synchronization session coordinator.
     pub sync: SyncManager,
-    /// Monotonic counter of primary chapter load requests for cancelling superseded scrapes.
-    pub chapter_load_seq: AtomicU64,
-    /// Broadcast channel notifying in-flight chapter loads when a newer primary request starts.
-    pub chapter_cancel_tx: watch::Sender<u64>,
-    /// Active request-scoped primary chapter abort handle `(client_request_id, cancel_token)`.
-    pub active_chapter_abort: std::sync::Mutex<Option<(u64, CancellationToken)>>,
-    /// Active request-scoped URL resolve abort handle `(client_request_id, cancel_token)`.
-    pub active_resolve_abort: std::sync::Mutex<Option<(u64, CancellationToken)>>,
+    /// Active background full-manga download jobs keyed by `manga_id`.
+    pub download_jobs: Mutex<std::collections::HashMap<i64, CancellationToken>>,
+    /// Dedicated cookie-free rustls client for `url_manga`.
+    pub url_manga_client: reqwest::Client,
     /// Lazy-loading multi-runtime pool for installed third-party extensions.
     pub ext_runtime: ExtensionRuntimePool,
 }
@@ -76,9 +70,9 @@ impl AppState {
         settings: Settings,
         proxy_key: [u8; 32],
     ) -> Arc<Self> {
-        let (chapter_cancel_tx, _rx) = watch::channel(0_u64);
         let (update_cancel_tx, _update_rx) = watch::channel(0_u64);
         let ext_runtime = ExtensionRuntimePool::new(&data_dir);
+        let url_manga_client = mangacore::url_manga::tao_client().expect("url_manga client");
 
         let max_cache_mb = AtomicU32::new(settings.cache.max_mb);
 
@@ -88,7 +82,6 @@ impl AppState {
             profiles,
             registry,
             images,
-            chapters: ChapterCache::new(),
             catalogs: CatalogCache::new(),
             settings: RwLock::new(settings),
             max_cache_mb,
@@ -100,10 +93,8 @@ impl AppState {
             update_install_running: AtomicBool::new(false),
             latest_release: RwLock::new(None),
             sync: SyncManager::new(),
-            chapter_load_seq: AtomicU64::new(0),
-            chapter_cancel_tx,
-            active_chapter_abort: std::sync::Mutex::new(None),
-            active_resolve_abort: std::sync::Mutex::new(None),
+            download_jobs: Mutex::new(std::collections::HashMap::new()),
+            url_manga_client,
             ext_runtime,
         })
     }

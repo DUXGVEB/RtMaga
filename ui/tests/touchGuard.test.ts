@@ -70,3 +70,33 @@ test("scroll event mid-press and pointercancel suppress accidental click while k
     false
   );
 });
+
+test("data-no-touch-guard targets are never suppressed by prior scroll cancellation", async () => {
+  const mod = await import("../src/lib/touchGuard.ts");
+  assert.equal(typeof mod.isTouchGuardExempt, "function");
+  assert.equal(typeof mod.shouldSuppressDocumentClick, "function");
+
+  const tracker = new TouchDisambiguationTracker<object>();
+  const cardBtn = {};
+  tracker.beginPress(8, "touch", cardBtn, 100, 300);
+  tracker.movePress(8, 100, 340, 6000);
+  tracker.endPress(8, 100, 340, false, 6020);
+
+  // Within CLICK_SUPPRESS_WINDOW_MS, an exempt button (e.g. NavFab with data-no-touch-guard)
+  // must never have its click swallowed.
+  const exemptTarget = {
+    closest(selector: string) {
+      return selector.includes("data-no-touch-guard") ? exemptTarget : null;
+    },
+  };
+  assert.equal(mod.isTouchGuardExempt(exemptTarget), true);
+  assert.equal(
+    mod.shouldSuppressDocumentClick(exemptTarget, null, tracker, 6100, 1),
+    false
+  );
+  // Original scroll-cancelled target is still suppressed.
+  assert.equal(
+    mod.shouldSuppressDocumentClick(null, cardBtn, tracker, 6120, 1),
+    true
+  );
+});

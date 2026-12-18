@@ -22,6 +22,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.WebViewCompat
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
@@ -165,10 +166,21 @@ class MainActivity : TauriActivity() {
     flushPendingIncomingUrl(webView)
     webView.isVerticalScrollBarEnabled = false
     webView.isHorizontalScrollBarEnabled = false
+    webView.settings.mediaPlaybackRequiresUserGesture = false
+    webView.post { installBgMediaInterceptor(webView) }
     // Preserve WebView HTTP disk cache across launches: chapter pages already send
     // `Cache-Control: no-store`, so only small persistent covers reside in WebView cache
     // and render instantly (<16ms) instead of round-tripping through img:// on every launch.
     scheduleLayoutReassert(delayMs = 140L, orientationChanged = false, relayout = false)
+  }
+
+  private fun installBgMediaInterceptor(webView: WebView) {
+    runCatching {
+      val existing = WebViewCompat.getWebViewClient(webView)
+      if (existing !is BgMediaWebViewClient) {
+        webView.webViewClient = BgMediaWebViewClient(applicationContext, existing)
+      }
+    }
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -262,7 +274,7 @@ class MainActivity : TauriActivity() {
       OffscreenWebViewPlugin.abortActiveSession(includeInteractive = true)
       val appCtx = applicationContext
       bgExecutor.execute { StorageCleaner.purgeTransientPageCache(appCtx) }
-    } else if (!isChangingConfigurations) {
+    } else if (!isChangingConfigurations && !DownloadKeepAliveService.isRunning) {
       OffscreenWebViewPlugin.abortActiveSession(includeInteractive = false)
     }
   }

@@ -20,6 +20,7 @@
     createOverlayGuard,
     viewReveal,
   } from "../motion";
+  import { bodyPortal } from "../portal";
   import { deviceEnv } from "../stores/deviceEnv.svelte";
   import { settingsStore } from "../stores/settings.svelte";
   import { toasts } from "../stores/toast.svelte";
@@ -205,6 +206,7 @@
 
 {#if preview}
   <div
+    use:bodyPortal={{ zIndex: 65 }}
     class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-5"
     style="padding-top: max(0.5rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
     role="dialog"

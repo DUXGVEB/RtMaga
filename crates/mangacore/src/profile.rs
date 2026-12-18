@@ -17,7 +17,6 @@ use url::Url;
 use crate::error::ScrapeError;
 use crate::network_foundation::DomainBaseline;
 use crate::recognize::now_unix_secs;
-use crate::url_template::LearnedImageUrlTemplate;
 
 static BODY_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("body").expect("static body selector is valid"));
@@ -390,9 +389,6 @@ pub struct SiteProfile {
     /// Winning L0–L9 layer from the last successful chapter extraction.
     #[serde(default)]
     pub winning_layer: Option<AdaptiveLayer>,
-    /// Cross-chapter image URL template learned from two chapters of a series.
-    #[serde(default)]
-    pub image_url_template: Option<LearnedImageUrlTemplate>,
     /// `true` when this domain uses expiring signed image URLs (disables template learning).
     #[serde(default)]
     pub has_signed_urls: bool,
@@ -439,7 +435,6 @@ impl SiteProfile {
             updated_at: now_unix,
             last_used_at: now_unix,
             winning_layer: None,
-            image_url_template: None,
             has_signed_urls: false,
             preferred_encoding: None,
             accept_language: None,

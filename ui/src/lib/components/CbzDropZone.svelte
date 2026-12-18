@@ -8,6 +8,7 @@
     shouldUploadBrowserFile,
   } from "../comicFormats";
   import { badgePop, glassMenu, pressable } from "../motion";
+  import { bodyPortal } from "../portal";
   import { libraryCache } from "../stores/libraryCache.svelte";
   import { router } from "../stores/router.svelte";
   import { settingsStore } from "../stores/settings.svelte";
@@ -19,11 +20,13 @@
   let {
     targetMangaId = null,
     compact = false,
+    inlineButtons = false,
     onImported,
     onBackupImported,
   }: {
     targetMangaId?: number | null;
     compact?: boolean;
+    inlineButtons?: boolean;
     onImported?: (manga: MangaView) => void;
     onBackupImported?: (report: TachibkImportReport) => void;
   } = $props();
@@ -33,6 +36,9 @@
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let folderInputEl = $state<HTMLInputElement | null>(null);
   let menuRootEl = $state<HTMLDivElement | null>(null);
+  let triggerBtnEl = $state<HTMLButtonElement | null>(null);
+  let menuEl = $state<HTMLDivElement | null>(null);
+  let menuPos = $state({ top: 0, left: 0, openUp: false });
   let backupPreview = $state<TachibkBackupPreview | null>(null);
 
   const t = $derived(settingsStore.t);
@@ -49,6 +55,19 @@
     toasts.push(message, "error", 5000);
   }
 
+  function positionMenu() {
+    if (!triggerBtnEl || typeof window === "undefined") return;
+    const rect = triggerBtnEl.getBoundingClientRect();
+    const menuWidth = 196;
+    const estHeight = 104;
+    const openUp = rect.bottom + estHeight + 12 > window.innerHeight && rect.top > estHeight + 12;
+    const left = Math.max(12, Math.min(rect.left, window.innerWidth - menuWidth - 12));
+    const top = openUp
+      ? Math.max(12, rect.top - estHeight - 8)
+      : Math.min(window.innerHeight - estHeight - 12, rect.bottom + 8);
+    menuPos = { top, left, openUp };
+  }
+
   onMount(() => {
     const unregisterBack = router.registerBackInterceptor(() => {
       if (menuOpen) {
@@ -60,17 +79,28 @@
 
     const onDocPointerDown = (e: PointerEvent) => {
       if (!menuOpen) return;
-      if (menuRootEl && e.target instanceof Node && menuRootEl.contains(e.target)) {
+      if (
+        e.target instanceof Node &&
+        ((menuRootEl && menuRootEl.contains(e.target)) || (menuEl && menuEl.contains(e.target)))
+      ) {
         return;
       }
       menuOpen = false;
     };
 
+    const closeOnViewportChange = () => {
+      if (menuOpen) menuOpen = false;
+    };
+
     document.addEventListener("pointerdown", onDocPointerDown);
+    window.addEventListener("resize", closeOnViewportChange, { passive: true });
+    window.addEventListener("scroll", closeOnViewportChange, true);
 
     return () => {
       unregisterBack();
       document.removeEventListener("pointerdown", onDocPointerDown);
+      window.removeEventListener("resize", closeOnViewportChange);
+      window.removeEventListener("scroll", closeOnViewportChange, true);
     };
   });
 
@@ -204,9 +234,38 @@
       </span>
     {/if}
   </div>
+{:else if inlineButtons}
+  <div class="grid w-full grid-cols-2 gap-2">
+    <button
+      type="button"
+      use:pressable={!importing}
+      disabled={importing}
+      onclick={handlePickFilesClick}
+      class="btn-primary press-spring h-10 rounded-[12px] px-3 text-[13px] disabled:opacity-50"
+    >
+      {#if importing}
+        <LatticeLoader size="xs" status="loading" tone="inherit" inline />
+        <span class="truncate">{t.cbzImporting}</span>
+      {:else}
+        <FileArchive size={15} class="shrink-0" />
+        <span class="truncate">{importFilesLabel()}</span>
+      {/if}
+    </button>
+    <button
+      type="button"
+      use:pressable={!importing}
+      disabled={importing}
+      onclick={(e) => handlePickFolderClick(e)}
+      class="btn-secondary press-spring h-10 rounded-[12px] px-3 text-[13px] disabled:opacity-50"
+    >
+      <FolderOpen size={15} class="shrink-0" />
+      <span class="truncate">{importFolderLabel()}</span>
+    </button>
+  </div>
 {:else}
   <div bind:this={menuRootEl} class="relative inline-flex">
     <button
+      bind:this={triggerBtnEl}
       type="button"
       use:pressable={!importing}
       disabled={importing}
@@ -214,6 +273,7 @@
       aria-haspopup="menu"
       onclick={() => {
         if (importing) return;
+        if (!menuOpen) positionMenu();
         menuOpen = !menuOpen;
       }}
       class="btn-secondary press-spring h-10 rounded-[12px] px-3.5 text-[13px] disabled:opacity-50"
@@ -230,9 +290,12 @@
 
     {#if menuOpen && !importing}
       <div
-        transition:glassMenu|local={{ origin: "top left", duration: 200 }}
+        bind:this={menuEl}
+        use:bodyPortal={{ zIndex: 65, lockScroll: false }}
+        transition:glassMenu|local={{ origin: menuPos.openUp ? "bottom left" : "top left", duration: 200 }}
         role="menu"
-        class="glass-menu absolute top-full left-0 z-30 mt-2 flex min-w-[188px] flex-col overflow-hidden rounded-[18px] py-1.5"
+        class="glass-menu fixed flex min-w-[188px] flex-col overflow-hidden rounded-[18px] py-1.5"
+        style="top: {menuPos.top}px; left: {menuPos.left}px;"
       >
         <button
           type="button"

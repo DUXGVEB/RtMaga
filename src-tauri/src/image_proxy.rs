@@ -29,7 +29,7 @@ use tracing::warn;
 use url::Url;
 
 use crate::cache::ImageCache;
-use crate::cache::image::{CacheEntryMeta, CachedImage, compress_cover_thumbnail};
+use crate::cache::image::CacheEntryMeta;
 use crate::repo::diagnostics::NewDiagnosticLog;
 use crate::state::AppState;
 
@@ -581,10 +581,7 @@ pub(crate) fn encode_page_token(
             .host_str()
             .map(|h| h.trim_start_matches("www.").to_ascii_lowercase())
     });
-    let cache_only = image
-        .url
-        .as_str()
-        .starts_with(mangacore::CANVAS_CACHE_SCHEME_PREFIX);
+    let cache_only = image.url.as_str().starts_with("canvas-cache://");
     let payload = TokenPayload {
         u: image.url.as_str().to_owned(),
         f: image
@@ -605,6 +602,7 @@ pub(crate) fn encode_page_token(
 
 /// Encodes a Tier 3 streamed canvas page cache URI (`rtmaga-canvas://...`) into a cache-only
 /// signed `img://` token that never falls through to upstream HTTP.
+#[expect(dead_code, reason = "legacy helper")]
 pub(crate) fn encode_canvas_page_token(
     cache_uri: &str,
     referer_url: &str,
@@ -727,7 +725,7 @@ pub(crate) struct VerifiedImageToken {
 /// Verifies an encrypted `img://` token and returns its trusted metadata.
 pub(crate) fn verify_image_token(token: &str, key: &[u8; 32]) -> Option<VerifiedImageToken> {
     let payload = decode_and_verify(token, key)?;
-    let cache_only = payload.co || payload.u.starts_with(mangacore::CANVAS_CACHE_SCHEME_PREFIX);
+    let cache_only = payload.co;
     Some(VerifiedImageToken {
         url: payload.u,
         fallbacks: payload.f,
@@ -835,6 +833,16 @@ pub(crate) async fn resolve_image_bytes(
         }
     })?;
 
+    if crate::services::url_manga::is_offline_manga_url(&verified.url) {
+        return match crate::services::url_manga::read_offline_image(&state.data_dir, &verified.url)
+        {
+            Some((bytes, mime)) => Ok((bytes, mime.to_owned(), verified)),
+            None => Err(crate::error::AppError::NotFound {
+                message: "offline manga image not found".to_owned(),
+            }),
+        };
+    }
+
     if crate::services::comics::is_local_comic_url(&verified.url)
         && let Ok(local_url) = Url::parse(&verified.url)
         && local_url.path().starts_with("/page/")
@@ -868,6 +876,16 @@ pub(crate) async fn resolve_image_bytes(
         return Err(crate::error::AppError::NotFound {
             message: "streamed canvas page evicted from local cache; reload chapter".to_owned(),
         });
+    }
+
+    if crate::services::url_manga::is_offline_manga_url(&verified.url) {
+        return match crate::services::url_manga::read_offline_image(&state.data_dir, &verified.url)
+        {
+            Some((bytes, mime)) => Ok((bytes, mime.to_owned(), verified)),
+            None => Err(crate::error::AppError::NotFound {
+                message: "offline manga image not found".to_owned(),
+            }),
+        };
     }
 
     if crate::services::comics::is_local_comic_url(&verified.url) {
@@ -918,13 +936,11 @@ pub(crate) async fn resolve_image_bytes(
         {
             Ok((bytes, content_type)) => {
                 if verified.is_cover {
-                    let (thumb_bytes, thumb_ct) =
-                        compress_cover_thumbnail(bytes, &content_type).await;
-                    state
+                    let preview = state
                         .images
-                        .put_cover(&cache_key, &thumb_bytes, &thumb_ct, meta.clone())
+                        .put_cover(&cache_key, &bytes, &content_type, meta.clone())
                         .await;
-                    return Ok((thumb_bytes.to_vec(), thumb_ct, verified));
+                    return Ok((preview.bytes.to_vec(), preview.content_type, verified));
                 }
                 state
                     .images
@@ -964,108 +980,6 @@ enum CacheLookupMode {
 /// Pre-warms a chapter page image at [`RequestPriority::Prefetch`] priority into hot RAM and
 /// disk cache, aborting immediately if `state.chapter_load_seq` advances past `expected_seq`
 /// (e.g. when the user opens a newer chapter or leaves the reader).
-pub(crate) async fn prefetch_page_token_for_generation(
-    state: &AppState,
-    token: &str,
-    expected_seq: u64,
-) {
-    if state.chapter_load_seq.load(Ordering::Acquire) != expected_seq {
-        return;
-    }
-    let Some(payload) = decode_and_verify(token, &state.proxy_key) else {
-        return;
-    };
-    if payload.c || crate::services::comics::is_local_comic_url(&payload.u) {
-        return;
-    }
-    let cache_key = cache_key_for_token(&payload.u);
-    let meta = CacheEntryMeta {
-        site: payload.s.as_deref(),
-        manga_id: payload.m,
-        is_cover: false,
-        chapter_url: payload.ch.as_deref(),
-    };
-    if is_page_already_cached(state, &payload) {
-        return;
-    }
-
-    let mut cancel_rx = state.chapter_cancel_tx.subscribe();
-
-    let prefetch_fut = async {
-        let Some(_flight_guard) = state.images.begin_single_flight(&cache_key).await else {
-            return;
-        };
-        if state.chapter_load_seq.load(Ordering::Acquire) != expected_seq {
-            return;
-        }
-        if is_page_already_cached(state, &payload) {
-            return;
-        }
-        let referer = Url::parse(&payload.r).ok();
-        let max_mb = state.max_cache_mb.load(Ordering::Relaxed);
-        let opts = ImageFetchOptions {
-            priority: RequestPriority::Prefetch,
-            max_retries: Some(0),
-            timeout: Some(Duration::from_secs(10)),
-        };
-        let mut urls_to_try = Vec::with_capacity(1 + payload.f.len());
-        urls_to_try.push(payload.u.as_str());
-        for fb in &payload.f {
-            urls_to_try.push(fb.as_str());
-        }
-        for candidate_str in urls_to_try {
-            if state.chapter_load_seq.load(Ordering::Acquire) != expected_seq {
-                return;
-            }
-            let Ok(candidate_url) = Url::parse(candidate_str) else {
-                continue;
-            };
-            // Do not pass a prefetch-scoped CancellationToken into shared `dedup_image_fetch`;
-            // dropping `prefetch_fut` in `tokio::select!` triggers `ImageFlightGuard` cleanly so
-            // coalesced foreground requests re-elect a leader instead of inheriting a 502 cancel.
-            match fetch_image_candidate_dedup(
-                state,
-                &candidate_url,
-                referer.as_ref(),
-                &payload.h,
-                opts,
-                None,
-            )
-            .await
-            {
-                Ok((bytes, content_type)) => {
-                    state
-                        .images
-                        .put_write_behind(&cache_key, bytes, content_type, max_mb, meta.clone())
-                        .await;
-                    return;
-                }
-                Err(err) if should_halt_fallbacks(image_failure_kind(&err)) => return,
-                Err(_) => {}
-            }
-        }
-    };
-
-    tokio::select! {
-        biased;
-        () = async move {
-            loop {
-                if *cancel_rx.borrow() != expected_seq {
-                    break;
-                }
-                if cancel_rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        } => {}
-        () = prefetch_fut => {}
-    }
-}
-
-fn is_page_already_cached(state: &AppState, payload: &TokenPayload) -> bool {
-    state.images.has_cached_url(&payload.u)
-}
-
 /// Handles an incoming `img://` (or `http://img.localhost/`) protocol request asynchronously.
 #[expect(
     clippy::too_many_lines,
@@ -1107,6 +1021,13 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
         chapter_url: payload.ch.as_deref(),
     };
 
+    if !payload.c && crate::services::url_manga::is_offline_manga_url(&payload.u) {
+        return match crate::services::url_manga::read_offline_image(&state.data_dir, &payload.u) {
+            Some((bytes, mime)) => image_ok_response(bytes, mime, ResponseCachePolicy::NoStorePage),
+            None => error_response(StatusCode::NOT_FOUND, "offline manga image not found"),
+        };
+    }
+
     if crate::services::comics::is_local_comic_url(&payload.u)
         && let Ok(local_url) = Url::parse(&payload.u)
         && local_url.path().starts_with("/page/")
@@ -1131,25 +1052,58 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
     // Serves from short-lived full_cover_ram or fetches original bytes without overwriting the
     // lightweight compressed thumbnail persisted in `<data_dir>/covers/`.
     if payload.c && want_full {
-        if crate::services::comics::is_local_comic_url(&payload.u) {
-            return match state.images.get_cover(&cache_key, meta).await {
-                Some(hit) => image_ok_response(
-                    hit.bytes.to_vec(),
-                    &hit.content_type,
-                    ResponseCachePolicy::Cover,
-                ),
-                None => error_response(StatusCode::NOT_FOUND, "local comic cover not found"),
+        if let Some(hit) = state
+            .images
+            .get_cover_on_tap(&cache_key, meta.clone())
+            .await
+        {
+            return image_ok_response(
+                hit.bytes.to_vec(),
+                &hit.content_type,
+                ResponseCachePolicy::Cover,
+            );
+        }
+
+        if crate::services::url_manga::is_offline_manga_url(&payload.u) {
+            return match crate::services::url_manga::read_offline_image(&state.data_dir, &payload.u)
+            {
+                Some((bytes, mime)) => {
+                    let _ = state
+                        .images
+                        .put_cover(
+                            &cache_key,
+                            &bytes::Bytes::from(bytes.clone()),
+                            mime,
+                            meta.clone(),
+                        )
+                        .await;
+                    let (tapped, _) = crate::cache::image::compute_cover_on_tap(
+                        bytes::Bytes::from(bytes),
+                        mime.to_owned(),
+                    )
+                    .await;
+                    image_ok_response(
+                        tapped.bytes.to_vec(),
+                        &tapped.content_type,
+                        ResponseCachePolicy::Cover,
+                    )
+                }
+                None => error_response(StatusCode::NOT_FOUND, "offline manga image not found"),
             };
+        }
+
+        if crate::services::comics::is_local_comic_url(&payload.u) {
+            return error_response(StatusCode::NOT_FOUND, "local comic cover not found");
         }
         let lookup = if bypass_cache {
             CacheLookupMode::BypassCache
         } else {
             CacheLookupMode::UseCache
         };
-        return fetch_full_cover_image(state, &payload, &cache_key, lookup).await;
+        return fetch_full_cover_image(state, &payload, &cache_key, meta, lookup).await;
     }
 
-    let cache_only = payload.co || payload.u.starts_with(mangacore::CANVAS_CACHE_SCHEME_PREFIX);
+    let cache_only = payload.co;
 
     if !bypass_cache || cache_only {
         let cached = if payload.c {
@@ -1170,6 +1124,13 @@ pub(crate) async fn handle_protocol_request(state: &AppState, uri: &str) -> Resp
             StatusCode::GONE,
             "streamed canvas page evicted from cache; reload chapter",
         );
+    }
+
+    if !payload.c && crate::services::url_manga::is_offline_manga_url(&payload.u) {
+        return match crate::services::url_manga::read_offline_image(&state.data_dir, &payload.u) {
+            Some((bytes, mime)) => image_ok_response(bytes, mime, ResponseCachePolicy::NoStorePage),
+            None => error_response(StatusCode::NOT_FOUND, "offline manga image not found"),
+        };
     }
 
     if crate::services::comics::is_local_comic_url(&payload.u) {
@@ -1211,10 +1172,12 @@ fn build_full_cover_candidates<'a>(
     urls_to_try
 }
 
+#[expect(clippy::too_many_lines, reason = "full cover fetch and cache")]
 async fn fetch_full_cover_image(
     state: &AppState,
     payload: &TokenPayload,
     cache_key: &str,
+    meta: CacheEntryMeta<'_>,
     lookup: CacheLookupMode,
 ) -> Response<Vec<u8>> {
     let bypass_cache = lookup == CacheLookupMode::BypassCache;
@@ -1270,19 +1233,24 @@ async fn fetch_full_cover_image(
         .await
         {
             Ok((bytes, content_type)) if !bytes.is_empty() => {
-                state
+                let _ = state
                     .images
-                    .put_full_cover_ram(
+                    .put_cover_write_behind(
                         cache_key,
-                        CachedImage {
-                            bytes: bytes.clone(),
-                            content_type: content_type.clone(),
-                        },
+                        bytes.clone(),
+                        content_type.clone(),
+                        meta.clone(),
                     )
                     .await;
+                let (tapped, _) =
+                    crate::cache::image::compute_cover_on_tap(bytes, content_type).await;
+                state
+                    .images
+                    .put_full_cover_ram(cache_key, tapped.clone())
+                    .await;
                 return image_ok_response(
-                    bytes.to_vec(),
-                    &content_type,
+                    tapped.bytes.to_vec(),
+                    &tapped.content_type,
                     ResponseCachePolicy::Cover,
                 );
             }
@@ -1364,18 +1332,15 @@ async fn fetch_and_cache_image(
         {
             Ok((bytes, content_type)) => {
                 if payload.c {
-                    let (thumb_bytes, thumb_ct) =
-                        compress_cover_thumbnail(bytes, &content_type).await;
-                    state
+                    let preview = state
                         .images
-                        .put_cover_write_behind(
-                            cache_key,
-                            thumb_bytes.clone(),
-                            thumb_ct.clone(),
-                            meta.clone(),
-                        )
+                        .put_cover_write_behind(cache_key, bytes, content_type, meta.clone())
                         .await;
-                    return image_ok_response(thumb_bytes.to_vec(), &thumb_ct, policy);
+                    return image_ok_response(
+                        preview.bytes.to_vec(),
+                        &preview.content_type,
+                        policy,
+                    );
                 }
                 state
                     .images

@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { X } from "lucide-svelte";
+  import { BookOpen, X } from "lucide-svelte";
   import { onMount } from "svelte";
-  import { api } from "../lib/api";
+  import { api, imgProxyUrl } from "../lib/api";
   import { isMetadataOnlyChapterUrl, isTachibkCatalogSite } from "../lib/comicFormats";
   import EmptyStateCard from "../lib/components/EmptyStateCard.svelte";
   import { pressable } from "../lib/motion";
+  import { coverCache } from "../lib/stores/coverCache.svelte";
+  import { heroTransitionStore } from "../lib/stores/heroTransition.svelte";
   import { libraryCache } from "../lib/stores/libraryCache.svelte";
   import { router } from "../lib/stores/router.svelte";
   import { settingsStore } from "../lib/stores/settings.svelte";
@@ -13,6 +15,7 @@
   import type { HistoryItemView } from "../lib/types";
 
   let loading = $state(!libraryCache.historyLoaded);
+  let failedCovers = $state<Record<string, boolean>>({});
   const t = $derived(settingsStore.t);
   const items = $derived(libraryCache.history);
 
@@ -30,8 +33,22 @@
     }
   }
 
+  let lastRefreshSeq = -1;
+
   onMount(() => {
+    lastRefreshSeq = router.transitionSeq;
     void load(!libraryCache.historyLoaded);
+  });
+
+  $effect(() => {
+    const seq = router.transitionSeq;
+    const isHistory = router.current.name === "history";
+    const loaded = libraryCache.historyLoaded;
+    if (!isHistory) return;
+    if (seq !== lastRefreshSeq || !loaded) {
+      lastRefreshSeq = seq;
+      void load(!loaded);
+    }
   });
 
   $effect(() => {
@@ -74,6 +91,22 @@
     return Array.from(map.entries()).map(([label, entries]) => ({ label, entries }));
   });
 
+  function openMangaDetail(item: HistoryItemView, coverEl?: HTMLElement | null) {
+    libraryCache.setMangaPreview({
+      id: item.mangaId,
+      title: item.title,
+      coverToken: item.coverToken,
+      site: item.site,
+      isCompleted: item.isCompleted,
+      unreadCount: item.unreadCount,
+      bookmarked: item.bookmarked,
+    });
+    if (coverEl) {
+      heroTransitionStore.captureFromElement(coverEl, item.coverToken, item.mangaId);
+    }
+    router.goManga(item.mangaId);
+  }
+
   function openEntry(item: HistoryItemView) {
     libraryCache.setMangaPreview({
       id: item.mangaId,
@@ -87,7 +120,7 @@
     if (
       isTachibkCatalogSite(item.site) ||
       isMetadataOnlyChapterUrl(item.chapterUrl) ||
-      (item.isCompleted && !item.hasNew)
+      !item.chapterUrl
     ) {
       router.goManga(item.mangaId);
       return;
@@ -109,15 +142,18 @@
   class="flex flex-col gap-4 pt-1"
   style="padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right));"
 >
-  <h1 class="page-title">History</h1>
+  <h1 class="page-title">{t.navHistory}</h1>
 
   {#if loading}
     <div class="flex flex-col gap-4">
       <div class="card-surface overflow-hidden">
         {#each Array.from({ length: 3 }) as _, i (i)}
-          <div class="px-4 py-4" style={i > 0 ? "border-top: 1px solid var(--divider);" : ""}>
-            <div class="h-4 w-3/5 animate-pulse rounded" style="background-color: var(--surface-inset);"></div>
-            <div class="mt-2 h-3 w-2/5 animate-pulse rounded" style="background-color: var(--surface-inset);"></div>
+          <div class="flex items-center gap-3 px-4 py-3" style={i > 0 ? "border-top: 1px solid var(--divider);" : ""}>
+            <div class="aspect-[4/5] w-[52px] shrink-0 animate-pulse rounded-[12px]" style="background-color: var(--surface-inset);"></div>
+            <div class="min-w-0 flex-1">
+              <div class="h-4 w-3/5 animate-pulse rounded" style="background-color: var(--surface-inset);"></div>
+              <div class="mt-2 h-3 w-2/5 animate-pulse rounded" style="background-color: var(--surface-inset);"></div>
+            </div>
           </div>
         {/each}
       </div>
@@ -128,7 +164,7 @@
     <div class="list-contain list-fade-mask flex flex-col gap-4 pb-10">
       {#each grouped as group (group.label)}
         <section class="flex flex-col gap-2">
-          <h2 class="px-0.5 text-[13px] font-semibold" style="color: var(--text-muted);">
+          <h2 class="canvas-meta-label px-0.5 text-[13px] font-semibold" style="color: var(--text-muted);">
             {group.label}
           </h2>
           <div class="card-surface overflow-hidden">
@@ -136,7 +172,34 @@
               {#if idx > 0}
                 <div class="mx-4 h-px" style="background-color: var(--divider);"></div>
               {/if}
-              <div class="flex min-h-[60px] items-center gap-2 px-4 py-3">
+              <div class="flex min-h-[76px] items-center gap-3 px-3.5 py-2.5">
+                <button
+                  type="button"
+                  use:pressable
+                  onclick={(e) => openMangaDetail(item, e.currentTarget)}
+                  aria-label={item.title}
+                  class="press-spring relative aspect-[4/5] w-[52px] shrink-0 overflow-hidden rounded-[12px] border"
+                  style="border-color: var(--border); background-color: var(--surface-inset);"
+                >
+                  {#if item.coverToken && !failedCovers[item.coverToken]}
+                    <img
+                      src={imgProxyUrl(item.coverToken)}
+                      alt={item.title}
+                      loading={idx < 6 ? "eager" : "lazy"}
+                      decoding="async"
+                      onerror={() => {
+                        if (item.coverToken) {
+                          failedCovers[item.coverToken] = true;
+                        }
+                      }}
+                      class="h-full w-full object-cover"
+                    />
+                  {:else}
+                    <div class="flex h-full w-full items-center justify-center" style="color: var(--text-subtle);">
+                      <BookOpen size={18} strokeWidth={1.6} />
+                    </div>
+                  {/if}
+                </button>
                 <button
                   type="button"
                   use:pressable

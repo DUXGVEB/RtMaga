@@ -29,6 +29,7 @@
     popoverPop,
     pressable,
   } from "../motion";
+  import CollapsiblePanel from "./CollapsiblePanel.svelte";
   import { bodyPortal } from "../portal";
   import { deviceEnv } from "../stores/deviceEnv.svelte";
   import { router } from "../stores/router.svelte";
@@ -354,13 +355,9 @@
   async function openExtensionHttpTarget(rawUrl: string) {
     if (!/^https?:\/\//i.test(rawUrl.trim())) return;
     try {
-      const resolved = await api.resolveUrl(rawUrl);
+      const resolved = await api.importMangaFromUrl(rawUrl);
       if (resolved.manga) {
-        if (resolved.startAt) {
-          router.goReader(resolved.manga.id, resolved.startAt.url);
-        } else {
-          router.goManga(resolved.manga.id);
-        }
+        router.goManga(resolved.manga.id);
       }
     } catch (err) {
       browseError = formatExtensionError(err, settingsStore.value.language);
@@ -394,25 +391,18 @@
   <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
     <button
       type="button"
+      use:pressable
       onclick={() => {
         expanded = !expanded;
       }}
-      class="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+      class="press-spring press-row flex min-w-0 flex-1 items-center gap-2.5 rounded-[12px] px-1 py-1 text-left"
       aria-expanded={expanded}
     >
       <div class="icon-tile">
         <Package size={16} />
       </div>
       <div class="min-w-0 flex-1">
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="truncate text-xs font-bold sm:text-sm">{t.extSectionTitle}</span>
-          <span class="chip-neutral shrink-0 whitespace-nowrap px-2 py-0.5 text-[10px]">
-            {t.extRepoCountLabel(repos.length)}
-          </span>
-          <span class="chip-neutral shrink-0 whitespace-nowrap px-2 py-0.5 text-[10px]">
-            {t.extInstalledCountLabel(extensions.length)}
-          </span>
-        </div>
+        <span class="truncate text-xs font-bold sm:text-sm">{t.extSectionTitle}</span>
       </div>
       <ChevronDown
         size={15}
@@ -472,13 +462,14 @@
     </div>
   {/if}
 
-  {#if expanded}
-    <div transition:collapseReveal|local class="flex flex-col gap-3 border-t pt-3" style="border-color: var(--divider);">
+  <CollapsiblePanel open={expanded}>
+    <div class="flex flex-col gap-3 border-t pt-3" style="border-color: var(--divider);">
       <div class="flex items-center gap-1.5">
         <button
           type="button"
+          use:pressable
           onclick={() => (activeTab = "extensions")}
-          class="rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors"
+          class="press-spring rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors"
           style="background-color: {activeTab === 'extensions'
             ? 'var(--primary-fill)'
             : 'var(--chip-bg)'}; color: {activeTab === 'extensions'
@@ -489,8 +480,9 @@
         </button>
         <button
           type="button"
+          use:pressable
           onclick={() => (activeTab = "repos")}
-          class="rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors"
+          class="press-spring rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors"
           style="background-color: {activeTab === 'repos'
             ? 'var(--primary-fill)'
             : 'var(--chip-bg)'}; color: {activeTab === 'repos'
@@ -596,9 +588,8 @@
                   </div>
                 </div>
 
-                {#if isRepoExpanded && repo.entries.length > 0}
+                <CollapsiblePanel open={isRepoExpanded && repo.entries.length > 0}>
                   <div
-                    transition:collapseReveal|local
                     class="flex max-h-56 flex-col gap-1.5 overflow-y-auto border-t pt-2"
                     style="border-color: var(--divider);"
                   >
@@ -645,7 +636,7 @@
                       </div>
                     {/each}
                   </div>
-                {/if}
+                </CollapsiblePanel>
               </article>
             {/each}
           </div>
@@ -755,9 +746,8 @@
                   </div>
                 </div>
 
-                {#if isBrowsing}
+                <CollapsiblePanel open={isBrowsing}>
                   <div
-                    transition:collapseReveal|local
                     class="flex flex-col gap-2.5 border-t pt-2.5"
                     style="border-color: var(--divider);"
                   >
@@ -810,15 +800,16 @@
                         <div class="flex items-center justify-between gap-2">
                           <button
                             type="button"
+                            use:pressable
                             onclick={() => {
                               selectedDetails = null;
                               selectedChapters = [];
                             }}
-                            class="inline-flex items-center gap-1 text-[11px] font-bold"
+                            aria-label={t.back}
+                            class="glass-strong glass-topbar-pill press-spring flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
                             style="color: var(--text);"
                           >
-                            <ArrowLeft size={12} />
-                            <span>{t.back}</span>
+                            <ArrowLeft size={15} strokeWidth={2.1} />
                           </button>
                           {#if /^https?:\/\//i.test(selectedDetails.url)}
                             <button
@@ -935,14 +926,14 @@
                       {/if}
                     {/if}
                   </div>
-                {/if}
+                </CollapsiblePanel>
               </article>
             {/each}
           </div>
         {/if}
       {/if}
     </div>
-  {/if}
+  </CollapsiblePanel>
 </section>
 
 {#if importModalOpen}

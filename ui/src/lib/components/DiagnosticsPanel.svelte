@@ -12,12 +12,14 @@
   } from "lucide-svelte";
   import { onMount } from "svelte";
   import { api, formatAppError } from "../api";
-  import { badgePop, collapseReveal, viewReveal } from "../motion";
+  import { badgePop, collapseReveal, pressable, viewReveal } from "../motion";
   import { settingsStore } from "../stores/settings.svelte";
   import { toasts } from "../stores/toast.svelte";
   import type { DiagnosticLogEntry, SavedDiagnosticFile } from "../types";
+  import CollapsiblePanel from "./CollapsiblePanel.svelte";
 
   let logs = $state<DiagnosticLogEntry[]>([]);
+  let visibleCount = $state(20);
   let loading = $state(false);
   let exporting = $state(false);
   let clearing = $state(false);
@@ -32,6 +34,7 @@
     loading = true;
     try {
       logs = await api.listDiagnosticLogs(100);
+      visibleCount = 20;
     } catch {
       logs = [];
     } finally {
@@ -134,44 +137,52 @@
       <span>{t.diagnosticsCount(logs.length)}</span>
     </div>
 
-    <div class="flex flex-wrap items-center gap-1.5">
+    <div class="flex shrink-0 items-center gap-1.5">
       <button
         type="button"
+        use:pressable
         onclick={loadLogs}
         disabled={loading}
-        class="btn-secondary gpu-press h-8 rounded-[10px] px-2.5 text-[12px]"
+        aria-label={t.diagnosticsRefreshBtn}
+        title={t.diagnosticsRefreshBtn}
+        class="btn-secondary press-spring h-8 w-8 rounded-[10px]"
       >
-        <RefreshCw size={12} class={loading ? "animate-spin" : ""} />
-        <span>{t.diagnosticsRefreshBtn}</span>
+        <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
       </button>
       <button
         type="button"
+        use:pressable
         onclick={copyLogs}
         disabled={exporting}
-        class="btn-secondary gpu-press h-8 rounded-[10px] px-2.5 text-[12px]"
+        aria-label={t.diagnosticsCopyBtn}
+        title={t.diagnosticsCopyBtn}
+        class="btn-secondary press-spring h-8 w-8 rounded-[10px]"
       >
-        <Copy size={12} />
-        <span>{t.diagnosticsCopyBtn}</span>
+        <Copy size={13} />
       </button>
       <button
         type="button"
+        use:pressable
         onclick={saveLogsToFile}
         disabled={exporting}
-        class="btn-primary gpu-press h-8 rounded-[10px] px-3 text-[12px] disabled:opacity-45"
+        aria-label={t.diagnosticsExportBtn}
+        title={t.diagnosticsExportBtn}
+        class="btn-primary press-spring h-8 w-8 rounded-[10px] disabled:opacity-45"
       >
-        <Download size={12} />
-        <span>{t.diagnosticsExportBtn}</span>
+        <Download size={13} />
       </button>
       {#if logs.length > 0}
         <span transition:badgePop|local class="inline-flex">
           <button
             type="button"
+            use:pressable
             onclick={clearLogs}
             disabled={clearing}
-            class="btn-destructive-text gpu-press h-8 rounded-[10px] px-2.5 text-[12px]"
+            aria-label={t.diagnosticsClearBtn}
+            title={t.diagnosticsClearBtn}
+            class="btn-destructive-text press-spring h-8 w-8 rounded-[10px]"
           >
-            <Trash2 size={12} />
-            <span>{t.diagnosticsClearBtn}</span>
+            <Trash2 size={13} />
           </button>
         </span>
       {/if}
@@ -179,7 +190,7 @@
   </div>
 
   {#if savedFile}
-    <div transition:collapseReveal|local class="inset-field flex flex-col gap-2 p-3 text-[12px]">
+    <div in:collapseReveal|local class="inset-field flex flex-col gap-2 p-3 text-[12px]">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-1.5 font-semibold" style="color: var(--text);">
           <CheckCircle2 size={14} />
@@ -210,7 +221,7 @@
 
   {#if exportError}
     <div
-      transition:collapseReveal|local
+      in:collapseReveal|local
       class="inset-field flex items-start gap-2 p-3 text-[12px]"
       style="color: var(--red-text);"
     >
@@ -229,21 +240,23 @@
       <span>{t.diagnosticsEmpty}</span>
     </div>
   {:else}
-    <div class="inset-field flex max-h-72 flex-col gap-1.5 overflow-y-auto p-2">
-      {#each logs as entry (entry.id)}
+    {@const shownLogs = logs.slice(0, visibleCount)}
+    <div class="flex flex-col gap-2">
+      {#each shownLogs as entry (entry.id)}
         {@const open = !!expandedIds[entry.id]}
         <div
-          class="rounded-[12px] border text-[12px]"
+          class="overflow-hidden rounded-[12px] border text-[12px]"
           style="border-color: var(--border); background-color: var(--surface);"
         >
           <button
             type="button"
+            use:pressable
             onclick={() => toggleExpanded(entry.id)}
             aria-expanded={open}
-            class="gpu-press flex w-full items-start gap-2 px-3 py-2.5 text-left"
+            class="press-spring press-row flex w-full items-start gap-2 px-3 py-2.5 text-left"
           >
             <span class="mt-0.5 shrink-0" style="color: var(--text-muted);">
-              <ChevronRight size={13} class="transition-transform {open ? 'rotate-90' : ''}" />
+              <ChevronRight size={13} class="transition-transform duration-150 {open ? 'rotate-90' : ''}" />
             </span>
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-1.5">
@@ -279,10 +292,9 @@
             </div>
           </button>
 
-          {#if open}
+          <CollapsiblePanel {open}>
             <div
-              transition:collapseReveal|local
-              class="flex flex-col gap-1 border-t px-3 py-2 font-mono text-[11px] break-all whitespace-pre-wrap"
+              class="flex flex-col gap-1 border-t px-3 py-2.5 font-mono text-[11px] break-all whitespace-pre-wrap"
               style="border-color: var(--border); color: var(--text-muted); background-color: var(--surface-subtle);"
             >
               {#if entry.failedUrl}
@@ -310,9 +322,21 @@
                 <div>{t.diagNoAdditionalDetail}</div>
               {/if}
             </div>
-          {/if}
+          </CollapsiblePanel>
         </div>
       {/each}
+
+      {#if logs.length > visibleCount}
+        <button
+          type="button"
+          onclick={() => {
+            visibleCount += 25;
+          }}
+          class="btn-secondary gpu-press h-9 w-full rounded-[12px] text-[12px]"
+        >
+          +{logs.length - visibleCount}
+        </button>
+      {/if}
     </div>
   {/if}
 </div>

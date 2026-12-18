@@ -12,9 +12,10 @@
   } from "lucide-svelte";
   import { flip } from "svelte/animate";
   import { api, formatAppError } from "../api";
-  import { collapseReveal, flipDuration, itemExit, popoverPop } from "../motion";
+  import { flipDuration, itemExit, popoverPop, pressable } from "../motion";
   import { settingsStore } from "../stores/settings.svelte";
   import { toasts } from "../stores/toast.svelte";
+  import CollapsiblePanel from "./CollapsiblePanel.svelte";
   import ToggleSwitch from "./ToggleSwitch.svelte";
   import type {
     DomainProxyRule,
@@ -145,32 +146,34 @@
   }
 </script>
 
-<section class="settings-card">
+<section class="settings-card card-surface">
   <div class="flex flex-wrap items-center justify-between gap-2">
-    <h2 class="section-title flex min-w-0 flex-1 items-center gap-2 whitespace-nowrap">
+    <h2 class="section-title flex min-w-0 items-center gap-2">
       <Globe size={15} class="shrink-0" />
-      <span class="whitespace-nowrap">{t.proxySection}</span>
+      <span>{t.proxySection}</span>
     </h2>
 
     <div class="flex shrink-0 flex-nowrap gap-1.5 whitespace-nowrap">
       <button
         type="button"
+        use:pressable
         onclick={() => {
           testResult = null;
           patch((d) => (d.proxy.enabled = false));
         }}
-        class="pill gpu-press"
+        class="pill press-spring"
         class:pill-active={!proxy.enabled}
       >
         {t.proxyDirect}
       </button>
       <button
         type="button"
+        use:pressable
         onclick={() => {
           testResult = null;
           patch((d) => (d.proxy.enabled = true));
         }}
-        class="pill gpu-press"
+        class="pill press-spring"
         class:pill-active={proxy.enabled}
       >
         {t.proxyEnabled}
@@ -178,9 +181,8 @@
     </div>
   </div>
 
-  {#if proxy.enabled || hasForceProxyRule}
+  <CollapsiblePanel open={proxy.enabled || hasForceProxyRule}>
     <div
-      transition:collapseReveal|local
       class="flex flex-col gap-3 rounded-xl border p-3.5"
       style="border-color: var(--border); background-color: var(--surface-subtle);"
     >
@@ -311,9 +313,10 @@
           />
           <button
             type="button"
+            use:pressable
             onclick={runConnectionTest}
             disabled={testing || !proxy.defaultProxy.host.trim()}
-            class="btn-primary gpu-press h-9 shrink-0 whitespace-nowrap rounded-[10px] px-3 text-[12px] disabled:opacity-45"
+            class="btn-primary press-spring h-9 shrink-0 whitespace-nowrap rounded-[10px] px-3 text-[12px] disabled:opacity-45"
           >
             <Activity size={13} class={testing ? "animate-pulse" : ""} />
             <span>{testing ? t.proxyTesting : t.proxyTestBtn}</span>
@@ -322,7 +325,6 @@
 
         {#if testResult}
           <div
-            transition:collapseReveal|local
             class="inset-field flex items-start gap-2 px-3 py-2 text-[12px] font-medium"
             style="color: {testResult.ok ? 'var(--text)' : 'var(--red-text)'};"
           >
@@ -337,7 +339,7 @@
         {/if}
       </div>
     </div>
-  {/if}
+  </CollapsiblePanel>
 
   <!-- Per-Domain Rules -->
   <div class="flex flex-col gap-2.5 border-t pt-3" style="border-color: var(--border);">
@@ -372,13 +374,14 @@
 
             <button
               type="button"
+              use:pressable
               onclick={() => removeDomainRule(rule.domain)}
-              class="gpu-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold"
+              class="press-spring inline-flex h-8 w-8 items-center justify-center rounded-lg"
               style="color: var(--red-text);"
               aria-label={t.proxyRemoveRule}
+              title={t.proxyRemoveRule}
             >
-              <Trash2 size={12} />
-              <span>{t.proxyRemoveRule}</span>
+              <Trash2 size={13} />
             </button>
           </div>
         {/each}
@@ -401,9 +404,10 @@
         </select>
         <button
           type="button"
+          use:pressable
           onclick={addDomainRule}
           disabled={!newDomain.trim()}
-          class="gpu-press inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-medium disabled:opacity-45"
+          class="press-spring inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap disabled:opacity-45"
           style="border-color: var(--border); background-color: var(--surface-subtle);"
         >
           <Plus size={13} />
@@ -411,9 +415,8 @@
         </button>
       </div>
 
-      {#if newAction === "custom_proxy"}
+      <CollapsiblePanel open={newAction === "custom_proxy"}>
         <div
-          transition:collapseReveal|local
           class="grid grid-cols-1 gap-2 rounded-lg border p-2.5 sm:grid-cols-12"
           style="border-color: var(--border); background-color: var(--surface-subtle);"
         >
@@ -449,7 +452,7 @@
             class="field sm:col-span-6"
           />
         </div>
-      {/if}
+      </CollapsiblePanel>
     </div>
   </div>
 </section>
@@ -460,9 +463,6 @@
     flex-direction: column;
     gap: 0.85rem;
     padding: 1rem 1.15rem;
-    border-radius: 1rem;
-    border: 1px solid var(--border);
-    background-color: var(--surface);
   }
 
   .section-title {

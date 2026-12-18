@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { ExternalLink, Globe } from "lucide-svelte";
+  import { Check, Compass, ExternalLink, Globe, Trash2, X } from "lucide-svelte";
   import { onMount } from "svelte";
   import { api, formatAppError, imgProxyUrl } from "../lib/api";
   import EmptyStateCard from "../lib/components/EmptyStateCard.svelte";
   import LatticeLoader from "../lib/components/LatticeLoader.svelte";
   import SortBar from "../lib/components/SortBar.svelte";
-  import { pressable } from "../lib/motion";
+  import { popoverPop, pressable } from "../lib/motion";
   import { libraryCache } from "../lib/stores/libraryCache.svelte";
   import { router } from "../lib/stores/router.svelte";
   import { settingsStore } from "../lib/stores/settings.svelte";
@@ -21,6 +21,8 @@
   let sortField = $state<LibrarySortField>("added");
   let sortDir = $state<SortDirection>("desc");
   let failedIcons = $state<Record<number, boolean>>({});
+  let confirmDeleteId = $state<number | null>(null);
+  let deletingId = $state<number | null>(null);
 
   const t = $derived(settingsStore.t);
   const rawSources = $derived(libraryCache.sourcesByScope["main_only"] ?? []);
@@ -55,11 +57,32 @@
     }
   }
 
+  let lastRefreshSeq = -1;
+
   onMount(() => {
+    lastRefreshSeq = router.transitionSeq;
     if (initialQuery) {
       urlValue = initialQuery;
     }
     void loadSources(!libraryCache.sourcesLoaded["main_only"]);
+  });
+
+  $effect(() => {
+    const q = initialQuery;
+    if (router.current.name === "sources" && q) {
+      urlValue = q;
+    }
+  });
+
+  $effect(() => {
+    const seq = router.transitionSeq;
+    const isSources = router.current.name === "sources";
+    const loaded = Boolean(libraryCache.sourcesLoaded["main_only"]);
+    if (!isSources) return;
+    if (seq !== lastRefreshSeq || !loaded) {
+      lastRefreshSeq = seq;
+      void loadSources(!loaded);
+    }
   });
 
   async function handleSubmit(e: SubmitEvent) {
@@ -75,19 +98,11 @@
     try {
       const targetUrl = classified.url;
       if (isLikelyDirectContentUrl(targetUrl)) {
-        const res = await api.resolveUrl(targetUrl);
+        const res = await api.importMangaFromUrl(targetUrl);
         urlValue = "";
         libraryCache.invalidateSources();
-        if (res.kind === "catalog" && res.catalog) {
-          router.goBrowse(res.catalog.url, res.catalog, false, res.catalog.sourceId ?? undefined);
-        } else if (res.manga) {
-          libraryCache.setMangaDetail(res.manga);
-          if (res.startAt) {
-            router.goReader(res.manga.id, res.startAt.url);
-          } else {
-            router.goManga(res.manga.id);
-          }
-        }
+        libraryCache.setMangaDetail(res.manga);
+        router.goManga(res.manga.id);
       } else {
         const added = await api.addSavedSource(targetUrl, undefined, "force_main");
         urlValue = "";
@@ -102,13 +117,8 @@
     }
   }
 
-  async function openSource(src: SavedSourceView) {
-    try {
-      const catalog = await api.browseSavedSource(src.id);
-      router.goBrowse(catalog.url, catalog, false, src.id);
-    } catch {
-      router.goBrowse(src.baseUrl, undefined, false, src.id);
-    }
+  function openSource(src: SavedSourceView) {
+    router.goBrowse(src.baseUrl, undefined, false, src.id);
   }
 
   async function openExternal(src: SavedSourceView) {
@@ -117,13 +127,29 @@
     } catch {
     }
   }
+
+  async function removeSource(src: SavedSourceView) {
+    if (deletingId !== null) return;
+    deletingId = src.id;
+    try {
+      await api.deleteSavedSource(src.id);
+      confirmDeleteId = null;
+      libraryCache.invalidateSources();
+      await loadSources(false);
+      toasts.push(t.sourcesDeletedToast, "info", 2200);
+    } catch (err) {
+      toasts.push(formatAppError(err, settingsStore.value.language).detail, "error", 3600);
+    } finally {
+      deletingId = null;
+    }
+  }
 </script>
 
 <div
   class="flex flex-col gap-3.5 pt-1"
   style="padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right));"
 >
-  <h1 class="page-title uppercase">SOURCE</h1>
+  <h1 class="page-title">{t.navSources}</h1>
 
   <form onsubmit={handleSubmit} class="url-input-surface flex h-[44px] items-center gap-2 px-3.5">
     <input
@@ -156,7 +182,7 @@
       {/each}
     </div>
   {:else if sources.length === 0}
-    <EmptyStateCard message="No source yet." />
+    <EmptyStateCard message="No sources yet." />
   {:else}
     <SortBar
       variant="colon"
@@ -178,13 +204,8 @@
         {#if idx > 0}
           <div class="ml-[64px] mr-4 h-px" style="background-color: var(--divider);"></div>
         {/if}
-        <div class="flex min-h-[62px] items-center gap-3 px-4 py-2.5">
-          <button
-            type="button"
-            use:pressable
-            onclick={() => void openSource(src)}
-            class="press-spring flex min-w-0 flex-1 items-center gap-3 text-left"
-          >
+        <div class="flex flex-col gap-2.5 px-4 py-3">
+          <div class="flex items-center gap-3">
             <span class="icon-tile">
               {#if src.iconToken && !failedIcons[src.id]}
                 <img
@@ -209,18 +230,79 @@
                 URL: {src.baseUrl}
               </div>
             </div>
-          </button>
+          </div>
 
-          <button
-            type="button"
-            use:pressable
-            onclick={() => void openExternal(src)}
-            aria-label={src.displayName}
-            class="press-spring flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
-            style="color: var(--text-muted);"
-          >
-            <ExternalLink size={16} strokeWidth={1.9} />
-          </button>
+          <div class="flex items-center gap-2">
+            {#if confirmDeleteId === src.id}
+              <div in:popoverPop|local={{ duration: 140, y: 0 }} class="flex min-w-0 flex-1 items-center gap-2">
+                <button
+                  type="button"
+                  use:pressable
+                  disabled={deletingId === src.id}
+                  onclick={() => void removeSource(src)}
+                  aria-label={`${t.sourcesDeleteBtn}: ${src.displayName}`}
+                  class="btn-destructive-text press-spring inline-flex min-h-[36px] min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[12px] px-3 text-[12px] disabled:opacity-50"
+                >
+                  {#if deletingId === src.id}
+                    <LatticeLoader size="xs" tone="inherit" inline />
+                  {:else}
+                    <Check size={14} strokeWidth={2} class="shrink-0" />
+                  {/if}
+                  <span class="truncate">{t.sourcesDeleteBtn}</span>
+                </button>
+
+                <button
+                  type="button"
+                  use:pressable
+                  disabled={deletingId === src.id}
+                  onclick={() => {
+                    confirmDeleteId = null;
+                  }}
+                  aria-label={t.cancel}
+                  class="btn-secondary press-spring inline-flex min-h-[36px] shrink-0 items-center justify-center gap-1.5 rounded-[12px] px-3 text-[12px] disabled:opacity-50"
+                  style="color: var(--text-muted);"
+                >
+                  <X size={14} strokeWidth={2} class="shrink-0" />
+                  <span class="truncate">{t.cancel}</span>
+                </button>
+              </div>
+            {:else}
+              <button
+                type="button"
+                use:pressable
+                onclick={() => openSource(src)}
+                aria-label={`${t.sourcesBrowseBtn}: ${src.displayName}`}
+                class="btn-secondary press-spring inline-flex min-h-[36px] min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[12px] px-3 text-[12px]"
+              >
+                <Compass size={14} strokeWidth={2} class="shrink-0" />
+                <span class="truncate">{t.sourcesBrowseBtn}</span>
+              </button>
+
+              <button
+                type="button"
+                use:pressable
+                onclick={() => void openExternal(src)}
+                aria-label={`${t.openInBrowserBtn}: ${src.displayName}`}
+                class="btn-secondary press-spring inline-flex min-h-[36px] max-w-[55%] shrink-0 items-center justify-center gap-1.5 rounded-[12px] px-3 text-[12px]"
+                style="color: var(--text-muted);"
+              >
+                <ExternalLink size={14} strokeWidth={1.9} class="shrink-0" />
+                <span class="truncate">{t.openInBrowserBtn}</span>
+              </button>
+
+              <button
+                type="button"
+                use:pressable
+                onclick={() => {
+                  confirmDeleteId = src.id;
+                }}
+                aria-label={`${t.sourcesDeleteBtn}: ${src.displayName}`}
+                class="btn-destructive-text press-spring inline-flex h-[36px] w-[36px] shrink-0 items-center justify-center rounded-[12px]"
+              >
+                <Trash2 size={14} strokeWidth={1.9} class="shrink-0" />
+              </button>
+            {/if}
+          </div>
         </div>
       {/each}
     </div>

@@ -2,6 +2,8 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getDict } from "./i18n";
 import type {
+  ImportMangaResult,
+  MangaDownloadProgressEvent,
   AppError,
   AppReleaseInfo,
   BackupBlockSelection,
@@ -53,6 +55,7 @@ import type {
   NotificationPermissionInfo,
   OrientationLockMode,
   OrientationLockReply,
+  PickedBackgroundPreview,
   ProxyEndpoint,
   ProxyTestResult,
   ReaderModeOverride,
@@ -432,39 +435,23 @@ export function formatExtensionError(err: unknown, lang: Language = "en"): Forma
 }
 
 export const api = {
-  resolveUrl: (url: string, requestId?: number | null) =>
-    invoke<ResolveResponse>("resolve_url", { url, requestId: requestId ?? null }),
-  cancelResolveUrl: (requestId?: number | null) =>
-    invoke<void>("cancel_resolve_url", { requestId: requestId ?? null }),
-  lookupMangaByUrl: (url: string) =>
-    invoke<LocalMangaLookup | null>("lookup_manga_by_url", { url }),
+  importMangaFromUrl: (url: string) =>
+    invoke<ImportMangaResult>("import_manga_from_url", { url }),
+  cancelMangaDownload: (mangaId: number) =>
+    invoke<void>("cancel_manga_download", { mangaId }),
+  resumeMangaDownload: (mangaId: number) =>
+    invoke<void>("resume_manga_download", { mangaId }),
+  retryChapterDownload: (mangaId: number, chapterUrl: string) =>
+    invoke<MangaView>("retry_chapter_download", { mangaId, chapterUrl }),
+  getDownloadStatus: (mangaId: number) =>
+    invoke<MangaDownloadProgressEvent>("get_download_status", { mangaId }),
+  getOfflineChapter: (mangaId: number, chapterUrl: string) =>
+    invoke<ChapterView>("get_offline_chapter", { mangaId, chapterUrl }),
+  findLibraryMangaByUrl: (url: string) =>
+    invoke<MangaView | null>("find_library_manga_by_url", { url }),
   getManga: (id: number) => invoke<MangaView>("get_manga", { id }),
-  refreshManga: (id: number) => invoke<MangaView>("refresh_manga", { id }),
   openManualVerification: (url: string) =>
     invoke<void>("open_manual_verification", { url }),
-  getChapter: (url: string, mangaId?: number | null, priority?: ChapterLoadPriority) =>
-    invoke<ChapterView>("get_chapter", { url, mangaId: mangaId ?? null, priority: priority ?? "primary" }),
-  getChapterStream: (
-    url: string,
-    mangaId?: number | null,
-    onEvent?: (ev: ChapterLoadEvent) => void,
-    priority?: ChapterLoadPriority,
-    requestId?: number | null
-  ) => {
-    const channel = new Channel<ChapterLoadEvent>();
-    if (onEvent) {
-      channel.onmessage = onEvent;
-    }
-    return invoke<ChapterView>("get_chapter_stream", {
-      url,
-      mangaId: mangaId ?? null,
-      priority: priority ?? "primary",
-      requestId: requestId ?? null,
-      onEvent: channel,
-    });
-  },
-  cancelChapterFetch: (requestId?: number | null) =>
-    invoke<void>("cancel_chapter_fetch", { requestId: requestId ?? null }),
   saveProgress: (
     mangaId: number,
     chapterUrl: string,
@@ -588,6 +575,15 @@ export const api = {
     invoke<CacheInfo>("purge_manga_page_cache", { mangaId }),
   purgeAllPageCache: () => invoke<CacheInfo>("purge_all_page_cache"),
   clearImageCache: () => invoke<CacheInfo>("clear_image_cache"),
+  renderQrSvg: (url: string) => invoke<string>("render_qr_svg", { url }),
+  /** QR as a `data:image/png;base64,...` URL. `ecLevel`: L | M | Q | H. */
+  qrPngBase64: (url: string, size?: number, ecLevel?: "L" | "M" | "Q" | "H") =>
+    invoke<string>("qr_png_base64", { url, size, ecLevel }),
+  /** Saves the QR PNG to the app cache and returns its file path. */
+  qrPngSave: (url: string, size?: number, ecLevel?: "L" | "M" | "Q" | "H") =>
+    invoke<string>("qr_png_save", { url, size, ecLevel }),
+  saveFlexcardImage: (pngBase64: string, title: string) =>
+    invoke<SavedImageOutcome>("save_flexcard_image", { pngBase64, title }),
 
   listSavedSources: (filter: VisibilityFilter = "main_only") =>
     invoke<SavedSourceView[]>("list_saved_sources", { filter }),
@@ -859,13 +855,6 @@ export const api = {
   takePendingReadingNotificationAction: () =>
     invoke<ReadingNotificationDeepLink | null>("take_pending_reading_notification_action"),
 
-  forgetLearnedData: (sourceId?: string | null) =>
-    invoke<number>("forget_learned_data", { sourceId: sourceId ?? null }),
-  exportFailureReports: () =>
-    invoke<{ warning: string; count: number; reports: unknown[] }>("export_failure_reports"),
-  forgetFailureReports: () => invoke<number>("forget_failure_reports"),
-  openRecoveryForReport: (reportId: string) =>
-    invoke<void>("open_recovery_for_report", { reportId }),
   listSourceFallbacks: (sourceKey?: string | null) =>
     invoke<Array<{ sourceKey: string; fallbackSourceKey: string; createdAt: number }>>(
       "list_source_fallbacks",
@@ -890,6 +879,18 @@ export const api = {
     invoke<void>("confirm_mirror_suggestion", { sourceA, sourceB }),
   dismissMirrorSuggestion: (sourceA: string, sourceB: string) =>
     invoke<void>("dismiss_mirror_suggestion", { sourceA, sourceB }),
+
+  pickCustomBackground: () => invoke<PickedBackgroundPreview>("pick_custom_background"),
+  commitCustomBackgroundVideo: (stagingName: string, mimeType: string) =>
+    invoke<Settings>("commit_custom_background_video", { stagingName, mimeType }),
+  commitCustomBackgroundImage: (stagingName: string, croppedBase64?: string | null) =>
+    invoke<Settings>("commit_custom_background_image", {
+      stagingName,
+      croppedBase64: croppedBase64 ?? null,
+    }),
+  discardStagedBackground: (stagingName?: string | null) =>
+    invoke<void>("discard_staged_background", { stagingName: stagingName ?? null }),
+  clearCustomBackground: () => invoke<Settings>("clear_custom_background"),
 
   onUpdatesFound: (cb: (found: FoundUpdate[]) => void): Promise<UnlistenFn> =>
     listen<FoundUpdate[]>("updates://found", (e) => cb(e.payload)),

@@ -569,8 +569,8 @@ fn chapter_progress_rank(
 
     // Fallback: extract chapter number from chapter name or URL path using mangacore heuristic.
     chapter_name
-        .and_then(mangacore::parse::chapters::extract_chapter_number)
-        .or_else(|| mangacore::parse::chapters::extract_chapter_number(chapter_url))
+        .and_then(mangacore::extract_chapter_number)
+        .or_else(|| mangacore::extract_chapter_number(chapter_url))
         .map(|n| (f64::from(n), 0))
 }
 

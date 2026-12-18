@@ -4,7 +4,7 @@ import {
   DEFAULT_LIGHT_ACCENT,
   normalizeHexColor,
 } from "./themeAccent";
-import type { Settings, Theme } from "./types";
+import type { OneHandedMode, Settings, Theme } from "./types";
 
 const BOOT_APPEARANCE_KEY = "rtmaga.boot.appearance.v1";
 
@@ -13,6 +13,7 @@ interface BootAppearanceCache {
   lightAccent: string;
   darkAccent: string;
   reduceMotion: boolean;
+  oneHandedMode: OneHandedMode;
 }
 
 function resolveSystemTheme(mode: Theme): "light" | "dark" {
@@ -34,11 +35,16 @@ function readBootCache(): BootAppearanceCache | null {
       parsed.themeMode === "light" || parsed.themeMode === "dark" || parsed.themeMode === "system"
         ? parsed.themeMode
         : "system";
+    const oneHandedMode: OneHandedMode =
+      parsed.oneHandedMode === "left" || parsed.oneHandedMode === "right"
+        ? parsed.oneHandedMode
+        : "default";
     return {
       themeMode,
       lightAccent: normalizeHexColor(parsed.lightAccent, DEFAULT_LIGHT_ACCENT),
       darkAccent: normalizeHexColor(parsed.darkAccent, DEFAULT_DARK_ACCENT),
       reduceMotion: Boolean(parsed.reduceMotion),
+      oneHandedMode,
     };
   } catch {
     return null;
@@ -52,6 +58,7 @@ export function hydrateBootAppearance(): void {
   const resolved = resolveSystemTheme(themeMode);
   const root = document.documentElement;
   root.setAttribute("data-theme", resolved);
+  root.setAttribute("data-one-handed", cached?.oneHandedMode ?? "default");
   root.style.removeProperty("--accent");
   root.style.removeProperty("--accent-hover");
   root.style.removeProperty("--accent-soft");
@@ -67,6 +74,7 @@ export function saveBootAppearance(settings: Settings): void {
       lightAccent: normalizeHexColor(settings.ui?.lightAccent, DEFAULT_LIGHT_ACCENT),
       darkAccent: normalizeHexColor(settings.ui?.darkAccent, DEFAULT_DARK_ACCENT),
       reduceMotion: Boolean(settings.accessibility?.reduceMotion),
+      oneHandedMode: settings.accessibility?.oneHandedMode ?? "default",
     };
     window.localStorage?.setItem(BOOT_APPEARANCE_KEY, JSON.stringify(payload));
   } catch {

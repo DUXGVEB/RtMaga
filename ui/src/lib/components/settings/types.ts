@@ -9,7 +9,7 @@ export type SettingsTabKey =
   | "storage"
   | "system";
 
-export type StorageSubTab = "source" | "manga" | "hidden";
+export type StorageSubTab = "source" | "manga";
 
 export type SettingsExpandKey =
   | "accent"

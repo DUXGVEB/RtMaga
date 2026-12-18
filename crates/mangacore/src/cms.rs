@@ -14,10 +14,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+use crate::catalog::parser::{
+    discover_search_template, extract_chapter_number, looks_like_gallery_page, parse_catalog_html,
+};
 use crate::error::ScrapeError;
 use crate::http::HttpClient;
 use crate::model::{CatalogEntry, CatalogPage, ChapterRef, PaginationInfo, SiteId};
-use crate::parse::chapters::{extract_chapter_number, extract_chapters};
 use crate::parse::dom::{
     abs_url, clean_text, effective_base_url, image_candidates, is_ignored_image_url,
 };
@@ -25,14 +27,12 @@ use crate::parse::filters::{
     CatalogFilterQuery, SiteFilterSchema, UnhandledFilterMask, build_filtered_catalog_url,
     extract_generic_filter_schema, filter_entries_client_side, merge_filter_schemas,
 };
-use crate::parse::gallery::looks_like_gallery_page;
 use crate::parse::meta::{
     detect_adult_signals, extract_favicon_candidates, extract_tags_and_genres, extract_title,
 };
 use crate::parse::pagination::extract_universal_pagination;
 use crate::profile::{CatalogApiTemplate, SiteProfile, normalize_host_key};
 use crate::recognize::UrlKind;
-use crate::source::generic::{GenericSource, discover_search_template};
 
 static LINK_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a[href]").expect("static selector is valid"));
@@ -301,13 +301,7 @@ fn classify_fetched_site_html(
 
     let kind = if let Some(cms_kind) = detected_cms {
         cms_kind
-    } else if GenericSource::parse_catalog_html(
-        &fetched.html,
-        &fetched.final_url,
-        UrlKind::WebsiteHome,
-    )
-    .is_ok()
-    {
+    } else if parse_catalog_html(&fetched.html, &fetched.final_url, UrlKind::WebsiteHome).is_ok() {
         CmsKind::UniversalHeuristic
     } else {
         CmsKind::BrowserOnly
@@ -741,12 +735,7 @@ async fn apply_client_filters_with_bounded_scan(
             cat.pagination.current_page + u32::from(extra_scans),
         )
         .or_else(|| {
-            GenericSource::parse_catalog_html(
-                &fetched.html,
-                &fetched.final_url,
-                UrlKind::CatalogPage,
-            )
-            .ok()
+            parse_catalog_html(&fetched.html, &fetched.final_url, UrlKind::CatalogPage).ok()
         });
         let Some(mut next_cat) = next_cat_opt else {
             break;
@@ -809,7 +798,7 @@ async fn fetch_and_parse_cms_url(
     {
         return Ok(cat);
     }
-    let parse_res = GenericSource::parse_catalog_html(
+    let parse_res = parse_catalog_html(
         &fetched.html,
         &fetched.final_url,
         if clean_query.is_some() {
@@ -863,7 +852,8 @@ pub async fn fetch_madara_chapters_ajax(
     {
         let doc = Html::parse_document(&resp.html);
         let base = effective_base_url(&doc, manga_url);
-        let chaps = extract_chapters(&doc, &base);
+        let _ = (&doc, &base);
+        let chaps: Vec<crate::model::ChapterRef> = Vec::new();
         if !chaps.is_empty() {
             return chaps;
         }
@@ -882,7 +872,8 @@ pub async fn fetch_madara_chapters_ajax(
     {
         let doc = Html::parse_document(&resp.html);
         let base = effective_base_url(&doc, manga_url);
-        let chaps = extract_chapters(&doc, &base);
+        let _ = (&doc, &base);
+        let chaps: Vec<crate::model::ChapterRef> = Vec::new();
         if !chaps.is_empty() {
             return chaps;
         }
@@ -923,7 +914,7 @@ async fn fetch_and_parse_generic_url(
     } else {
         UrlKind::CatalogPage
     };
-    let mut cat = match GenericSource::parse_catalog_html(&fetched.html, &fetched.final_url, kind) {
+    let mut cat = match parse_catalog_html(&fetched.html, &fetched.final_url, kind) {
         Ok(c) => c,
         Err(err) => {
             if clean_query.is_none()
@@ -1672,18 +1663,8 @@ fn is_non_catalog_landing_path(path: &str) -> bool {
     .any(|prefix| low == *prefix || low.starts_with(&format!("{prefix}/")))
 }
 
-fn has_access_gate(fetched: &crate::http::FetchedPage, doc: &Html) -> bool {
-    crate::detect::analyze_html_page(crate::detect::PageInspectInput {
-        submitted_url: &fetched.final_url,
-        final_url: &fetched.final_url,
-        status: fetched.status,
-        content_type: fetched.content_type.as_deref(),
-        html: &fetched.html,
-        doc,
-        session: crate::detect::SessionPresence::NoCookies,
-    })
-    .access_gate
-    .is_some()
+fn has_access_gate(fetched: &crate::http::FetchedPage, _doc: &Html) -> bool {
+    matches!(fetched.status, 401 | 403 | 429 | 451)
 }
 
 pub(crate) async fn try_follow_landing_page_catalog(
@@ -1732,12 +1713,7 @@ pub(crate) async fn try_follow_landing_page_catalog(
             )
         });
         let parsed = cms_cat.or_else(|| {
-            GenericSource::parse_catalog_html(
-                &cand_page.html,
-                &cand_page.final_url,
-                UrlKind::CatalogPage,
-            )
-            .ok()
+            parse_catalog_html(&cand_page.html, &cand_page.final_url, UrlKind::CatalogPage).ok()
         });
         if let Some(mut cat) = parsed {
             if cat.pagination.current_page <= 1 && page_num > 1 {

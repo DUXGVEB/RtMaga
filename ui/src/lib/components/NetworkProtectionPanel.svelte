@@ -13,10 +13,11 @@
   import { onMount } from "svelte";
   import { api } from "../api";
   import { localizeDohProfileLabel } from "../i18n";
-  import { collapseReveal, popoverPop } from "../motion";
+  import { popoverPop, pressable, springSegmentedPill } from "../motion";
   import { settingsStore } from "../stores/settings.svelte";
   import { toasts } from "../stores/toast.svelte";
   import type { DohTestResult, NetworkProviderInfo, NetworkServiceType } from "../types";
+  import CollapsiblePanel from "./CollapsiblePanel.svelte";
   import ProxySettingsPanel from "./ProxySettingsPanel.svelte";
   import ToggleSwitch from "./ToggleSwitch.svelte";
 
@@ -117,55 +118,66 @@
   }
 </script>
 
-<section class="net-card">
-  <div class="flex flex-wrap items-start justify-between gap-3">
-    <div class="flex items-start gap-2.5">
+<section class="net-card card-surface">
+  <div class="flex items-center justify-between gap-2">
+    <div class="flex min-w-0 items-center gap-2.5">
       <div class="icon-tile">
         <Shield size={16} />
       </div>
-      <div>
-        <h2 class="text-sm font-semibold">{t.netProtectionSection}</h2>
-      </div>
+      <h2 class="truncate text-sm font-semibold">{t.netProtectionSection}</h2>
     </div>
 
-    <div class="flex flex-wrap items-center gap-1.5">
-      <button
-        type="button"
-        onclick={() => {
-          testResult = null;
-          settingsStore.update((d) => (d.doh.enabled = false));
-        }}
-        class="net-pill gpu-press"
-        class:net-pill-active={!doh.enabled}
-      >
-        {t.netSystemDns}
-      </button>
-      <button
-        type="button"
-        onclick={() => {
-          testResult = null;
-          settingsStore.update((d) => (d.doh.enabled = true));
-        }}
-        class="net-pill gpu-press"
-        class:net-pill-active={doh.enabled}
-      >
-        {t.netEncryptedDnsOn}
-      </button>
-      <button
-        type="button"
-        onclick={resetNetworkSection}
-        disabled={resetting}
-        class="net-reset-btn gpu-press"
-        title={t.resetSectionBtn}
-        aria-label={t.resetSectionBtn}
-      >
-        <RotateCcw size={13} />
-      </button>
-    </div>
+    <button
+      type="button"
+      use:pressable
+      onclick={resetNetworkSection}
+      disabled={resetting}
+      class="net-reset-btn press-spring shrink-0"
+      title={t.resetSectionBtn}
+      aria-label={t.resetSectionBtn}
+    >
+      <RotateCcw size={13} />
+    </button>
   </div>
 
-  {#if doh.enabled}
-    <div transition:collapseReveal|local class="flex flex-col gap-3">
+  <div
+    use:springSegmentedPill={doh.enabled}
+    class="inset-field grid grid-cols-2 rounded-[12px] p-1"
+    role="radiogroup"
+    aria-label={t.netProtectionSection}
+  >
+    <button
+      type="button"
+      role="radio"
+      aria-checked={!doh.enabled}
+      use:pressable
+      onclick={() => {
+        testResult = null;
+        settingsStore.update((d) => (d.doh.enabled = false));
+      }}
+      class="seg-btn press-spring whitespace-nowrap"
+      class:seg-btn-active={!doh.enabled}
+    >
+      {t.netSystemDns}
+    </button>
+    <button
+      type="button"
+      role="radio"
+      aria-checked={doh.enabled}
+      use:pressable
+      onclick={() => {
+        testResult = null;
+        settingsStore.update((d) => (d.doh.enabled = true));
+      }}
+      class="seg-btn press-spring whitespace-nowrap"
+      class:seg-btn-active={doh.enabled}
+    >
+      {t.netEncryptedDnsOn}
+    </button>
+  </div>
+
+  <CollapsiblePanel open={doh.enabled}>
+    <div class="flex flex-col gap-3">
       <!-- Zero-Config Provider Catalog -->
       <div class="flex flex-col gap-2">
         <div class="text-xs font-medium">{t.netSelectProvider}</div>
@@ -174,8 +186,9 @@
             {@const active = doh.providerId === provider.id}
             <button
               type="button"
+              use:pressable
               onclick={() => selectProvider(provider)}
-              class="gpu-press flex flex-col gap-1 rounded-[14px] border p-3 text-left"
+              class="press-spring flex flex-col gap-1 rounded-[14px] border p-3 text-left"
               style={active
                 ? "border-color: var(--primary-fill); background-color: var(--primary-fill); color: var(--primary-fg);"
                 : "border-color: var(--border); background-color: var(--surface-inset); color: var(--text);"}
@@ -208,8 +221,9 @@
               {#each selectedProvider.profiles as profile (profile.id)}
                 <button
                   type="button"
+                  use:pressable
                   onclick={() => selectProfile(profile.id)}
-                  class="net-pill gpu-press"
+                  class="net-pill press-spring whitespace-nowrap"
                   class:net-pill-active={doh.profileId === profile.id}
                   title={settingsStore.value.language === "en" ? profile.description : localizeDohProfileLabel(selectedProvider.id, profile.id, profile.label, t)}
                 >
@@ -219,8 +233,8 @@
             </div>
           </div>
 
-          {#if selectedProvider.requiresAccountId}
-            <div transition:collapseReveal|local class="flex flex-col gap-1">
+          <CollapsiblePanel open={selectedProvider.requiresAccountId}>
+            <div class="flex flex-col gap-1">
               <label class="text-xs font-medium" for="doh-account-id">
                 {selectedProvider.id === "nextdns"
                   ? t.netNextDnsProfileIdLabel
@@ -242,7 +256,6 @@
               />
               {#if missingRequiredAccountId}
                 <div
-                  transition:collapseReveal|local
                   class="mt-1 flex items-center gap-1.5 text-[11px] font-medium"
                   style="color: var(--red-text);"
                 >
@@ -251,7 +264,7 @@
                 </div>
               {/if}
             </div>
-          {/if}
+          </CollapsiblePanel>
 
           <div class="flex items-center justify-between gap-2 text-xs">
             <div class="font-medium">{t.netSystemFallbackLabel}</div>
@@ -268,9 +281,10 @@
           <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
             <button
               type="button"
+              use:pressable
               onclick={runDohTest}
               disabled={testing || missingRequiredAccountId}
-              class="btn-secondary gpu-press h-9 rounded-[10px] px-3 text-[12px] disabled:opacity-45"
+              class="btn-secondary press-spring h-9 rounded-[10px] px-3 text-[12px] disabled:opacity-45"
             >
               {#if testing}
                 <Loader2 size={13} class="animate-spin" />
@@ -300,17 +314,18 @@
         </div>
       {/if}
     </div>
-  {/if}
+  </CollapsiblePanel>
 
   <!-- Local Tunnel Quick Preset + Collapsible Advanced Proxy -->
   <div
-    class="flex flex-wrap items-center justify-between gap-2 border-t pt-3"
+    class="one-handed-split-row flex flex-wrap items-center justify-between gap-2 border-t pt-3"
     style="border-color: var(--border);"
   >
     <button
       type="button"
+      use:pressable
       onclick={applyLocalWarpSocksPreset}
-      class="gpu-press inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium"
+      class="press-spring inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap"
       style="background-color: var(--surface-subtle); border-color: var(--border);"
       title={t.netLocalTunnelPresetDesc}
     >
@@ -320,11 +335,12 @@
 
     <button
       type="button"
+      use:pressable
       onclick={() => {
         showAdvancedProxy = !showAdvancedProxy;
       }}
       aria-expanded={showAdvancedProxy}
-      class="gpu-press inline-flex items-center gap-1 text-xs font-medium"
+      class="press-spring inline-flex items-center gap-1 text-xs font-medium whitespace-nowrap"
       style="color: var(--text-muted);"
     >
       <span>{t.netAdvancedProxyToggle}</span>
@@ -333,11 +349,9 @@
   </div>
 </section>
 
-{#if showAdvancedProxy}
-  <div transition:collapseReveal|local>
-    <ProxySettingsPanel />
-  </div>
-{/if}
+<CollapsiblePanel open={showAdvancedProxy}>
+  <ProxySettingsPanel />
+</CollapsiblePanel>
 
 <style>
   .net-card {
@@ -345,9 +359,25 @@
     flex-direction: column;
     gap: 12px;
     padding: 16px;
-    border-radius: 20px;
-    border: 1px solid var(--border);
-    background-color: var(--surface);
+  }
+
+  .seg-btn {
+    display: inline-flex;
+    min-height: 34px;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 10px;
+    border: none;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .seg-btn-active {
+    color: var(--primary-fg);
   }
 
   .net-pill {

@@ -228,86 +228,70 @@ const COVER_RAM_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 /// Maximum byte budget for the hot in-RAM active chapter page cache.
 const PAGE_RAM_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Bounded short-lived RAM cache for original full-resolution covers opened in the lightbox.
-const FULL_COVER_RAM_CACHE_MAX_BYTES: u64 = 12 * 1024 * 1024;
-const FULL_COVER_RAM_TTL: Duration = Duration::from_mins(5);
+/// Bounded short-lived RAM cache for original/upscaled covers opened in the lightbox.
+const FULL_COVER_RAM_CACHE_MAX_BYTES: u64 = 24 * 1024 * 1024;
+const FULL_COVER_RAM_TTL: Duration = Duration::from_mins(10);
 
 /// Run disk LRU eviction check once every N write-behind page writes to avoid SQLite stalls.
 const EVICT_WRITE_INTERVAL: u32 = 16;
 
-/// Target thumbnail dimensions and quality for persistent covers shown in lists/cards.
-const COVER_THUMB_MAX_W: u32 = 360;
-const COVER_THUMB_MAX_H: u32 = 540;
-const COVER_THUMB_SKIP_BYTES: usize = 45 * 1024;
-const COVER_THUMB_JPEG_QUALITY: u8 = 78;
-
-/// Downscales and re-encodes large cover images into lightweight JPEG thumbnails (~18–35 KB)
-/// off the async executor so list/grid views decode fast and occupy minimal RAM/disk.
-///
-/// Small icons, GIFs/SVGs, unsupported formats (e.g. AVIF), and payloads already smaller than
-/// [`COVER_THUMB_SKIP_BYTES`] are returned untouched.
-pub(crate) async fn compress_cover_thumbnail(bytes: Bytes, content_type: &str) -> (Bytes, String) {
-    let ct_owned = content_type.to_owned();
-    let ct_lower = content_type.to_ascii_lowercase();
-    if bytes.len() <= COVER_THUMB_SKIP_BYTES
-        || ct_lower == "image/gif"
-        || ct_lower == "image/svg+xml"
-        || ct_lower == "image/x-icon"
-        || ct_lower == "image/vnd.microsoft.icon"
+/// Computes the 360p preview (or returns original if `< 1080px` wide) off the async executor.
+async fn compute_cover_preview(
+    original: Bytes,
+    content_type: String,
+) -> (CachedImage, mangacore::cover_engine::CoverKind) {
+    let raw = original.clone();
+    let fallback_ct = content_type.clone();
+    match tokio::task::spawn_blocking(move || {
+        mangacore::cover_engine::make_preview(&raw, &content_type)
+    })
+    .await
     {
-        return (bytes, ct_owned);
-    }
-
-    let raw = bytes.clone();
-    let fallback_ct = ct_owned.clone();
-    match tokio::task::spawn_blocking(move || compress_cover_thumbnail_sync(&raw, &ct_owned)).await
-    {
-        Ok(Some((compressed, mime))) => (Bytes::from(compressed), mime),
-        _ => (bytes, fallback_ct),
+        Ok(Ok(out)) => (
+            CachedImage {
+                bytes: Bytes::from(out.bytes),
+                content_type: out.content_type,
+            },
+            out.kind,
+        ),
+        _ => (
+            CachedImage {
+                bytes: original,
+                content_type: fallback_ct,
+            },
+            mangacore::cover_engine::CoverKind::Original,
+        ),
     }
 }
 
-fn compress_cover_thumbnail_sync(raw: &[u8], content_type: &str) -> Option<(Vec<u8>, String)> {
-    let img = image::load_from_memory(raw).ok()?;
-    let (w, h) = (img.width(), img.height());
-    if content_type.eq_ignore_ascii_case("image/webp") && w <= COVER_THUMB_MAX_W {
-        return None;
-    }
-    if w <= 128 && h <= 128 {
-        return None;
-    }
-    if img.color().has_alpha()
-        && w <= COVER_THUMB_MAX_W
-        && h <= COVER_THUMB_MAX_H
-        && raw.len() <= 90 * 1024
+/// Computes the tap-to-view cover (original if `>= 1080px`, or 1080p upscale if `< 1080px`).
+pub(crate) async fn compute_cover_on_tap(
+    original: Bytes,
+    content_type: String,
+) -> (CachedImage, bool) {
+    let raw = original.clone();
+    let fallback_ct = content_type.clone();
+    match tokio::task::spawn_blocking(move || mangacore::cover_engine::on_tap(&raw, &content_type))
+        .await
     {
-        return None;
+        Ok(Ok(out)) => {
+            let is_upscaled = out.kind == mangacore::cover_engine::CoverKind::Compressed;
+            (
+                CachedImage {
+                    bytes: Bytes::from(out.bytes),
+                    content_type: out.content_type,
+                },
+                is_upscaled,
+            )
+        }
+        _ => (
+            CachedImage {
+                bytes: original,
+                content_type: fallback_ct,
+            },
+            false,
+        ),
     }
-    let resized = if w > COVER_THUMB_MAX_W || h > COVER_THUMB_MAX_H {
-        img.resize(
-            COVER_THUMB_MAX_W,
-            COVER_THUMB_MAX_H,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        img
-    };
-    let rgb = resized.to_rgb8();
-    let mut out = Vec::with_capacity(raw.len().min(48 * 1024));
-    let mut encoder =
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, COVER_THUMB_JPEG_QUALITY);
-    encoder
-        .encode(
-            rgb.as_raw(),
-            rgb.width(),
-            rgb.height(),
-            image::ExtendedColorType::Rgb8,
-        )
-        .ok()?;
-    if out.is_empty() || out.len() >= raw.len() {
-        return None;
-    }
-    Some((out, "image/jpeg".to_owned()))
 }
 
 struct EvictRunningGuard {
@@ -580,12 +564,10 @@ impl ImageCache {
             .await
             && !fetched.bytes.is_empty()
         {
-            let (thumb_bytes, thumb_ct) =
-                compress_cover_thumbnail(fetched.bytes, &fetched.content_type).await;
             self.put_cover(
                 &key,
-                &thumb_bytes,
-                &thumb_ct,
+                &fetched.bytes,
+                &fetched.content_type,
                 CacheEntryMeta {
                     site,
                     manga_id,
@@ -653,7 +635,11 @@ impl ImageCache {
             return Some(hit);
         }
 
-        let resolved_key = if let Some(data) = self.read_or_migrate_cover_file(key).await {
+        let resolved_key = if let Some(preview_data) = self.read_cover_preview_file(key).await {
+            return self
+                .finish_cover_preview_hit(key, preview_data, &meta)
+                .await;
+        } else if let Some(data) = self.read_or_migrate_cover_file(key).await {
             (key.to_owned(), data)
         } else if let Some(series_id) = meta.manga_id
             && let Some(mapped_key) = self
@@ -661,8 +647,13 @@ impl ImageCache {
                 .get(&series_id)
                 .map(|e| e.value().clone())
             && mapped_key != key
-            && let Some(data) = self.read_or_migrate_cover_file(&mapped_key).await
         {
+            if let Some(preview_data) = self.read_cover_preview_file(&mapped_key).await {
+                return self
+                    .finish_cover_preview_hit(&mapped_key, preview_data, &meta)
+                    .await;
+            }
+            let data = self.read_or_migrate_cover_file(&mapped_key).await?;
             (mapped_key, data)
         } else {
             return None;
@@ -675,6 +666,8 @@ impl ImageCache {
         let Some(canonical_ct) = validate_cached_image_payload(&data, declared_ct) else {
             self.index_mem.remove(&effective_key);
             let _ = tokio::fs::remove_file(self.cover_file_path(&effective_key)).await;
+            let _ = tokio::fs::remove_file(self.cover_preview_file_path(&effective_key)).await;
+            let _ = tokio::fs::remove_file(self.cover_tap_file_path(&effective_key)).await;
             let _ = sqlx::query("DELETE FROM image_cache WHERE key = ?")
                 .bind(&effective_key)
                 .execute(self.db.pool())
@@ -686,74 +679,157 @@ impl ImageCache {
                 .insert(series_id, effective_key.clone());
         }
         let now = now_unix_secs();
+        let (preview, kind) =
+            compute_cover_preview(Bytes::from(data.clone()), canonical_ct.clone()).await;
+        if kind == mangacore::cover_engine::CoverKind::Compressed {
+            let _ = write_file_atomically(
+                &self.cover_preview_file_path(&effective_key),
+                &preview.bytes,
+            )
+            .await;
+        }
+        self.cover_ram
+            .insert(effective_key.clone(), preview.clone())
+            .await;
 
         if let Some(mut entry) = existing_entry {
-            let cached = CachedImage {
-                bytes: Bytes::from(data),
-                content_type: canonical_ct,
-            };
-            self.cover_ram
-                .insert(effective_key.clone(), cached.clone())
-                .await;
             self.update_entry_meta_on_hit(&effective_key, &mut entry, &meta)
                 .await;
-            return Some(cached);
+            return Some(preview);
         }
 
         // Disk-hit recovery: file exists in persistent `<data_dir>/covers/` without an index row.
         let size = i64::try_from(data.len()).unwrap_or(i64::MAX);
-        let cached = CachedImage {
-            bytes: Bytes::from(data),
-            content_type: canonical_ct.clone(),
-        };
-        self.cover_ram
-            .insert(effective_key.clone(), cached.clone())
-            .await;
         self.upsert_index_row(&effective_key, &canonical_ct, size, now, &meta)
             .await;
 
+        Some(preview)
+    }
+
+    async fn finish_cover_preview_hit(
+        &self,
+        effective_key: &str,
+        preview_data: Vec<u8>,
+        meta: &CacheEntryMeta<'_>,
+    ) -> Option<CachedImage> {
+        let Some(canonical_ct) = validate_cached_image_payload(&preview_data, "image/jpeg") else {
+            let _ = tokio::fs::remove_file(self.cover_preview_file_path(effective_key)).await;
+            return None;
+        };
+        if let Some(series_id) = meta.manga_id {
+            self.cover_series_index
+                .insert(series_id, effective_key.to_owned());
+        }
+        let cached = CachedImage {
+            bytes: Bytes::from(preview_data),
+            content_type: canonical_ct,
+        };
+        self.cover_ram
+            .insert(effective_key.to_owned(), cached.clone())
+            .await;
+        if let Some(mut entry) = self.load_or_fetch_index_entry(effective_key).await {
+            self.update_entry_meta_on_hit(effective_key, &mut entry, meta)
+                .await;
+        }
         Some(cached)
     }
 
-    /// Writes a cover image atomically into the persistent shared cover store
-    /// (`<data_dir>/covers/<xx>/<sha256>`). Never triggers transient page LRU eviction.
+    /// Reads the tap-to-view cover from RAM or disk:
+    /// - Returns original bytes if original width `>= 1080px`.
+    /// - Returns cached 1080p upscale if original width `< 1080px`.
+    pub(crate) async fn get_cover_on_tap(
+        &self,
+        key: &str,
+        meta: CacheEntryMeta<'_>,
+    ) -> Option<CachedImage> {
+        if let Some(hit) = self.full_cover_ram.get(key).await {
+            return Some(hit);
+        }
+        let effective_key = if self.cover_file_path(key).is_file() {
+            key.to_owned()
+        } else if let Some(series_id) = meta.manga_id
+            && let Some(mapped_key) = self
+                .cover_series_index
+                .get(&series_id)
+                .map(|e| e.value().clone())
+            && mapped_key != key
+        {
+            if let Some(hit) = self.full_cover_ram.get(&mapped_key).await {
+                return Some(hit);
+            }
+            mapped_key
+        } else {
+            key.to_owned()
+        };
+
+        let tap_path = self.cover_tap_file_path(&effective_key);
+        if let Ok(tap_data) = tokio::fs::read(&tap_path).await
+            && let Some(ct) = validate_cached_image_payload(&tap_data, "image/jpeg")
+        {
+            let cached = CachedImage {
+                bytes: Bytes::from(tap_data),
+                content_type: ct,
+            };
+            self.full_cover_ram
+                .insert(key.to_owned(), cached.clone())
+                .await;
+            return Some(cached);
+        }
+
+        let data = self.read_or_migrate_cover_file(&effective_key).await?;
+        let existing_entry = self.load_or_fetch_index_entry(&effective_key).await;
+        let declared_ct = existing_entry
+            .as_ref()
+            .map_or("image/jpeg", |e| e.content_type.as_str());
+        let canonical_ct = validate_cached_image_payload(&data, declared_ct)?;
+
+        let (result, is_upscaled) = compute_cover_on_tap(Bytes::from(data), canonical_ct).await;
+        if is_upscaled {
+            let _ = write_file_atomically(&tap_path, &result.bytes).await;
+        }
+        self.full_cover_ram
+            .insert(key.to_owned(), result.clone())
+            .await;
+        Some(result)
+    }
+
+    /// Writes original cover bytes atomically into `<data_dir>/covers/<xx>/<sha256>`,
+    /// caches the 360p preview (when `>= 1080px`) in RAM + `.preview`, and returns the preview.
     pub(crate) async fn put_cover(
         &self,
         key: &str,
         bytes: &Bytes,
         content_type: &str,
         mut meta: CacheEntryMeta<'_>,
-    ) {
+    ) -> CachedImage {
         meta.is_cover = true;
         meta.chapter_url = None;
         if let Some(series_id) = meta.manga_id {
             self.cover_series_index.insert(series_id, key.to_owned());
         }
+        self.full_cover_ram.invalidate(key).await;
 
-        self.cover_ram
-            .insert(
-                key.to_owned(),
-                CachedImage {
-                    bytes: bytes.clone(),
-                    content_type: content_type.to_owned(),
-                },
-            )
-            .await;
+        let (preview, kind) = compute_cover_preview(bytes.clone(), content_type.to_owned()).await;
+        self.cover_ram.insert(key.to_owned(), preview.clone()).await;
 
         let path = self.cover_file_path(key);
-        if !write_file_atomically(&path, bytes).await {
-            return;
+        if write_file_atomically(&path, bytes).await {
+            let preview_path = self.cover_preview_file_path(key);
+            if kind == mangacore::cover_engine::CoverKind::Compressed {
+                let _ = write_file_atomically(&preview_path, &preview.bytes).await;
+            } else {
+                let _ = tokio::fs::remove_file(&preview_path).await;
+            }
+            let _ = tokio::fs::remove_file(self.cover_tap_file_path(key)).await;
+            if let Some(legacy_cover) = self.legacy_cover_file_path(key) {
+                let _ = tokio::fs::remove_file(legacy_cover).await;
+            }
+            let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+            let now = now_unix_secs();
+            self.upsert_index_row(key, content_type, size, now, &meta)
+                .await;
         }
-
-        // Remove any duplicate legacy copy under `<cache_dir>/covers/` if distinct.
-        if let Some(legacy_cover) = self.legacy_cover_file_path(key) {
-            let _ = tokio::fs::remove_file(legacy_cover).await;
-        }
-
-        let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-        let now = now_unix_secs();
-        self.upsert_index_row(key, content_type, size, now, &meta)
-            .await;
+        preview
     }
 
     /// Looks up a temporarily cached full-resolution original cover in RAM (for cover lightbox).
@@ -767,30 +843,24 @@ impl ImageCache {
         self.full_cover_ram.insert(key.to_owned(), image).await;
     }
 
-    /// Stores a compressed persistent cover in RAM immediately and persists it to disk + SQLite
-    /// in the background so `img://` responses never block on disk/DB I/O.
+    /// Stores original cover bytes on disk in the background, caches the 360p preview in RAM
+    /// immediately, and returns the preview so `img://` responses never block on disk/DB I/O.
     pub(crate) async fn put_cover_write_behind(
         &self,
         key: &str,
         bytes: Bytes,
         content_type: String,
         mut meta: CacheEntryMeta<'_>,
-    ) {
+    ) -> CachedImage {
         meta.is_cover = true;
         meta.chapter_url = None;
         if let Some(series_id) = meta.manga_id {
             self.cover_series_index.insert(series_id, key.to_owned());
         }
+        self.full_cover_ram.invalidate(key).await;
 
-        self.cover_ram
-            .insert(
-                key.to_owned(),
-                CachedImage {
-                    bytes: bytes.clone(),
-                    content_type: content_type.clone(),
-                },
-            )
-            .await;
+        let (preview, kind) = compute_cover_preview(bytes.clone(), content_type.clone()).await;
+        self.cover_ram.insert(key.to_owned(), preview.clone()).await;
 
         let now = now_unix_secs();
         self.record_index_mem(key, &content_type, now, &meta);
@@ -799,11 +869,19 @@ impl ImageCache {
         let key_owned = key.to_owned();
         let site_owned = meta.site.map(str::to_owned);
         let manga_id = meta.manga_id;
+        let preview_bytes = preview.bytes.clone();
         tokio::spawn(async move {
             let path = cache.cover_file_path(&key_owned);
             if !write_file_atomically(&path, &bytes).await {
                 return;
             }
+            let preview_path = cache.cover_preview_file_path(&key_owned);
+            if kind == mangacore::cover_engine::CoverKind::Compressed {
+                let _ = write_file_atomically(&preview_path, &preview_bytes).await;
+            } else {
+                let _ = tokio::fs::remove_file(&preview_path).await;
+            }
+            let _ = tokio::fs::remove_file(cache.cover_tap_file_path(&key_owned)).await;
             if let Some(legacy_cover) = cache.legacy_cover_file_path(&key_owned) {
                 let _ = tokio::fs::remove_file(legacy_cover).await;
             }
@@ -818,6 +896,8 @@ impl ImageCache {
                 .upsert_index_row(&key_owned, &content_type, size, now, &owned_meta)
                 .await;
         });
+
+        preview
     }
 
     fn inspect_ram_hit_meta(&self, key: &str, meta: &CacheEntryMeta<'_>) -> RamHitMetaAction {
@@ -960,7 +1040,8 @@ impl ImageCache {
     ) {
         let already_cover = self.index_mem.get(key).is_some_and(|e| e.is_cover());
         if meta.is_cover || already_cover {
-            self.put_cover_write_behind(key, bytes, content_type, meta)
+            let _ = self
+                .put_cover_write_behind(key, bytes, content_type, meta)
                 .await;
             return;
         }
@@ -1103,21 +1184,33 @@ impl ImageCache {
             if self.cover_ram.contains_key(&key) {
                 continue;
             }
+            if let Some(preview) = self.read_cover_preview_file(&key).await {
+                if let Some(ct) = validate_cached_image_payload(&preview, "image/jpeg") {
+                    self.cover_ram
+                        .insert(
+                            key,
+                            CachedImage {
+                                bytes: Bytes::from(preview),
+                                content_type: ct,
+                            },
+                        )
+                        .await;
+                }
+                continue;
+            }
             if let Some(raw) = self.read_or_migrate_cover_file(&key).await {
                 let ct = if content_type.is_empty() {
                     infer_content_type_from_bytes(&raw)
                 } else {
                     content_type
                 };
-                self.cover_ram
-                    .insert(
-                        key,
-                        CachedImage {
-                            bytes: Bytes::from(raw),
-                            content_type: ct,
-                        },
-                    )
-                    .await;
+                let (preview, kind) = compute_cover_preview(Bytes::from(raw), ct).await;
+                if kind == mangacore::cover_engine::CoverKind::Compressed {
+                    let _ =
+                        write_file_atomically(&self.cover_preview_file_path(&key), &preview.bytes)
+                            .await;
+                }
+                self.cover_ram.insert(key, preview).await;
             }
         }
     }
@@ -1234,6 +1327,13 @@ impl ImageCache {
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on SQLite failure.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retained for transient-only cover-preservation unit tests"
+        )
+    )]
     pub(crate) async fn clear_by_source(&self, site: &str) -> Result<CacheInfo, AppError> {
         let keys: Vec<(String,)> = if site == "unknown" {
             sqlx::query_as(
@@ -1323,6 +1423,132 @@ impl ImageCache {
         }
 
         if removed_any {
+            self.db.checkpoint_wal_truncate().await;
+        }
+        self.info().await
+    }
+
+    /// Explicitly purges all clearable cached images (both transient chapter pages and re-fetchable
+    /// remote covers/icons) requested by the user in Settings > Storage > Image Cache.
+    ///
+    /// Local-only CBZ cover assets (`site = 'local:cbz' AND is_cover = 1`) are preserved because
+    /// they cannot be re-fetched remotely. Library metadata, history, bookmarks, and per-manga
+    /// reader settings are never modified.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] or [`AppError::Internal`] on SQLite or filesystem failure.
+    pub(crate) async fn purge_user_cache(&self) -> Result<CacheInfo, AppError> {
+        let keys: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT key, manga_id FROM image_cache
+             WHERE NOT (is_cover = 1 AND COALESCE(site, '') IN ('local:cbz', 'local:comic'))",
+        )
+        .fetch_all(self.db.pool())
+        .await?;
+
+        for (key, manga_id) in &keys {
+            self.index_mem.remove(key);
+            if let Some(mid) = manga_id {
+                self.cover_series_index.remove_if(mid, |_, k| k == key);
+            }
+            self.remove_all_locations(key).await;
+        }
+
+        sqlx::query(
+            "DELETE FROM image_cache
+             WHERE NOT (is_cover = 1 AND COALESCE(site, '') IN ('local:cbz', 'local:comic'))",
+        )
+        .execute(self.db.pool())
+        .await?;
+
+        let _ = self.clear_all_chapter_pages().await?;
+        self.info().await
+    }
+
+    /// Explicitly purges cached images (pages and re-fetchable remote covers/icons) belonging to
+    /// `site` as grouped by [`Self::list_by_source`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on SQLite failure.
+    pub(crate) async fn purge_user_cache_by_source(
+        &self,
+        site: &str,
+    ) -> Result<CacheInfo, AppError> {
+        let trimmed = site.trim();
+        let target = if trimmed.is_empty() {
+            "unknown"
+        } else {
+            trimmed
+        };
+        let keys: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT key, manga_id FROM image_cache
+             WHERE COALESCE(NULLIF(TRIM(site), ''), 'unknown') = ?
+               AND NOT (is_cover = 1 AND COALESCE(site, '') IN ('local:cbz', 'local:comic'))",
+        )
+        .bind(target)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        for (key, manga_id) in &keys {
+            self.index_mem.remove(key);
+            if let Some(mid) = manga_id {
+                self.cover_series_index.remove_if(mid, |_, k| k == key);
+            }
+            self.remove_all_locations(key).await;
+        }
+
+        sqlx::query(
+            "DELETE FROM image_cache
+             WHERE COALESCE(NULLIF(TRIM(site), ''), 'unknown') = ?
+               AND NOT (is_cover = 1 AND COALESCE(site, '') IN ('local:cbz', 'local:comic'))",
+        )
+        .bind(target)
+        .execute(self.db.pool())
+        .await?;
+
+        if !keys.is_empty() {
+            self.db.checkpoint_wal_truncate().await;
+        }
+        self.info().await
+    }
+
+    /// Explicitly purges cached images (pages and re-fetchable remote cover) belonging to
+    /// `manga_id` while preserving local-only CBZ covers and all library/reader metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on SQLite failure.
+    pub(crate) async fn purge_user_cache_by_manga(
+        &self,
+        manga_id: i64,
+    ) -> Result<CacheInfo, AppError> {
+        let keys: Vec<(String,)> = sqlx::query_as(
+            "SELECT key FROM image_cache
+             WHERE manga_id = ?
+               AND NOT (is_cover = 1 AND COALESCE(site, '') IN ('local:cbz', 'local:comic'))",
+        )
+        .bind(manga_id)
+        .fetch_all(self.db.pool())
+        .await?;
+
+        for (key,) in &keys {
+            self.index_mem.remove(key);
+            self.cover_series_index
+                .remove_if(&manga_id, |_, k| k == key);
+            self.remove_all_locations(key).await;
+        }
+
+        sqlx::query(
+            "DELETE FROM image_cache
+             WHERE manga_id = ?
+               AND NOT (is_cover = 1 AND COALESCE(site, '') IN ('local:cbz', 'local:comic'))",
+        )
+        .bind(manga_id)
+        .execute(self.db.pool())
+        .await?;
+
+        if !keys.is_empty() {
             self.db.checkpoint_wal_truncate().await;
         }
         self.info().await
@@ -1610,6 +1836,13 @@ impl ImageCache {
     /// # Errors
     ///
     /// Returns [`AppError::Db`] or [`AppError::Internal`] if cleanup fails.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retained for transient-only cover-preservation unit tests"
+        )
+    )]
     pub(crate) async fn clear(&self) -> Result<(), AppError> {
         let _ = self.clear_all_chapter_pages().await?;
         Ok(())
@@ -1635,12 +1868,14 @@ impl ImageCache {
 
         let target = (limit_bytes * 9) / 10;
         let mut evicted_any = false;
+        let mut evicted_chapters: std::collections::HashSet<(i64, String)> =
+            std::collections::HashSet::new();
         for _ in 0..50 {
             if total <= target {
                 break;
             }
-            let Ok(candidates) = sqlx::query_as::<_, (String, i64)>(
-                "SELECT key, size FROM image_cache
+            let Ok(candidates) = sqlx::query_as::<_, (String, i64, Option<i64>, Option<String>)>(
+                "SELECT key, size, manga_id, chapter_url FROM image_cache
                  WHERE is_cover = 0
                  ORDER BY last_access ASC
                  LIMIT 200",
@@ -1655,7 +1890,7 @@ impl ImageCache {
                 break;
             }
 
-            for (key, size) in candidates {
+            for (key, size, manga_id, chapter_url) in candidates {
                 if total <= target {
                     break;
                 }
@@ -1665,10 +1900,16 @@ impl ImageCache {
                     .bind(&key)
                     .execute(self.db.pool())
                     .await;
+                if let (Some(mid), Some(ch_url)) = (manga_id, chapter_url) {
+                    evicted_chapters.insert((mid, ch_url));
+                }
                 total = total.saturating_sub(size);
                 evicted_any = true;
                 debug!(%key, "evicted lru transient chapter page");
             }
+        }
+        for (mid, ch_url) in evicted_chapters {
+            let _ = (mid, ch_url);
         }
         if evicted_any {
             self.db.checkpoint_wal_truncate().await;
@@ -1775,6 +2016,22 @@ impl ImageCache {
         self.covers_dir.join(prefix).join(key)
     }
 
+    fn cover_preview_file_path(&self, key: &str) -> PathBuf {
+        let prefix = key.get(0..2).unwrap_or("00");
+        self.covers_dir.join(prefix).join(format!("{key}.preview"))
+    }
+
+    fn cover_tap_file_path(&self, key: &str) -> PathBuf {
+        let prefix = key.get(0..2).unwrap_or("00");
+        self.covers_dir.join(prefix).join(format!("{key}.tap"))
+    }
+
+    async fn read_cover_preview_file(&self, key: &str) -> Option<Vec<u8>> {
+        tokio::fs::read(self.cover_preview_file_path(key))
+            .await
+            .ok()
+    }
+
     fn legacy_covers_dir(&self) -> Option<PathBuf> {
         let legacy = self.dir.join(COVERS_SUBDIR);
         (legacy != self.covers_dir).then_some(legacy)
@@ -1858,6 +2115,8 @@ impl ImageCache {
         self.full_cover_ram.invalidate(key).await;
         let _ = tokio::fs::remove_file(self.page_file_path(key)).await;
         let _ = tokio::fs::remove_file(self.cover_file_path(key)).await;
+        let _ = tokio::fs::remove_file(self.cover_preview_file_path(key)).await;
+        let _ = tokio::fs::remove_file(self.cover_tap_file_path(key)).await;
         if let Some(legacy_cover) = self.legacy_cover_file_path(key) {
             let _ = tokio::fs::remove_file(legacy_cover).await;
         }
@@ -2574,5 +2833,55 @@ mod tests {
         let (out, ct) = compress_cover_thumbnail(original.clone(), "image/webp").await;
         assert_eq!(ct, "image/webp");
         assert_eq!(out, original);
+    }
+
+    #[tokio::test]
+    async fn purge_user_cache_clears_remote_covers_by_source_and_manga() {
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        let root =
+            std::env::temp_dir().join(format!("rtmaga_user_cache_purge_{}", rand::random::<u64>()));
+        let cache = ImageCache::new(root.join("cache").join("img"), db.clone())
+            .await
+            .expect("init cache");
+
+        let (manga_id, cover_key, _, _) = seed_manga_and_cache(&db, &cache, "{}").await;
+        assert!(cache.info().await.expect("info").files >= 1);
+        assert_eq!(cache.list_by_manga().await.expect("by manga").len(), 1);
+        assert_eq!(cache.list_by_source().await.expect("by source").len(), 1);
+
+        let after_manga = cache
+            .purge_user_cache_by_manga(manga_id)
+            .await
+            .expect("purge by manga");
+        assert_eq!(
+            after_manga.files, 0,
+            "remote cover and pages purged by manga"
+        );
+        assert!(cache.list_by_manga().await.expect("by manga").is_empty());
+
+        // Re-seed cover under a source and purge by source.
+        cache
+            .put_cover(
+                &cover_key,
+                &Bytes::from_static(b"REMOTE_COVER"),
+                "image/jpeg",
+                CacheEntryMeta {
+                    site: Some("example.org"),
+                    manga_id: Some(manga_id),
+                    is_cover: true,
+                    chapter_url: None,
+                },
+            )
+            .await;
+        assert_eq!(cache.list_by_source().await.expect("by source").len(), 1);
+
+        let after_src = cache
+            .purge_user_cache_by_source("example.org")
+            .await
+            .expect("purge by source");
+        assert_eq!(after_src.files, 0, "remote cover purged by source");
+        assert!(cache.list_by_source().await.expect("by source").is_empty());
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }

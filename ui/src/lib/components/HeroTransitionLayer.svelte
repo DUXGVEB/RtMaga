@@ -1,7 +1,13 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import { imgProxyUrl } from "../api";
-  import { MOTION_DURATION, MOTION_EASING, prefersReducedMotion } from "../motion";
+  import {
+    buildSpringKeyframes,
+    easeSpringOpen,
+    MOTION_DURATION,
+    MOTION_EASING,
+    SPRING_OPEN_DURATION_MS,
+  } from "../motion";
   import { heroTransitionStore, type HeroFlightState } from "../stores/heroTransition.svelte";
 
   let ghostEl = $state<HTMLDivElement | null>(null);
@@ -28,33 +34,43 @@
   }
 
   function settledRect(el: HTMLElement): DOMRect {
+    let left = 0;
+    let top = 0;
+    let width = 0;
+    let height = 0;
     const rect = el.getBoundingClientRect();
-    // Only inspect the immediate route transition shell (if any) instead of walking
-    // the entire DOM tree with repeated getComputedStyle calls on every rAF tick.
-    const shell = el.closest<HTMLElement>("[data-route-shell]");
-    if (shell) {
-      const tf = window.getComputedStyle(shell).transform;
+    left = rect.left;
+    top = rect.top;
+    width = rect.width;
+    height = rect.height;
+
+    // Strip transforms from route transition shells (inner pane + optional outer chrome layer)
+    // without walking unrelated nodes on every rAF tick.
+    let cursor: HTMLElement | null = el.closest<HTMLElement>("[data-route-shell]");
+    let hops = 0;
+    while (cursor && hops < 3) {
+      const tf = window.getComputedStyle(cursor).transform;
       if (tf && tf !== "none") {
         try {
           const m = new DOMMatrixReadOnly(tf);
           const sx = Math.abs(m.a) > 0.05 ? m.a : 1;
           const sy = Math.abs(m.d) > 0.05 ? m.d : 1;
-          return new DOMRect(
-            rect.left - m.m41,
-            rect.top - m.m42,
-            rect.width / sx,
-            rect.height / sy
-          );
+          left -= m.m41;
+          top -= m.m42;
+          width /= sx;
+          height /= sy;
         } catch {
           // Ignore unsupported transform matrices.
         }
       }
+      cursor = cursor.parentElement?.closest<HTMLElement>("[data-route-shell]") ?? null;
+      hops += 1;
     }
-    return rect;
+    return new DOMRect(left, top, width, height);
   }
 
   function startFlight(flight: HeroFlightState, node: HTMLDivElement) {
-    if (prefersReducedMotion() || typeof node.animate !== "function") {
+    if (typeof node.animate !== "function") {
       heroTransitionStore.finish(flight.id);
       return;
     }
@@ -85,11 +101,11 @@
         const sx = Math.max(0.1, flight.from.width / targetRect.width);
         const sy = Math.max(0.1, flight.from.height / targetRect.height);
         const travelPx = Math.hypot(dx, dy);
-        // Scale flight duration gently for longer desktop monitor hops while staying crisp.
+        // Sample exact 240Hz spring curve (Bounce 0.62, Stiffness 340) into WAAPI keyframes.
         const flightDuration = Math.round(
           Math.max(
-            MOTION_DURATION.heroFlight,
-            Math.min(310, MOTION_DURATION.heroFlight + Math.max(0, travelPx - 360) * 0.05)
+            SPRING_OPEN_DURATION_MS,
+            Math.min(460, MOTION_DURATION.heroFlight + Math.max(0, travelPx - 360) * 0.04)
           )
         );
 
@@ -101,23 +117,27 @@
         node.style.borderRadius = targetRadius;
         node.style.transformOrigin = "top left";
 
-        const anim = node.animate(
-          [
-            {
-              transform: `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`,
+        const frames = buildSpringKeyframes(
+          32,
+          (p) => {
+            const u = 1 - p;
+            const curX = dx * u;
+            const curY = dy * u;
+            const curSx = sx + (1 - sx) * p;
+            const curSy = sy + (1 - sy) * p;
+            return {
+              transform: `translate3d(${curX.toFixed(2)}px, ${curY.toFixed(2)}px, 0) scale(${curSx.toFixed(4)}, ${curSy.toFixed(4)})`,
               opacity: 1,
-            },
-            {
-              transform: "translate3d(0px, 0px, 0) scale(1, 1)",
-              opacity: 1,
-            },
-          ],
-          {
-            duration: flightDuration,
-            easing: MOTION_EASING.heroCss,
-            fill: "forwards",
-          }
+            };
+          },
+          easeSpringOpen
         );
+
+        const anim = node.animate(frames, {
+          duration: flightDuration,
+          easing: "linear",
+          fill: "forwards",
+        });
 
         activeAnim = anim;
         const done = () => {

@@ -5,6 +5,7 @@
 //! and infinite-loop protection, coverage union (Part 12.1–12.4), and backend-only [`CatalogMap`].
 
 pub mod entrypoints;
+pub mod parser;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;

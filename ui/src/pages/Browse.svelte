@@ -10,7 +10,7 @@
     Search,
   } from "lucide-svelte";
   import { api, formatAppError, imgProxyUrl } from "../lib/api";
-  import { isChapterCancellation } from "../lib/chapterLoadRace";
+  
   import GlassTopBar from "../lib/components/GlassTopBar.svelte";
   import LatticeLoader from "../lib/components/LatticeLoader.svelte";
   import SourceDiagnosticCard from "../lib/components/SourceDiagnosticCard.svelte";
@@ -308,7 +308,7 @@
       searchQuery = cat.query ?? mergedFilters.query ?? "";
       return cat;
     } catch (err) {
-      if (isStaleCatalogLoad(seq, signal) || isChapterCancellation(err)) return null;
+      if (isStaleCatalogLoad(seq, signal)) return null;
       errorState = formatAppError(err, settingsStore.value.language);
       return null;
     } finally {
@@ -362,7 +362,7 @@
       searchQuery = cat.query ?? activeF.query ?? "";
       return cat;
     } catch (err) {
-      if (isStaleCatalogLoad(seq, signal) || isChapterCancellation(err)) return null;
+      if (isStaleCatalogLoad(seq, signal)) return null;
       errorState = formatAppError(err, settingsStore.value.language);
       return null;
     } finally {
@@ -429,19 +429,16 @@
     const coverEl = triggerEl?.querySelector<HTMLElement>("[data-hero-cover-src]") ?? null;
     openingEntryUrl = entry.url;
     try {
-      const localHit = await api.lookupMangaByUrl(entry.url).catch(() => null);
+      const localHit = await api.findLibraryMangaByUrl(entry.url).catch(() => null);
       if (isDestroyed || openSeq !== entryOpenSeq) return;
       if (localHit) {
-        libraryCache.setMangaDetail(localHit.manga);
-        if (localHit.isStale) {
-          libraryCache.markNeedsBackgroundRefresh(localHit.manga.id);
-        }
+        libraryCache.setMangaDetail(localHit);
         heroTransitionStore.captureFromElement(
           coverEl,
-          localHit.manga.coverToken ?? entry.coverToken,
-          localHit.manga.id
+          localHit.coverToken ?? entry.coverToken,
+          localHit.id
         );
-        router.goManga(localHit.manga.id);
+        router.goManga(localHit.id);
         return;
       }
 

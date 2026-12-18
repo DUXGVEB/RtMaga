@@ -1,7 +1,7 @@
 <script lang="ts">
   import { PanelLeft, PanelRight, RotateCcw, Smartphone } from "lucide-svelte";
   import type { FullDictionary } from "../../i18n";
-  import { pressable, viewReveal } from "../../motion";
+  import { pressable, springSegmentedPill } from "../../motion";
   import { deviceEnv } from "../../stores/deviceEnv.svelte";
   import type { OneHandedMode, Settings, SettingsSection } from "../../types";
   import SettingGroup from "./SettingGroup.svelte";
@@ -25,7 +25,7 @@
   ]);
 </script>
 
-<div in:viewReveal|local={{ duration: 165, y: 6 }} class="flex flex-col gap-5">
+<div class="flex flex-col gap-5">
   <SettingGroup id="settings-accessibility" title={t.settingsTabAccessibility}>
     {#snippet headerAction()}
       <button
@@ -33,17 +33,19 @@
         use:pressable
         onclick={() => onResetSection("accessibility")}
         disabled={resettingSection === "accessibility"}
-        class="setting-icon-btn press-spring"
         aria-label={t.resetSectionBtn}
+        title={t.resetSectionBtn}
+        class="setting-icon-btn press-spring"
       >
         <RotateCcw size={13} />
       </button>
     {/snippet}
 
     {#if deviceEnv.isMobile}
-      <SettingRow label={t.a11yOneHandedTitle} layout="responsive">
+      <SettingRow label={t.a11yOneHandedTitle} layout="row">
         <div
-          class="inset-field inline-grid w-full grid-cols-3 rounded-[12px] p-1 sm:w-auto"
+          use:springSegmentedPill={s.accessibility.oneHandedMode}
+          class="inset-field inline-grid grid-cols-3 rounded-[12px] p-1"
           role="radiogroup"
           aria-label={t.a11yOneHandedTitle}
         >
@@ -53,19 +55,20 @@
               type="button"
               role="radio"
               aria-checked={active}
+              aria-label={opt.label}
+              title={opt.label}
               use:pressable
               onclick={() => onPatch((d) => (d.accessibility.oneHandedMode = opt.value))}
-              class="seg-btn press-spring"
+              class="seg-btn seg-btn-icon press-spring"
               class:seg-btn-active={active}
             >
               {#if opt.value === "left"}
-                <PanelLeft size={13} />
+                <PanelLeft size={15} aria-hidden="true" />
               {:else if opt.value === "right"}
-                <PanelRight size={13} />
+                <PanelRight size={15} aria-hidden="true" />
               {:else}
-                <Smartphone size={13} />
+                <Smartphone size={15} aria-hidden="true" />
               {/if}
-              <span class="truncate">{opt.label}</span>
             </button>
           {/each}
         </div>
@@ -91,11 +94,36 @@
     cursor: pointer;
   }
 
+  .seg-btn-icon {
+    width: 36px;
+    min-height: 32px;
+    padding: 0;
+  }
+
   .seg-btn-active {
     background-color: var(--primary-fill);
     color: var(--primary-fg);
   }
 
+  .setting-btn {
+    display: inline-flex;
+    min-height: 32px;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background-color: var(--chip-bg);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .setting-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
   .setting-icon-btn {
     display: inline-flex;
     width: 34px;

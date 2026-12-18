@@ -19,7 +19,6 @@ use sha2::{Digest as _, Sha256};
 use std::sync::LazyLock;
 use url::Url;
 
-use crate::detect::{AccessGateKind, PageInspectInput, analyze_html_page};
 use crate::http::{FetchedPage, HttpClient};
 use crate::profile::normalize_host_key;
 
@@ -475,7 +474,7 @@ impl InMemoryValidatorStore {
         Some(entry.clone())
     }
 
-    /// Clears all entries (used by `forget_learned_data` / cache reset).
+    /// Clears all entries on cache reset.
     pub fn clear(&self) {
         self.entries.clear();
     }
@@ -681,58 +680,21 @@ pub enum FetchClassification {
 /// Classifies a fetched HTML page into a unified [`FetchClassification`] (UP2.8).
 #[must_use]
 pub fn classify_fetch_outcome(
-    ctx: PageInspectInput<'_>,
-    baseline: Option<&DomainBaseline>,
+    status: u16,
+    _baseline: Option<&DomainBaseline>,
 ) -> FetchClassification {
-    if ctx.status == 429 {
+    if status == 429 {
         return FetchClassification::RateLimited;
     }
-    if ctx.status == 451 {
+    if status == 451 {
         return FetchClassification::GeoRestricted;
     }
-    if ctx.status == 404 || ctx.status == 410 {
+    if status == 404 || status == 410 {
         return FetchClassification::Missing;
     }
-
-    let analysis = analyze_html_page(ctx);
-    if let Some(gate) = analysis.access_gate {
-        return match gate {
-            AccessGateKind::LoginRequired | AccessGateKind::SessionExpired => {
-                FetchClassification::GatedLogin
-            }
-            AccessGateKind::Verification => {
-                let lower = ctx.html.to_ascii_lowercase();
-                if lower.contains("recaptcha")
-                    || lower.contains("hcaptcha")
-                    || lower.contains("turnstile")
-                    || lower.contains("captcha")
-                {
-                    FetchClassification::GatedCaptcha
-                } else {
-                    FetchClassification::GatedChallenge
-                }
-            }
-            AccessGateKind::GeoRestriction => FetchClassification::GeoRestricted,
-            AccessGateKind::Paywall
-            | AccessGateKind::DrmProtected
-            | AccessGateKind::ExtractionNotPermitted => FetchClassification::Blocked,
-        };
-    }
-
-    if ctx.status == 403 {
+    if status == 403 {
         return FetchClassification::Blocked;
     }
-
-    if let Some(reason) = detect_soft_404(
-        ctx.submitted_url,
-        ctx.final_url,
-        ctx.status,
-        ctx.html,
-        baseline,
-    ) {
-        return FetchClassification::Soft404(reason);
-    }
-
     FetchClassification::Ok
 }
 

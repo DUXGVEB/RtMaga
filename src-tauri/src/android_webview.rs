@@ -445,7 +445,6 @@ mod imp {
                 captured_image_urls: Vec::new(),
                 layout_dom_images: Vec::new(),
                 harvested_user_agent: None,
-                access_gate_detected: None,
             })
         }
 
@@ -537,6 +536,139 @@ mod imp {
             self.send_cancel(String::new()).await;
         }
     }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SimpleOkReply {
+        #[serde(default)]
+        ok: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SimpleEvalReply {
+        #[serde(default)]
+        value: String,
+    }
+
+    pub(crate) struct AndroidUrlMangaWebView {
+        app: AppHandle,
+    }
+
+    impl AndroidUrlMangaWebView {
+        pub(crate) fn new(app: AppHandle) -> Self {
+            Self { app }
+        }
+    }
+
+    struct AndroidUrlMangaTab {
+        app: AppHandle,
+        session_id: String,
+    }
+
+    #[async_trait]
+    impl mangacore::url_manga::WebViewBridge for AndroidUrlMangaWebView {
+        fn available(&self) -> bool {
+            self.app
+                .try_state::<OffscreenWebViewState<tauri::Wry>>()
+                .is_some()
+        }
+
+        async fn open(
+            &self,
+            url: &str,
+            user_agent: &str,
+            cancel: &CancellationToken,
+        ) -> Result<Box<dyn mangacore::url_manga::WebViewTab>, String> {
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            let session_id = format!("um-{}", SESSION_NONCE.fetch_add(1, Ordering::Relaxed));
+            let app = self.app.clone();
+            let sid = session_id.clone();
+            let url_s = url.to_owned();
+            let ua_s = user_agent.to_owned();
+            let reply: SimpleOkReply = tokio::task::spawn_blocking(move || {
+                let state = app.state::<OffscreenWebViewState<tauri::Wry>>();
+                state.0.run_mobile_plugin(
+                    "webOpen",
+                    serde_json::json!({ "sessionId": sid, "url": url_s, "userAgent": ua_s }),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+
+            if !reply.ok {
+                return Err("webOpen failed".to_owned());
+            }
+            Ok(Box::new(AndroidUrlMangaTab {
+                app: self.app.clone(),
+                session_id,
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl mangacore::url_manga::WebViewTab for AndroidUrlMangaTab {
+        async fn eval_str(&self, js: &str, cancel: &CancellationToken) -> Result<String, String> {
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            let app = self.app.clone();
+            let sid = self.session_id.clone();
+            let script = js.to_owned();
+            let reply: SimpleEvalReply = tokio::task::spawn_blocking(move || {
+                let state = app.state::<OffscreenWebViewState<tauri::Wry>>();
+                state.0.run_mobile_plugin(
+                    "webEval",
+                    serde_json::json!({ "sessionId": sid, "script": script, "isAsync": false }),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            Ok(reply.value)
+        }
+
+        async fn eval_async(&self, js: &str, cancel: &CancellationToken) -> Result<(), String> {
+            if cancel.is_cancelled() {
+                return Err("cancelled".to_owned());
+            }
+            let app = self.app.clone();
+            let sid = self.session_id.clone();
+            let script = format!("return await ({js});");
+            let _: SimpleEvalReply = tokio::task::spawn_blocking(move || {
+                let state = app.state::<OffscreenWebViewState<tauri::Wry>>();
+                state.0.run_mobile_plugin(
+                    "webEval",
+                    serde_json::json!({ "sessionId": sid, "script": script, "isAsync": true }),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        }
+
+        async fn html(&self, cancel: &CancellationToken) -> Result<String, String> {
+            self.eval_str("document.documentElement.outerHTML", cancel)
+                .await
+        }
+
+        async fn close(&self) {
+            let app = self.app.clone();
+            let sid = self.session_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(state) = app.try_state::<OffscreenWebViewState<tauri::Wry>>() {
+                    let _: Result<SimpleOkReply, _> = state
+                        .0
+                        .run_mobile_plugin("webClose", serde_json::json!({ "sessionId": sid }));
+                }
+            })
+            .await;
+        }
+    }
 }
 
-pub(crate) use imp::{AndroidWebViewBackend, init_plugin};
+pub(crate) use imp::{AndroidUrlMangaWebView, AndroidWebViewBackend, init_plugin};

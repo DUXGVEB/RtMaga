@@ -11,6 +11,7 @@ mod cache;
 mod commands;
 mod error;
 mod image_proxy;
+mod qr;
 mod repo;
 mod services;
 mod settings;
@@ -65,17 +66,40 @@ pub fn run() {
                 responder.respond(response);
             });
         })
+        .register_asynchronous_uri_scheme_protocol("bgmedia", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let uri = request.uri().to_string();
+            let range_header = request
+                .headers()
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<Arc<AppState>>();
+                let response = services::background::handle_protocol_request(
+                    &state,
+                    &uri,
+                    range_header.as_deref(),
+                )
+                .await;
+                responder.respond(response);
+            });
+        })
         .setup(setup_app)
         .invoke_handler(tauri::generate_handler![
-            commands::resolve_url,
-            commands::cancel_resolve_url,
-            commands::lookup_manga_by_url,
+            commands::render_qr_svg,
+            commands::qr_png_base64,
+            commands::qr_png_save,
+            commands::save_flexcard_image,
+            commands::import_manga_from_url,
+            commands::cancel_manga_download,
+            commands::resume_manga_download,
+            commands::retry_chapter_download,
+            commands::get_download_status,
+            commands::get_offline_chapter,
+            commands::find_library_manga_by_url,
             commands::get_manga,
-            commands::refresh_manga,
             commands::open_manual_verification,
-            commands::get_chapter,
-            commands::get_chapter_stream,
-            commands::cancel_chapter_fetch,
             commands::save_progress,
             commands::get_last_reading_destination,
             commands::mark_read,
@@ -189,16 +213,17 @@ pub fn run() {
             commands::update_reading_progress_notification,
             commands::dismiss_reading_progress_notification,
             commands::take_pending_reading_notification_action,
-            commands::forget_learned_data,
-            commands::export_failure_reports,
-            commands::forget_failure_reports,
-            commands::open_recovery_for_report,
             commands::list_source_fallbacks,
             commands::set_source_fallback,
             commands::remove_source_fallback,
             commands::list_mirror_suggestions,
             commands::confirm_mirror_suggestion,
             commands::dismiss_mirror_suggestion,
+            commands::pick_custom_background,
+            commands::commit_custom_background_video,
+            commands::commit_custom_background_image,
+            commands::discard_staged_background,
+            commands::clear_custom_background,
         ]);
 
     match builder.build(tauri::generate_context!()) {
@@ -224,14 +249,14 @@ fn handle_run_event(handle: &tauri::AppHandle, event: &tauri::RunEvent) {
         && !state.db.pool().is_closed()
     {
         let images = state.images.clone();
-        let chapters = state.chapters.clone();
+        let _ = &state;
         let catalogs = state.catalogs.clone();
         let state_ref = Arc::clone(&state);
         let handle_clone = handle.clone();
         let _ = tauri::async_runtime::block_on(async move {
             let _ = state_ref.ext_runtime.unload_all(Some(&handle_clone)).await;
             state_ref.registry.shutdown_tier3().await;
-            chapters.invalidate_all();
+
             catalogs.invalidate_all();
             images.clear_all_chapter_pages().await
         });
@@ -419,17 +444,11 @@ async fn init_app_state(
 
     let profiles = SqliteProfileStore::new(db.clone());
     profiles.warm_cache().await;
-    let recipes = repo::recipes::SqliteRecipeStore::new(db.clone());
     let staging_dir = data_dir.join("cache").join("tier3_tmp");
     let tier3: Arc<dyn mangacore::Tier3BrowserBackend> = Arc::new(
         android_webview::AndroidWebViewBackend::new(app_handle, staging_dir),
     );
-    let registry = Registry::with_adaptive_and_recipes(
-        http,
-        Arc::new(profiles.clone()),
-        Arc::new(recipes),
-        tier3,
-    );
+    let registry = Registry::with_adaptive(http, Arc::new(profiles.clone()), tier3);
     let images = ImageCache::new(cache_dir, db.clone()).await?;
 
     Ok(AppState::new(

@@ -161,8 +161,6 @@ pub struct Tier3Output {
     pub layout_dom_images: Vec<Tier3DomImage>,
     /// Exact `User-Agent` string used by the `WebView` session (paired with harvested cookies).
     pub harvested_user_agent: Option<String>,
-    /// Interactive gate detected by `WebView` (e.g. CAPTCHA / Login / Paywall).
-    pub access_gate_detected: Option<crate::detect::AccessGateKind>,
 }
 
 /// Streaming sink invoked as soon as each canvas WebP page is encoded in Tier 3 so disk cache

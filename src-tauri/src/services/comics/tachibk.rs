@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use mangacore::parse::chapters::extract_chapter_number;
+use mangacore::extract_chapter_number;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1192,7 +1192,6 @@ pub(crate) async fn import_tachibk_backup(
     }
 
     if let Ok(ref ok_report) = report {
-        state.chapters.invalidate_all();
         queue_tachibk_cover_hydration(state, &ok_report.imported_manga_ids).await;
     }
 

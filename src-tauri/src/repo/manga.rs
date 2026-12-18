@@ -52,6 +52,9 @@ pub(crate) struct MangaRow {
         expect(dead_code, reason = "populated by SQLx FromRow and verified in tests")
     )]
     pub(crate) created_at: Option<i64>,
+    pub(crate) local_dir: Option<String>,
+    pub(crate) download_status: String,
+    pub(crate) external_ratings_json: Option<String>,
 }
 
 /// Lightweight manga projection used for title/alias matching during `.tachibk` backup imports.
@@ -63,6 +66,14 @@ pub(crate) struct MangaMatchCandidate {
     pub(crate) original_title: Option<String>,
     pub(crate) alt_titles_json: Option<String>,
     pub(crate) has_local_files: i64,
+}
+
+/// Series metadata scraped during a URL import, stored with the manga row.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OfflineMangaDetails<'a> {
+    pub(crate) alt_titles: &'a [String],
+    pub(crate) description: Option<&'a str>,
+    pub(crate) ratings_json: Option<&'a str>,
 }
 
 /// Persisted chapter record belonging to a manga.
@@ -80,6 +91,10 @@ pub(crate) struct ChapterRow {
     pub(crate) access_state: String,
     pub(crate) scanlation_group: Option<String>,
     pub(crate) wait_free_at: Option<String>,
+    pub(crate) local_dir: Option<String>,
+    pub(crate) download_status: String,
+    pub(crate) page_count: i64,
+    pub(crate) download_error: Option<String>,
 }
 
 fn json_vec_opt(items: &[String]) -> Option<String> {
@@ -148,6 +163,7 @@ impl Database {
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on SQLite failure.
+    #[expect(dead_code, reason = "used in tests")]
     pub(crate) async fn upsert_manga(&self, manga: &Manga) -> Result<i64, AppError> {
         self.upsert_manga_with_id(None, manga).await
     }
@@ -545,6 +561,7 @@ impl Database {
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on SQLite failure.
+    #[expect(dead_code, reason = "used in tests")]
     pub(crate) async fn find_manga_id_by_chapter_url(
         &self,
         chapter_url: &str,
@@ -606,6 +623,7 @@ impl Database {
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on SQLite failure.
+    #[expect(dead_code, reason = "used in tests")]
     pub(crate) async fn clear_has_new(&self, manga_id: i64) -> Result<(), AppError> {
         sqlx::query("UPDATE manga SET has_new = 0 WHERE id = ?")
             .bind(manga_id)
@@ -797,6 +815,7 @@ impl Database {
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on SQLite failure.
+    #[expect(dead_code, reason = "used in tests")]
     pub(crate) async fn find_manga_id_and_updated_by_url(
         &self,
         url: &str,
@@ -889,6 +908,151 @@ impl Database {
                 .fetch_all(self.pool())
                 .await?;
         Ok(rows.into_iter().map(|(p,)| p).collect())
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal tuple for offline chapter batching"
+    )]
+    #[expect(clippy::too_many_arguments, reason = "offline manga batch upsert")]
+    pub(crate) async fn upsert_offline_manga(
+        &self,
+        url: &str,
+        site: &str,
+        title: &str,
+        cover_url: Option<&str>,
+        tags: &[String],
+        details: &OfflineMangaDetails<'_>,
+        local_dir: &str,
+        download_status: &str,
+        chapters: &[(String, String, Option<f64>, String, String, i64)],
+    ) -> Result<i64, AppError> {
+        let now = now_unix_secs();
+        let tags_json = json_vec_opt(tags);
+        let alt_titles_json = json_vec_opt(details.alt_titles);
+        let description = trimmed_opt(details.description);
+        let ratings_json = details.ratings_json;
+        let latest = chapters.last().map(|(_, n, _, _, _, _)| n.as_str());
+        let mut tx = self.pool().begin().await?;
+        let existing_id: Option<i64> = sqlx::query_scalar("SELECT id FROM manga WHERE url = ?")
+            .bind(url)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let manga_id = if let Some(id) = existing_id {
+            sqlx::query(
+                "UPDATE manga SET title = ?, cover_url = COALESCE(?, cover_url), tags_json = COALESCE(?, tags_json), alt_titles_json = COALESCE(?, alt_titles_json), description = COALESCE(?, description), external_ratings_json = COALESCE(?, external_ratings_json), latest_chapter_name = COALESCE(?, latest_chapter_name), local_dir = ?, download_status = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(title)
+            .bind(cover_url)
+            .bind(&tags_json)
+            .bind(&alt_titles_json)
+            .bind(description)
+            .bind(ratings_json)
+            .bind(latest)
+            .bind(local_dir)
+            .bind(download_status)
+            .bind(now)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            id
+        } else {
+            let res = sqlx::query(
+                "INSERT INTO manga (url, site, title, cover_url, latest_chapter_name, tags_json, alt_titles_json, description, external_ratings_json, local_dir, download_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(url)
+            .bind(site)
+            .bind(title)
+            .bind(cover_url)
+            .bind(latest)
+            .bind(&tags_json)
+            .bind(&alt_titles_json)
+            .bind(description)
+            .bind(ratings_json)
+            .bind(local_dir)
+            .bind(download_status)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            res.last_insert_rowid()
+        };
+
+        for (idx, (ch_url, name, num, ch_dir, status, pages)) in chapters.iter().enumerate() {
+            let idx_i64 = i64::try_from(idx).unwrap_or(0);
+            sqlx::query(
+                "INSERT INTO chapter (manga_id, url, name, number, idx, local_dir, download_status, page_count)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(manga_id, url) DO UPDATE SET
+                    name = excluded.name,
+                    number = COALESCE(excluded.number, chapter.number),
+                    idx = excluded.idx,
+                    local_dir = excluded.local_dir,
+                    download_status = CASE WHEN chapter.download_status = 'done' THEN 'done' ELSE excluded.download_status END,
+                    page_count = CASE WHEN chapter.download_status = 'done' THEN chapter.page_count ELSE excluded.page_count END",
+            )
+            .bind(manga_id)
+            .bind(ch_url)
+            .bind(name)
+            .bind(num)
+            .bind(idx_i64)
+            .bind(ch_dir)
+            .bind(status)
+            .bind(pages)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(manga_id)
+    }
+
+    pub(crate) async fn update_manga_download_status(
+        &self,
+        manga_id: i64,
+        download_status: &str,
+    ) -> Result<(), AppError> {
+        sqlx::query("UPDATE manga SET download_status = ?, updated_at = ? WHERE id = ?")
+            .bind(download_status)
+            .bind(now_unix_secs())
+            .bind(manga_id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn update_chapter_download_state(
+        &self,
+        manga_id: i64,
+        chapter_url: &str,
+        download_status: &str,
+        page_count: i64,
+        download_error: Option<&str>,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE chapter SET download_status = ?, page_count = ?, download_error = ? WHERE manga_id = ? AND url = ?",
+        )
+        .bind(download_status)
+        .bind(page_count)
+        .bind(download_error)
+        .bind(manga_id)
+        .bind(chapter_url)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn get_chapter_by_url(
+        &self,
+        manga_id: i64,
+        chapter_url: &str,
+    ) -> Result<Option<ChapterRow>, AppError> {
+        let row =
+            sqlx::query_as::<_, ChapterRow>("SELECT * FROM chapter WHERE manga_id = ? AND url = ?")
+                .bind(manga_id)
+                .bind(chapter_url)
+                .fetch_optional(self.pool())
+                .await?;
+        Ok(row)
     }
 
     /// Records the result of checking a manga for new chapters.

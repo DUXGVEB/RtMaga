@@ -160,9 +160,6 @@ pub struct Manga {
     /// Primary scanlation group or publisher/imprint credited for the series when reported.
     #[serde(default)]
     pub scanlation_group: Option<String>,
-    /// Optional CF9/CF10 chapter list completeness & truncation diagnostics (P5).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chapter_quality: Option<crate::parse::chapter_pipeline::ChapterListQuality>,
 }
 
 impl Manga {
@@ -198,7 +195,6 @@ impl Manga {
             chapter_count: count,
             age_rating: None,
             scanlation_group: None,
-            chapter_quality: None,
         }
     }
 }
@@ -233,9 +229,6 @@ pub struct ChapterRef {
     /// Optional timestamp or human-readable hint indicating when a `wait_free` chapter unlocks.
     #[serde(default)]
     pub wait_free_at: Option<String>,
-    /// Optional alternative scanlation/language versions sharing this chapter number (10.4).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub versions: Vec<crate::parse::chapter_pipeline::ChapterVersionRef>,
 }
 
 impl ChapterRef {
@@ -253,7 +246,6 @@ impl ChapterRef {
             access_state: ChapterAccessState::Free,
             scanlation_group: None,
             wait_free_at: None,
-            versions: Vec::new(),
         }
     }
 }

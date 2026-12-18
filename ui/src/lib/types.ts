@@ -4,10 +4,35 @@ export type Theme = "system" | "light" | "dark";
 
 export type NavDestination = "home" | "sources" | "bookmarks" | "history" | "settings";
 
+export type BackgroundMediaKind = "none" | "image" | "video";
+
+export interface CustomBackgroundSettings {
+  kind: BackgroundMediaKind;
+  fileName: string | null;
+  mimeType: string | null;
+  revision: number;
+  lightBlurPx: number;
+  darkBlurPx: number;
+  videoMuted: boolean;
+}
+
+export interface PickedBackgroundPreview {
+  cancelled: boolean;
+  stagingName: string | null;
+  mediaKind: BackgroundMediaKind;
+  mimeType: string | null;
+  width: number;
+  height: number;
+  fps: number | null;
+  sizeBytes: number;
+  needsWarning: boolean;
+}
+
 export interface UiCustomizationSettings {
   lightAccent: string;
   darkAccent: string;
   navOrder: NavDestination[];
+  background: CustomBackgroundSettings;
 }
 
 export type ImageWidth =
@@ -535,6 +560,27 @@ export interface RecognitionDiagnostic {
 }
 
 export type ChapterAccessState = "free" | "wait_free" | "locked";
+export type ChapterDownloadStatus = "pending" | "downloading" | "done" | "failed";
+export type MangaDownloadStatus = "none" | "downloading" | "done" | "partial" | "failed" | "cancelled";
+
+export interface MangaDownloadProgressEvent {
+  mangaId: number;
+  status: MangaDownloadStatus;
+  completedChapters: number;
+  failedChapters: number;
+  totalChapters: number;
+  currentChapterIndex: number | null;
+  currentChapterSo: string | null;
+  currentChapterStatus: ChapterDownloadStatus | null;
+  imagesDone: number;
+  imagesTotal: number;
+  error: string | null;
+}
+
+export interface ImportMangaResult {
+  manga: MangaView;
+  startChapterUrl: string | null;
+}
 
 export interface ChapterRefView {
   url: string;
@@ -549,6 +595,9 @@ export interface ChapterRefView {
   accessState: ChapterAccessState;
   scanlationGroup: string | null;
   waitFreeAt: string | null;
+  downloadStatus: ChapterDownloadStatus;
+  pageCount: number;
+  downloadError: string | null;
 }
 
 export interface ProgressView {
@@ -560,6 +609,13 @@ export interface ProgressView {
 }
 
 export type ReaderModeOverride = "vertical_strip" | "vertical_grouped" | "horizontal" | null;
+
+/** Rating from an external metadata source; score is normalised to 0..10. */
+export interface ExternalRating {
+  source: string;
+  score: number | null;
+  url: string | null;
+}
 
 export interface MangaView {
   id: number;
@@ -588,6 +644,8 @@ export interface MangaView {
   tags: string[];
   status: string | null;
   language: string | null;
+  downloadStatus: MangaDownloadStatus;
+  externalRatings: ExternalRating[];
   availableLanguages: string[];
   ageRating: string | null;
   scanlationGroup: string | null;
@@ -1237,6 +1295,7 @@ export interface ExtensionMangaDetails {
   genres: string[];
   tags: string[];
   language: string | null;
+  downloadStatus: MangaDownloadStatus;
   ageRating: string | null;
   scanlationGroup: string | null;
 }
@@ -1252,6 +1311,9 @@ export interface ExtensionChapterEntry {
   accessState: ChapterAccessState;
   scanlationGroup: string | null;
   waitFreeAt: string | null;
+  downloadStatus: ChapterDownloadStatus;
+  pageCount: number;
+  downloadError: string | null;
 }
 
 export interface ExtensionPageItem {

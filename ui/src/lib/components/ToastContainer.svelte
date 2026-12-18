@@ -8,17 +8,31 @@
 
 {#if toasts.items.length > 0}
   <div
-    class="pointer-events-none fixed right-4 left-4 z-[95] flex flex-col items-center gap-2"
-    style="bottom: calc(76px + var(--safe-bottom)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
+    class="pointer-events-none fixed right-3 left-3 z-[95] flex flex-col items-center gap-2"
+    style="top: calc(10px + var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
   >
     {#each toasts.items as toast (toast.id)}
       <div
         animate:flip={{ duration: flipDuration(180) }}
-        transition:toastSlide|local
-        class="glass-toast pointer-events-auto flex w-full max-w-sm items-center gap-3 rounded-[18px] px-4 py-3 text-[13.5px] font-medium"
+        transition:toastSlide|local={{ from: "top" }}
+        class="dialog-surface pointer-events-auto flex w-full max-w-sm items-center gap-2.5 rounded-[16px] px-3.5 py-2.5 text-[13px] font-medium"
         style="color: {toast.kind === 'error' ? 'var(--red-text)' : 'var(--text)'};"
       >
         <span class="min-w-0 flex-1 leading-snug">{toast.message}</span>
+        {#if toast.action}
+          <button
+            type="button"
+            use:pressable
+            onclick={() => {
+              const fn = toast.action?.onClick;
+              toasts.dismiss(toast.id);
+              fn?.();
+            }}
+            class="btn-secondary press-spring h-7 shrink-0 rounded-[9px] px-2.5 text-[12px]"
+          >
+            {toast.action.label}
+          </button>
+        {/if}
         <button
           type="button"
           use:pressable

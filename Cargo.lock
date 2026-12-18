@@ -3205,17 +3205,16 @@ dependencies = [
 name = "mangacore"
 version = "4.1.2-beta.4"
 dependencies = [
- "aes 0.8.4",
  "async-trait",
  "base64 0.22.1",
- "boa_engine",
  "bytes",
- "cbc",
  "chardetng",
  "dashmap",
  "encoding_rs",
  "flate2",
  "image",
+ "imagesize",
+ "percent-encoding",
  "quick-xml",
  "regex",
  "reqwest 0.12.28",

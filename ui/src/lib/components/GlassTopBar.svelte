@@ -21,11 +21,11 @@
 </script>
 
 <div
-  class="z-30 shrink-0"
+  class="glass-topbar-shell z-30 shrink-0"
   style="padding-top: calc(8px + var(--safe-top)); padding-left: max(12px, var(--safe-left)); padding-right: max(12px, var(--safe-right)); padding-bottom: 8px;"
 >
   <header
-    class="{floating ? 'glass-strong rounded-full' : 'glass-strong rounded-[22px]'} flex min-h-[52px] items-center gap-2 px-2 py-1.5"
+    class="glass-topbar-inner {floating ? 'glass-strong glass-topbar-pill rounded-full' : 'glass-strong glass-topbar-pill rounded-[22px]'} flex min-h-[52px] items-center gap-2 px-2 py-1.5"
   >
     <button
       type="button"

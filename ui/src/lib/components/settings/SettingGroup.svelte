@@ -20,11 +20,10 @@
 
 <section {id} class="flex scroll-mt-4 flex-col gap-2">
   {#if title || headerAction}
-    <div class="flex min-h-[28px] items-center justify-between gap-3 px-1">
+    <div class="setting-group-header flex min-h-[28px] items-center justify-between gap-3 px-1">
       {#if title}
         <h3
-          class="min-w-0 truncate text-[12px] font-bold tracking-wide uppercase"
-          style="color: var(--text-muted);"
+          class="section-heading min-w-0 truncate text-[12px] font-bold tracking-wide uppercase"
         >
           {title}
         </h3>

@@ -2,7 +2,7 @@
   import { Plus, RotateCcw } from "lucide-svelte";
   import { tick } from "svelte";
   import type { FullDictionary } from "../../i18n";
-  import { pressable, viewReveal } from "../../motion";
+  import { pressable } from "../../motion";
   import type { Settings, SettingsSection } from "../../types";
   import LanSyncPanel from "../LanSyncPanel.svelte";
   import NetworkProtectionPanel from "../NetworkProtectionPanel.svelte";
@@ -71,7 +71,7 @@
   }
 </script>
 
-<div id="settings-network" in:viewReveal|local={{ duration: 165, y: 6 }} class="flex flex-col gap-5">
+<div id="settings-network" class="flex flex-col gap-5">
   <NetworkProtectionPanel />
 
   <SettingGroup id="settings-sources" title={t.sourcesSection}>
@@ -81,14 +81,15 @@
         use:pressable
         onclick={() => onResetSection("sources")}
         disabled={resettingSection === "sources"}
-        class="setting-icon-btn press-spring"
         aria-label={t.resetSectionBtn}
+        title={t.resetSectionBtn}
+        class="setting-icon-btn press-spring"
       >
         <RotateCcw size={13} />
       </button>
     {/snippet}
 
-    <SettingRow label={t.speedLimitLabel} forId="settings-speed-limit" layout="responsive">
+    <SettingRow label={t.speedLimitLabel} forId="settings-speed-limit" layout="row">
       <div class="flex items-center gap-1.5">
         <input
           id="settings-speed-limit"
@@ -110,13 +111,13 @@
       </div>
 
       {#snippet below()}
-        <div class="flex flex-wrap gap-1.5">
+        <div class="grid grid-cols-3 gap-1.5">
           {#each speedPresets as preset (preset.kbps)}
             <button
               type="button"
               use:pressable
               onclick={() => onPatch((d) => (d.sources.speedLimitKbps = preset.kbps))}
-              class="setting-chip press-spring"
+              class="setting-chip press-spring text-center"
               class:setting-chip-active={s.sources.speedLimitKbps === preset.kbps}
             >
               {speedPresetLabel(preset.labelKey)}
@@ -184,6 +185,7 @@
     color: var(--text);
     font-size: 12px;
     font-weight: 600;
+    white-space: nowrap;
     cursor: pointer;
   }
 
@@ -193,6 +195,25 @@
     color: var(--primary-fg);
   }
 
+  .setting-btn {
+    display: inline-flex;
+    min-height: 32px;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background-color: var(--chip-bg);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .setting-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
   .setting-icon-btn {
     display: inline-flex;
     width: 34px;

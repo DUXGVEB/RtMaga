@@ -11,11 +11,12 @@
   } from "lucide-svelte";
   import { onMount } from "svelte";
   import { api, formatAppError } from "../api";
-  import { collapseReveal, popoverPop, viewReveal } from "../motion";
+  import { collapseReveal, popoverPop, pressable, viewReveal } from "../motion";
   import { settingsStore } from "../stores/settings.svelte";
   import { toasts } from "../stores/toast.svelte";
   import { updatesStore } from "../stores/updates.svelte";
   import type { SyncDecision, SyncStatusView } from "../types";
+  import CollapsiblePanel from "./CollapsiblePanel.svelte";
   import LatticeLoader from "./LatticeLoader.svelte";
 
   const s = $derived(settingsStore.value);
@@ -293,7 +294,7 @@
   }
 </script>
 
-<section class="settings-card">
+<section class="settings-card card-surface">
   <div class="flex flex-wrap items-start justify-between gap-2">
     <div>
       <h2 class="section-title flex items-center gap-2">
@@ -515,27 +516,29 @@
     {/if}
 
     <!-- Android LAN Sync Tabs -->
-    <div class="grid grid-cols-2 gap-1.5">
+    <div class="grid grid-cols-2 items-stretch gap-1.5">
       <button
         type="button"
+        use:pressable
         onclick={() => {
           stopCamera();
           errorMsg = null;
           activeTab = "primary";
         }}
-        class="pill gpu-press text-center"
+        class="pill press-spring flex h-full min-h-[44px] items-center justify-center px-2.5 text-center text-balance leading-snug"
         class:pill-active={activeTab === "primary"}
       >
         {t.syncPhoneReceiveTab}
       </button>
       <button
         type="button"
+        use:pressable
         onclick={() => {
           stopCamera();
           errorMsg = null;
           activeTab = "secondary";
         }}
-        class="pill gpu-press text-center"
+        class="pill press-spring flex h-full min-h-[44px] items-center justify-center px-2.5 text-center text-balance leading-snug"
         class:pill-active={activeTab === "secondary"}
       >
         {t.syncPhoneSendTab}
@@ -593,9 +596,8 @@
                 />
               </div>
 
-              {#if cameraActive}
+              <CollapsiblePanel open={cameraActive}>
                 <div
-                  transition:collapseReveal|local
                   class="relative overflow-hidden rounded-xl border bg-black"
                   style="border-color: var(--accent);"
                 >
@@ -614,7 +616,7 @@
                   </div>
                   <canvas bind:this={canvasEl} class="hidden"></canvas>
                 </div>
-              {/if}
+              </CollapsiblePanel>
 
               {#if cameraError}
                 <div transition:collapseReveal|local class="text-[12px] font-medium" style="color: var(--red-text);">
@@ -677,9 +679,6 @@
     flex-direction: column;
     gap: 0.8rem;
     padding: 1rem 1.15rem;
-    border-radius: 1rem;
-    border: 1px solid var(--border);
-    background-color: var(--surface);
   }
 
   .section-title {

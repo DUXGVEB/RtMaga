@@ -382,7 +382,7 @@ test("smoothstep01, speed-rate mappings, and desktop motion parity transitions s
   // Desktop parity transitions in motion.ts produce GPU-only transform + opacity CSS
   const dummyEl = {} as Element;
   const desktopPanel = adaptiveReaderPanel(dummyEl, { isMobile: false });
-  assert.ok((desktopPanel.duration ?? 0) >= 120 && (desktopPanel.duration ?? 0) <= 200);
+  assert.ok((desktopPanel.duration ?? 0) >= 340 && (desktopPanel.duration ?? 0) <= 460);
   const desktopCss = desktopPanel.css?.(0.5, 0.5) ?? "";
   assert.match(desktopCss, /opacity:/);
   assert.match(desktopCss, /translate3d\(/);

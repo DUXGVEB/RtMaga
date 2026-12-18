@@ -8,16 +8,15 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
-aes.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-boa_engine.workspace = true
 bytes.workspace = true
-cbc.workspace = true
 chardetng.workspace = true
 dashmap.workspace = true
 encoding_rs.workspace = true
 image.workspace = true
+imagesize.workspace = true
+percent-encoding.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
 reqwest.workspace = true

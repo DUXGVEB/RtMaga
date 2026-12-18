@@ -1,4 +1,8 @@
 import { api } from "../api";
+import {
+  DEFAULT_CUSTOM_BACKGROUND,
+  normalizeCustomBackground,
+} from "../backgroundMedia";
 import { saveBootAppearance } from "../bootAppearance";
 import { getDict, getLocale } from "../i18n";
 import { setReducedMotion } from "../motion";
@@ -30,6 +34,7 @@ export const DEFAULT_SETTINGS: Settings = {
     lightAccent: DEFAULT_LIGHT_ACCENT,
     darkAccent: DEFAULT_DARK_ACCENT,
     navOrder: [...DEFAULT_NAV_ORDER],
+    background: { ...DEFAULT_CUSTOM_BACKGROUND },
   },
   device: {
     customName: null,
@@ -224,6 +229,7 @@ function mergeSettings(raw: Partial<Settings>): Settings {
       lightAccent: normalizeHexColor(rawUi.lightAccent, DEFAULT_LIGHT_ACCENT),
       darkAccent: normalizeHexColor(rawUi.darkAccent, DEFAULT_DARK_ACCENT),
       navOrder: normalizeNavOrder(rawUi.navOrder),
+      background: normalizeCustomBackground(rawUi.background),
     },
     device: {
       ...DEFAULT_SETTINGS.device,
@@ -363,6 +369,11 @@ class SettingsStore {
     }
   }
 
+  applyExternal(saved: Settings) {
+    this.value = mergeSettings(saved);
+    this.applyAppearance(this.value);
+  }
+
   /**
    * Mutates a plain snapshot clone of the current settings, updates UI reactively right away,
    * and persists to the Rust backend.
@@ -374,6 +385,7 @@ class SettingsStore {
       lightAccent: normalizeHexColor(draft.ui?.lightAccent, DEFAULT_LIGHT_ACCENT),
       darkAccent: normalizeHexColor(draft.ui?.darkAccent, DEFAULT_DARK_ACCENT),
       navOrder: normalizeNavOrder(draft.ui?.navOrder),
+      background: normalizeCustomBackground(draft.ui?.background),
     };
     this.value = draft;
     this.applyAppearance(draft);

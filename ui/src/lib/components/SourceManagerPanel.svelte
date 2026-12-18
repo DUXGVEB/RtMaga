@@ -33,6 +33,7 @@
     staggerDelay,
     viewReveal,
   } from "../motion";
+  import { bodyPortal } from "../portal";
   import { deviceEnv } from "../stores/deviceEnv.svelte";
   import { heroTransitionStore } from "../stores/heroTransition.svelte";
   import { libraryCache } from "../stores/libraryCache.svelte";
@@ -466,20 +467,12 @@
           return;
         }
 
-        const res = await api.resolveUrl(targetLink);
+        const res = await api.importMangaFromUrl(targetLink);
         if (isDestroyed || controller.signal.aborted || seq !== searchSeq) return;
         await loadSources();
         if (isDestroyed || controller.signal.aborted || seq !== searchSeq) return;
-        if (res.kind === "catalog" && res.catalog) {
-          router.goBrowse(res.catalog.url, res.catalog, false, res.catalog.sourceId ?? undefined);
-        } else if (res.manga) {
-          libraryCache.setMangaDetail(res.manga);
-          if (res.startAt) {
-            router.goReader(res.manga.id, res.startAt.url);
-          } else {
-            router.goManga(res.manga.id);
-          }
-        }
+        libraryCache.setMangaDetail(res.manga);
+        router.goManga(res.manga.id);
       } catch (err) {
         if (!isDestroyed && !controller.signal.aborted && seq === searchSeq) {
           toasts.push(formatAppError(err, settingsStore.value.language).detail, "error");
@@ -536,19 +529,16 @@
     const coverEl = triggerEl?.querySelector<HTMLElement>("[data-hero-cover-src]") ?? null;
     openingEntryUrl = entry.url;
     try {
-      const localHit = await api.lookupMangaByUrl(entry.url).catch(() => null);
+      const localHit = await api.findLibraryMangaByUrl(entry.url).catch(() => null);
       if (isDestroyed || openSeq !== entryOpenSeq) return;
       if (localHit) {
-        libraryCache.setMangaDetail(localHit.manga);
-        if (localHit.isStale) {
-          libraryCache.markNeedsBackgroundRefresh(localHit.manga.id);
-        }
+        libraryCache.setMangaDetail(localHit);
         heroTransitionStore.captureFromElement(
           coverEl,
-          localHit.manga.coverToken ?? entry.coverToken,
-          localHit.manga.id
+          localHit.coverToken ?? entry.coverToken,
+          localHit.id
         );
-        router.goManga(localHit.manga.id);
+        router.goManga(localHit.id);
         return;
       }
 
@@ -870,7 +860,7 @@
   </div>
 
   {#if typedLink || selectedSourceForFilter}
-    <div bind:this={filterBarHostEl} transition:collapseReveal|local>
+    <div bind:this={filterBarHostEl} in:collapseReveal|local>
       <WebFilterBar
         schema={resolvedFilterSchema}
         value={activeFilterValue}
@@ -1252,6 +1242,7 @@
 
 {#if addModalOpen}
   <div
+    use:bodyPortal={{ zIndex: 65 }}
     class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
     style="padding-top: max(1rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
     role="dialog"
@@ -1340,6 +1331,7 @@
 
 {#if editTarget}
   <div
+    use:bodyPortal={{ zIndex: 65 }}
     class="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4"
     style="padding-top: max(1rem, var(--safe-top)); padding-left: var(--safe-left); padding-right: var(--safe-right);"
     role="dialog"

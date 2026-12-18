@@ -8,6 +8,7 @@
     Compass,
     Download,
     Home,
+    Image as ImageIcon,
     Loader2,
     Monitor,
     Moon,
@@ -15,14 +16,20 @@
     RotateCcw,
     Settings as SettingsIcon,
     Sun,
+    Trash2,
     X,
   } from "lucide-svelte";
-  import { flip } from "svelte/animate";
+  import { onDestroy } from "svelte";
+  import { api, formatAppError } from "../../api";
+  import { MAX_BACKGROUND_BLUR_PX } from "../../backgroundMedia";
   import { LANGUAGE_OPTIONS, type FullDictionary } from "../../i18n";
-  import { badgePop, collapseReveal, flipDuration, pressable, viewReveal } from "../../motion";
+  import { badgePop, collapseReveal, pressable, springSegmentedPill } from "../../motion";
+  import CollapsiblePanel from "../CollapsiblePanel.svelte";
   import { appReleaseStore } from "../../stores/appRelease.svelte";
   import { deviceEnv } from "../../stores/deviceEnv.svelte";
   import { readingNotificationStore } from "../../stores/readingNotification.svelte";
+  import { settingsStore } from "../../stores/settings.svelte";
+  import { toasts } from "../../stores/toast.svelte";
   import { updatesStore } from "../../stores/updates.svelte";
   import {
     DEFAULT_NAV_ORDER,
@@ -33,11 +40,15 @@
     Language,
     NavDestination,
     NotificationPermissionInfo,
+    PickedBackgroundPreview,
     ReadingNotificationPrivacyMode,
     Settings,
     SettingsSection,
     Theme,
   } from "../../types";
+  import BackgroundCropModal from "../BackgroundCropModal.svelte";
+  import GlassDialog from "../GlassDialog.svelte";
+  import RangeSlider from "../RangeSlider.svelte";
   import ToggleSwitch from "../ToggleSwitch.svelte";
   import SettingAccordion from "./SettingAccordion.svelte";
   import SettingGroup from "./SettingGroup.svelte";
@@ -88,50 +99,71 @@
   let dragDest = $state<NavDestination | null>(null);
   let dragOffsetX = $state(0);
   let previewOrder = $state<NavDestination[] | null>(null);
-  let dragStartX = 0;
   let dragPointerId: number | null = null;
-  let dragActive = false;
-  const NAV_DRAG_SLOP_PX = 6;
+  let dragActive = $state(false);
+  let dragRowLeft = 0;
+  let dragSlotWidth = 0;
+  let dragGrabOffsetInSlot = 0;
+  let dragStartClientX = 0;
+  const NAV_DRAG_SLOP_PX = 4;
 
   const displayNavOrder = $derived(previewOrder ?? navOrder);
 
+  function slotCenterX(slotIdx: number): number {
+    return dragRowLeft + (slotIdx + 0.5) * dragSlotWidth;
+  }
+
   function onNavPointerDown(e: PointerEvent, dest: NavDestination) {
     if (e.button !== 0 && e.pointerType === "mouse") return;
+    if (!navRowEl) return;
+    const order = previewOrder ?? navOrder;
+    const idx = order.indexOf(dest);
+    if (idx < 0) return;
+
+    const rowRect = navRowEl.getBoundingClientRect();
+    const padX = 6;
+    const innerWidth = Math.max(1, rowRect.width - padX * 2);
+    dragRowLeft = rowRect.left + padX;
+    dragSlotWidth = innerWidth / order.length;
+    dragStartClientX = e.clientX;
+    dragGrabOffsetInSlot = e.clientX - slotCenterX(idx);
     dragPointerId = e.pointerId;
-    dragStartX = e.clientX;
     dragActive = false;
     dragDest = dest;
     dragOffsetX = 0;
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+    }
   }
 
   function onNavPointerMove(e: PointerEvent) {
-    if (dragPointerId !== e.pointerId || !dragDest || !navRowEl) return;
-    const dx = e.clientX - dragStartX;
-    if (!dragActive && Math.abs(dx) < NAV_DRAG_SLOP_PX) return;
+    if (dragPointerId !== e.pointerId || !dragDest || dragSlotWidth <= 0) return;
+    const rawMove = e.clientX - dragStartClientX;
+    if (!dragActive && Math.abs(rawMove) < NAV_DRAG_SLOP_PX) return;
     dragActive = true;
     e.preventDefault();
-    const items = Array.from(navRowEl.querySelectorAll<HTMLElement>("[data-nav-dest]"));
+
     const order = [...(previewOrder ?? navOrder)];
+    const count = order.length;
     const from = order.indexOf(dragDest);
-    let target = from;
-    for (let i = 0; i < items.length; i++) {
-      const r = items[i].getBoundingClientRect();
-      if (e.clientX >= r.left && e.clientX <= r.right) {
-        target = i;
-        break;
-      }
-    }
+    if (from < 0) return;
+
+    const pointerCenter = e.clientX - dragGrabOffsetInSlot;
+    const rawSlot = Math.floor((pointerCenter - dragRowLeft) / dragSlotWidth);
+    const target = Math.max(0, Math.min(count - 1, rawSlot));
+
+    let currentIdx = from;
     if (target !== from) {
-      const draggedEl = items[from];
-      const before = draggedEl?.getBoundingClientRect().left ?? 0;
       order.splice(from, 1);
       order.splice(target, 0, dragDest);
       previewOrder = order;
-      const after = items[target]?.getBoundingClientRect().left ?? before;
-      dragStartX += after - before;
+      currentIdx = target;
     }
-    dragOffsetX = e.clientX - dragStartX;
+
+    const offset = pointerCenter - slotCenterX(currentIdx);
+    const maxSlack = dragSlotWidth * 0.65;
+    dragOffsetX = Math.max(-maxSlack, Math.min(maxSlack, offset));
   }
 
   function onNavPointerEnd(e: PointerEvent) {
@@ -188,9 +220,164 @@
       };
     });
   }
+
+  let pickingBackground = $state(false);
+  let applyingBackground = $state(false);
+  let removingBackground = $state(false);
+  let pendingWarning = $state<PickedBackgroundPreview | null>(null);
+  let warningSnapshot = $state<PickedBackgroundPreview | null>(null);
+  let pendingCrop = $state<PickedBackgroundPreview | null>(null);
+
+  $effect(() => {
+    if (pendingWarning) {
+      warningSnapshot = pendingWarning;
+    }
+  });
+
+  const customBg = $derived(s.ui.background);
+  const hasCustomBg = $derived(customBg.kind !== "none" && Boolean(customBg.fileName));
+  const isDarkTheme = $derived(settingsStore.resolvedTheme === "dark");
+  const activeBgBlurLabel = $derived(isDarkTheme ? t.bgBlurDarkLabel : t.bgBlurLightLabel);
+  const activeBgBlurPx = $derived(isDarkTheme ? customBg.darkBlurPx : customBg.lightBlurPx);
+  const bgStatusLabel = $derived(
+    customBg.kind === "image"
+      ? t.bgTypeImage
+      : customBg.kind === "video"
+        ? t.bgTypeVideo
+        : t.bgTypeNone
+  );
+
+  function formatBgError(err: unknown): string {
+    const raw =
+      typeof err === "object" && err !== null && "message" in err
+        ? String((err as { message?: unknown }).message ?? "")
+        : err instanceof Error
+          ? err.message
+          : String(err ?? "");
+    if (raw.includes("SIZE_EXCEEDED") || raw.includes("200 MB")) {
+      return t.bgSizeExceededError;
+    }
+    if (raw.includes("UNSUPPORTED_FORMAT") || raw.toLowerCase().includes("unsupported")) {
+      return t.bgUnsupportedError;
+    }
+    return formatAppError(err, s.language).detail;
+  }
+
+  async function handleChooseBackground() {
+    if (pickingBackground || applyingBackground || removingBackground) return;
+    pickingBackground = true;
+    try {
+      const picked = await api.pickCustomBackground();
+      if (picked.cancelled || !picked.stagingName || picked.mediaKind === "none") {
+        return;
+      }
+      if (picked.needsWarning) {
+        pendingWarning = picked;
+        return;
+      }
+      if (picked.mediaKind === "image") {
+        pendingCrop = picked;
+      } else {
+        await commitPickedVideo(picked);
+      }
+    } catch (err) {
+      toasts.push(formatBgError(err), "error", 3800);
+    } finally {
+      pickingBackground = false;
+    }
+  }
+
+  async function commitPickedVideo(picked: PickedBackgroundPreview) {
+    if (!picked.stagingName) return;
+    applyingBackground = true;
+    try {
+      const saved = await api.commitCustomBackgroundVideo(
+        picked.stagingName,
+        picked.mimeType ?? "video/mp4"
+      );
+      settingsStore.applyExternal(saved);
+      pendingWarning = null;
+      toasts.push(t.bgAppliedToast, "success", 2000);
+    } catch (err) {
+      void api.discardStagedBackground(picked.stagingName).catch(() => {});
+      pendingWarning = null;
+      toasts.push(formatBgError(err), "error", 3800);
+    } finally {
+      applyingBackground = false;
+    }
+  }
+
+  async function handleWarningCancel() {
+    const staged = pendingWarning?.stagingName ?? null;
+    pendingWarning = null;
+    if (staged) {
+      await api.discardStagedBackground(staged).catch(() => {});
+    }
+  }
+
+  async function handleWarningContinue() {
+    const picked = pendingWarning;
+    if (!picked || applyingBackground) return;
+    if (picked.mediaKind === "image") {
+      pendingWarning = null;
+      pendingCrop = picked;
+      return;
+    }
+    await commitPickedVideo(picked);
+  }
+
+  async function handleCropCancel() {
+    const staged = pendingCrop?.stagingName ?? null;
+    pendingCrop = null;
+    if (staged) {
+      await api.discardStagedBackground(staged).catch(() => {});
+    }
+  }
+
+  async function handleCropApply(croppedBase64: string) {
+    const picked = pendingCrop;
+    if (!picked?.stagingName || applyingBackground) return;
+    applyingBackground = true;
+    try {
+      const saved = await api.commitCustomBackgroundImage(
+        picked.stagingName,
+        croppedBase64 || null
+      );
+      settingsStore.applyExternal(saved);
+      pendingCrop = null;
+      toasts.push(t.bgAppliedToast, "success", 2000);
+    } catch (err) {
+      void api.discardStagedBackground(picked.stagingName).catch(() => {});
+      pendingCrop = null;
+      toasts.push(formatBgError(err), "error", 3800);
+    } finally {
+      applyingBackground = false;
+    }
+  }
+
+  async function handleRemoveBackground() {
+    if (removingBackground || applyingBackground || !hasCustomBg) return;
+    removingBackground = true;
+    try {
+      const saved = await api.clearCustomBackground();
+      settingsStore.applyExternal(saved);
+      toasts.push(t.bgRemovedToast, "info", 2000);
+    } catch (err) {
+      toasts.push(formatAppError(err, s.language).detail, "error", 3200);
+    } finally {
+      removingBackground = false;
+    }
+  }
+
+  onDestroy(() => {
+    const staged = pendingWarning?.stagingName ?? pendingCrop?.stagingName ?? null;
+    if (staged) {
+      void api.discardStagedBackground(staged).catch(() => {});
+    }
+  });
 </script>
 
-<div in:viewReveal|local={{ duration: 165, y: 6 }} class="flex flex-col gap-5">
+<div class="flex flex-col gap-5">
   <SettingGroup id="settings-appearance" title={t.appearanceSection}>
     {#snippet headerAction()}
       <button
@@ -198,16 +385,18 @@
         use:pressable
         onclick={() => onResetSection("appearance")}
         disabled={resettingSection === "appearance"}
-        class="setting-icon-btn press-spring"
         aria-label={t.resetSectionBtn}
+        title={t.resetSectionBtn}
+        class="setting-icon-btn press-spring"
       >
         <RotateCcw size={13} />
       </button>
     {/snippet}
 
-    <SettingRow label={t.colorThemeLabel} layout="responsive">
+    <SettingRow label={t.colorThemeLabel} layout="row">
       <div
-        class="inset-field inline-grid w-full grid-cols-3 rounded-[12px] p-1 sm:w-auto"
+        use:springSegmentedPill={s.theme}
+        class="inset-field inline-grid grid-cols-3 rounded-[12px] p-1"
         role="radiogroup"
         aria-label={t.colorThemeLabel}
       >
@@ -217,25 +406,26 @@
             type="button"
             role="radio"
             aria-checked={active}
+            aria-label={opt.label}
+            title={opt.label}
             use:pressable
             onclick={() => onPatch((d) => (d.theme = opt.value))}
-            class="seg-btn press-spring"
+            class="seg-btn seg-btn-icon press-spring"
             class:seg-btn-active={active}
           >
             {#if opt.value === "system"}
-              <Monitor size={13} aria-hidden="true" />
+              <Monitor size={15} aria-hidden="true" />
             {:else if opt.value === "light"}
-              <Sun size={13} aria-hidden="true" />
+              <Sun size={15} aria-hidden="true" />
             {:else}
-              <Moon size={13} aria-hidden="true" />
+              <Moon size={15} aria-hidden="true" />
             {/if}
-            <span class="truncate">{opt.label}</span>
           </button>
         {/each}
       </div>
     </SettingRow>
 
-    <SettingRow label={t.languageLabel} forId="settings-lang" layout="responsive">
+    <SettingRow label={t.languageLabel} forId="settings-lang" layout="row">
       <select
         id="settings-lang"
         value={s.language}
@@ -243,66 +433,162 @@
           const lang = e.currentTarget.value as Language;
           onPatch((d) => (d.language = lang));
         }}
-        class="setting-select w-full sm:w-44"
+        class="setting-select w-auto max-w-[165px]"
       >
         {#each LANGUAGE_OPTIONS as opt (opt.code)}
           <option value={opt.code}>{opt.label}</option>
         {/each}
       </select>
     </SettingRow>
-  </SettingGroup>
 
-  <SettingAccordion id="settings-navigation" title={t.navOrderSection} bind:open={navOrderOpen}>
-    <div class="flex flex-col gap-3">
-      <div class="flex items-center justify-end">
+    <SettingRow label={t.bgChooseTitle} layout="row">
+      <div class="flex items-center gap-1.5">
         <button
           type="button"
           use:pressable
-          onclick={resetNavOrder}
-          disabled={isDefaultNavOrder}
-          class="setting-btn press-spring"
+          disabled={pickingBackground || applyingBackground}
+          onclick={() => void handleChooseBackground()}
+          class="setting-btn press-spring whitespace-nowrap"
         >
-          <RotateCcw size={12} />
-          <span>{t.resetSectionBtn}</span>
+          {#if pickingBackground || applyingBackground}
+            <Loader2 size={13} class="animate-spin" />
+          {:else}
+            <ImageIcon size={13} />
+          {/if}
+          <span>{t.bgChooseBtn}</span>
         </button>
-      </div>
 
-      <div bind:this={navRowEl} class="nav-dnd-row">
-        {#each displayNavOrder as dest, idx (dest)}
-          <div
-            animate:flip={{ duration: flipDuration(160) }}
-            data-nav-dest={dest}
-            role="button"
-            tabindex="0"
-            aria-label="{idx + 1}. {navDestLabel(dest)}"
-            class="nav-dnd-item"
-            class:nav-dnd-item-dragging={dragDest === dest && dragOffsetX !== 0}
-            style="transform: translateX({dragDest === dest ? dragOffsetX : 0}px);"
-            onpointerdown={(e) => onNavPointerDown(e, dest)}
-            onpointermove={onNavPointerMove}
-            onpointerup={onNavPointerEnd}
-            onpointercancel={onNavPointerEnd}
-            onkeydown={(e) => onNavKeyDown(e, idx)}
+        {#if hasCustomBg}
+          <button
+            type="button"
+            use:pressable
+            disabled={removingBackground || applyingBackground}
+            onclick={() => void handleRemoveBackground()}
+            aria-label={t.bgRemoveBtn}
+            title={t.bgRemoveBtn}
+            class="setting-icon-btn press-spring"
+            style="color: var(--red-text);"
           >
-            {#if dest === "home"}
-              <Home size={18} />
-            {:else if dest === "sources"}
-              <Compass size={18} />
-            {:else if dest === "bookmarks"}
-              <Bookmark size={18} />
-            {:else if dest === "history"}
-              <Clock size={18} />
-            {:else}
-              <SettingsIcon size={18} />
-            {/if}
-          </div>
-        {/each}
+            <Trash2 size={14} />
+          </button>
+        {/if}
       </div>
+    </SettingRow>
+
+    <CollapsiblePanel
+      open={hasCustomBg}
+      contentClass="rn-sub-rows border-t"
+      contentStyle="border-color: var(--divider);"
+    >
+      <SettingRow label={activeBgBlurLabel} layout="row">
+        <div class="flex w-[132px] items-center gap-2.5 sm:w-44">
+          <RangeSlider
+            min={0}
+            max={MAX_BACKGROUND_BLUR_PX}
+            step={1}
+            value={activeBgBlurPx}
+            ariaLabel={activeBgBlurLabel}
+            onInput={(val) => {
+              const dark = settingsStore.resolvedTheme === "dark";
+              onPatch((d) => {
+                if (dark) {
+                  d.ui.background.darkBlurPx = val;
+                } else {
+                  d.ui.background.lightBlurPx = val;
+                }
+              }, 120);
+            }}
+            class="min-w-0 flex-1"
+          />
+          <span
+            class="w-9 text-right text-[12px] font-semibold tabular-nums"
+            style="color: var(--text-muted);"
+          >
+            {activeBgBlurPx}px
+          </span>
+        </div>
+      </SettingRow>
+
+      {#if customBg.kind === "video"}
+        <SettingRow label={t.bgVideoMutedLabel}>
+          <ToggleSwitch
+            checked={customBg.videoMuted}
+            ariaLabel={t.bgVideoMutedLabel}
+            onchange={(checked) => {
+              onPatch((d) => {
+                d.ui.background.videoMuted = checked;
+              });
+            }}
+          />
+        </SettingRow>
+      {/if}
+    </CollapsiblePanel>
+  </SettingGroup>
+
+  <SettingAccordion id="settings-navigation" title={t.navOrderSection} bind:open={navOrderOpen}>
+    {#snippet headerAction()}
+      <button
+        type="button"
+        use:pressable
+        onclick={resetNavOrder}
+        disabled={isDefaultNavOrder}
+        aria-label={t.resetSectionBtn}
+        title={t.resetSectionBtn}
+        class="setting-icon-btn press-spring"
+      >
+        <RotateCcw size={13} />
+      </button>
+    {/snippet}
+
+    <div bind:this={navRowEl} class="nav-dnd-row">
+      {#each displayNavOrder as dest, idx (dest)}
+        <div
+          data-nav-dest={dest}
+          role="button"
+          tabindex="0"
+          aria-label="{idx + 1}. {navDestLabel(dest)}"
+          title={navDestLabel(dest)}
+          class="nav-dnd-item"
+          class:nav-dnd-item-dragging={dragDest === dest && dragActive}
+          style="transform: translate3d({dragDest === dest ? dragOffsetX : 0}px, 0, 0);"
+          onpointerdown={(e) => onNavPointerDown(e, dest)}
+          onpointermove={onNavPointerMove}
+          onpointerup={onNavPointerEnd}
+          onpointercancel={onNavPointerEnd}
+          onkeydown={(e) => onNavKeyDown(e, idx)}
+        >
+          {#if dest === "home"}
+            <Home size={19} />
+          {:else if dest === "sources"}
+            <Compass size={19} />
+          {:else if dest === "bookmarks"}
+            <Bookmark size={19} />
+          {:else if dest === "history"}
+            <Clock size={19} />
+          {:else}
+            <SettingsIcon size={19} />
+          {/if}
+        </div>
+      {/each}
     </div>
   </SettingAccordion>
 
   <SettingGroup id="settings-updates" title={t.updatesSection}>
     {#snippet headerAction()}
+      <button
+        type="button"
+        use:pressable
+        onclick={() => onResetSection("updates")}
+        disabled={resettingSection === "updates"}
+        aria-label={t.resetSectionBtn}
+        title={t.resetSectionBtn}
+        class="setting-icon-btn press-spring"
+      >
+        <RotateCcw size={13} />
+      </button>
+    {/snippet}
+
+    <SettingRow label={t.checkUpdates}>
       {@const checkingAny = updatesStore.checking || appReleaseStore.checking}
       <button
         type="button"
@@ -313,17 +599,7 @@
         <RefreshCw size={12} class={checkingAny ? "animate-spin" : ""} />
         <span>{checkingAny ? t.cancel : t.checkNow}</span>
       </button>
-      <button
-        type="button"
-        use:pressable
-        onclick={() => onResetSection("updates")}
-        disabled={resettingSection === "updates"}
-        class="setting-icon-btn press-spring"
-        aria-label={t.resetSectionBtn}
-      >
-        <RotateCcw size={13} />
-      </button>
-    {/snippet}
+    </SettingRow>
 
     <SettingRow label={t.autoCheckLabel}>
       <ToggleSwitch
@@ -333,14 +609,14 @@
       />
     </SettingRow>
 
-    <SettingRow label={t.checkIntervalLabel} layout="responsive">
-      <div class="flex flex-wrap gap-1.5">
+    <SettingRow label={t.checkIntervalLabel} layout="row">
+      <div class="flex flex-nowrap items-center gap-1">
         {#each [1, 3, 6, 12, 24] as hrs (hrs)}
           <button
             type="button"
             use:pressable
             onclick={() => onPatch((d) => (d.updates.intervalHours = hrs))}
-            class="setting-chip press-spring"
+            class="setting-chip press-spring min-h-[30px] px-2 text-[11.5px] whitespace-nowrap"
             class:setting-chip-active={s.updates.intervalHours === hrs}
           >
             {t.hoursShort(hrs)}
@@ -355,17 +631,18 @@
           type="button"
           use:pressable
           onclick={onRequestNotifPermission}
-          class="btn-primary press-spring h-8 rounded-[10px] px-2.5 text-[12px]"
+          class="btn-primary press-spring h-8 rounded-[10px] px-3 text-[12px]"
         >
           <Bell size={12} />
           <span>{t.notifGrantPermissionBtn}</span>
         </button>
+      {:else}
+        <ToggleSwitch
+          checked={s.updates.notifyWindows}
+          ariaLabel={t.notificationsLabel}
+          onchange={(checked) => onPatch((d) => (d.updates.notifyWindows = checked))}
+        />
       {/if}
-      <ToggleSwitch
-        checked={s.updates.notifyWindows}
-        ariaLabel={t.notificationsLabel}
-        onchange={(checked) => onPatch((d) => (d.updates.notifyWindows = checked))}
-      />
     </SettingRow>
   </SettingGroup>
 
@@ -375,8 +652,9 @@
         type="button"
         use:pressable
         onclick={resetReadingNotificationSettings}
-        class="setting-icon-btn press-spring"
         aria-label={t.resetSectionBtn}
+        title={t.resetSectionBtn}
+        class="setting-icon-btn press-spring"
       >
         <RotateCcw size={13} />
       </button>
@@ -388,48 +666,52 @@
           type="button"
           use:pressable
           onclick={onRequestNotifPermission}
-          class="btn-primary press-spring h-8 rounded-[10px] px-2.5 text-[12px]"
+          class="btn-primary press-spring h-8 rounded-[10px] px-3 text-[12px]"
         >
           <Bell size={12} />
           <span>{t.notifGrantPermissionBtn}</span>
         </button>
+      {:else}
+        <ToggleSwitch
+          checked={s.readingNotification.enabled}
+          ariaLabel={t.readingNotifEnableLabel}
+          onchange={(checked) => {
+            onPatch((d) => (d.readingNotification.enabled = checked));
+            if (!checked) readingNotificationStore.dismiss();
+          }}
+        />
       {/if}
-      <ToggleSwitch
-        checked={s.readingNotification.enabled}
-        ariaLabel={t.readingNotifEnableLabel}
-        onchange={(checked) => {
-          onPatch((d) => (d.readingNotification.enabled = checked));
-          if (!checked) readingNotificationStore.dismiss();
-        }}
-      />
     </SettingRow>
 
-    {#if s.readingNotification.enabled}
-      <div transition:collapseReveal|local class="rn-sub-rows">
-        <SettingRow label={t.readingNotifPrivacyLabel} layout="responsive">
-          <div
-            class="inset-field inline-grid w-full grid-cols-3 rounded-[12px] p-1 sm:w-auto"
-            role="radiogroup"
-            aria-label={t.readingNotifPrivacyLabel}
-          >
-            {#each readingNotifPrivacyOptions as opt (opt.value)}
-              {@const active = s.readingNotification.privacyMode === opt.value}
-              <button
-                type="button"
-                role="radio"
-                aria-checked={active}
-                use:pressable
-                onclick={() => onPatch((d) => (d.readingNotification.privacyMode = opt.value))}
-                class="seg-btn press-spring"
-                class:seg-btn-active={active}
-              >
-                <span class="truncate">{opt.label}</span>
-              </button>
-            {/each}
-          </div>
-        </SettingRow>
-      </div>
-    {/if}
+    <CollapsiblePanel
+      open={s.readingNotification.enabled}
+      contentClass="rn-sub-rows border-t"
+      contentStyle="border-color: var(--divider);"
+    >
+      <SettingRow label={t.readingNotifPrivacyLabel} layout="row">
+        <div
+          use:springSegmentedPill={s.readingNotification.privacyMode}
+          class="inset-field inline-grid grid-cols-3 rounded-[12px] p-1"
+          role="radiogroup"
+          aria-label={t.readingNotifPrivacyLabel}
+        >
+          {#each readingNotifPrivacyOptions as opt (opt.value)}
+            {@const active = s.readingNotification.privacyMode === opt.value}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={active}
+              use:pressable
+              onclick={() => onPatch((d) => (d.readingNotification.privacyMode = opt.value))}
+              class="seg-btn press-spring px-2.5 text-[11.5px] whitespace-nowrap"
+              class:seg-btn-active={active}
+            >
+              <span class="truncate">{opt.label}</span>
+            </button>
+          {/each}
+        </div>
+      </SettingRow>
+    </CollapsiblePanel>
   </SettingGroup>
 
   <SettingGroup id="settings-device" title={t.deviceIdentitySection}>
@@ -439,15 +721,16 @@
         use:pressable
         onclick={() => onResetSection("device")}
         disabled={resettingSection === "device"}
-        class="setting-icon-btn press-spring"
         aria-label={t.resetSectionBtn}
+        title={t.resetSectionBtn}
+        class="setting-icon-btn press-spring"
       >
         <RotateCcw size={13} />
       </button>
     {/snippet}
 
-    <SettingRow label={t.deviceCustomNameLabel} forId="settings-device-name" layout="responsive">
-      <div class="flex w-full items-center gap-1.5 sm:w-56">
+    <SettingRow label={t.deviceCustomNameLabel} forId="settings-device-name" layout="row">
+      <div class="flex w-36 items-center gap-1.5 sm:w-52">
         <input
           id="settings-device-name"
           type="text"
@@ -481,7 +764,7 @@
 
   <SettingGroup id="settings-app-updates" title={t.appUpdatesSection}>
     <div class="px-4 py-3.5">
-      <div class="flex min-h-[28px] flex-nowrap items-center gap-2">
+      <div class="one-handed-inline-row flex min-h-[28px] flex-nowrap items-center gap-2">
         <span class="min-w-0 flex-1 truncate text-[14px] font-semibold" style="color: var(--text);">
           RtMaga v{appReleaseStore.currentVersion}
         </span>
@@ -510,7 +793,7 @@
 
       {#if appReleaseStore.checkStatus === "checking"}
         <div
-          transition:collapseReveal|local
+          in:collapseReveal|local
           class="inset-field mt-3 flex items-center gap-2 px-3 py-2 text-[12px] font-medium"
           style="color: var(--text-muted);"
         >
@@ -519,7 +802,7 @@
         </div>
       {:else if appReleaseStore.release?.updateAvailable}
         <div
-          transition:collapseReveal|local
+          in:collapseReveal|local
           class="inset-field mt-3 flex items-center gap-2 px-3 py-2 text-[12px] font-semibold"
           style="color: var(--text);"
         >
@@ -527,7 +810,7 @@
         </div>
       {:else if appReleaseStore.checkStatus === "up_to_date" && appReleaseStore.statusMessage}
         <div
-          transition:collapseReveal|local
+          in:collapseReveal|local
           class="inset-field mt-3 flex items-center gap-2 px-3 py-2 text-[12px] font-medium"
           style="color: var(--text);"
         >
@@ -536,7 +819,7 @@
         </div>
       {:else if appReleaseStore.statusMessage && (appReleaseStore.checkStatus === "server_unavailable" || appReleaseStore.checkStatus === "invalid_metadata" || appReleaseStore.checkStatus === "rate_limited" || appReleaseStore.checkStatus === "network_error")}
         <div
-          transition:collapseReveal|local
+          in:collapseReveal|local
           class="inset-field mt-3 flex items-start gap-2 px-3 py-2 text-[12px] font-medium"
           style="color: var(--red-text);"
         >
@@ -556,6 +839,65 @@
   </SettingGroup>
 </div>
 
+<GlassDialog
+  open={Boolean(pendingWarning)}
+  onClose={() => {
+    if (!applyingBackground) void handleWarningCancel();
+  }}
+>
+  {#if warningSnapshot}
+    <h2 class="text-[17px] font-bold" style="color: var(--text);">
+      {t.bgWarningTitle}
+    </h2>
+    <p class="mt-2 text-[14px] leading-relaxed" style="color: var(--text-muted);">
+      {t.bgWarningMessage}
+    </p>
+    <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+      <span class="chip-neutral px-2.5 py-0.5 tabular-nums">
+        {warningSnapshot.width}×{warningSnapshot.height}
+      </span>
+      {#if warningSnapshot.mediaKind === "video" && warningSnapshot.fps}
+        <span class="chip-neutral px-2.5 py-0.5 tabular-nums">
+          {Math.round(warningSnapshot.fps)} fps
+        </span>
+      {/if}
+    </div>
+    <div class="one-handed-dialog-actions mt-5 flex items-center justify-end gap-2">
+      <button
+        type="button"
+        use:pressable
+        disabled={applyingBackground}
+        onclick={() => void handleWarningCancel()}
+        class="btn-secondary press-spring h-10 rounded-[12px] px-4 text-[13px] disabled:opacity-45"
+      >
+        {t.cancel}
+      </button>
+      <button
+        type="button"
+        use:pressable
+        disabled={applyingBackground}
+        onclick={() => void handleWarningContinue()}
+        class="btn-primary press-spring h-10 rounded-[12px] px-4 text-[13px] disabled:opacity-45"
+      >
+        {#if applyingBackground}
+          <Loader2 size={14} class="animate-spin" />
+        {:else}
+          <span>{t.bgWarningContinue}</span>
+        {/if}
+      </button>
+    </div>
+  {/if}
+</GlassDialog>
+
+<BackgroundCropModal
+  open={Boolean(pendingCrop)}
+  stagingName={pendingCrop?.stagingName ?? null}
+  {t}
+  busy={applyingBackground}
+  onCancel={() => void handleCropCancel()}
+  onApply={(b64) => void handleCropApply(b64)}
+/>
+
 <style>
   .nav-dnd-row {
     display: flex;
@@ -572,10 +914,11 @@
   .nav-dnd-item {
     display: flex;
     flex: 1 1 0;
-    min-width: 44px;
+    min-width: 0;
     height: 44px;
     align-items: center;
     justify-content: center;
+    padding: 0;
     border: 1px solid var(--border);
     border-radius: 12px;
     background-color: var(--surface);
@@ -586,11 +929,13 @@
   }
 
   .nav-dnd-item-dragging {
-    z-index: 1;
+    position: relative;
+    z-index: 2;
     cursor: grabbing;
     border-color: var(--text);
     background-color: var(--primary-fill);
     color: var(--primary-fg);
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.2);
   }
 
   .seg-btn {
@@ -607,6 +952,12 @@
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
+  }
+
+  .seg-btn-icon {
+    width: 36px;
+    min-height: 32px;
+    padding: 0;
   }
 
   .seg-btn-active {
@@ -641,6 +992,7 @@
     color: var(--text);
     font-size: 12px;
     font-weight: 600;
+    white-space: nowrap;
     cursor: pointer;
   }
 
@@ -662,6 +1014,7 @@
     color: var(--text);
     font-size: 12px;
     font-weight: 600;
+    white-space: nowrap;
     cursor: pointer;
   }
 

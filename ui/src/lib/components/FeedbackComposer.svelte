@@ -12,20 +12,24 @@
   } from "lucide-svelte";
   import { onMount } from "svelte";
   import { api, formatAppError } from "../api";
-  import { collapseReveal } from "../motion";
+  import { pressable } from "../motion";
   import { feedbackDraft } from "../stores/feedbackDraft.svelte";
   import { settingsStore } from "../stores/settings.svelte";
   import { toasts } from "../stores/toast.svelte";
   import type { DiagnosticLogEntry, FeedbackReportKind } from "../types";
+  import CollapsiblePanel from "./CollapsiblePanel.svelte";
   import ToggleSwitch from "./ToggleSwitch.svelte";
 
   let kind = $state<FeedbackReportKind>("bug");
   let title = $state("");
+  let titleError = $state<string | null>(null);
+  let titleInputEl = $state<HTMLInputElement | null>(null);
   let description = $state("");
   let attachLogs = $state(false);
 
   let logs = $state<DiagnosticLogEntry[]>([]);
   let loadingLogs = $state(false);
+  let logsLoaded = $state(false);
   let selectedLogIds = $state<Set<number>>(new Set());
   let busyAction = $state<"github" | "copy" | "save" | null>(null);
 
@@ -45,6 +49,7 @@
     } catch {
       logs = [];
     } finally {
+      logsLoaded = true;
       loadingLogs = false;
     }
   }
@@ -63,7 +68,7 @@
   });
 
   $effect(() => {
-    if (attachLogs && logs.length === 0 && !loadingLogs) {
+    if (attachLogs && !logsLoaded && !loadingLogs) {
       void refreshLogs(false);
     }
   });
@@ -96,11 +101,19 @@
     };
   }
 
-  async function submitGithub() {
+  function validateTitle(): boolean {
     if (!title.trim()) {
-      toasts.push(t.feedbackTitleRequired, "error", 2400);
-      return;
+      titleError = t.feedbackTitleRequired;
+      titleInputEl?.focus();
+      titleInputEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+      return false;
     }
+    titleError = null;
+    return true;
+  }
+
+  async function submitGithub() {
+    if (!validateTitle()) return;
     busyAction = "github";
     try {
       const report = await api.buildFeedbackReport(buildPayload());
@@ -117,10 +130,7 @@
   }
 
   async function copyMarkdown() {
-    if (!title.trim()) {
-      toasts.push(t.feedbackTitleRequired, "error", 2400);
-      return;
-    }
+    if (!validateTitle()) return;
     busyAction = "copy";
     try {
       const report = await api.buildFeedbackReport(buildPayload());
@@ -134,10 +144,7 @@
   }
 
   async function saveMarkdownFile() {
-    if (!title.trim()) {
-      toasts.push(t.feedbackTitleRequired, "error", 2400);
-      return;
-    }
+    if (!validateTitle()) return;
     busyAction = "save";
     try {
       const saved = await api.saveFeedbackReportFile(buildPayload());
@@ -185,11 +192,28 @@
   <label class="flex flex-col gap-1.5">
     <span class="font-semibold" style="color: var(--text);">{t.feedbackTitleLabel}</span>
     <input
+      bind:this={titleInputEl}
       type="text"
       bind:value={title}
+      oninput={() => {
+        if (titleError && title.trim()) titleError = null;
+      }}
       placeholder={t.feedbackTitlePlaceholder}
+      aria-invalid={Boolean(titleError)}
+      aria-describedby={titleError ? "feedback-title-error" : undefined}
       class="inset-field h-10 px-3 text-[13px] outline-none"
+      style={titleError ? "border-color: var(--red-text);" : ""}
     />
+    {#if titleError}
+      <span
+        id="feedback-title-error"
+        role="alert"
+        class="text-[11.5px] font-semibold"
+        style="color: var(--red-text);"
+      >
+        {titleError}
+      </span>
+    {/if}
   </label>
 
   <label class="flex flex-col gap-1.5">
@@ -215,8 +239,8 @@
       />
     </div>
 
-    {#if attachLogs}
-      <div transition:collapseReveal|local class="flex flex-col gap-2.5">
+    <CollapsiblePanel open={attachLogs}>
+      <div class="flex flex-col gap-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2 border-t pt-2" style="border-color: var(--divider);">
           <span class="text-[11px] font-medium" style="color: var(--text-muted);">
             {t.feedbackSelectedCount(selectedLogIds.size)}
@@ -234,7 +258,8 @@
             <button
               type="button"
               onclick={selectAllLogs}
-              class="btn-secondary gpu-press h-8 rounded-[10px] px-2.5 text-[11px]"
+              disabled={loadingLogs || logs.length === 0}
+              class="btn-secondary gpu-press h-8 rounded-[10px] px-2.5 text-[11px] disabled:opacity-45"
             >
               <CheckSquare size={11} />
               <span>{t.feedbackSelectAllLogs}</span>
@@ -242,7 +267,8 @@
             <button
               type="button"
               onclick={clearSelectedLogs}
-              class="btn-secondary gpu-press h-8 rounded-[10px] px-2.5 text-[11px]"
+              disabled={loadingLogs || selectedLogIds.size === 0}
+              class="btn-secondary gpu-press h-8 rounded-[10px] px-2.5 text-[11px] disabled:opacity-45"
             >
               <Square size={11} />
               <span>{t.feedbackClearSelectedLogs}</span>
@@ -296,7 +322,7 @@
           </div>
         {/if}
       </div>
-    {/if}
+    </CollapsiblePanel>
   </div>
 
   <div class="flex flex-wrap items-center gap-2 pt-1">

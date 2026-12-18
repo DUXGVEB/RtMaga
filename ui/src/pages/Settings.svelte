@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    ArrowLeft,
     BookOpen,
     CircleDot,
     HardDrive,
@@ -7,10 +8,9 @@
     SlidersHorizontal,
     Wrench,
   } from "lucide-svelte";
-  import { onDestroy, onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import { api, formatAppError } from "../lib/api";
   import GlassDialog from "../lib/components/GlassDialog.svelte";
-  import GlassTopBar from "../lib/components/GlassTopBar.svelte";
   import HandPhoneIcon from "../lib/components/HandPhoneIcon.svelte";
   import LatticeLoader from "../lib/components/LatticeLoader.svelte";
   import SettingsAccessibilityView from "../lib/components/settings/SettingsAccessibilityView.svelte";
@@ -26,8 +26,15 @@
     SettingsTabKey,
     StorageSubTab,
   } from "../lib/components/settings/types";
-  import { pressable, viewReveal } from "../lib/motion";
+  import {
+    animatePageSlide,
+    PAGE_FLIP_DURATION_MS,
+    pressable,
+    readElementTranslateX,
+  } from "../lib/motion";
+  import { bodyPortal } from "../lib/portal";
   import { appReleaseStore } from "../lib/stores/appRelease.svelte";
+  import { coverCache } from "../lib/stores/coverCache.svelte";
   import { heroTransitionStore } from "../lib/stores/heroTransition.svelte";
   import { libraryCache } from "../lib/stores/libraryCache.svelte";
   import { notificationsStore } from "../lib/stores/notifications.svelte";
@@ -69,7 +76,15 @@
   const t = $derived(settingsStore.t);
   const s = $derived(settingsStore.value);
 
+  const isSettingsRoute = $derived(router.current.name === "settings");
   let activeTab = $state<SettingsTabKey | null>(null);
+  let subScreenTab = $state<SettingsTabKey | null>(null);
+  let subScreenEnteringDir = $state<"forward" | "back" | null>(null);
+  let subScreenEl = $state<HTMLDivElement | null>(null);
+  let subScreenAnim: Animation | null = null;
+  let subScreenToken = 0;
+  let lastSettingsVisitSeq = -1;
+  let wasOnSettingsRoute = false;
   let storageSubTab = $state<StorageSubTab>("source");
   let navOrderOpen = $state(false);
   let readerBehaviorOpen = $state(false);
@@ -85,11 +100,51 @@
   let clearingCache = $state(false);
   let clearingScopeKey = $state<string | null>(null);
   let resettingSection = $state<SettingsSection | null>(null);
+  let pendingResetSection = $state<SettingsSection | null>(null);
+  let pendingResetSectionSnapshot = $state<SettingsSection | null>(null);
   let showResetAllModal = $state(false);
   let resettingAll = $state(false);
   let pendingDeleteHidden = $state<HiddenMangaView | null>(null);
+  let deleteHiddenSnapshot = $state<HiddenMangaView | null>(null);
   let deletingHidden = $state(false);
   let notifPerm = $state<NotificationPermissionInfo>({ granted: true, canRequest: false });
+
+  $effect(() => {
+    if (pendingDeleteHidden) {
+      deleteHiddenSnapshot = pendingDeleteHidden;
+    }
+  });
+
+  $effect(() => {
+    if (pendingResetSection) {
+      pendingResetSectionSnapshot = pendingResetSection;
+    }
+  });
+
+  function sectionDisplayTitle(section: SettingsSection | null): string {
+    switch (section) {
+      case "appearance":
+        return t.appearanceSection;
+      case "device":
+        return t.deviceIdentitySection;
+      case "reader":
+        return t.readerSection;
+      case "floating":
+        return t.floatingSection;
+      case "accessibility":
+        return t.settingsTabAccessibility;
+      case "updates":
+        return t.updatesSection;
+      case "sources":
+        return t.sourcesSection;
+      case "network":
+        return t.netProtectionSection;
+      case "cache":
+        return t.cacheSection;
+      default:
+        return "";
+    }
+  }
 
   function mapSectionToTab(sec?: SettingsRouteSection, sub?: SettingsSubTarget): SettingsTabKey | null {
     if (sub === "feedback") return "system";
@@ -116,41 +171,165 @@
     }
   }
 
-  $effect(() => {
-    const mapped = mapSectionToTab(focusSection, subTarget);
-    if (mapped) {
-      activeTab = mapped;
-      if (subTarget === "supplemental") supplementalOpen = true;
-      if (subTarget === "feedback") feedbackOpen = true;
-      if (subTarget === "hidden") storageSubTab = "hidden";
+  function clearSubScreenAnimStyles(el: HTMLElement | null) {
+    if (!el) return;
+    el.style.transform = "";
+    el.style.willChange = "";
+    el.style.pointerEvents = "";
+    el.classList.remove("route-pane-edge-shadow", "route-pane-enter-right", "route-pane-enter-left");
+  }
+
+  function cancelSubScreenAnim() {
+    subScreenToken += 1;
+    if (subScreenAnim) {
+      try {
+        subScreenAnim.cancel();
+      } catch {
+        // Ignore already finished animations.
+      }
+      subScreenAnim = null;
     }
+    clearSubScreenAnimStyles(subScreenEl);
+  }
+
+  function runSubScreenSlide(
+    mode: "enter" | "exit",
+    dir: "forward" | "back",
+    onDone?: () => void
+  ) {
+    const el = subScreenEl;
+    if (!el) {
+      subScreenEnteringDir = null;
+      onDone?.();
+      return;
+    }
+    const startX = subScreenAnim ? readElementTranslateX(el) : null;
+    cancelSubScreenAnim();
+    const token = subScreenToken;
+
+    const from =
+      startX !== null && Math.abs(startX) > 0.5
+        ? `translate3d(${startX.toFixed(1)}px, 0, 0)`
+        : mode === "enter"
+          ? dir === "forward"
+            ? "translate3d(100%, 0, 0)"
+            : "translate3d(-100%, 0, 0)"
+          : "translate3d(0%, 0, 0)";
+    const to =
+      mode === "enter"
+        ? "translate3d(0%, 0, 0)"
+        : dir === "forward"
+          ? "translate3d(-100%, 0, 0)"
+          : "translate3d(100%, 0, 0)";
+
+    el.classList.remove("route-pane-enter-right", "route-pane-enter-left");
+    el.style.willChange = "transform";
+    el.style.pointerEvents = mode === "exit" ? "none" : "auto";
+    if ((mode === "enter" && dir === "forward") || (mode === "exit" && dir === "back")) {
+      el.classList.add("route-pane-edge-shadow");
+    }
+
+    const anim = animatePageSlide(el, from, to, PAGE_FLIP_DURATION_MS);
+    if (!anim) {
+      clearSubScreenAnimStyles(el);
+      subScreenEnteringDir = null;
+      onDone?.();
+      return;
+    }
+
+    subScreenAnim = anim;
+    void anim.finished.then(
+      () => {
+        if (token !== subScreenToken) return;
+        subScreenEnteringDir = null;
+        onDone?.();
+        void tick().then(() => {
+          if (token !== subScreenToken) return;
+          try {
+            anim.cancel();
+          } catch {
+            // Ignore already finished animations.
+          }
+          if (subScreenAnim === anim) subScreenAnim = null;
+          clearSubScreenAnimStyles(el);
+        });
+      },
+      () => {}
+    );
+  }
+
+  $effect(() => {
+    const onSettings = isSettingsRoute;
+    const seq = router.transitionSeq;
+    const sec = focusSection;
+    const sub = subTarget;
+    const dir = router.transitionDir;
+
+    untrack(() => {
+      if (onSettings) {
+        const isNewVisit = !wasOnSettingsRoute || seq !== lastSettingsVisitSeq;
+        wasOnSettingsRoute = true;
+        if (isNewVisit) {
+          lastSettingsVisitSeq = seq;
+          void refreshStorageData();
+          void refreshNotifPermission();
+          const mapped = mapSectionToTab(sec, sub);
+          if (mapped) {
+            activeTab = mapped;
+            subScreenTab = mapped;
+            router.settingsSubScreenActive = true;
+            if (sub === "supplemental") supplementalOpen = true;
+            if (sub === "feedback") feedbackOpen = true;
+            const enterDir: "forward" | "back" = dir === "back" ? "back" : "forward";
+            subScreenEnteringDir = dir === "none" ? null : enterDir;
+            void tick().then(() => {
+              if (dir !== "none") {
+                runSubScreenSlide("enter", enterDir);
+              }
+              if (sub === "hidden") {
+                document.getElementById("settings-hidden-manga")?.scrollIntoView({ behavior: "smooth" });
+              }
+            });
+          } else {
+            cancelSubScreenAnim();
+            activeTab = null;
+            subScreenTab = null;
+            subScreenEnteringDir = null;
+            router.settingsSubScreenActive = false;
+          }
+        }
+      } else if (wasOnSettingsRoute) {
+        wasOnSettingsRoute = false;
+        if (subScreenTab !== null) {
+          const exitDir: "forward" | "back" = dir === "back" ? "back" : "forward";
+          activeTab = null;
+          if (dir !== "none" && subScreenEl) {
+            runSubScreenSlide("exit", exitDir, () => {
+              subScreenTab = null;
+            });
+          } else {
+            cancelSubScreenAnim();
+            subScreenTab = null;
+          }
+        }
+      }
+    });
   });
 
   $effect(() => {
-    router.settingsSubScreenActive = activeTab !== null;
-  });
-
-  onDestroy(() => {
-    router.settingsSubScreenActive = false;
-  });
-
-  $effect(() => {
-    if (activeTab === null) return;
+    if (!isSettingsRoute || (activeTab === null && subScreenTab === null)) return;
     return router.registerBackInterceptor(() => {
-      if (showResetAllModal && !resettingAll) {
-        showResetAllModal = false;
-        return true;
-      }
-      if (pendingDeleteHidden && !deletingHidden) {
-        pendingDeleteHidden = null;
-        return true;
-      }
-      if (activeTab !== null) {
-        activeTab = null;
+      if (router.current.name === "settings" && (activeTab !== null || subScreenTab !== null)) {
+        closeCategory();
         return true;
       }
       return false;
     });
+  });
+
+  onDestroy(() => {
+    cancelSubScreenAnim();
+    router.settingsSubScreenActive = false;
   });
 
   const categories = $derived<SettingsCategoryMeta[]>([
@@ -164,7 +343,7 @@
   ]);
 
   const activeCategoryLabel = $derived(
-    categories.find((c) => c.id === activeTab)?.label ?? ""
+    categories.find((c) => c.id === (subScreenTab ?? activeTab))?.label ?? ""
   );
 
   async function refreshStorageData() {
@@ -196,11 +375,18 @@
     settingsStore.update(mutator, debounceMs);
   };
 
-  async function handleResetSection(section: SettingsSection) {
+  function requestResetSection(section: SettingsSection) {
     if (resettingSection) return;
+    pendingResetSection = section;
+  }
+
+  async function confirmResetSection() {
+    const section = pendingResetSection;
+    if (!section || resettingSection) return;
     resettingSection = section;
     try {
       await settingsStore.resetSection(section);
+      pendingResetSection = null;
     } finally {
       resettingSection = null;
     }
@@ -229,7 +415,9 @@
     if (clearingCache) return;
     clearingCache = true;
     try {
-      await api.clearImageCache();
+      const nextInfo = await api.clearImageCache();
+      cache = nextInfo;
+      coverCache.clear();
       await refreshStorageData();
       toasts.push(t.toastCacheCleared, "success", 2000);
     } catch {
@@ -244,7 +432,9 @@
     if (clearingScopeKey) return;
     clearingScopeKey = key;
     try {
-      await api.clearCacheBySource(site);
+      const nextInfo = await api.clearCacheBySource(site);
+      cache = nextInfo;
+      coverCache.clear();
       await refreshStorageData();
       toasts.push(t.toastCacheCleared, "success", 1800);
     } catch {
@@ -259,7 +449,9 @@
     if (clearingScopeKey) return;
     clearingScopeKey = key;
     try {
-      await api.clearCacheByManga(entry.mangaId);
+      const nextInfo = await api.clearCacheByManga(entry.mangaId);
+      cache = nextInfo;
+      coverCache.invalidate(entry.mangaId);
       await refreshStorageData();
       toasts.push(t.toastCacheCleared, "success", 1800);
     } catch {
@@ -304,9 +496,11 @@
       await api.deleteMangaPermanently(target.id);
       hiddenManga = hiddenManga.filter((m) => m.id !== target.id);
       libraryCache.removeMangaEverywhere(target.id);
+      coverCache.invalidate(target.id);
       void notificationsStore.refresh();
       updatesStore.setNewCountFromHistory(libraryCache.history.filter((it) => it.hasNew).length);
       pendingDeleteHidden = null;
+      await refreshStorageData();
     } catch (err) {
       toasts.push(formatAppError(err, s.language).detail, "error", 3200);
     } finally {
@@ -315,159 +509,206 @@
   }
 
   async function openCategory(id: SettingsTabKey) {
+    const wasOpen = subScreenTab !== null && activeTab !== null;
     activeTab = id;
+    subScreenTab = id;
+    router.settingsSubScreenActive = true;
     if (id === "storage") {
       void refreshStorageData();
     }
-    await tick();
+    if (!wasOpen) {
+      subScreenEnteringDir = "forward";
+      await tick();
+      if (subScreenEl) subScreenEl.scrollTop = 0;
+      runSubScreenSlide("enter", "forward");
+    } else {
+      await tick();
+      if (subScreenEl) subScreenEl.scrollTop = 0;
+    }
+  }
+
+  function closeCategory() {
+    if (activeTab === null && subScreenTab === null) return;
+    activeTab = null;
+    router.returnToSettingsRoot();
+    if (subScreenEl) {
+      runSubScreenSlide("exit", "back", () => {
+        if (activeTab === null) {
+          subScreenTab = null;
+        }
+      });
+    } else {
+      subScreenTab = null;
+    }
   }
 </script>
 
-{#if activeTab === null}
-  <div
-    class="flex flex-col gap-4 pt-1"
-    style="padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right));"
-  >
-    <h1 class="page-title">Setting</h1>
+<div
+  data-settings-surface="true"
+  class="flex flex-col gap-4 pt-1"
+  style="padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right));"
+>
+  <h1 class="page-title">{t.navSettings}</h1>
 
-    <nav aria-label="Setting" class="card-surface overflow-hidden">
-      {#each TAB_ORDER as tabId, idx (tabId)}
-        {@const cat = categories.find((c) => c.id === tabId)!}
-        {#if idx > 0}
-          <div class="ml-[64px] mr-4 h-px" style="background-color: var(--divider);"></div>
-        {/if}
+  <nav aria-label={t.navSettings} class="card-surface overflow-hidden">
+    {#each TAB_ORDER as tabId, idx (tabId)}
+      {@const cat = categories.find((c) => c.id === tabId)!}
+      {#if idx > 0}
+        <div class="ml-[64px] mr-4 h-px" style="background-color: var(--divider);"></div>
+      {/if}
+      <button
+        type="button"
+        use:pressable
+        onclick={() => void openCategory(cat.id)}
+        class="press-spring press-row flex min-h-[60px] w-full items-center gap-3.5 px-4 py-3 text-left"
+      >
+        <span class="icon-tile">
+          {#if cat.id === "general"}
+            <SlidersHorizontal size={17} strokeWidth={1.9} />
+          {:else if cat.id === "reader"}
+            <BookOpen size={17} strokeWidth={1.9} />
+          {:else if cat.id === "floating"}
+            <CircleDot size={17} strokeWidth={1.9} />
+          {:else if cat.id === "accessibility"}
+            <HandPhoneIcon size={17} strokeWidth={1.9} />
+          {:else if cat.id === "network"}
+            <Shield size={17} strokeWidth={1.9} />
+          {:else if cat.id === "storage"}
+            <HardDrive size={17} strokeWidth={1.9} />
+          {:else}
+            <Wrench size={17} strokeWidth={1.9} />
+          {/if}
+        </span>
+        <span class="min-w-0 flex-1 truncate text-[15px] font-semibold" style="color: var(--text);">
+          {cat.label}
+        </span>
+      </button>
+    {/each}
+  </nav>
+
+  <div class="canvas-meta-label px-1 text-[13px] font-medium" style="color: var(--text-muted);">
+    v{appReleaseStore.currentVersion}
+  </div>
+</div>
+
+{#if subScreenTab !== null}
+  <div
+    bind:this={subScreenEl}
+    use:bodyPortal={{ zIndex: 25, lockScroll: false }}
+    data-settings-surface="true"
+    data-route-shell
+    data-active-scroll-pane={isSettingsRoute && activeTab !== null ? "true" : undefined}
+    data-settings-subscreen-scroll={isSettingsRoute && activeTab !== null ? "true" : undefined}
+    class="route-subscreen-surface main-scroll-area fixed inset-0 overflow-y-auto overflow-x-hidden overscroll-none touch-pan-y"
+    class:route-pane-enter-right={subScreenEnteringDir === "forward"}
+    class:route-pane-enter-left={subScreenEnteringDir === "back"}
+  >
+    <div class="flex min-h-full flex-col">
+      <header
+        class="settings-sub-header z-30 flex shrink-0 items-center gap-3"
+        style="padding-top: calc(10px + var(--safe-top)); padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right)); padding-bottom: 8px;"
+      >
         <button
           type="button"
           use:pressable
-          onclick={() => void openCategory(cat.id)}
-          class="press-spring flex min-h-[60px] w-full items-center gap-3.5 px-4 py-3 text-left"
+          onclick={closeCategory}
+          aria-label={t.back}
+          class="glass-strong glass-topbar-pill press-spring flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
+          style="color: var(--text);"
         >
-          <span class="icon-tile">
-            {#if cat.id === "general"}
-              <SlidersHorizontal size={17} strokeWidth={1.9} />
-            {:else if cat.id === "reader"}
-              <BookOpen size={17} strokeWidth={1.9} />
-            {:else if cat.id === "floating"}
-              <CircleDot size={17} strokeWidth={1.9} />
-            {:else if cat.id === "accessibility"}
-              <HandPhoneIcon size={17} strokeWidth={1.9} />
-            {:else if cat.id === "network"}
-              <Shield size={17} strokeWidth={1.9} />
-            {:else if cat.id === "storage"}
-              <HardDrive size={17} strokeWidth={1.9} />
-            {:else}
-              <Wrench size={17} strokeWidth={1.9} />
-            {/if}
-          </span>
-          <span class="min-w-0 flex-1 truncate text-[15px] font-semibold" style="color: var(--text);">
-            {cat.label}
-          </span>
+          <ArrowLeft size={19} strokeWidth={2.1} />
         </button>
-      {/each}
-    </nav>
+        <h1 class="min-w-0 flex-1 truncate text-[19px] font-extrabold tracking-[-0.02em]" style="color: var(--text);">
+          {activeCategoryLabel}
+        </h1>
+      </header>
 
-    <div class="px-1 text-[13px] font-medium" style="color: var(--text-muted);">
-      v{appReleaseStore.currentVersion}
-    </div>
-  </div>
-{:else}
-  <div class="flex min-h-full flex-col">
-    <GlassTopBar
-      title={activeCategoryLabel}
-      onBack={() => {
-        activeTab = null;
-      }}
-      backLabel={t.back}
-    />
-
-    <div
-      in:viewReveal|local={{ duration: 165, y: 6 }}
-      class="flex flex-col gap-5 pt-2 pb-10"
-      style="padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right));"
-    >
-      {#if activeTab === "general"}
-        <SettingsGeneralView
-          settings={s}
-          {t}
-          {notifPerm}
-          {resettingSection}
-          bind:navOrderOpen
-          onPatch={patch}
-          onResetSection={handleResetSection}
-          onRequestNotifPermission={handleRequestNotifPermission}
-        />
-      {:else if activeTab === "reader"}
-        <SettingsReaderView
-          settings={s}
-          {t}
-          {resettingSection}
-          bind:behaviorOpen={readerBehaviorOpen}
-          onPatch={patch}
-          onResetSection={handleResetSection}
-          onOpenAccessibility={() => {
-            activeTab = "accessibility";
-          }}
-        />
-      {:else if activeTab === "floating"}
-        <SettingsFloatingView
-          settings={s}
-          {t}
-          {resettingSection}
-          bind:placementOpen={floatingPlacementOpen}
-          onPatch={patch}
-          onResetSection={handleResetSection}
-        />
-      {:else if activeTab === "accessibility"}
-        <SettingsAccessibilityView
-          settings={s}
-          {t}
-          {resettingSection}
-          onPatch={patch}
-          onResetSection={handleResetSection}
-        />
-      {:else if activeTab === "network"}
-        <SettingsNetworkView
-          settings={s}
-          {t}
-          {resettingSection}
-          bind:supplementalOpen
-          onPatch={patch}
-          onResetSection={handleResetSection}
-        />
-      {:else if activeTab === "storage"}
-        <SettingsStorageView
-          settings={s}
-          {t}
-          {cache}
-          {cacheBySource}
-          {cacheByManga}
-          {hiddenManga}
-          bind:storageSubTab
-          {clearingCache}
-          {clearingScopeKey}
-          {resettingSection}
-          onPatch={patch}
-          onResetSection={handleResetSection}
-          onBackupImported={() => void refreshStorageData()}
-          onClearAllCache={handleClearAllCache}
-          onClearSourceCache={handleClearSourceCache}
-          onClearMangaCache={handleClearMangaCache}
-          onOpenHiddenManga={handleOpenHiddenManga}
-          onUnhideManga={handleUnhideManga}
-          onRequestDeleteHidden={(item) => {
-            pendingDeleteHidden = item;
-          }}
-        />
-      {:else if activeTab === "system"}
-        <SettingsSystemView
-          {t}
-          bind:feedbackOpen
-          bind:diagnosticsOpen
-          onRequestResetAll={() => {
-            showResetAllModal = true;
-          }}
-        />
-      {/if}
+      <div
+        class="flex flex-col gap-5 pt-2 pb-10"
+        style="padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right));"
+      >
+        {#if subScreenTab === "general"}
+          <SettingsGeneralView
+            settings={s}
+            {t}
+            {notifPerm}
+            {resettingSection}
+            bind:navOrderOpen
+            onPatch={patch}
+            onResetSection={requestResetSection}
+            onRequestNotifPermission={handleRequestNotifPermission}
+          />
+        {:else if subScreenTab === "reader"}
+          <SettingsReaderView
+            settings={s}
+            {t}
+            {resettingSection}
+            bind:behaviorOpen={readerBehaviorOpen}
+            onPatch={patch}
+            onResetSection={requestResetSection}
+            onOpenAccessibility={() => void openCategory("accessibility")}
+          />
+        {:else if subScreenTab === "floating"}
+          <SettingsFloatingView
+            settings={s}
+            {t}
+            {resettingSection}
+            bind:placementOpen={floatingPlacementOpen}
+            onPatch={patch}
+            onResetSection={requestResetSection}
+          />
+        {:else if subScreenTab === "accessibility"}
+          <SettingsAccessibilityView
+            settings={s}
+            {t}
+            {resettingSection}
+            onPatch={patch}
+            onResetSection={requestResetSection}
+          />
+        {:else if subScreenTab === "network"}
+          <SettingsNetworkView
+            settings={s}
+            {t}
+            {resettingSection}
+            bind:supplementalOpen
+            onPatch={patch}
+            onResetSection={requestResetSection}
+          />
+        {:else if subScreenTab === "storage"}
+          <SettingsStorageView
+            settings={s}
+            {t}
+            {cache}
+            {cacheBySource}
+            {cacheByManga}
+            {hiddenManga}
+            bind:storageSubTab
+            {clearingCache}
+            {clearingScopeKey}
+            {resettingSection}
+            onPatch={patch}
+            onResetSection={requestResetSection}
+            onBackupImported={() => void refreshStorageData()}
+            onClearAllCache={handleClearAllCache}
+            onClearSourceCache={handleClearSourceCache}
+            onClearMangaCache={handleClearMangaCache}
+            onOpenHiddenManga={handleOpenHiddenManga}
+            onUnhideManga={handleUnhideManga}
+            onRequestDeleteHidden={(item) => {
+              pendingDeleteHidden = item;
+            }}
+          />
+        {:else if subScreenTab === "system"}
+          <SettingsSystemView
+            {t}
+            bind:feedbackOpen
+            bind:diagnosticsOpen
+            onRequestResetAll={() => {
+              showResetAllModal = true;
+            }}
+          />
+        {/if}
+      </div>
     </div>
   </div>
 {/if}
@@ -480,9 +721,9 @@
 >
   <h2 class="text-[17px] font-bold" style="color: var(--text);">{t.resetAllConfirmTitle}</h2>
   <p class="mt-2 text-[13px] leading-relaxed" style="color: var(--text-muted);">
-    {t.resetAllSection}
+    {t.resetAllConfirmDesc}
   </p>
-  <div class="mt-5 flex items-center justify-end gap-2">
+  <div class="one-handed-dialog-actions mt-5 flex items-center justify-end gap-2">
     <button
       type="button"
       use:pressable
@@ -511,6 +752,44 @@
 </GlassDialog>
 
 <GlassDialog
+  open={Boolean(pendingResetSection)}
+  onClose={() => {
+    if (!resettingSection) pendingResetSection = null;
+  }}
+>
+  <h2 class="text-[17px] font-bold" style="color: var(--text);">{t.resetSectionBtn}</h2>
+  <p class="mt-2 text-[13px] leading-relaxed" style="color: var(--text-muted);">
+    {t.resetSectionConfirmDesc(sectionDisplayTitle(pendingResetSectionSnapshot))}
+  </p>
+  <div class="one-handed-dialog-actions mt-5 flex items-center justify-end gap-2">
+    <button
+      type="button"
+      use:pressable
+      disabled={resettingSection !== null}
+      onclick={() => {
+        pendingResetSection = null;
+      }}
+      class="btn-secondary press-spring h-10 rounded-[12px] px-4 text-[13px]"
+    >
+      {t.cancel}
+    </button>
+    <button
+      type="button"
+      use:pressable
+      disabled={resettingSection !== null}
+      onclick={() => void confirmResetSection()}
+      class="btn-destructive-text press-spring h-10 rounded-[12px] px-4 text-[13px]"
+    >
+      {#if resettingSection !== null}
+        <LatticeLoader size="xs" tone="inherit" />
+      {:else}
+        <span>{t.resetSectionBtn}</span>
+      {/if}
+    </button>
+  </div>
+</GlassDialog>
+
+<GlassDialog
   open={Boolean(pendingDeleteHidden)}
   onClose={() => {
     if (!deletingHidden) pendingDeleteHidden = null;
@@ -518,9 +797,9 @@
 >
   <h2 class="text-[17px] font-bold" style="color: var(--text);">{t.deleteMangaConfirmTitle}</h2>
   <p class="mt-2 text-[13px] leading-relaxed" style="color: var(--text-muted);">
-    {pendingDeleteHidden?.title ?? ""}
+    {deleteHiddenSnapshot?.title ?? ""}
   </p>
-  <div class="mt-5 flex items-center justify-end gap-2">
+  <div class="one-handed-dialog-actions mt-5 flex items-center justify-end gap-2">
     <button
       type="button"
       use:pressable

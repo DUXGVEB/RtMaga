@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use mangacore::{
     CancellationToken, CatalogFilterQuery, CatalogPage, CmsKind, HttpClient, Manga,
-    RequestPriority, Resolved, SiteFilterSchema, UpdatedWithinFilter, browse_or_filter_cms,
+    RequestPriority, SiteFilterSchema, UpdatedWithinFilter, browse_or_filter_cms,
     browse_or_search_with_profile, detect_site_structure, merge_filter_schemas,
     normalize_source_root, normalize_url, parse::filters::extract_filter_schema_from_html,
     parse::meta::detect_adult_signals,
@@ -589,14 +589,11 @@ async fn try_tier3_catalog_fallback(
     } else {
         base_url.as_str().to_owned()
     };
-    match state
+    state
         .registry
-        .resolve_with_diagnostics(&target_for_tier3, policy)
+        .resolve_catalog(&target_for_tier3, policy, RequestPriority::Foreground)
         .await
-    {
-        Ok((mangacore::Resolved::Catalog(cat_box), _)) => Some(*cat_box),
-        Ok(_) | Err(_) => None,
-    }
+        .ok()
 }
 
 async fn wait_until_gen_superseded(rx: &mut watch::Receiver<u64>, expected: u64) {
@@ -692,16 +689,16 @@ pub(crate) fn spawn_next_catalog_page_prefetch(
             if CATALOG_PREFETCH_GEN.load(Ordering::Acquire) != my_gen {
                 return;
             }
-            if let Ok(Resolved::Catalog(cat)) = state
+            if let Ok(cat) = state
                 .registry
-                .resolve_with_priority(next_url.as_str(), policy, RequestPriority::Prefetch)
+                .resolve_catalog(next_url.as_str(), policy, RequestPriority::Prefetch)
                 .await
             {
                 if CATALOG_PREFETCH_GEN.load(Ordering::Acquire) != my_gen {
                     return;
                 }
                 let host = cat.url.host_str().unwrap_or("").to_owned();
-                let mut merged_cat = *cat;
+                let mut merged_cat = cat;
                 if let Ok(Some(cached_host)) = state.db.get_host_filter_schema(&host).await {
                     merged_cat.filter_schema =
                         merge_filter_schemas(Some(&cached_host), merged_cat.filter_schema);
@@ -994,7 +991,70 @@ struct AutoSourceRecord {
     initial_schema: Option<SiteFilterSchema>,
 }
 
+pub(crate) async fn ensure_source_for_url_manga(
+    state: &AppState,
+    series_url: &Url,
+    tags: &[String],
+) {
+    let Ok(root) = normalize_source_root(series_url.as_str()) else {
+        return;
+    };
+    let host = root.host_str().map(str::to_owned);
+    if let Ok(Some(existing)) = state
+        .db
+        .find_matching_saved_source(None, host.as_deref())
+        .await
+    {
+        if existing.icon_url.is_some() {
+            return;
+        }
+    } else {
+        let source_key = build_source_key(CmsKind::Unknown, None, &root);
+        let label = infer_site_label(&root, "web");
+        let adult = detect_adult_signals(series_url, "", &[], tags);
+        let _ = state
+            .db
+            .upsert_discovered_source(&UpsertSavedSource {
+                source_key: &source_key,
+                display_name: &label,
+                base_url: root.as_str(),
+                source_kind: CmsKind::Unknown.as_storage_str(),
+                parser_ref: None,
+                search_template: None,
+                icon_url: None,
+                detected_adult: adult,
+                placement: SourcePlacement::Auto,
+                prefer_new_name: false,
+                filter_schema: None,
+            })
+            .await;
+    }
+
+    let max_mb = state
+        .max_cache_mb
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let deps = AutoRecordDeps {
+        db: state.db.clone(),
+        http: state.registry.http().clone(),
+        images: state.images.clone(),
+        max_mb,
+    };
+    let record = AutoSourceRecord {
+        adult_hint: detect_adult_signals(series_url, "", &[], tags),
+        site_label: infer_site_label(&root, "web"),
+        source_key_hint: mangacore::SiteId::generic(series_url.host_str().unwrap_or("web"))
+            .as_storage_key(),
+        search_tmpl: None,
+        url: root,
+        initial_schema: None,
+    };
+    tokio::spawn(async move {
+        auto_record_source_task(deps, record).await;
+    });
+}
+
 /// Spawns non-blocking background source recording when a manga is resolved.
+#[expect(dead_code, reason = "legacy auto-record fn")]
 pub(crate) fn spawn_auto_record_from_manga(deps: AutoRecordDeps, url: Url, manga: &Manga) {
     if crate::services::comics::is_local_comic_url(url.as_str())
         || crate::services::comics::is_local_site(&manga.site.as_storage_key())
@@ -1015,6 +1075,7 @@ pub(crate) fn spawn_auto_record_from_manga(deps: AutoRecordDeps, url: Url, manga
 }
 
 /// Spawns non-blocking background source recording when a catalog/homepage URL is resolved.
+#[expect(dead_code, reason = "legacy auto-record fn")]
 pub(crate) fn spawn_auto_record_from_catalog(deps: AutoRecordDeps, url: Url, cat: &CatalogPage) {
     let mut all_genres: Vec<String> = Vec::new();
     for entry in cat.entries.iter().take(12) {

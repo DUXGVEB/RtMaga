@@ -99,6 +99,28 @@ class InteractiveSessionArgs {
   var proxyUrl: String? = null
 }
 
+@Keep
+@InvokeArg
+class WebOpenArgs {
+  var sessionId: String = ""
+  var url: String = ""
+  var userAgent: String = ""
+}
+
+@Keep
+@InvokeArg
+class WebEvalArgs {
+  var sessionId: String = ""
+  var script: String = ""
+  var isAsync: Boolean = false
+}
+
+@Keep
+@InvokeArg
+class WebCloseArgs {
+  var sessionId: String = ""
+}
+
 /**
  * Ephemeral, mutex-locked (max 1) Android Offscreen WebView Tier 3 bridge.
  *
@@ -1476,5 +1498,184 @@ class OffscreenWebViewPlugin(private val activity: Activity) : Plugin(activity) 
         };
       })();
     """.trimIndent()
+  }
+
+  private class SimpleSession(
+    val sessionId: String,
+    @Volatile var webView: WebView? = null,
+    val evalCallbacks: ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<String>> = ConcurrentHashMap()
+  )
+
+  private val simpleSessions = ConcurrentHashMap<String, SimpleSession>()
+  private val simpleWebPermit = java.util.concurrent.Semaphore(1, true)
+
+  @Command
+  fun webOpen(invoke: Invoke) {
+    val args = try {
+      invoke.parseArgs(WebOpenArgs::class.java)
+    } catch (ex: Exception) {
+      invoke.reject("invalid args: ${ex.message}")
+      return
+    }
+    if (args.sessionId.isBlank() || args.url.isBlank()) {
+      invoke.reject("sessionId and url are required")
+      return
+    }
+    ioExecutor.execute {
+      simpleWebPermit.acquire()
+      var keepPermit = false
+      try {
+        val loaded = CountDownLatch(1)
+        val session = SimpleSession(args.sessionId)
+        simpleSessions[args.sessionId] = session
+        mainHandler.post {
+          try {
+            val wv = WebView(activity)
+            CookieManager.getInstance().setAcceptCookie(false)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
+            wv.settings.javaScriptEnabled = true
+            wv.settings.domStorageEnabled = true
+            wv.settings.userAgentString = args.userAgent
+            wv.visibility = View.INVISIBLE
+            wv.alpha = 0f
+            wv.addJavascriptInterface(object {
+              @JavascriptInterface
+              fun onSimpleEvalDone(callId: String, value: String?) {
+                session.evalCallbacks.remove(callId)?.complete(value ?: "")
+              }
+            }, "RtMagaSimple")
+            wv.webViewClient = object : WebViewClient() {
+              override fun onPageFinished(view: WebView?, url: String?) {
+                loaded.countDown()
+              }
+            }
+            val root = activity.findViewById<ViewGroup>(android.R.id.content)
+            root.addView(wv, 0, ViewGroup.LayoutParams(VIEWPORT_WIDTH_PX, VIEWPORT_HEIGHT_PX))
+            session.webView = wv
+            wv.loadUrl(args.url)
+          } catch (_: Throwable) {
+            loaded.countDown()
+          }
+        }
+        loaded.await(15, TimeUnit.SECONDS)
+        if (session.webView != null) {
+          keepPermit = true
+          val res = JSObject()
+          res.put("ok", true)
+          invoke.resolve(res)
+        } else {
+          simpleSessions.remove(args.sessionId)
+          invoke.reject("webOpen failed")
+        }
+      } catch (ex: Throwable) {
+        simpleSessions.remove(args.sessionId)
+        invoke.reject(ex.message ?: ex.toString())
+      } finally {
+        if (!keepPermit) {
+          simpleWebPermit.release()
+        }
+      }
+    }
+  }
+
+  @Command
+  fun webEval(invoke: Invoke) {
+    val args = try {
+      invoke.parseArgs(WebEvalArgs::class.java)
+    } catch (ex: Exception) {
+      invoke.reject("invalid args: ${ex.message}")
+      return
+    }
+    val session = simpleSessions[args.sessionId]
+    val wv = session?.webView
+    if (session == null || wv == null) {
+      invoke.reject("session not found")
+      return
+    }
+    if (!args.isAsync) {
+      val future = java.util.concurrent.CompletableFuture<String>()
+      mainHandler.post {
+        wv.evaluateJavascript(args.script) { raw ->
+          val decoded = try {
+            if (raw == null || raw == "null") "" else org.json.JSONTokener(raw).nextValue().toString()
+          } catch (_: Throwable) {
+            raw ?: ""
+          }
+          future.complete(decoded)
+        }
+      }
+      ioExecutor.execute {
+        try {
+          val value = future.get(15, TimeUnit.SECONDS)
+          val res = JSObject()
+          res.put("value", value)
+          invoke.resolve(res)
+        } catch (ex: Throwable) {
+          invoke.reject(ex.message ?: ex.toString())
+        }
+      }
+    } else {
+      val callId = java.util.UUID.randomUUID().toString()
+      val future = java.util.concurrent.CompletableFuture<String>()
+      session.evalCallbacks[callId] = future
+      val wrapped = """
+        (function(){
+          Promise.resolve().then(async function(){
+            ${args.script}
+          }).then(function(v){
+            window.RtMagaSimple.onSimpleEvalDone(${org.json.JSONObject.quote(callId)}, v == null ? "" : String(v));
+          }).catch(function(){
+            window.RtMagaSimple.onSimpleEvalDone(${org.json.JSONObject.quote(callId)}, "");
+          });
+        })();
+      """.trimIndent()
+      mainHandler.post { wv.evaluateJavascript(wrapped, null) }
+      ioExecutor.execute {
+        try {
+          val value = future.get(20, TimeUnit.SECONDS)
+          val res = JSObject()
+          res.put("value", value)
+          invoke.resolve(res)
+        } catch (ex: Throwable) {
+          session.evalCallbacks.remove(callId)
+          invoke.reject(ex.message ?: ex.toString())
+        }
+      }
+    }
+  }
+
+  @Command
+  fun webClose(invoke: Invoke) {
+    val args = try {
+      invoke.parseArgs(WebCloseArgs::class.java)
+    } catch (ex: Exception) {
+      invoke.reject("invalid args: ${ex.message}")
+      return
+    }
+    val session = simpleSessions.remove(args.sessionId)
+    val latch = CountDownLatch(1)
+    mainHandler.post {
+      try {
+        session?.webView?.let { wv ->
+          wv.stopLoading()
+          wv.removeJavascriptInterface("RtMagaSimple")
+          wv.loadUrl("about:blank")
+          (wv.parent as? ViewGroup)?.removeView(wv)
+          wv.destroy()
+        }
+        session?.webView = null
+      } finally {
+        latch.countDown()
+      }
+    }
+    ioExecutor.execute {
+      latch.await(5, TimeUnit.SECONDS)
+      if (session != null) {
+        simpleWebPermit.release()
+      }
+      val res = JSObject()
+      res.put("ok", true)
+      invoke.resolve(res)
+    }
   }
 }

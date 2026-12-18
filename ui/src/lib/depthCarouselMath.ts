@@ -452,7 +452,7 @@ export function extractGenreStats(items: readonly RandomMangaItem[]): GenreStat[
   for (const item of items) {
     const seenInItem = new Set<string>();
     for (const raw of item.genres) {
-      const clean = sanitizeTagLabel(raw);
+      const clean = sanitizeTagLabel(raw, item.site);
       if (!clean) continue;
       const key = clean.toLowerCase();
       if (seenInItem.has(key)) continue;
@@ -483,8 +483,8 @@ export function filterItemsByGenre(
   if (!target) return [...items];
   return items.filter((item) =>
     item.genres.some((g) => {
-      const clean = sanitizeTagLabel(g);
-      return (clean ? clean.toLowerCase() : g.trim().toLowerCase()) === target;
+      const clean = sanitizeTagLabel(g, item.site);
+      return clean !== null && clean.toLowerCase() === target;
     })
   );
 }

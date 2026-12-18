@@ -3,12 +3,10 @@
 pub(crate) mod bookmark;
 pub(crate) mod diagnostics;
 pub(crate) mod extensions;
-pub(crate) mod failure_reports;
 pub(crate) mod history;
 pub(crate) mod manga;
 pub(crate) mod mirrors;
 pub(crate) mod notification;
-pub(crate) mod recipes;
 pub(crate) mod session;
 pub(crate) mod settings;
 pub(crate) mod site_profiles;

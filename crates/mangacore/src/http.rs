@@ -1741,7 +1741,7 @@ impl HttpClient {
         self.inner.clearances.get_for(host, &self.inner.user_agent)
     }
 
-    /// Clears in-memory clearances and HTTP validators (for `forget_learned_data`).
+    /// Clears in-memory clearances and HTTP validators.
     pub fn clear_learned_http_state(&self, domain: Option<&str>) {
         self.inner.clearances.clear(domain);
         match domain {

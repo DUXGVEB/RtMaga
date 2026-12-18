@@ -39,11 +39,10 @@
 -keep class com.rtmaga.reader.ShowReadingProgressArgs { *; }
 -keep class com.rtmaga.reader.ReadingProgressActionReceiver { *; }
 -keep class com.rtmaga.reader.ReadingProgressActionReceiver$* { *; }
--keep class com.rtmaga.reader.FlexSharePlugin { *; }
--keep class com.rtmaga.reader.FlexSharePlugin$* { *; }
--keep class com.rtmaga.reader.SaveFlexMediaArgs { *; }
--keep class com.rtmaga.reader.CopyFlexMediaArgs { *; }
--keep class com.rtmaga.reader.ShareFlexMediaArgs { *; }
+-keep class com.rtmaga.reader.DownloadKeepAliveService { *; }
+-keep class com.rtmaga.reader.WebOpenArgs { *; }
+-keep class com.rtmaga.reader.WebEvalArgs { *; }
+-keep class com.rtmaga.reader.WebCloseArgs { *; }
 -keep class com.rtmaga.reader.ExtensionRuntimePlugin { *; }
 -keep class com.rtmaga.reader.ExtensionRuntimePlugin$* { *; }
 -keep class com.rtmaga.reader.LoadExtensionArgs { *; }

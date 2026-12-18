@@ -1,4 +1,4 @@
-﻿<script lang="ts">
+<script lang="ts">
   import {
     Bug,
     Check,
@@ -10,6 +10,8 @@
     ExternalLink,
     Image as ImageIcon,
     Loader2,
+    Monitor,
+    Moon,
     MoreHorizontal,
     PanelLeft,
     PanelRight,
@@ -18,8 +20,10 @@
     Search,
     ShieldCheck,
     Smartphone,
+    Sun,
     X,
   } from "lucide-svelte";
+  import CollapsiblePanel from "../lib/components/CollapsiblePanel.svelte";
   import { flushSync, tick, untrack } from "svelte";
   import {
     api,
@@ -27,19 +31,23 @@
     isChapterAccessLocked,
     isPaywallAppError,
   } from "../lib/api";
-  import {
-    isChapterCancellation,
-    isStaleChapterLoad,
-    nextChapterRequestId,
-    shouldIgnoreChapterLoadFailure,
-  } from "../lib/chapterLoadRace";
-  import ChapterAccessBadge from "../lib/components/ChapterAccessBadge.svelte";
-  import ChapterLockState from "../lib/components/ChapterLockState.svelte";
+  const isChapterCancellation = (e: unknown) => String(e).includes("CANCELLED");
+  const isStaleChapterLoad = (seq: number, active: number, signal?: AbortSignal) =>
+    seq !== active || Boolean(signal?.aborted);
+  let _reqSeq = 1;
+  const nextChapterRequestId = () => _reqSeq++;
+  const shouldIgnoreChapterLoadFailure = (
+    seq: number,
+    active: number,
+    signal: AbortSignal,
+    err: unknown
+  ) => seq !== active || signal.aborted || isChapterCancellation(err);
   import GlassSheet from "../lib/components/GlassSheet.svelte";
   import GlassTopBar from "../lib/components/GlassTopBar.svelte";
   import LatticeLoader from "../lib/components/LatticeLoader.svelte";
   import NavFab from "../lib/components/NavFab.svelte";
   import PageImage from "../lib/components/PageImage.svelte";
+  import RangeSlider from "../lib/components/RangeSlider.svelte";
   import ReaderErrorCard from "../lib/components/ReaderErrorCard.svelte";
   import SquishSwitch from "../lib/components/SquishSwitch.svelte";
   import {
@@ -49,6 +57,7 @@
     glassMenu,
     prefersReducedMotion,
     pressable,
+    springSegmentedPill,
     viewReveal,
   } from "../lib/motion";
   import {
@@ -70,6 +79,13 @@
     createVerticalSmoothScroller,
     normalizeWheelDelta,
   } from "../lib/smoothReaderScroll";
+  import {
+    SmoothScroller,
+    edgeGesture,
+    edgeScrollEnabled,
+    scrollSpeed,
+    stopOnUserInput,
+  } from "../lib/edgeScroll";
   import { coverCache } from "../lib/stores/coverCache.svelte";
   import { deviceEnv } from "../lib/stores/deviceEnv.svelte";
   import { feedbackDraft } from "../lib/stores/feedbackDraft.svelte";
@@ -501,6 +517,11 @@
       scheduleFocusUpdate();
     },
   });
+
+  // Edge zones: tap = one page, hold = continuous scroll (speed from Settings).
+  const edgeEngine = new SmoothScroller(() => scrollEl);
+  let edgeHold = $state({ holding: false, speed: 0 });
+  $effect(() => () => edgeEngine.stop());
 
   function scheduleZoomTransitionRestore() {
     if (zoomTransitionRestoreRaf !== null) {
@@ -1597,13 +1618,7 @@
       };
       if (cachedManga) {
         manga = cachedManga;
-        chapterData = await api.getChapterStream(
-          targetUrl,
-          mangaId,
-          handleChapterStream,
-          "primary",
-          reqId
-        );
+        chapterData = await api.getOfflineChapter(mangaId, targetUrl);
         if (signal.aborted || seq !== loadGeneration) return;
         void api
           .getManga(mangaId)
@@ -1617,7 +1632,7 @@
       } else {
         [mangaData, chapterData] = await Promise.all([
           api.getManga(mangaId).catch(() => null),
-          api.getChapterStream(targetUrl, mangaId, handleChapterStream, "primary", reqId),
+          api.getOfflineChapter(mangaId, targetUrl),
         ]);
         if (signal.aborted || seq !== loadGeneration) return;
         if (mangaData) {
@@ -1794,6 +1809,9 @@
 
   $effect(() => {
     const unregisterBack = router.registerBackInterceptor(() => {
+      if (router.current.name !== "reader" || closingReader) {
+        return false;
+      }
       if (imageMenuTarget !== null) {
         if (!imageActionBusy) imageMenuTarget = null;
         return true;
@@ -1811,11 +1829,16 @@
         openQuickCat = null;
         return true;
       }
+      if (readerMenuOpen) {
+        readerMenuOpen = false;
+        return true;
+      }
       if (zoomScale > 1.01) {
         resetZoom();
         return true;
       }
-      return false;
+      void exitReader();
+      return true;
     });
 
     const onVisibilityChange = () => {
@@ -1855,7 +1878,7 @@
       inFlightPrimaryChapterKey = null;
       chapterLoadController?.abort();
       chapterLoadController = null;
-      void api.cancelChapterFetch(activeChapterRequestId).catch(() => {});
+      
       prefetchingUrls.clear();
       captureCurrentProgressNow(false);
       clearPendingTimers(true, false);
@@ -1988,7 +2011,7 @@
     const signal = chapterLoadController?.signal;
     prefetchingUrls.add(normNext);
     try {
-      const data = await api.getChapter(nextUrl, mangaId, "prefetch");
+      const data = await api.getOfflineChapter(mangaId, nextUrl);
       if (seq === loadGeneration && !signal?.aborted) {
         if (prefetched.size >= 3) {
           const oldestKey = prefetched.keys().next().value;
@@ -2013,7 +2036,7 @@
     appendingNext = true;
     try {
       const nextChap =
-        prefetched.get(normNext) ?? (await api.getChapter(tail.next, mangaId, "prefetch"));
+        prefetched.get(normNext) ?? (await api.getOfflineChapter(mangaId, tail.next));
       if (seq !== loadGeneration) return;
       prefetched.delete(normNext);
 
@@ -2060,7 +2083,7 @@
         });
       }
     } catch (err) {
-      if (shouldIgnoreChapterLoadFailure(err, seq, loadGeneration)) return;
+      if (seq !== loadGeneration || isChapterCancellation(err)) return;
       toasts.push(formatAppError(err, settingsStore.value.language).title, "error");
     } finally {
       if (seq === loadGeneration) {
@@ -3039,7 +3062,15 @@
   }
 
   async function exitReader() {
+    if (closingReader) return;
     closingReader = true;
+    loadGeneration += 1;
+    inFlightPrimaryChapterKey = null;
+    chapterLoadController?.abort();
+    chapterLoadController = null;
+    if (activeChapterRequestId > 0) {
+      
+    }
     flushPendingMangaSettings();
     captureCurrentProgressNow(false);
     await flushPendingProgress(false);
@@ -3047,6 +3078,15 @@
     // Reclaim transient chapter page cache immediately on exit while keeping cover & settings.
     void api.purgeMangaPageCache(mangaId).catch(() => {});
     applyKeepScreenOn(false);
+    const prev = router.peekBack();
+    if (prev && prev.name === "manga" && prev.id === mangaId) {
+      router.goBack();
+      return;
+    }
+    if (errorState || !prev) {
+      router.goManga(mangaId);
+      return;
+    }
     if (!router.goBack()) {
       router.goManga(mangaId);
     }
@@ -3177,12 +3217,12 @@
   style="background-color: {readerBackdrop()};"
 >
   <div
-    class="fixed top-0 right-0 left-0 z-30 transition-all duration-200"
+    class="reader-chrome-spring fixed top-0 right-0 left-0 z-30"
     style="opacity: {showChrome ? 1 : 0}; visibility: {showChrome
       ? 'visible'
       : 'hidden'}; pointer-events: {showChrome
       ? 'auto'
-      : 'none'}; transform: translate3d(0, {showChrome ? '0px' : '-12px'}, 0);"
+      : 'none'}; transform: translate3d(0, {showChrome ? '0px' : '-16px'}, 0);"
   >
     <GlassTopBar
       title={manga?.title ?? t.readingFallback}
@@ -3202,17 +3242,6 @@
             : "color: var(--text);"}
         >
           <RotateCw size={16} strokeWidth={2.1} class={loadingInitial ? "animate-spin" : ""} />
-        </button>
-
-        <button
-          type="button"
-          use:pressable
-          onclick={handleReportIssue}
-          aria-label={t.feedbackReportSourceShortcut}
-          class="press-spring flex h-9 w-9 items-center justify-center rounded-full"
-          style="color: var(--text);"
-        >
-          <Bug size={16} strokeWidth={2} />
         </button>
 
         <div class="relative">
@@ -3241,23 +3270,38 @@
             ></button>
 
             <div
-              transition:glassMenu|local={{ origin: "top right", duration: 210 }}
+              transition:glassMenu|local={{ origin: "top right", duration: 190 }}
               role="menu"
-              class="glass-menu absolute top-full right-0 z-40 mt-2 min-w-[208px] overflow-hidden rounded-[20px] py-1.5"
+              class="glass-menu absolute top-full right-0 z-40 mt-2 min-w-[216px] overflow-hidden rounded-[20px] py-1.5"
             >
               <button
                 type="button"
                 role="menuitem"
-                onclick={() => void copyDiagnosticReport()}
+                onclick={handleReloadChapter}
                 class="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium"
                 style="color: var(--text);"
               >
-                <Copy size={15} strokeWidth={1.9} />
-                <span>Copy diagnostic report</span>
+                <RotateCw size={15} strokeWidth={1.9} />
+                <span>{t.retry}</span>
               </button>
 
+              {#if externalTargetUrl}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onclick={() => {
+                    readerMenuOpen = false;
+                    void handleOpenExternalUrl(externalTargetUrl);
+                  }}
+                  class="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium"
+                  style="color: var(--text);"
+                >
+                  <ExternalLink size={15} strokeWidth={1.9} />
+                  <span>{t.openInBrowserBtn}</span>
+                </button>
+              {/if}
+
               {#if errorState?.blockedUrl || errorState?.code === "VERIFICATION_REQUIRED"}
-                <div class="mx-3 my-1 h-px" style="background-color: var(--divider);"></div>
                 <button
                   type="button"
                   role="menuitem"
@@ -3273,6 +3317,30 @@
                   <span>{verifyingBlocked ? t.waitingVerification : t.openVerification}</span>
                 </button>
               {/if}
+
+              <div class="mx-3 my-1 h-px" style="background-color: var(--divider);"></div>
+
+              <button
+                type="button"
+                role="menuitem"
+                onclick={handleReportIssue}
+                class="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium"
+                style="color: var(--text);"
+              >
+                <Bug size={15} strokeWidth={1.9} />
+                <span>{t.feedbackReportSourceShortcut}</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onclick={() => void copyDiagnosticReport()}
+                class="flex w-full items-center gap-2.5 px-4 py-2.5 text-left text-[13.5px] font-medium"
+                style="color: var(--text);"
+              >
+                <Copy size={15} strokeWidth={1.9} />
+                <span>Copy diagnostic report</span>
+              </button>
             </div>
           {/if}
         </div>
@@ -3293,6 +3361,7 @@
     oncontextmenu={handleViewportContextMenu}
     onclick={handleViewportClick}
     ontouchstart={wakeFloatingControls}
+    use:stopOnUserInput={edgeEngine}
     class="reader-no-scrollbar relative h-full w-full select-none overflow-y-auto overscroll-none"
     style="{zoomPinching
       ? 'touch-action: none;'
@@ -3303,8 +3372,17 @@
         : 'touch-action: pan-y;'} overflow-anchor: {resizeAnchorActive ? 'none' : 'auto'};"
   >
     {#if loadingInitial}
-      <div class="flex h-full w-full flex-col items-center justify-center px-6">
+      <div class="flex h-full w-full flex-col items-center justify-center gap-5 px-6">
         <LatticeLoader size="lg" label={t.loadingPages} showTimer />
+        <button
+          type="button"
+          use:pressable
+          onclick={() => void exitReader()}
+          class="btn-secondary press-spring h-10 rounded-full px-5 text-[13px]"
+        >
+          <X size={14} strokeWidth={2.1} />
+          <span>{t.cancel}</span>
+        </button>
       </div>
     {:else if lockedChapterInfo}
       <div
@@ -3312,22 +3390,7 @@
         class="flex h-full w-full items-center justify-center overflow-y-auto px-4"
         style="padding-top: calc(76px + var(--safe-top)); padding-bottom: calc(80px + var(--safe-bottom));"
       >
-        <ChapterLockState
-          accessState={lockedChapterInfo.accessState}
-          chapterName={lockedChapterInfo.chapterName}
-          chapterUrl={lockedChapterInfo.chapterUrl}
-          waitFreeAt={lockedChapterInfo.waitFreeAt}
-          lockReason={lockedChapterInfo.lockReason}
-          prevFreeUrl={lockedChapterInfo.prevFreeUrl}
-          nextFreeUrl={lockedChapterInfo.nextFreeUrl}
-          prevFreeLabel={lockedChapterInfo.prevFreeLabel}
-          nextFreeLabel={lockedChapterInfo.nextFreeLabel}
-          compact={isCompactMobile}
-          onNavigateChapter={(targetUrl) => jumpToChapter(targetUrl)}
-          onOpenExternal={(targetUrl) => void handleOpenExternalUrl(targetUrl)}
-          onBack={() => void exitReader()}
-          onRetry={() => void loadInitial(chapterUrl, 0, 0, 0, true)}
-        />
+        <div class="p-4"></div>
       </div>
     {:else if errorState}
       <div
@@ -3335,7 +3398,14 @@
         class="flex h-full w-full items-center justify-center overflow-y-auto px-5"
         style="padding-top: calc(76px + var(--safe-top)); padding-bottom: calc(84px + var(--safe-bottom));"
       >
-        <ReaderErrorCard error={errorState} fallbackUrl={activeUrl || chapterUrl} />
+        <ReaderErrorCard
+          error={errorState}
+          fallbackUrl={activeUrl || chapterUrl}
+          onReload={handleReloadChapter}
+          onOpenExternal={(url) => void handleOpenExternalUrl(url)}
+          onVerify={(url) => void handleManualVerify(url)}
+          verifying={verifyingBlocked}
+        />
       </div>
     {:else}
       {#key verticalChapterTransitionKey}
@@ -3362,21 +3432,7 @@
               {/if}
 
               {#if isChapterAccessLocked(chap)}
-                <div class="my-4 w-full">
-                  <ChapterLockState
-                    accessState={chap.accessState}
-                    chapterName={chap.name}
-                    chapterUrl={chap.url}
-                    waitFreeAt={chap.waitFreeAt}
-                    lockReason={chap.lockReason}
-                    prevFreeUrl={chap.prevFree}
-                    nextFreeUrl={chap.nextFree}
-                    compact
-                    onNavigateChapter={(targetUrl) => jumpToChapter(targetUrl)}
-                    onOpenExternal={(targetUrl) => void handleOpenExternalUrl(targetUrl)}
-                    onBack={() => void exitReader()}
-                  />
-                </div>
+                <div class="my-4 w-full"></div>
               {:else}
                 <div class="flex w-full flex-col" style="gap: {effectiveVerticalGapPx}px;">
                   {#each chap.images as token, imgIdx (`${chap.url}:${imgIdx}`)}
@@ -3437,16 +3493,49 @@
     {/if}
   </div>
 
+  {#if $edgeScrollEnabled && !loadingInitial && !errorState && !lockedChapterInfo && zoomScale <= 1.01}
+    <div
+      class="fixed top-0 bottom-0 z-20"
+      style="left: 0; width: max(28px, var(--safe-left)); touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;"
+      aria-hidden="true"
+      use:edgeGesture={{
+        engine: edgeEngine,
+        direction: -1,
+        speed: $scrollSpeed,
+        onHoldChange: (i) => (edgeHold = i),
+      }}
+    ></div>
+    <div
+      class="fixed top-0 bottom-0 z-20"
+      style="right: 0; width: max(28px, var(--safe-right)); touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;"
+      aria-hidden="true"
+      use:edgeGesture={{
+        engine: edgeEngine,
+        direction: 1,
+        speed: $scrollSpeed,
+        onHoldChange: (i) => (edgeHold = i),
+      }}
+    ></div>
+    {#if edgeHold.holding}
+      <div
+        class="pointer-events-none fixed left-1/2 z-40 -translate-x-1/2 rounded-full px-3 py-1.5 text-[12px] font-semibold"
+        style="top: calc(12px + var(--safe-top)); background: rgb(0 0 0 / 0.75); color: #fff;"
+      >
+        {Math.round(edgeHold.speed)} px/s
+      </div>
+    {/if}
+  {/if}
+
   {#if !loadingInitial && !errorState && !lockedChapterInfo && activeChapter && totalPages > 0}
     <div
-      class="fixed bottom-0 left-0 z-30 transition-all duration-200"
-      style="right: calc(max(16px, var(--safe-right)) + 60px); padding-bottom: calc(16px + var(--safe-bottom)); padding-left: max(12px, var(--safe-left)); opacity: {toolbarVisible
+      class="reader-chrome-spring fixed bottom-0 left-0 z-30"
+      style="right: calc(max(16px, var(--safe-right)) + 64px); padding-bottom: calc(26px + var(--safe-bottom)); padding-left: max(12px, var(--safe-left)); opacity: {toolbarVisible
         ? 1
         : 0}; visibility: {toolbarVisible ? 'visible' : 'hidden'}; pointer-events: {toolbarVisible
         ? 'auto'
-        : 'none'}; transform: translate3d(0, {toolbarVisible ? '0px' : '12px'}, 0);"
+        : 'none'}; transform: translate3d(0, {toolbarVisible ? '0px' : '16px'}, 0);"
     >
-      <div class="glass-strong flex h-12 items-center gap-2 rounded-full px-2.5">
+      <div class="glass-strong flex h-[52px] items-center gap-2 rounded-full px-2.5">
         <button
           type="button"
           use:pressable
@@ -3466,32 +3555,24 @@
           {focusedPageIdx + 1}/{totalPages}
         </span>
 
-        <input
-          type="range"
-          min="1"
-          max={totalPages}
-          step="1"
+        <RangeSlider
+          min={1}
+          max={Math.max(1, totalPages)}
+          step={1}
           value={Math.min(totalPages, focusedPageIdx + 1)}
-          onpointerdown={() => {
+          instantTouch={true}
+          ariaLabel={t.readerProgressSeek}
+          onDragStart={() => {
             scrubbing = true;
           }}
-          onpointerup={() => {
+          onDragEnd={() => {
             scrubbing = false;
             scheduleToolbarAutoHide();
           }}
-          onpointercancel={() => {
-            scrubbing = false;
-            scheduleToolbarAutoHide();
-          }}
-          oninput={(e) => {
-            seekToPage(Number(e.currentTarget.value) - 1);
-          }}
-          onchange={() => {
-            scrubbing = false;
-            scheduleToolbarAutoHide();
+          onInput={(val) => {
+            seekToPage(Math.round(val) - 1);
           }}
           class="min-w-0 flex-1"
-          aria-label={t.readerProgressSeek}
         />
 
         <button
@@ -3572,7 +3653,7 @@
             >
               <span class="min-w-0 truncate text-[13.5px] font-semibold">{ch.name}</span>
               <div class="flex shrink-0 items-center gap-1.5">
-                <ChapterAccessBadge accessState={ch.accessState} waitFreeAt={ch.waitFreeAt} compact />
+                
                 {#if ch.read}
                   <Check size={14} class="shrink-0" />
                 {/if}
@@ -3632,9 +3713,10 @@
       <div class="card-surface overflow-hidden">
         <button
           type="button"
+          use:pressable
           onclick={() => (openQuickCat = openQuickCat === "layout" ? null : "layout")}
           aria-expanded={openQuickCat === "layout"}
-          class="flex min-h-[52px] w-full items-center justify-between gap-2 px-4 py-3 text-left"
+          class="press-spring press-row flex min-h-[52px] w-full items-center justify-between gap-2 px-4 py-3 text-left"
         >
           <span class="font-bold" style="color: var(--text);">{t.readerCatLayout}</span>
           <ChevronDown
@@ -3645,9 +3727,8 @@
           />
         </button>
 
-        {#if openQuickCat === "layout"}
+        <CollapsiblePanel open={openQuickCat === "layout"}>
           <div
-            transition:collapseReveal|local
             class="flex flex-col gap-3.5 border-t px-4 py-3.5"
             style="border-color: var(--divider);"
           >
@@ -3664,13 +3745,13 @@
             {#if !effectiveNoGap}
               <div class="flex flex-col gap-1.5">
                 <span class="font-medium" style="color: var(--text);">{t.gapLabel(vCfg.pageGapPx)}</span>
-                <input
-                  type="range"
-                  min="0"
-                  max="48"
-                  step="2"
+                <RangeSlider
+                  min={0}
+                  max={48}
+                  step={2}
                   value={vCfg.pageGapPx}
-                  oninput={(e) => setVerticalGapPx(Number(e.currentTarget.value))}
+                  ariaLabel={t.gapLabel(vCfg.pageGapPx)}
+                  onInput={(v) => setVerticalGapPx(v)}
                   class="w-full"
                 />
               </div>
@@ -3686,15 +3767,16 @@
               />
             </div>
           </div>
-        {/if}
+        </CollapsiblePanel>
       </div>
 
       <div class="card-surface overflow-hidden">
         <button
           type="button"
+          use:pressable
           onclick={() => (openQuickCat = openQuickCat === "display" ? null : "display")}
           aria-expanded={openQuickCat === "display"}
-          class="flex min-h-[52px] w-full items-center justify-between gap-2 px-4 py-3 text-left"
+          class="press-spring press-row flex min-h-[52px] w-full items-center justify-between gap-2 px-4 py-3 text-left"
         >
           <span class="font-bold" style="color: var(--text);">{t.readerCatDisplay}</span>
           <ChevronDown
@@ -3705,27 +3787,40 @@
           />
         </button>
 
-        {#if openQuickCat === "display"}
+        <CollapsiblePanel open={openQuickCat === "display"}>
           <div
-            transition:collapseReveal|local
             class="flex flex-col gap-3.5 border-t px-4 py-3.5"
             style="border-color: var(--divider);"
           >
-            <div class="flex flex-col gap-2">
+            <div class="flex items-center justify-between gap-3">
               <span class="font-medium" style="color: var(--text);">{t.readerBg}</span>
-              <div class="grid grid-cols-3 gap-1.5">
+              <div
+                use:springSegmentedPill={readerSettings.readerBg}
+                class="inset-field inline-grid grid-cols-3 rounded-[12px] p-1"
+                role="radiogroup"
+                aria-label={t.readerBg}
+              >
                 {#each [["dark", t.bgDark], ["light", t.bgLight], ["follow_theme", t.bgAppTheme]] as [val, label] (val)}
                   {@const active = readerSettings.readerBg === val}
                   <button
                     type="button"
+                    role="radio"
+                    aria-checked={active}
+                    aria-label={label}
+                    title={label}
+                    data-seg-active={active ? "true" : undefined}
                     use:pressable
                     onclick={() => setReaderBg(val as ReaderBg)}
-                    class="press-spring h-9 truncate rounded-[10px] px-2 text-[12px] font-semibold"
-                    style={active
-                      ? "background-color: var(--primary-fill); color: var(--primary-fg);"
-                      : "background-color: var(--surface-inset); color: var(--text);"}
+                    class="press-spring flex h-8 w-9 items-center justify-center rounded-[9px]"
+                    style="color: {active ? 'var(--primary-fg)' : 'var(--text-muted)'};"
                   >
-                    {label}
+                    {#if val === "dark"}
+                      <Moon size={15} aria-hidden="true" />
+                    {:else if val === "light"}
+                      <Sun size={15} aria-hidden="true" />
+                    {:else}
+                      <Monitor size={15} aria-hidden="true" />
+                    {/if}
                   </button>
                 {/each}
               </div>
@@ -3743,13 +3838,13 @@
               </div>
               {#if vCfg.dimUnfocused}
                 <div class="flex items-center gap-2.5">
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="5"
+                  <RangeSlider
+                    min={0}
+                    max={100}
+                    step={5}
                     value={vCfg.dimLevel}
-                    oninput={(e) => setDimLevel(Number(e.currentTarget.value))}
+                    ariaLabel={t.dimLevelLabel(vCfg.dimLevel)}
+                    onInput={(v) => setDimLevel(v)}
                     class="min-w-0 flex-1"
                   />
                   <span class="w-9 text-right tabular-nums" style="color: var(--text-muted);">
@@ -3759,15 +3854,16 @@
               {/if}
             </div>
           </div>
-        {/if}
+        </CollapsiblePanel>
       </div>
 
       <div class="card-surface overflow-hidden">
         <button
           type="button"
+          use:pressable
           onclick={() => (openQuickCat = openQuickCat === "controls" ? null : "controls")}
           aria-expanded={openQuickCat === "controls"}
-          class="flex min-h-[52px] w-full items-center justify-between gap-2 px-4 py-3 text-left"
+          class="press-spring press-row flex min-h-[52px] w-full items-center justify-between gap-2 px-4 py-3 text-left"
         >
           <span class="font-bold" style="color: var(--text);">{t.readerCatControls}</span>
           <ChevronDown
@@ -3778,16 +3874,20 @@
           />
         </button>
 
-        {#if openQuickCat === "controls"}
+        <CollapsiblePanel open={openQuickCat === "controls"}>
           <div
-            transition:collapseReveal|local
             class="flex flex-col gap-3.5 border-t px-4 py-3.5"
             style="border-color: var(--divider);"
           >
             {#if deviceEnv.isMobile}
-              <div class="flex flex-col gap-2">
+              <div class="flex items-center justify-between gap-3">
                 <span class="font-medium" style="color: var(--text);">{t.a11yOneHandedTitle}</span>
-                <div class="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label={t.a11yOneHandedTitle}>
+                <div
+                  use:springSegmentedPill={settingsStore.value.accessibility.oneHandedMode}
+                  class="inset-field inline-grid grid-cols-3 rounded-[12px] p-1"
+                  role="radiogroup"
+                  aria-label={t.a11yOneHandedTitle}
+                >
                   {#each [
                     ["left", t.a11yOneHandedLeft],
                     ["right", t.a11yOneHandedRight],
@@ -3798,24 +3898,23 @@
                       type="button"
                       role="radio"
                       aria-checked={active}
+                      aria-label={label}
+                      title={label}
                       use:pressable
                       onclick={() =>
                         settingsStore.update((d) => {
                           d.accessibility.oneHandedMode = mode as OneHandedMode;
                         })}
-                      class="press-spring flex h-9 items-center justify-center gap-1 rounded-[10px] px-2 text-[12px] font-semibold"
-                      style={active
-                        ? "background-color: var(--primary-fill); color: var(--primary-fg);"
-                        : "background-color: var(--surface-inset); color: var(--text);"}
+                      class="press-spring flex h-8 w-9 items-center justify-center rounded-[9px]"
+                      style="color: {active ? 'var(--primary-fg)' : 'var(--text-muted)'};"
                     >
                       {#if mode === "left"}
-                        <PanelLeft size={12} />
+                        <PanelLeft size={15} aria-hidden="true" />
                       {:else if mode === "right"}
-                        <PanelRight size={12} />
+                        <PanelRight size={15} aria-hidden="true" />
                       {:else}
-                        <Smartphone size={12} />
+                        <Smartphone size={15} aria-hidden="true" />
                       {/if}
-                      <span class="truncate">{label}</span>
                     </button>
                   {/each}
                 </div>
@@ -3854,18 +3953,18 @@
               <span class="font-medium" style="color: var(--text);">
                 {t.navigationSpeedLabel(behavior.navigationSpeed)}
               </span>
-              <input
-                type="range"
-                min="1"
-                max="10"
-                step="1"
+              <RangeSlider
+                min={1}
+                max={10}
+                step={1}
                 value={behavior.navigationSpeed}
-                oninput={(e) => setNavigationSpeed(Number(e.currentTarget.value))}
+                ariaLabel={t.navigationSpeedLabel(behavior.navigationSpeed)}
+                onInput={(v) => setNavigationSpeed(v)}
                 class="w-full"
               />
             </div>
           </div>
-        {/if}
+        </CollapsiblePanel>
       </div>
     </div>
   </GlassSheet>

@@ -2,12 +2,11 @@
 
 use std::sync::Arc;
 
+use mangacore::url_manga::nguon::ExternalRating;
 use mangacore::{
-    CancellationToken, CatalogFilterQuery, CatalogPage, ChapterAccessState, CmsKind,
-    RecognitionDiagnostic, RecognitionStatus, RequestPriority, Resolved, ScrapeError,
-    SiteFilterSchema, UrlKind, UserQueryKind, apply_page_to_template, browse_or_filter_cms,
-    classify_user_input, merge_filter_schemas, normalize_host_key, normalize_url,
-    redact_url_for_diagnostics, resolve_exact_from_source, rewrite_domain_override,
+    CatalogFilterQuery, CatalogPage, ChapterAccessState, CmsKind, RequestPriority,
+    SiteFilterSchema, UrlKind, apply_page_to_template, browse_or_filter_cms, merge_filter_schemas,
+    normalize_host_key, normalize_url, rewrite_domain_override,
 };
 use serde::Serialize;
 use url::Url;
@@ -15,25 +14,12 @@ use url::Url;
 use crate::error::AppError;
 use crate::image_proxy::encode_cover_token;
 use crate::repo::bookmark::{BookmarkEntryRow, BookmarkSort};
-use crate::repo::diagnostics::NewDiagnosticLog;
 use crate::repo::history::{HistoryEntryRow, HistoryProgressRow, LastReadingDestination};
 use crate::repo::manga::{ChapterRow, HideAction, MangaRow};
 use crate::repo::notification::NotificationRow;
-use crate::services::sources::{
-    AutoRecordDeps, spawn_auto_record_from_catalog, spawn_auto_record_from_manga,
-    spawn_next_catalog_page_prefetch,
-};
+use crate::services::sources::spawn_next_catalog_page_prefetch;
 use crate::settings::ReaderSettings;
 use crate::state::AppState;
-
-/// Controls whether loading a manga uses local DB data or refetches from the remote website.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FetchMode {
-    /// Return locally stored metadata and chapters.
-    LocalOnly,
-    /// Re-scrape the manga page from the web and update SQLite.
-    RefreshFromWeb,
-}
 
 /// Chapter entry sent to the Svelte UI.
 #[derive(Debug, Clone, Serialize)]
@@ -51,6 +37,9 @@ pub(crate) struct ChapterRefView {
     pub access_state: ChapterAccessState,
     pub scanlation_group: Option<String>,
     pub wait_free_at: Option<String>,
+    pub download_status: String,
+    pub page_count: i64,
+    pub download_error: Option<String>,
 }
 
 /// Reading progress snapshot attached to a manga view.
@@ -101,6 +90,8 @@ pub(crate) struct MangaView {
     pub available_languages: Vec<String>,
     pub age_rating: Option<String>,
     pub scanlation_group: Option<String>,
+    pub download_status: String,
+    pub external_ratings: Vec<ExternalRating>,
     pub chapters: Vec<ChapterRefView>,
     pub progress: Option<ProgressView>,
 }
@@ -167,25 +158,6 @@ pub(crate) struct CatalogPageView {
     pub pagination: PaginationView,
     pub filter_schema: SiteFilterSchema,
     pub source_id: Option<i64>,
-}
-
-fn sanitize_recognition_diagnostic_for_ipc(
-    mut diag: RecognitionDiagnostic,
-) -> RecognitionDiagnostic {
-    diag.report = None;
-    diag.adapter = None;
-    diag
-}
-
-/// Response returned when the user submits any homepage, catalog, search, manga, or chapter URL.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ResolveResponse {
-    pub kind: String,
-    pub manga: Option<MangaView>,
-    pub start_at: Option<ChapterRefView>,
-    pub catalog: Option<CatalogPageView>,
-    pub diagnostic: RecognitionDiagnostic,
 }
 
 /// Reading history entry rendered on Home and History pages.
@@ -255,189 +227,6 @@ pub(crate) struct NotificationItemView {
 }
 
 /// Age threshold (seconds) after which a locally stored manga opened from Browse/Search triggers
-/// a silent background refresh to pick up newly released chapters.
-const MANGA_STALE_AFTER_SECS: i64 = 15 * 60;
-
-/// Instant local-first lookup result returned when clicking a manga card in Browse or Search.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct LocalMangaLookup {
-    pub manga: MangaView,
-    pub is_stale: bool,
-}
-
-/// Checks SQLite locally for a manga matching `raw_url` (or its active mirror domain) so the UI
-/// can open already-known manga instantaneously (<2ms) without waiting on the network.
-///
-/// # Errors
-///
-/// Returns [`AppError::Db`] on SQLite failure.
-pub(crate) async fn lookup_manga_by_url(
-    state: &AppState,
-    raw_url: &str,
-) -> Result<Option<LocalMangaLookup>, AppError> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-
-    let mut candidates: Vec<String> = Vec::with_capacity(3);
-    if let Ok(norm) = normalize_url(trimmed) {
-        candidates.push(norm.into());
-    }
-    let rewritten = rewrite_raw_url_if_mirrored(state, trimmed).await;
-    if let Ok(norm_rewritten) = normalize_url(&rewritten) {
-        let s: String = norm_rewritten.into();
-        if !candidates.contains(&s) {
-            candidates.push(s);
-        }
-    }
-    if candidates.is_empty() {
-        candidates.push(trimmed.to_owned());
-    }
-
-    let mut found: Option<(i64, i64)> = None;
-    for cand in &candidates {
-        if let Some(hit) = state.db.find_manga_id_and_updated_by_url(cand).await? {
-            found = Some(hit);
-            break;
-        }
-    }
-
-    let Some((manga_id, updated_at)) = found else {
-        return Ok(None);
-    };
-
-    let view = build_manga_view(state, manga_id).await?;
-    let is_local = crate::services::comics::is_local_site(&view.site);
-    let now = crate::repo::now_unix_secs();
-    let is_stale = !is_local
-        && (view.chapters.is_empty() || now.saturating_sub(updated_at) > MANGA_STALE_AFTER_SECS);
-    Ok(Some(LocalMangaLookup {
-        manga: view,
-        is_stale,
-    }))
-}
-
-struct ResolveAbortGuard {
-    state: Arc<AppState>,
-    request_id: u64,
-}
-
-impl Drop for ResolveAbortGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.state.active_resolve_abort.lock()
-            && guard.as_ref().is_some_and(|(id, _)| *id == self.request_id)
-        {
-            *guard = None;
-        }
-    }
-}
-
-/// Cancels any active in-flight URL resolution (or only the specific `request_id` when provided).
-pub(crate) fn cancel_resolve_url(state: &AppState, request_id: Option<u64>) {
-    if let Ok(mut guard) = state.active_resolve_abort.lock() {
-        let should_cancel = match (request_id, guard.as_ref()) {
-            (None, Some(_)) => true,
-            (Some(target), Some((active_id, _))) => *active_id == target,
-            _ => false,
-        };
-        if should_cancel && let Some((_, tok)) = guard.take() {
-            tok.cancel();
-        }
-    }
-}
-
-async fn cache_resolved_chapter(
-    state: &AppState,
-    parsed_chapter: Option<mangacore::Chapter>,
-    resolved: &Resolved,
-) {
-    let Some(ch) = parsed_chapter else {
-        return;
-    };
-    let primary_url = ch.url.clone();
-    let shared = Arc::new(ch);
-    state
-        .chapters
-        .insert(primary_url.clone(), Arc::clone(&shared))
-        .await;
-    if let Resolved::Chapter { at, .. } = resolved
-        && at.url != primary_url
-    {
-        state.chapters.insert(at.url.clone(), shared).await;
-    }
-}
-
-/// Resolves an arbitrary pasted link (web URL or `rtmaga://` deep link), persists manga/filter
-/// metadata in SQLite, auto-records discovered sources, and returns the UI view.
-///
-/// # Errors
-///
-/// Returns [`AppError`] on invalid URL, cancellation, network/scrape failure, or database error.
-pub(crate) async fn resolve_url(
-    state: &Arc<AppState>,
-    raw_url: &str,
-    request_id: Option<u64>,
-) -> Result<ResolveResponse, AppError> {
-    let policy = state.current_settings().await.headless_policy();
-    let cancel_tok = CancellationToken::new();
-    let _abort_guard = request_id.map(|req_id| {
-        if let Ok(mut guard) = state.active_resolve_abort.lock() {
-            if let Some((_, prev_tok)) = guard.take() {
-                prev_tok.cancel();
-            }
-            *guard = Some((req_id, cancel_tok.clone()));
-        }
-        ResolveAbortGuard {
-            state: Arc::clone(state),
-            request_id: req_id,
-        }
-    });
-
-    if let UserQueryKind::AppDeepLink {
-        manga_id,
-        source_key,
-        url,
-        title,
-    } = classify_user_input(raw_url)
-    {
-        return resolve_app_deep_link(
-            state, raw_url, manga_id, source_key, url, title, policy, cancel_tok,
-        )
-        .await;
-    }
-
-    let effective_input = rewrite_raw_url_if_mirrored(state, raw_url).await;
-    match state
-        .registry
-        .resolve_with_diagnostics_full_and_cancel(
-            &effective_input,
-            policy,
-            RequestPriority::Foreground,
-            Some(cancel_tok),
-        )
-        .await
-    {
-        Ok(out) => {
-            cache_resolved_chapter(state, out.parsed_chapter, &out.resolved).await;
-            let parsed_target = Url::parse(
-                out.diagnostic
-                    .resolved_url
-                    .as_deref()
-                    .unwrap_or(&effective_input),
-            )
-            .or_else(|_| normalize_url(&effective_input))
-            .ok();
-            finish_resolved_response(state, parsed_target, out.resolved, out.diagnostic).await
-        }
-        Err(boxed) => record_and_return_resolve_error(state, boxed.0, boxed.1).await,
-    }
-}
-
-/// Browses, paginates, or applies multi-tag/chapter/recency filters directly against an arbitrary
-/// catalog/category/homepage URL, backed by RAM `CatalogCache` and next-page prefetching.
-///
 async fn learned_search_template(state: &AppState, host: &str) -> Option<String> {
     mangacore::ProfileStore::get_by_host(&state.profiles, host)
         .await
@@ -489,28 +278,11 @@ pub(crate) async fn browse_catalog_url(
             parsed_url.clone()
         };
         let policy = state.current_settings().await.headless_policy();
-        let (resolved, diag) = match state
+        state
             .registry
-            .resolve_with_diagnostics(concrete_url.as_str(), policy)
+            .resolve_catalog(concrete_url.as_str(), policy, RequestPriority::Foreground)
             .await
-        {
-            Ok(pair) => pair,
-            Err(boxed) => return record_and_return_resolve_error(state, boxed.0, boxed.1).await,
-        };
-        match resolved {
-            Resolved::Catalog(c) => *c,
-            other => {
-                let finish =
-                    finish_resolved_response(state, Some(concrete_url), other, diag).await?;
-                if let Some(cview) = finish.catalog {
-                    return Ok(cview);
-                }
-                return Err(AppError::InvalidUrl {
-                    message: "target URL resolved to a single manga rather than a catalog page"
-                        .to_owned(),
-                });
-            }
-        }
+            .map_err(AppError::from)?
     } else {
         let (kind, parser_ref, search_tmpl, filter_base) =
             if let Some(saved) = matched_source.as_ref() {
@@ -679,316 +451,6 @@ pub(crate) async fn rewrite_raw_url_if_mirrored(state: &AppState, raw_url: &str)
     raw_url.to_owned()
 }
 
-fn build_deep_link_diagnostic(
-    raw_url: &str,
-    effective_target: &Url,
-    mirror_base: &Url,
-    source_kind: String,
-    resolved: &Resolved,
-) -> RecognitionDiagnostic {
-    let (status, url_kind, resolved_entity_url) = match resolved {
-        Resolved::Manga(m) => (
-            RecognitionStatus::MangaIdentified,
-            UrlKind::MangaDetail,
-            m.url.as_str(),
-        ),
-        Resolved::Chapter { at, .. } => (
-            RecognitionStatus::ChapterIdentified,
-            UrlKind::ChapterPage,
-            at.url.as_str(),
-        ),
-        Resolved::Catalog(c) => (
-            RecognitionStatus::CatalogIdentified,
-            c.url_kind,
-            c.url.as_str(),
-        ),
-        _ => (
-            RecognitionStatus::MangaIdentified,
-            UrlKind::UnsupportedUrl,
-            effective_target.as_str(),
-        ),
-    };
-    RecognitionDiagnostic {
-        status,
-        url_kind,
-        website: mirror_base.host_str().map(str::to_owned),
-        adapter: Some(source_kind),
-        submitted_url: redact_url_for_diagnostics(raw_url),
-        resolved_url: Some(redact_url_for_diagnostics(resolved_entity_url)),
-        stage: "deep_link_two_phase".to_owned(),
-        http_status: None,
-        detail: "Resolved via saved source two-phase lookup".to_owned(),
-        suggested_action: None,
-        confidence: 0.9,
-        report: None,
-        timestamp_unix: crate::repo::now_unix_secs(),
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal deep-link resolver receiving parsed rtmaga:// fields and cancellation token"
-)]
-async fn resolve_app_deep_link(
-    state: &Arc<AppState>,
-    raw_url: &str,
-    manga_id: Option<i64>,
-    source_key: Option<String>,
-    target_url: Option<String>,
-    title: Option<String>,
-    policy: mangacore::HeadlessPolicy,
-    cancel_tok: CancellationToken,
-) -> Result<ResolveResponse, AppError> {
-    if let Some(id) = manga_id
-        && let Ok(view) = build_manga_view(state, id).await
-    {
-        let diag = local_diagnostic(raw_url, &view);
-        return Ok(ResolveResponse {
-            kind: "manga".to_owned(),
-            manga: Some(view),
-            start_at: None,
-            catalog: None,
-            diagnostic: sanitize_recognition_diagnostic_for_ipc(diag),
-        });
-    }
-
-    let Some(url_str) = target_url else {
-        return Err(AppError::InvalidUrl {
-            message: "deep link missing target url or known local id".to_owned(),
-        });
-    };
-    let parsed = normalize_url(&url_str).map_err(AppError::from)?;
-    let mut effective_target = parsed.clone();
-
-    if let Ok(Some(saved)) = state
-        .db
-        .find_matching_saved_source(source_key.as_deref(), parsed.host_str())
-        .await
-        && let Ok(mirror_base) = Url::parse(&saved.base_url)
-    {
-        if let (Some(mh), Some(ph)) = (mirror_base.host_str(), parsed.host_str())
-            && normalize_host_key(mh) != normalize_host_key(ph)
-        {
-            effective_target = rewrite_domain_override(&parsed, &mirror_base);
-        }
-        let has_title_hint = title.as_deref().is_some_and(|t| !t.trim().is_empty());
-        if has_title_hint {
-            let kind = CmsKind::from_storage_str(&saved.source_kind);
-            if let Ok(resolved) = resolve_exact_from_source(
-                state.registry.http(),
-                kind,
-                &mirror_base,
-                saved.parser_ref.as_deref(),
-                saved.search_template.as_deref(),
-                &effective_target,
-                title.as_deref(),
-            )
-            .await
-            {
-                let diag = build_deep_link_diagnostic(
-                    raw_url,
-                    &effective_target,
-                    &mirror_base,
-                    saved.source_kind,
-                    &resolved,
-                );
-                return finish_resolved_response(state, Some(effective_target), resolved, diag)
-                    .await;
-            }
-        }
-    }
-
-    let out = match state
-        .registry
-        .resolve_with_diagnostics_full_and_cancel(
-            effective_target.as_str(),
-            policy,
-            RequestPriority::Foreground,
-            Some(cancel_tok),
-        )
-        .await
-    {
-        Ok(out) => out,
-        Err(boxed) => return record_and_return_resolve_error(state, boxed.0, boxed.1).await,
-    };
-    cache_resolved_chapter(state, out.parsed_chapter, &out.resolved).await;
-    finish_resolved_response(state, Some(effective_target), out.resolved, out.diagnostic).await
-}
-
-async fn finish_resolved_response(
-    state: &Arc<AppState>,
-    submitted_url: Option<Url>,
-    resolved: Resolved,
-    diagnostic: RecognitionDiagnostic,
-) -> Result<ResolveResponse, AppError> {
-    let settings = state.current_settings().await;
-    let deps = AutoRecordDeps {
-        db: state.db.clone(),
-        http: state.registry.http().clone(),
-        images: state.images.clone(),
-        max_mb: settings.cache.max_mb,
-    };
-
-    match resolved {
-        Resolved::Catalog(cat) => {
-            if let Some(u) = submitted_url.or_else(|| Some(cat.url.clone())) {
-                spawn_auto_record_from_catalog(deps, u, &cat);
-            }
-            // Note: do NOT bulk-prefetch catalog cover images here; letting `<img loading="lazy">`
-            // stream visible covers through the dedicated `img_semaphores` lane keeps navigation fast!
-            let view = enrich_and_cache_catalog_view(state, *cat, None, None).await;
-            Ok(ResolveResponse {
-                kind: "catalog".to_owned(),
-                manga: None,
-                start_at: None,
-                catalog: Some(view),
-                diagnostic: sanitize_recognition_diagnostic_for_ipc(diagnostic),
-            })
-        }
-        Resolved::Manga(manga) => {
-            let manga_id = state.db.upsert_manga(&manga).await?;
-            let site_key = manga.site.as_storage_key();
-            let _ = crate::services::layout_detect::classify_manga_on_import(
-                state,
-                manga_id,
-                &manga.genres,
-                &manga.tags,
-                &site_key,
-                &[],
-            )
-            .await;
-            prefetch_manga_cover(state, manga_id, &manga, settings.cache.max_mb);
-            if let Some(u) = submitted_url.or_else(|| Some(manga.url.clone())) {
-                spawn_auto_record_from_manga(deps, u, &manga);
-            }
-            let view = build_manga_view(state, manga_id).await?;
-            Ok(ResolveResponse {
-                kind: "manga".to_owned(),
-                manga: Some(view),
-                start_at: None,
-                catalog: None,
-                diagnostic: sanitize_recognition_diagnostic_for_ipc(diagnostic),
-            })
-        }
-        Resolved::Chapter { manga, at } => {
-            let manga_id = state.db.upsert_manga(&manga).await?;
-            let site_key = manga.site.as_storage_key();
-            let _ = crate::services::layout_detect::classify_manga_on_import(
-                state,
-                manga_id,
-                &manga.genres,
-                &manga.tags,
-                &site_key,
-                &[],
-            )
-            .await;
-            prefetch_manga_cover(state, manga_id, &manga, settings.cache.max_mb);
-            if let Some(u) = submitted_url.or_else(|| Some(manga.url.clone())) {
-                spawn_auto_record_from_manga(deps, u, &manga);
-            }
-            let view = build_manga_view(state, manga_id).await?;
-            let target_norm = at.url.as_str().trim_end_matches('/');
-            let matched = view
-                .chapters
-                .iter()
-                .find(|c| c.url.trim_end_matches('/') == target_norm)
-                .cloned()
-                .unwrap_or_else(|| ChapterRefView {
-                    url: at.url.into(),
-                    name: at.name,
-                    number: at.number.map(f64::from),
-                    idx: 0,
-                    read: false,
-                    volume: at.volume,
-                    published_at: at.published_at,
-                    language: at.language,
-                    source_id: at.source_id,
-                    access_state: at.access_state,
-                    scanlation_group: at.scanlation_group,
-                    wait_free_at: at.wait_free_at,
-                });
-            Ok(ResolveResponse {
-                kind: "chapter".to_owned(),
-                manga: Some(view),
-                start_at: Some(matched),
-                catalog: None,
-                diagnostic: sanitize_recognition_diagnostic_for_ipc(diagnostic),
-            })
-        }
-        _ => Err(AppError::Internal {
-            message: "unexpected resolve variant".to_owned(),
-        }),
-    }
-}
-
-async fn record_and_return_resolve_error<T>(
-    state: &AppState,
-    err: ScrapeError,
-    diag: RecognitionDiagnostic,
-) -> Result<T, AppError> {
-    let report_json = diag
-        .report
-        .as_ref()
-        .and_then(|r| serde_json::to_string_pretty(r).ok())
-        .unwrap_or_else(|| diag.detail.clone());
-    let app_err = match diag.report.clone() {
-        Some(report) => AppError::from_scrape_and_report(&err, report),
-        None => AppError::from(err),
-    };
-    let _ = state
-        .db
-        .record_diagnostic_log(&NewDiagnosticLog {
-            level: "error".to_owned(),
-            category: app_err.category().to_owned(),
-            message: format!("Failed to resolve URL ({:?})", diag.status),
-            detail: Some(report_json),
-            source: diag.website.clone(),
-            chapter_url: Some(diag.submitted_url.clone()),
-            failed_url: Some(diag.submitted_url.clone()),
-            resolved_url: diag.resolved_url.clone(),
-            http_status: diag.http_status.map(i64::from),
-            adapter: diag.adapter.clone(),
-            parsing_stage: Some(diag.stage.clone()),
-            api_error: matches!(app_err, AppError::ApiFailure { .. }).then(|| app_err.to_string()),
-            stack_trace: None,
-        })
-        .await;
-    Err(app_err)
-}
-
-fn prefetch_manga_cover(state: &AppState, manga_id: i64, manga: &mangacore::Manga, max_mb: u32) {
-    if let Some(ref cover) = manga.cover
-        && !crate::services::comics::is_local_comic_url(cover.as_str())
-    {
-        state.images.spawn_cover_prefetch(
-            state.registry.http().clone(),
-            cover.clone(),
-            manga.url.clone(),
-            Some(manga.site.as_storage_key()),
-            Some(manga_id),
-            max_mb,
-        );
-    }
-}
-
-fn local_diagnostic(raw_url: &str, view: &MangaView) -> RecognitionDiagnostic {
-    RecognitionDiagnostic {
-        status: RecognitionStatus::MangaIdentified,
-        url_kind: UrlKind::MangaDetail,
-        website: Some(view.site.clone()),
-        adapter: Some("local".to_owned()),
-        submitted_url: raw_url.to_owned(),
-        resolved_url: Some(view.url.clone()),
-        stage: "deep_link_local".to_owned(),
-        http_status: None,
-        detail: "Loaded from local library".to_owned(),
-        suggested_action: None,
-        confidence: 1.0,
-        report: None,
-        timestamp_unix: crate::repo::now_unix_secs(),
-    }
-}
-
 pub(crate) fn map_catalog_view(
     cat: CatalogPage,
     source_id: Option<i64>,
@@ -1054,87 +516,36 @@ pub(crate) fn map_catalog_view(
 /// # Errors
 ///
 /// Returns [`AppError::NotFound`] if the manga ID does not exist, or scraper/DB errors.
-pub(crate) async fn get_manga(
+pub(crate) async fn find_library_manga_by_url(
     state: &AppState,
-    manga_id: i64,
-    mode: FetchMode,
-) -> Result<MangaView, AppError> {
-    let row = state
+    raw_url: &str,
+) -> Result<Option<MangaView>, AppError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let normalized = normalize_url(trimmed).map_or_else(|_| trimmed.to_owned(), |u| u.to_string());
+    let row = sqlx::query_as::<_, MangaRow>("SELECT * FROM manga WHERE url = ?")
+        .bind(&normalized)
+        .fetch_optional(state.db.pool())
+        .await?;
+    match row {
+        Some(m) => Ok(Some(build_manga_view(state, m.id).await?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn get_manga(state: &AppState, manga_id: i64) -> Result<MangaView, AppError> {
+    let _row = state
         .db
         .get_manga_by_id(manga_id)
         .await?
         .ok_or_else(|| AppError::NotFound {
             message: format!("manga {manga_id} not found"),
         })?;
-
-    if mode == FetchMode::RefreshFromWeb && !crate::services::comics::is_local_site(&row.site) {
-        let policy = state.current_settings().await.headless_policy();
-        let refresh_url = rewrite_raw_url_if_mirrored(state, &row.url).await;
-        let (resolved, _diag) = match state
-            .registry
-            .resolve_with_diagnostics(&refresh_url, policy)
-            .await
-        {
-            Ok(pair) => pair,
-            Err(boxed) => {
-                let (err, diag) = *boxed;
-                let report_json = diag
-                    .report
-                    .as_ref()
-                    .and_then(|r| serde_json::to_string_pretty(r).ok())
-                    .unwrap_or_else(|| diag.detail.clone());
-                let app_err = match diag.report.clone() {
-                    Some(report) => AppError::from_scrape_and_report(&err, report),
-                    None => AppError::from(err),
-                };
-                let _ = state
-                    .db
-                    .record_diagnostic_log(&NewDiagnosticLog {
-                        level: "error".to_owned(),
-                        category: app_err.category().to_owned(),
-                        message: format!("Failed to refresh chapter list for '{}'", row.title),
-                        detail: Some(report_json),
-                        source: Some(row.site.clone()),
-                        chapter_url: Some(diag.submitted_url.clone()),
-                        failed_url: Some(diag.submitted_url.clone()),
-                        resolved_url: diag.resolved_url.clone(),
-                        http_status: diag.http_status.map(i64::from),
-                        adapter: diag.adapter.clone(),
-                        parsing_stage: Some(diag.stage.clone()),
-                        ..NewDiagnosticLog::default()
-                    })
-                    .await;
-                return Err(app_err);
-            }
-        };
-        if let Some(refreshed_manga) = resolved.as_manga() {
-            let max_mb = state.current_settings().await.cache.max_mb;
-            let _ = state
-                .db
-                .upsert_manga_with_id(Some(manga_id), refreshed_manga)
-                .await?;
-            let site_key = refreshed_manga.site.as_storage_key();
-            let _ = crate::services::layout_detect::classify_manga_on_import(
-                state,
-                manga_id,
-                &refreshed_manga.genres,
-                &refreshed_manga.tags,
-                &site_key,
-                &[],
-            )
-            .await;
-            prefetch_manga_cover(state, manga_id, refreshed_manga, max_mb);
-            state.db.clear_has_new(manga_id).await?;
-        }
-    }
-
     build_manga_view(state, manga_id).await
 }
 
-/// Launches a visible browser window so the user can manually complete a site verification check.
-///
-/// # Errors
-///
 /// Returns [`AppError`] if the URL is invalid or the browser fails to launch/complete.
 pub(crate) async fn open_manual_verification(
     state: &AppState,
@@ -1306,18 +717,22 @@ pub(crate) async fn delete_manga_permanently(
     state: &AppState,
     manga_id: i64,
 ) -> Result<(), AppError> {
-    let cover_url = state
-        .db
-        .get_manga_by_id(manga_id)
-        .await?
-        .and_then(|m| m.cover_url);
+    let manga_row = state.db.get_manga_by_id(manga_id).await?;
+    let cover_url = manga_row.as_ref().and_then(|m| m.cover_url.clone());
+    let local_dir = manga_row.and_then(|m| m.local_dir);
+    let _ = crate::services::url_manga::cancel_manga_download(state, manga_id).await;
+    if let Some(dir) = local_dir {
+        let _ = std::fs::remove_dir_all(
+            crate::services::url_manga::offline_root(&state.data_dir).join(dir),
+        );
+    }
     crate::services::comics::delete_local_files_for_manga(&state.data_dir, state, manga_id).await;
     state.db.delete_manga_permanently(manga_id).await?;
     let _ = state.images.clear_by_manga(manga_id).await;
     if let Some(ref url) = cover_url {
         let _ = state.images.remove_cover_if_unreferenced(url).await;
     }
-    state.chapters.invalidate_all();
+
     Ok(())
 }
 
@@ -1505,6 +920,12 @@ fn map_manga_view(
         available_languages: parse_json_vec(row.available_languages_json),
         age_rating: row.age_rating,
         scanlation_group: row.scanlation_group,
+        download_status: row.download_status,
+        external_ratings: row
+            .external_ratings_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default(),
         chapters: chapters
             .into_iter()
             .map(|c| ChapterRefView {
@@ -1520,6 +941,9 @@ fn map_manga_view(
                 access_state: ChapterAccessState::from_storage_str(&c.access_state),
                 scanlation_group: c.scanlation_group,
                 wait_free_at: c.wait_free_at,
+                download_status: c.download_status,
+                page_count: c.page_count,
+                download_error: c.download_error,
             })
             .collect(),
         progress: progress.map(|p| ProgressView {

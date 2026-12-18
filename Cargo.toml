@@ -33,6 +33,7 @@ imagesize = "0.13"
 infer = { version = "0.19", default-features = false }
 lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 moka = { version = "0.12", features = ["future"] }
+percent-encoding = "2"
 piccolo = "0.3"
 prost = "0.13"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }

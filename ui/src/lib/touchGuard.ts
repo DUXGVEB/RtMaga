@@ -141,12 +141,32 @@ export class TouchDisambiguationTracker<T = unknown> {
   }
 }
 
+const TOUCH_GUARD_EXEMPT_SELECTOR = "[data-no-touch-guard], [data-nav-dest]";
+
+export function isTouchGuardExempt(rawTarget: unknown): boolean {
+  if (!rawTarget || typeof rawTarget !== "object") return false;
+  const candidate = rawTarget as { closest?: (selector: string) => unknown };
+  if (typeof candidate.closest !== "function") return false;
+  return Boolean(candidate.closest(TOUCH_GUARD_EXEMPT_SELECTOR));
+}
+
+export function shouldSuppressDocumentClick<T>(
+  rawTarget: unknown,
+  resolvedButton: T | null,
+  tracker: TouchDisambiguationTracker<T>,
+  nowMs: number,
+  detail = 1
+): boolean {
+  if (isTouchGuardExempt(rawTarget)) return false;
+  return tracker.shouldSuppressClick(resolvedButton, nowMs, detail);
+}
+
 function findInteractiveButton(rawTarget: EventTarget | null): HTMLElement | null {
   if (!(rawTarget instanceof Element)) return null;
-  if (rawTarget.closest("[data-no-touch-guard], [data-nav-dest]")) return null;
+  if (rawTarget.closest(TOUCH_GUARD_EXEMPT_SELECTOR)) return null;
   const el = rawTarget.closest(INTERACTIVE_BUTTON_SELECTOR);
   if (!(el instanceof HTMLElement)) return null;
-  if (el.closest("[data-no-touch-guard], [data-nav-dest]")) return null;
+  if (el.closest(TOUCH_GUARD_EXEMPT_SELECTOR)) return null;
   if ((el as HTMLButtonElement).disabled || el.getAttribute("aria-disabled") === "true") {
     return null;
   }
@@ -233,7 +253,20 @@ export function installGlobalTouchClickGuard(): () => void {
       Date.now()
     );
     if (res) {
-      clearVisualState(res.target, !res.allowClick);
+      if (
+        res.allowClick &&
+        !res.target.dataset.springPress &&
+        res.target.dataset.pressed !== "true"
+      ) {
+        clearConfirmTimer();
+        delete res.target.dataset.pressPending;
+        res.target.dataset.pressed = "true";
+        window.setTimeout(() => {
+          delete res.target.dataset.pressed;
+        }, 110);
+      } else {
+        clearVisualState(res.target, !res.allowClick);
+      }
     }
   };
 
@@ -247,7 +280,7 @@ export function installGlobalTouchClickGuard(): () => void {
 
   const onClickCapture = (e: MouseEvent) => {
     const btn = findInteractiveButton(e.target);
-    if (tracker.shouldSuppressClick(btn, Date.now(), e.detail)) {
+    if (shouldSuppressDocumentClick(e.target, btn, tracker, Date.now(), e.detail)) {
       e.preventDefault();
       e.stopImmediatePropagation();
     }

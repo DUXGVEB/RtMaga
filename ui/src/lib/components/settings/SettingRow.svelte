@@ -22,14 +22,12 @@
   const layoutClass = $derived(
     layout === "stack"
       ? "flex flex-col gap-2.5"
-      : layout === "responsive"
-        ? "flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
-        : "flex items-center justify-between gap-3"
+      : "flex items-center justify-between gap-3"
   );
 </script>
 
-<div class="px-4 py-3.5">
-  <div class="min-h-[28px] {layoutClass}">
+<div class="px-4 py-3">
+  <div class="setting-row-main min-h-[28px] {layoutClass}" data-row-layout={layout}>
     <div class="min-w-0 flex-1">
       {#if forId}
         <label
@@ -51,11 +49,9 @@
 
     {#if children}
       <div
-        class="flex shrink-0 items-center gap-2 {layout === 'stack'
+        class="setting-row-control flex shrink-0 items-center gap-2 {layout === 'stack'
           ? 'w-full flex-wrap'
-          : layout === 'responsive'
-            ? 'w-full sm:w-auto sm:justify-end'
-            : 'justify-end'}"
+          : 'justify-end'}"
       >
         {@render children()}
       </div>

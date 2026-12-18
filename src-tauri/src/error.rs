@@ -181,6 +181,7 @@ pub(crate) enum AppError {
 
 impl AppError {
     /// Constructs [`Self::SourceFailure`] carrying a 27-code classification and full sanitized report.
+    #[expect(dead_code, reason = "diagnostic helper")]
     pub(crate) fn from_scrape_and_report(
         err: &ScrapeError,
         report: SourceDiagnosticReport,
@@ -199,6 +200,7 @@ impl AppError {
     }
 
     /// Returns a stable machine-readable error category string for diagnostic logging.
+    #[expect(dead_code, reason = "diagnostic helper")]
     pub(crate) const fn category(&self) -> &'static str {
         match self {
             Self::InvalidUrl { .. } => "invalid_url",

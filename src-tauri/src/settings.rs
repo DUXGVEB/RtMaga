@@ -93,6 +93,93 @@ fn normalize_nav_order(input: &[NavDestination]) -> Vec<NavDestination> {
     out
 }
 
+/// Active custom application background media kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub(crate) enum BackgroundMediaKind {
+    /// Default solid theme background.
+    #[default]
+    None,
+    /// User-chosen image wallpaper.
+    Image,
+    /// User-chosen video wallpaper.
+    Video,
+}
+
+/// Default blur radius (CSS px) applied to custom backgrounds in Light and Dark themes.
+pub(crate) const DEFAULT_BACKGROUND_BLUR_PX: u8 = 6;
+
+/// Maximum blur radius (CSS px) allowed for custom backgrounds.
+pub(crate) const MAX_BACKGROUND_BLUR_PX: u8 = 24;
+
+/// Validates that a stored background filename is a plain relative basename without path separators.
+pub(crate) fn is_safe_background_filename(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && !trimmed.starts_with('.')
+        && !trimmed.contains("..")
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Persisted custom image/video wallpaper configuration applied to non-reader screens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct CustomBackgroundSettings {
+    /// Media kind (`none`, `image`, or `video`).
+    pub kind: BackgroundMediaKind,
+    /// Plain filename stored inside `<data_dir>/background/`.
+    pub file_name: Option<String>,
+    /// Verified MIME type of the stored media file.
+    pub mime_type: Option<String>,
+    /// Monotonic cache-busting revision incremented whenever media is replaced or cleared.
+    pub revision: u64,
+    /// Background blur radius (CSS px) in Light mode (`0..=24`).
+    pub light_blur_px: u8,
+    /// Background blur radius (CSS px) in Dark mode (`0..=24`).
+    pub dark_blur_px: u8,
+    /// Whether video background playback is muted (`true` by default).
+    pub video_muted: bool,
+}
+
+impl Default for CustomBackgroundSettings {
+    fn default() -> Self {
+        Self {
+            kind: BackgroundMediaKind::None,
+            file_name: None,
+            mime_type: None,
+            revision: 0,
+            light_blur_px: DEFAULT_BACKGROUND_BLUR_PX,
+            dark_blur_px: DEFAULT_BACKGROUND_BLUR_PX,
+            video_muted: true,
+        }
+    }
+}
+
+impl CustomBackgroundSettings {
+    pub(crate) fn sanitized(mut self) -> Self {
+        self.light_blur_px = self.light_blur_px.min(MAX_BACKGROUND_BLUR_PX);
+        self.dark_blur_px = self.dark_blur_px.min(MAX_BACKGROUND_BLUR_PX);
+        self.file_name = self
+            .file_name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| is_safe_background_filename(s));
+        self.mime_type = self
+            .mime_type
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s.len() <= 64);
+        if self.kind == BackgroundMediaKind::None || self.file_name.is_none() {
+            self.kind = BackgroundMediaKind::None;
+            self.file_name = None;
+            self.mime_type = None;
+        }
+        self
+    }
+}
+
 /// Lightweight UI appearance & navigation customization persisted globally.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -101,8 +188,10 @@ pub(crate) struct UiCustomizationSettings {
     pub light_accent: String,
     /// Custom primary/accent color (`#rrggbb`) applied in Dark mode.
     pub dark_accent: String,
-    /// Display order of the four main navigation destinations.
+    /// Display order of the main navigation destinations.
     pub nav_order: Vec<NavDestination>,
+    /// Custom image/video background applied to non-reader screens.
+    pub background: CustomBackgroundSettings,
 }
 
 impl Default for UiCustomizationSettings {
@@ -111,6 +200,7 @@ impl Default for UiCustomizationSettings {
             light_accent: DEFAULT_LIGHT_ACCENT.to_owned(),
             dark_accent: DEFAULT_DARK_ACCENT.to_owned(),
             nav_order: DEFAULT_NAV_ORDER.to_vec(),
+            background: CustomBackgroundSettings::default(),
         }
     }
 }
@@ -120,6 +210,7 @@ impl UiCustomizationSettings {
         self.light_accent = normalize_hex_color(&self.light_accent, DEFAULT_LIGHT_ACCENT);
         self.dark_accent = normalize_hex_color(&self.dark_accent, DEFAULT_DARK_ACCENT);
         self.nav_order = normalize_nav_order(&self.nav_order);
+        self.background = self.background.sanitized();
         self
     }
 }
@@ -824,6 +915,10 @@ impl Settings {
                 "lightAccent": self.ui.light_accent,
                 "darkAccent": self.ui.dark_accent,
                 "navOrder": self.ui.nav_order,
+                "backgroundKind": self.ui.background.kind,
+                "backgroundLightBlurPx": self.ui.background.light_blur_px,
+                "backgroundDarkBlurPx": self.ui.background.dark_blur_px,
+                "backgroundVideoMuted": self.ui.background.video_muted,
             },
             "reader": {
                 "preloadImages": self.reader.preload_images,
@@ -886,6 +981,10 @@ impl Settings {
             }
         }
         clean.doh.custom_profile_id = None;
+        clean.ui.background.kind = BackgroundMediaKind::None;
+        clean.ui.background.file_name = None;
+        clean.ui.background.mime_type = None;
+        clean.ui.background.revision = 0;
         clean
     }
 

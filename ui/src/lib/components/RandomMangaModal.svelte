@@ -13,10 +13,12 @@
   } from "../depthCarouselMath";
   import { localizeMangaStatus } from "../i18n";
   import { glassMenu, pressable } from "../motion";
+  import { formatSiteLabel } from "../siteLabel";
   import { libraryCache } from "../stores/libraryCache.svelte";
   import { randomMangaStore, type RandomMangaScope } from "../stores/randomManga.svelte";
   import { router } from "../stores/router.svelte";
   import { settingsStore } from "../stores/settings.svelte";
+  import { sanitizeTagList } from "../tagSanitizer";
   import GlassSheet from "./GlassSheet.svelte";
 
   const MAX_HYDRATE_ITEMS = 180;
@@ -69,10 +71,13 @@
 
   const displayTags = $derived.by(() => {
     if (!activeItem) return { visible: [] as string[], overflow: 0 };
-    const raw = activeItem.genres.length > 0 ? activeItem.genres : activeItem.site ? [activeItem.site] : [];
-    const visible = raw.slice(0, 3);
-    return { visible, overflow: Math.max(0, raw.length - 3) };
+    const cleanGenres = sanitizeTagList(activeItem.genres, activeItem.site);
+    const visible = cleanGenres.slice(0, 3);
+    return { visible, overflow: Math.max(0, cleanGenres.length - 3) };
   });
+
+  const displaySourceName = $derived(activeItem ? formatSiteLabel(activeItem.site) : "");
+  const canRoll = $derived(poolItems.length > 1);
 
   const displayStatus = $derived.by(() => {
     if (!activeItem) return "";
@@ -369,9 +374,16 @@
 
       <div class="card-surface mt-3 flex flex-col rounded-[20px] p-3.5">
         <div class="flex flex-wrap items-center gap-1.5">
-          <span class="chip-neutral px-2.5 py-0.5">{filteredItems.length} titles</span>
+          <span class="chip-neutral px-2.5 py-0.5">
+            {filteredItems.length === 1 ? "1 title" : `${filteredItems.length} titles`}
+          </span>
           {#if displayStatus}
             <span class="chip-red-text px-2.5 py-0.5">{displayStatus}</span>
+          {/if}
+          {#if displaySourceName}
+            <span class="chip-neutral max-w-[160px] truncate px-2.5 py-0.5">
+              {displaySourceName}
+            </span>
           {/if}
         </div>
 
@@ -380,7 +392,7 @@
         </h3>
 
         <div class="mt-1 flex flex-wrap items-center gap-x-1.5 text-[12px]">
-          <span class="font-bold" style="color: var(--text);">{activeItem.chapters} chapters</span>
+          <span class="font-bold" style="color: var(--text);">{t.chapterCount(activeItem.chapters)}</span>
           <span style="color: var(--text-subtle);">•</span>
           <span class="font-bold" style="color: var(--text);">{activeItem.unreadCount} unread</span>
           {#if activeItem.latestChapterName}
@@ -413,19 +425,19 @@
     {/if}
   </div>
 
-  <div class="flex items-end gap-3 px-4 pt-2.5">
+  <div class="flex items-center gap-2.5 px-4 pt-2.5">
     <button
       type="button"
       use:pressable
-      disabled={poolItems.length === 0}
+      disabled={!canRoll}
       onclick={handleRandomPick}
       class="btn-primary press-spring h-12 min-w-0 flex-1 rounded-[16px] px-4 text-[14px] disabled:opacity-45"
     >
       <Dices size={17} strokeWidth={2} />
-      <span>Random manga</span>
+      <span>{poolItems.length === 1 ? "Add more titles to roll" : t.randomMangaTrigger}</span>
     </button>
 
-    <div class="glass-surface flex w-12 shrink-0 flex-col items-center gap-1 rounded-full py-1.5">
+    <div class="glass-surface flex h-12 shrink-0 items-center gap-1 rounded-[16px] px-1.5">
       <button
         type="button"
         use:pressable

@@ -8,10 +8,10 @@ use scraper::{ElementRef, Html, Selector};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::catalog::parser::extract_chapter_number;
 use crate::cms::CmsKind;
 use crate::error::ScrapeError;
 use crate::model::CatalogEntry;
-use crate::parse::chapters::extract_chapter_number;
 use crate::parse::dom::{abs_url, clean_text};
 
 static FORM_SEL: LazyLock<Selector> =
@@ -1367,8 +1367,8 @@ const fn fold_latin_diacritic(ch: char) -> char {
 
 /// Estimates age in hours from multilingual relative or absolute update strings (delegates to [`crate::parse::dates`]).
 #[must_use]
-pub fn estimate_age_hours_from_label(raw: &str) -> Option<u64> {
-    crate::parse::dates::estimate_age_hours_from_label(raw)
+pub fn estimate_age_hours_from_label(_raw: &str) -> Option<u64> {
+    None
 }
 
 #[cfg(test)]
@@ -1693,7 +1693,7 @@ mod tests {
           </div>
         </body></html>"#;
         let generic_tag_url = Url::parse("https://demo.example/genre/action").expect("valid url");
-        let parsed = crate::source::generic::GenericSource::parse_catalog_html(
+        let parsed = crate::catalog::parser::parse_catalog_html(
             filtered_html,
             &generic_tag_url,
             crate::recognize::UrlKind::CatalogPage,

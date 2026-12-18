@@ -306,7 +306,12 @@ fn json_vec_opt(items: &[String]) -> Option<String> {
 }
 
 fn norm_site_key(raw: &str) -> String {
-    raw.trim().to_ascii_lowercase()
+    let lowered = raw.trim().to_ascii_lowercase();
+    let stripped = lowered
+        .strip_prefix("generic:")
+        .or_else(|| lowered.strip_prefix("host:"))
+        .unwrap_or(&lowered);
+    stripped.trim_start_matches("www.").to_owned()
 }
 
 fn norm_url_key(raw: &str) -> &str {
@@ -359,7 +364,7 @@ fn sanitize_ratio(raw: f64) -> f64 {
 
 fn derive_fallback_chapter_name(chapter_url: &str) -> String {
     let trimmed = norm_url_key(chapter_url);
-    if let Some(num) = mangacore::parse::chapters::extract_chapter_number(trimmed) {
+    if let Some(num) = mangacore::extract_chapter_number(trimmed) {
         if (num.fract()).abs() < f32::EPSILON {
             return format!("Chapter {}", num.trunc());
         }
@@ -687,18 +692,19 @@ pub(crate) async fn apply_backup_to_db(
                 .await?;
         let mut by_composite: HashMap<(String, String), i64> =
             HashMap::with_capacity(existing_rows.len() * 2);
+        let mut by_url: HashMap<String, i64> = HashMap::with_capacity(existing_rows.len() * 2);
         for row in existing_rows {
             let site_key = norm_site_key(&row.site);
-            by_composite.insert(
-                (site_key.clone(), norm_url_key(&row.url).to_owned()),
-                row.id,
-            );
+            let norm_u = norm_url_key(&row.url).to_owned();
+            by_composite.insert((site_key.clone(), norm_u.clone()), row.id);
+            by_url.insert(norm_u, row.id);
             if let Some(canon) = row.canonical_url.as_deref() {
                 let norm_c = norm_url_key(canon);
                 if !norm_c.is_empty() {
                     by_composite
                         .entry((site_key, norm_c.to_owned()))
                         .or_insert(row.id);
+                    by_url.entry(norm_c.to_owned()).or_insert(row.id);
                 }
             }
         }
@@ -737,7 +743,9 @@ pub(crate) async fn apply_backup_to_db(
                             .get(&(site_key.clone(), norm_url_key(c).to_owned()))
                             .copied()
                     })
-                });
+                })
+                .or_else(|| by_url.get(&url_key).copied())
+                .or_else(|| canon_clean.and_then(|c| by_url.get(norm_url_key(c)).copied()));
 
             let cover_clean = entry
                 .cover_url
@@ -878,9 +886,12 @@ pub(crate) async fn apply_backup_to_db(
                 .execute(&mut *tx)
                 .await?;
                 let new_id = res.last_insert_rowid();
-                by_composite.insert((site_key.clone(), url_key), new_id);
+                by_composite.insert((site_key.clone(), url_key.clone()), new_id);
+                by_url.insert(url_key, new_id);
                 if let Some(c) = canon_clean {
-                    by_composite.insert((site_key, norm_url_key(c).to_owned()), new_id);
+                    let norm_c = norm_url_key(c).to_owned();
+                    by_composite.insert((site_key, norm_c.clone()), new_id);
+                    by_url.insert(norm_c, new_id);
                 }
                 report.added_manga += 1;
                 new_id
@@ -1520,12 +1531,18 @@ pub(crate) async fn import_rtmaga_file(
 
     let report = apply_backup_to_db(&state.db, &decoded, mode, Some(&progress)).await?;
 
-    state.chapters.invalidate_all();
     state.catalogs.invalidate_all();
 
     // Queue bounded background cover hydration into `<data_dir>/covers/` for restored titles
     // and saved source icons so covers load offline across Home, Bookmarks, History, and Random.
     queue_rtmaga_cover_hydration(state, &decoded.payload).await;
+    for entry in &decoded.payload.manga {
+        if let Ok(parsed) = url::Url::parse(entry.url.trim())
+            && matches!(parsed.scheme(), "http" | "https")
+        {
+            crate::services::sources::ensure_source_for_url_manga(state, &parsed, &[]).await;
+        }
+    }
 
     if report.restored_prefs
         && let Ok(reloaded) = state.db.load_settings().await

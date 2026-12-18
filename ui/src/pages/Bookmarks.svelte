@@ -54,8 +54,23 @@
     }
   }
 
+  let lastRefreshSeq = -1;
+
   onMount(() => {
+    lastRefreshSeq = router.transitionSeq;
     void load(backendSort, !libraryCache.bookmarksLoaded[backendSort]);
+  });
+
+  $effect(() => {
+    const seq = router.transitionSeq;
+    const isBookmarks = router.current.name === "bookmarks";
+    const sort = backendSort;
+    const loaded = Boolean(libraryCache.bookmarksLoaded[sort]);
+    if (!isBookmarks) return;
+    if (seq !== lastRefreshSeq || !loaded) {
+      lastRefreshSeq = seq;
+      void load(sort, !loaded);
+    }
   });
 
   $effect(() => {
@@ -84,7 +99,7 @@
   class="flex flex-col gap-3.5 pt-1"
   style="padding-left: max(16px, var(--safe-left)); padding-right: max(16px, var(--safe-right));"
 >
-  <h1 class="page-title uppercase">BOOKMARK</h1>
+  <h1 class="page-title">{t.navBookmarks}</h1>
 
   {#if loading}
     <div class="grid grid-cols-2 gap-3">
@@ -104,7 +119,7 @@
       {/each}
     </div>
   {:else if items.length === 0}
-    <EmptyStateCard message="No bookmark yet." />
+    <EmptyStateCard message="No bookmarks yet." />
   {:else}
     <SortBar
       variant="icon"

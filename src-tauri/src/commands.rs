@@ -35,12 +35,10 @@ use crate::services::extension_runtime::provider::{
 use crate::services::extensions::{ExtensionError, ExtensionRepoView, InstalledExtensionView};
 use crate::services::layout_detect::LayoutDetectionResult;
 use crate::services::library::{
-    BookmarkItemView, CatalogPageView, FetchMode, HiddenMangaView, HistoryItemView,
-    LocalMangaLookup, MangaView, NotificationItemView, ResolveResponse,
+    BookmarkItemView, CatalogPageView, HiddenMangaView, HistoryItemView, MangaView,
+    NotificationItemView,
 };
-use crate::services::reader::{
-    ChapterLoadEvent, ChapterLoadPriority, ChapterView, SavedImageOutcome, SetCoverOutcome,
-};
+use crate::services::reader::{ChapterView, SavedImageOutcome, SetCoverOutcome};
 use crate::services::rtmaga_codec::BackupBlockSelection;
 use crate::services::sources::{
     MultiSourceSearchResponse, SavedSourceView, SourceSearchStreamEvent,
@@ -54,33 +52,199 @@ use crate::services::{
 use crate::settings::{ReaderSettings, Settings, SettingsSection};
 use crate::state::AppState;
 
-/// Resolves any pasted manga or chapter URL and persists the manga metadata locally.
 #[tauri::command]
-pub(crate) async fn resolve_url(
-    state: State<'_, Arc<AppState>>,
-    url: String,
-    request_id: Option<u64>,
-) -> Result<ResolveResponse, AppError> {
-    library::resolve_url(&state, &url, request_id).await
+pub(crate) fn render_qr_svg(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let Ok(code) =
+        qrcode::QrCode::with_error_correction_level(normalized.as_bytes(), qrcode::EcLevel::M)
+    else {
+        return String::new();
+    };
+    let n = code.width();
+    let colors = code.to_colors();
+    let mut d = String::with_capacity(n * n * 4);
+    for r in 0..n {
+        for c in 0..n {
+            if colors[r * n + c] == qrcode::Color::Dark {
+                use std::fmt::Write;
+                let _ = write!(&mut d, "M{c} {r}h1v1h-1z");
+            }
+        }
+    }
+    format!(
+        "<svg viewBox=\"0 0 {n} {n}\" shape-rendering=\"crispEdges\" aria-hidden=\"true\"><path d=\"{d}\" fill=\"currentColor\"/></svg>"
+    )
 }
 
-/// Cancels any in-flight URL resolution triggered from the link input bar.
 #[tauri::command]
-pub(crate) async fn cancel_resolve_url(
+pub(crate) fn qr_png_base64(
+    url: String,
+    size: Option<u32>,
+    ec_level: Option<String>,
+) -> Result<String, AppError> {
+    use base64::Engine as _;
+    let png = crate::qr::url_to_qr_png(
+        &url,
+        crate::qr::parse_ec_level(ec_level.as_deref()),
+        size.unwrap_or(512),
+    )
+    .map_err(|message| AppError::Internal { message })?;
+    Ok(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png)
+    ))
+}
+
+/// Saves the QR PNG into the app cache dir and returns the file path.
+#[tauri::command]
+pub(crate) fn qr_png_save(
+    app: AppHandle,
+    url: String,
+    size: Option<u32>,
+    ec_level: Option<String>,
+) -> Result<String, AppError> {
+    let png = crate::qr::url_to_qr_png(
+        &url,
+        crate::qr::parse_ec_level(ec_level.as_deref()),
+        size.unwrap_or(512),
+    )
+    .map_err(|message| AppError::Internal { message })?;
+    let dir = app.path().app_cache_dir().map_err(|e| AppError::Internal {
+        message: e.to_string(),
+    })?;
+    std::fs::create_dir_all(&dir).map_err(|e| AppError::Internal {
+        message: e.to_string(),
+    })?;
+    let path = dir.join("qr.png");
+    std::fs::write(&path, png).map_err(|e| AppError::Internal {
+        message: e.to_string(),
+    })?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub(crate) async fn save_flexcard_image(
+    app: tauri::AppHandle,
+    png_base64: String,
+    title: String,
+) -> Result<SavedImageOutcome, AppError> {
+    use base64::Engine as _;
+    let raw_b64 = png_base64
+        .trim()
+        .strip_prefix("data:image/png;base64,")
+        .unwrap_or(png_base64.trim());
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw_b64)
+        .map_err(|e| AppError::Internal {
+            message: format!("invalid flexcard PNG base64: {e}"),
+        })?;
+    if bytes.len() < 8 || bytes.len() > 16 * 1024 * 1024 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err(AppError::Internal {
+            message: "invalid flexcard PNG payload".to_owned(),
+        });
+    }
+    let safe_slug: String = title
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(40)
+        .collect();
+    let file_name = if safe_slug.trim_matches('_').is_empty() {
+        format!("RtMaga_FlexCard_{}.png", crate::repo::now_unix_secs())
+    } else {
+        format!(
+            "RtMaga_{}_{}.png",
+            safe_slug.trim_matches('_'),
+            crate::repo::now_unix_secs()
+        )
+    };
+    let cache_dir = app.path().app_cache_dir().map_err(|e| AppError::Internal {
+        message: format!("failed to resolve app cache dir: {e}"),
+    })?;
+    let _ = tokio::fs::create_dir_all(&cache_dir).await;
+    let tmp_path = cache_dir.join(&file_name);
+    tokio::fs::write(&tmp_path, &bytes)
+        .await
+        .map_err(|e| AppError::Internal {
+            message: format!("failed to stage flexcard PNG: {e}"),
+        })?;
+    let outcome =
+        crate::android_env::save_image_to_gallery(&app, &tmp_path, &file_name, "image/png");
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    let reply = outcome?;
+    Ok(SavedImageOutcome {
+        saved_path: reply.saved_path,
+        file_name,
+        bytes: u64::try_from(bytes.len()).unwrap_or(0),
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn import_manga_from_url(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
-    request_id: Option<u64>,
+    url: String,
+) -> Result<crate::services::url_manga::ImportMangaResult, AppError> {
+    crate::services::url_manga::import_manga_from_url(&app, &state, &url).await
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_manga_download(
+    state: State<'_, Arc<AppState>>,
+    manga_id: i64,
 ) -> Result<(), AppError> {
-    library::cancel_resolve_url(&state, request_id);
-    Ok(())
+    crate::services::url_manga::cancel_manga_download(&state, manga_id).await
 }
 
-/// Checks SQLite locally for a manga by URL so Browse/Search cards open instantaneously when known.
 #[tauri::command]
-pub(crate) async fn lookup_manga_by_url(
+pub(crate) async fn resume_manga_download(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    manga_id: i64,
+) -> Result<(), AppError> {
+    crate::services::url_manga::resume_manga_download(&app, &state, manga_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn retry_chapter_download(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    manga_id: i64,
+    chapter_url: String,
+) -> Result<MangaView, AppError> {
+    crate::services::url_manga::retry_chapter_download(&app, &state, manga_id, &chapter_url).await
+}
+
+#[tauri::command]
+pub(crate) async fn get_download_status(
+    state: State<'_, Arc<AppState>>,
+    manga_id: i64,
+) -> Result<crate::services::url_manga::MangaDownloadProgressEvent, AppError> {
+    crate::services::url_manga::get_download_status(&state, manga_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn get_offline_chapter(
+    state: State<'_, Arc<AppState>>,
+    manga_id: i64,
+    chapter_url: String,
+) -> Result<ChapterView, AppError> {
+    reader::get_offline_chapter(&state, manga_id, &chapter_url).await
+}
+
+#[tauri::command]
+pub(crate) async fn find_library_manga_by_url(
     state: State<'_, Arc<AppState>>,
     url: String,
-) -> Result<Option<LocalMangaLookup>, AppError> {
-    library::lookup_manga_by_url(&state, &url).await
+) -> Result<Option<MangaView>, AppError> {
+    library::find_library_manga_by_url(&state, &url).await
 }
 
 /// Loads a locally stored manga detail view by ID.
@@ -89,16 +253,7 @@ pub(crate) async fn get_manga(
     state: State<'_, Arc<AppState>>,
     id: i64,
 ) -> Result<MangaView, AppError> {
-    library::get_manga(&state, id, FetchMode::LocalOnly).await
-}
-
-/// Refreshes a stored manga's chapter list directly from its remote website.
-#[tauri::command]
-pub(crate) async fn refresh_manga(
-    state: State<'_, Arc<AppState>>,
-    id: i64,
-) -> Result<MangaView, AppError> {
-    library::get_manga(&state, id, FetchMode::RefreshFromWeb).await
+    library::get_manga(&state, id).await
 }
 
 /// Opens a visible browser window so the user can manually complete a site verification check.
@@ -108,49 +263,6 @@ pub(crate) async fn open_manual_verification(
     url: String,
 ) -> Result<(), AppError> {
     library::open_manual_verification(&state, &url).await
-}
-
-/// Fetches ordered image tokens and neighbor chapter links for a chapter URL.
-#[tauri::command]
-pub(crate) async fn get_chapter(
-    state: State<'_, Arc<AppState>>,
-    url: String,
-    manga_id: Option<i64>,
-    priority: Option<ChapterLoadPriority>,
-) -> Result<ChapterView, AppError> {
-    reader::get_chapter(&state, &url, manga_id, priority.unwrap_or_default()).await
-}
-
-/// Fetches a chapter while streaming incremental `pageReady` image tokens over `on_event`
-/// during Tier 3 sliding-window Canvas extraction.
-#[tauri::command]
-pub(crate) async fn get_chapter_stream(
-    state: State<'_, Arc<AppState>>,
-    url: String,
-    manga_id: Option<i64>,
-    priority: Option<ChapterLoadPriority>,
-    request_id: Option<u64>,
-    on_event: Channel<ChapterLoadEvent>,
-) -> Result<ChapterView, AppError> {
-    reader::get_chapter_stream(
-        &state,
-        &url,
-        manga_id,
-        priority.unwrap_or_default(),
-        request_id,
-        on_event,
-    )
-    .await
-}
-
-/// Cancels any in-flight primary chapter fetch when navigating away or unmounting the reader.
-#[tauri::command]
-pub(crate) async fn cancel_chapter_fetch(
-    state: State<'_, Arc<AppState>>,
-    request_id: Option<u64>,
-) -> Result<(), AppError> {
-    reader::cancel_chapter_fetches(&state, request_id);
-    Ok(())
 }
 
 /// Saves the user's current reading position (including exact `page_index`) into `history`.
@@ -427,6 +539,9 @@ pub(crate) async fn reset_settings_section(
 ) -> Result<Settings, AppError> {
     let mut current = state.current_settings().await;
     current.reset_section(section);
+    if section == SettingsSection::Appearance {
+        crate::services::background::clear_background_files(&state.data_dir);
+    }
     let saved = state.db.save_settings(&current).await?;
     apply_settings_side_effects(&app, &state, saved).await
 }
@@ -437,6 +552,7 @@ pub(crate) async fn reset_all_settings(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Settings, AppError> {
+    crate::services::background::clear_background_files(&state.data_dir);
     let saved = state.db.save_settings(&Settings::default()).await?;
     apply_settings_side_effects(&app, &state, saved).await
 }
@@ -712,7 +828,7 @@ pub(crate) async fn clear_cache_by_source(
     state: State<'_, Arc<AppState>>,
     site: String,
 ) -> Result<CacheInfo, AppError> {
-    state.images.clear_by_source(&site).await
+    state.images.purge_user_cache_by_source(&site).await
 }
 
 /// Clears cached images only for `manga_id` (preserving library, history, bookmarks, and settings).
@@ -721,7 +837,7 @@ pub(crate) async fn clear_cache_by_manga(
     state: State<'_, Arc<AppState>>,
     manga_id: i64,
 ) -> Result<CacheInfo, AppError> {
-    state.images.clear_by_manga(manga_id).await
+    state.images.purge_user_cache_by_manga(manga_id).await
 }
 
 /// Returns the built-in catalog of reputable DNS-over-HTTPS (`DoH`) providers and profiles.
@@ -968,7 +1084,6 @@ pub(crate) async fn purge_manga_page_cache(
     state: State<'_, Arc<AppState>>,
     manga_id: i64,
 ) -> Result<CacheInfo, AppError> {
-    state.chapters.invalidate_all();
     state.images.clear_manga_pages(manga_id).await
 }
 
@@ -977,7 +1092,6 @@ pub(crate) async fn purge_manga_page_cache(
 pub(crate) async fn purge_all_page_cache(
     state: State<'_, Arc<AppState>>,
 ) -> Result<CacheInfo, AppError> {
-    state.chapters.invalidate_all();
     state.images.clear_all_chapter_pages().await
 }
 
@@ -986,9 +1100,9 @@ pub(crate) async fn purge_all_page_cache(
 pub(crate) async fn clear_image_cache(
     state: State<'_, Arc<AppState>>,
 ) -> Result<CacheInfo, AppError> {
-    state.images.clear().await?;
-    state.chapters.invalidate_all();
-    state.images.info().await
+    let info = state.images.purge_user_cache().await?;
+
+    Ok(info)
 }
 
 /// Lists saved sources filtered by visibility bucket (`main_only`, `supplemental_only`, `all`).
@@ -1730,103 +1844,6 @@ pub(crate) async fn take_pending_reading_notification_action(
 }
 
 /// Clears all learned backend extraction data (recipes, site profiles, HTTP validators, and
-/// in-memory clearances) for a single source ID or for all sources when `source_id` is `None` (R10).
-#[tauri::command]
-pub(crate) async fn forget_learned_data(
-    state: State<'_, Arc<AppState>>,
-    source_id: Option<String>,
-) -> Result<u64, AppError> {
-    let target_domain = if let Some(ref raw_id) = source_id {
-        let trimmed = raw_id.trim();
-        if let Ok(parsed_id) = trimmed.parse::<i64>() {
-            state
-                .db
-                .get_saved_source_by_id(parsed_id)
-                .await?
-                .and_then(|s| url::Url::parse(&s.base_url).ok())
-                .and_then(|u| u.host_str().map(str::to_owned))
-        } else if let Ok(u) = url::Url::parse(trimmed) {
-            u.host_str().map(str::to_owned)
-        } else if !trimmed.is_empty() {
-            Some(trimmed.to_owned())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let removed = if let Some(domain) = target_domain.as_deref() {
-        let count = state.registry.recipes().delete_for_domain(domain).await?;
-        let _ = state.registry.profiles().delete_host(domain).await;
-        state.registry.http().clear_learned_http_state(Some(domain));
-        let reg = mangacore::registrable_domain(domain);
-        let _ = sqlx::query("DELETE FROM http_validator WHERE domain = ?")
-            .bind(&reg)
-            .execute(state.db.pool())
-            .await;
-        let _ = sqlx::query("DELETE FROM catalog_map WHERE domain = ?")
-            .bind(&reg)
-            .execute(state.db.pool())
-            .await;
-        count
-    } else {
-        let count = state.registry.recipes().delete_all().await?;
-        let _ = state.registry.profiles().delete_all().await;
-        state.registry.http().clear_learned_http_state(None);
-        let _ = sqlx::query("DELETE FROM http_validator")
-            .execute(state.db.pool())
-            .await;
-        let _ = sqlx::query("DELETE FROM catalog_map")
-            .execute(state.db.pool())
-            .await;
-        let _ = sqlx::query("DELETE FROM mirror_suggestion")
-            .execute(state.db.pool())
-            .await;
-        count
-    };
-    state.chapters.invalidate_all();
-    state.catalogs.invalidate_all();
-    Ok(removed)
-}
-
-/// User-initiated manual export of stored R11 failure reports (returns JSON payload and warning).
-#[tauri::command]
-pub(crate) async fn export_failure_reports(
-    state: State<'_, Arc<AppState>>,
-) -> Result<serde_json::Value, AppError> {
-    let reports = state.db.list_failure_reports_for_manual_export().await?;
-    Ok(serde_json::json!({
-        "warning": "This exported file contains target URLs (secret parameters redacted). Review before sharing.",
-        "count": reports.len(),
-        "reports": reports,
-    }))
-}
-
-/// Clears all locally persisted R11 failure reports.
-#[tauri::command]
-pub(crate) async fn forget_failure_reports(
-    state: State<'_, Arc<AppState>>,
-) -> Result<u64, AppError> {
-    state.db.clear_failure_reports().await
-}
-
-/// Opens manual `WebView` verification for the URL recorded inside an R11 failure report by `report_id`.
-#[tauri::command]
-pub(crate) async fn open_recovery_for_report(
-    state: State<'_, Arc<AppState>>,
-    report_id: String,
-) -> Result<(), AppError> {
-    let Some(raw_url) = state.db.get_failure_report_url(&report_id).await? else {
-        return Err(AppError::NotFound {
-            message: "failure report not found".to_owned(),
-        });
-    };
-    let parsed = mangacore::normalize_url(&raw_url)?;
-    state.registry.open_manual_verification(&parsed).await?;
-    Ok(())
-}
-
 /// Lists user-marked fallback sources (A11), optionally filtered by `source_key`.
 #[tauri::command]
 pub(crate) async fn list_source_fallbacks(
@@ -1894,6 +1911,65 @@ pub(crate) async fn dismiss_mirror_suggestion(
         .db
         .dismiss_mirror_suggestion(&source_a, &source_b)
         .await
+}
+
+/// Opens Android SAF to pick and validate a candidate image/video background.
+#[tauri::command]
+pub(crate) async fn pick_custom_background(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::services::background::PickedBackgroundPreview, AppError> {
+    crate::services::background::pick_background(&app, &state).await
+}
+
+/// Promotes a staged video candidate to the active custom background.
+#[tauri::command]
+pub(crate) async fn commit_custom_background_video(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    staging_name: String,
+    mime_type: String,
+) -> Result<Settings, AppError> {
+    crate::services::background::commit_video(&app, &state, &staging_name, &mime_type).await
+}
+
+/// Promotes a cropped or staged image candidate to the active custom background.
+#[tauri::command]
+pub(crate) async fn commit_custom_background_image(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    staging_name: String,
+    cropped_base64: Option<String>,
+) -> Result<Settings, AppError> {
+    crate::services::background::commit_image(
+        &app,
+        &state,
+        &staging_name,
+        cropped_base64.as_deref(),
+    )
+    .await
+}
+
+/// Discards a staged background candidate when the user cancels a warning or crop dialog.
+#[tauri::command]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "tauri::command macro passes State by value for sync commands"
+)]
+pub(crate) fn discard_staged_background(
+    state: State<'_, Arc<AppState>>,
+    staging_name: Option<String>,
+) {
+    crate::services::background::discard_staged(&state, staging_name.as_deref());
+}
+
+/// Clears the active custom background and restores the default theme canvas.
+#[tauri::command]
+pub(crate) async fn clear_custom_background(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Settings, AppError> {
+    crate::services::background::clear_background(&app, &state).await
 }
 
 #[cfg(test)]

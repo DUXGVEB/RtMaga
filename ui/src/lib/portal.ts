@@ -1,15 +1,24 @@
 import type { ActionReturn } from "svelte/action";
 
 let activeScrollLocks = 0;
+let lockedScrollEl: HTMLElement | null = null;
 let prevMainOverflowY: string | null = null;
 let prevMainPaddingRight: string | null = null;
+
+function resolveActiveScrollContainer(): HTMLElement | null {
+  return (
+    document.querySelector<HTMLElement>('[data-active-scroll-pane="true"]') ??
+    document.querySelector<HTMLElement>("main.main-scroll-area")
+  );
+}
 
 function acquireBodyScrollLock(): void {
   if (typeof document === "undefined") return;
   activeScrollLocks += 1;
   if (activeScrollLocks === 1) {
-    const main = document.querySelector<HTMLElement>("main.main-scroll-area");
+    const main = resolveActiveScrollContainer();
     if (main) {
+      lockedScrollEl = main;
       const scrollbarW = Math.max(0, main.offsetWidth - main.clientWidth);
       prevMainOverflowY = main.style.overflowY;
       prevMainPaddingRight = main.style.paddingRight;
@@ -26,7 +35,8 @@ function releaseBodyScrollLock(): void {
   if (typeof document === "undefined" || activeScrollLocks <= 0) return;
   activeScrollLocks -= 1;
   if (activeScrollLocks === 0) {
-    const main = document.querySelector<HTMLElement>("main.main-scroll-area");
+    const main = lockedScrollEl ?? resolveActiveScrollContainer();
+    lockedScrollEl = null;
     if (main) {
       if (prevMainOverflowY !== null) {
         main.style.overflowY = prevMainOverflowY;

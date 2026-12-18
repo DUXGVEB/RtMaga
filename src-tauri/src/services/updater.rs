@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use mangacore::{HeadlessPolicy, RequestPriority};
 use rand::Rng;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -286,6 +285,7 @@ pub(crate) async fn run_update_check(
     })
 }
 
+#[expect(clippy::too_many_lines, reason = "host bucket update check")]
 async fn check_host_bucket(
     app: &AppHandle,
     state: &AppState,
@@ -315,16 +315,23 @@ async fn check_host_bucket(
         let effective_url =
             crate::services::library::rewrite_raw_url_if_mirrored(state, &manga_row.url).await;
 
-        // Background updater NEVER launches headless Chromium and always yields to foreground traffic.
+        let offline_root = crate::services::url_manga::offline_root(&state.data_dir);
+        let tmp_dir = offline_root.join(format!(".upd_{}", manga_row.id));
+        let cancel_tok = mangacore::CancellationToken::new();
         let resolved_opt = tokio::select! {
             biased;
             () = wait_for_update_cancel(&mut cancel_rx, run_gen) => break,
-            res = state.registry.resolve_with_priority(
+            res = mangacore::url_manga::meta::lay_thong_tin_truyen(
+                &state.url_manga_client,
                 &effective_url,
-                HeadlessPolicy::Disabled,
-                RequestPriority::Background,
+                &offline_root,
+                &tmp_dir,
+                &mangacore::url_manga::NoopWebViewBridge,
+                &cancel_tok,
+                false,
             ) => res,
         };
+        let _ = std::fs::remove_dir_all(&tmp_dir);
 
         if *cancel_rx.borrow() != run_gen {
             break;
@@ -332,47 +339,62 @@ async fn check_host_bucket(
 
         let mut halt_host_bucket = false;
         match resolved_opt {
-            Ok(resolved) => {
-                if let Some(resolved_manga) = resolved.as_manga()
-                    && let Ok(discovered) = state
-                        .db
-                        .record_update_check(manga_row.id, resolved_manga)
-                        .await
-                    && !discovered.is_empty()
-                {
-                    let notif = state
-                        .db
-                        .record_chapter_notification(&manga_row, &discovered)
-                        .await
-                        .ok()
-                        .flatten();
-
-                    let range_label = notif.as_ref().map_or_else(
-                        || crate::repo::notification::format_chapter_range(&discovered),
-                        |n| n.chapter_range.clone(),
+            Ok(info) => {
+                if let Ok(parsed_url) = url::Url::parse(&info.url) {
+                    let mut fresh = mangacore::Manga::minimal(
+                        parsed_url,
+                        mangacore::SiteId::Generic(manga_row.site.clone()),
+                        info.tieu_de,
+                        None,
+                        Vec::new(),
                     );
-                    if notif.is_some() {
-                        created_notifications += 1;
+                    fresh.chapters = info
+                        .chuong
+                        .into_iter()
+                        .filter_map(|c| {
+                            url::Url::parse(&c.url).ok().map(|u| {
+                                let num = c.so.and_then(|v| v.to_string().parse::<f32>().ok());
+                                mangacore::ChapterRef::simple(u, c.ten, num)
+                            })
+                        })
+                        .collect();
+                    if let Ok(discovered) = state.db.record_update_check(manga_row.id, &fresh).await
+                        && !discovered.is_empty()
+                    {
+                        let notif = state
+                            .db
+                            .record_chapter_notification(&manga_row, &discovered)
+                            .await
+                            .ok()
+                            .flatten();
+
+                        let range_label = notif.as_ref().map_or_else(
+                            || crate::repo::notification::format_chapter_range(&discovered),
+                            |n| n.chapter_range.clone(),
+                        );
+                        if notif.is_some() {
+                            created_notifications += 1;
+                        }
+
+                        info!(
+                            title = %manga_row.title,
+                            chapters = %range_label,
+                            count = discovered.len(),
+                            "discovered new chapter(s)"
+                        );
+                        found.push(FoundUpdate {
+                            manga_id: manga_row.id,
+                            title: manga_row.title,
+                            latest: range_label,
+                        });
                     }
-
-                    info!(
-                        title = %manga_row.title,
-                        chapters = %range_label,
-                        count = discovered.len(),
-                        "discovered new chapter(s)"
-                    );
-                    found.push(FoundUpdate {
-                        manga_id: manga_row.id,
-                        title: manga_row.title,
-                        latest: range_label,
-                    });
                 }
             }
             Err(err) => {
                 if matches!(
                     err,
-                    mangacore::ScrapeError::RateLimited { .. }
-                        | mangacore::ScrapeError::Blocked { .. }
+                    mangacore::url_manga::UrlMangaError::LoginRequired(_)
+                        | mangacore::url_manga::UrlMangaError::PaidContent(_)
                 ) {
                     warn!(
                         domain = %mangacore::log_domain_str(&effective_url),

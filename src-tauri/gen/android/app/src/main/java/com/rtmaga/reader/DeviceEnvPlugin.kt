@@ -10,6 +10,13 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.media.ExifInterface
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -83,6 +90,7 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
     const val REQ_POST_NOTIFICATIONS = 4201
     const val MIN_BACKUP_HEADER_BYTES = 24
     const val MAX_BACKUP_BYTES = 32L * 1024L * 1024L + MIN_BACKUP_HEADER_BYTES.toLong()
+    const val MAX_BACKGROUND_BYTES = 200L * 1024L * 1024L
     val RTMAGA_MAGIC = byteArrayOf(0x52, 0x54, 0x4D, 0x47)
     private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
       Thread(runnable, "rtmaga-device-env-io").apply { isDaemon = true }
@@ -768,6 +776,448 @@ class DeviceEnvPlugin(private val activity: Activity) : Plugin(activity) {
         }
       }
     } catch (ex: Exception) {
+      invoke.reject(ex.message ?: ex.toString())
+    }
+  }
+
+  private data class DetectedBackgroundMedia(
+    val mediaKind: String,
+    val mimeType: String,
+    val ext: String,
+    val needsHeicTranscode: Boolean = false,
+  )
+
+  private fun detectBackgroundMediaMagic(
+    header: ByteArray,
+    len: Int,
+    reportedMime: String,
+    displayName: String,
+  ): DetectedBackgroundMedia? {
+    val lowerMime = reportedMime.trim().lowercase()
+    val lowerName = displayName.trim().lowercase()
+    if (lowerMime == "image/gif" || lowerName.endsWith(".gif")) {
+      return null
+    }
+    if (len < 12) return null
+
+    // Explicitly block GIF87a / GIF89a regardless of filename or MIME.
+    if (header[0] == 0x47.toByte() &&
+      header[1] == 0x49.toByte() &&
+      header[2] == 0x46.toByte() &&
+      header[3] == 0x38.toByte() &&
+      (header[4] == 0x37.toByte() || header[4] == 0x39.toByte()) &&
+      header[5] == 0x61.toByte()
+    ) {
+      return null
+    }
+
+    // JPEG: FF D8 FF
+    if (header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() && header[2] == 0xFF.toByte()) {
+      return DetectedBackgroundMedia("image", "image/jpeg", "jpg")
+    }
+
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (header[0] == 0x89.toByte() &&
+      header[1] == 0x50.toByte() &&
+      header[2] == 0x4E.toByte() &&
+      header[3] == 0x47.toByte() &&
+      header[4] == 0x0D.toByte() &&
+      header[5] == 0x0A.toByte() &&
+      header[6] == 0x1A.toByte() &&
+      header[7] == 0x0A.toByte()
+    ) {
+      return DetectedBackgroundMedia("image", "image/png", "png")
+    }
+
+    // WebP: RIFF....WEBP
+    if (header[0] == 0x52.toByte() &&
+      header[1] == 0x49.toByte() &&
+      header[2] == 0x46.toByte() &&
+      header[3] == 0x46.toByte() &&
+      header[8] == 0x57.toByte() &&
+      header[9] == 0x45.toByte() &&
+      header[10] == 0x42.toByte() &&
+      header[11] == 0x50.toByte()
+    ) {
+      return DetectedBackgroundMedia("image", "image/webp", "webp")
+    }
+
+    // EBML container (WebM / Matroska MKV): 1A 45 DF A3
+    if (header[0] == 0x1A.toByte() &&
+      header[1] == 0x45.toByte() &&
+      header[2] == 0xDF.toByte() &&
+      header[3] == 0xA3.toByte()
+    ) {
+      val ascii = String(header, 0, len, Charsets.ISO_8859_1).lowercase()
+      return if (ascii.contains("webm") || lowerMime == "video/webm" || lowerName.endsWith(".webm")) {
+        DetectedBackgroundMedia("video", "video/webm", "webm")
+      } else {
+        DetectedBackgroundMedia("video", "video/x-matroska", "mkv")
+      }
+    }
+
+    // ISO Base Media File Format (`ftyp`): AVIF, HEIC/HEIF, MP4, MOV, M4V.
+    if (header[4] == 0x66.toByte() &&
+      header[5] == 0x74.toByte() &&
+      header[6] == 0x79.toByte() &&
+      header[7] == 0x70.toByte()
+    ) {
+      val major = String(header, 8, 4, Charsets.ISO_8859_1).lowercase()
+      val brandWindow = String(header, 8, (len - 8).coerceAtMost(56), Charsets.ISO_8859_1).lowercase()
+
+      val isAvif = major == "avif" || major == "avis" || brandWindow.contains("avif")
+      if (isAvif) {
+        return DetectedBackgroundMedia("image", "image/avif", "avif")
+      }
+
+      val isMajorVideoBrand = major in setOf(
+        "isom", "iso2", "iso5", "iso6", "mp41", "mp42", "avc1", "m4v ", "qt  ", "dash", "msnv", "mp71", "3gp4", "3gp5", "3g2a", "f4v "
+      )
+      val isExplicitVideo = lowerMime.startsWith("video/") ||
+        lowerName.endsWith(".mp4") ||
+        lowerName.endsWith(".mov") ||
+        lowerName.endsWith(".m4v") ||
+        lowerName.endsWith(".3gp")
+
+      val isHeic = !isExplicitVideo &&
+        !isMajorVideoBrand &&
+        (major in setOf("heic", "heix", "hevc", "hevx", "mif1", "msf1") ||
+          brandWindow.contains("heic") ||
+          brandWindow.contains("heix"))
+      if (isHeic) {
+        return DetectedBackgroundMedia("image", "image/jpeg", "jpg", needsHeicTranscode = true)
+      }
+
+      if (isMajorVideoBrand || isExplicitVideo) {
+        return DetectedBackgroundMedia("video", "video/mp4", "mp4")
+      }
+    }
+
+    return null
+  }
+
+  private fun probeImageDimensions(file: File): Pair<Int, Int> {
+    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, opts)
+    var width = opts.outWidth.coerceAtLeast(0)
+    var height = opts.outHeight.coerceAtLeast(0)
+    runCatching {
+      val exif = ExifInterface(file.absolutePath)
+      val orientation = exif.getAttributeInt(
+        ExifInterface.TAG_ORIENTATION,
+        ExifInterface.ORIENTATION_NORMAL
+      )
+      if (orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+        orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+        orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+        orientation == ExifInterface.ORIENTATION_TRANSVERSE
+      ) {
+        val tmp = width
+        width = height
+        height = tmp
+      }
+    }
+    return Pair(width, height)
+  }
+
+  private fun transcodeHeicToJpeg(srcFile: File, destFile: File): Pair<Int, Int> {
+    val bitmap: Bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val source = ImageDecoder.createSource(srcFile)
+      ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+      }
+    } else {
+      BitmapFactory.decodeFile(srcFile.absolutePath)
+        ?: throw IllegalArgumentException("UNSUPPORTED_FORMAT: Cannot decode HEIC image on this device")
+    }
+    try {
+      val width = bitmap.width
+      val height = bitmap.height
+      FileOutputStream(destFile).use { out ->
+        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) {
+          throw IllegalStateException("Failed to convert HEIC image to JPEG")
+        }
+        out.flush()
+      }
+      return Pair(width, height)
+    } finally {
+      bitmap.recycle()
+    }
+  }
+
+  private fun probeVideoMetadata(file: File): Triple<Int, Int, Double?> {
+    var width = 0
+    var height = 0
+    var fps: Double? = null
+
+    val retriever = MediaMetadataRetriever()
+    try {
+      retriever.setDataSource(file.absolutePath)
+      val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
+      if (!"yes".equals(hasVideo, ignoreCase = true)) {
+        throw IllegalArgumentException("UNSUPPORTED_FORMAT: File contains no video track")
+      }
+      width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+      height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+      val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+      if (rotation == 90 || rotation == 270) {
+        val tmp = width
+        width = height
+        height = tmp
+      }
+      val captureFps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+        ?.toDoubleOrNull()
+      if (captureFps != null && captureFps > 0.0) {
+        fps = captureFps
+      }
+      if (fps == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
+          ?.toDoubleOrNull()
+        val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+          ?.toDoubleOrNull()
+        if (frameCount != null && durationMs != null && frameCount > 0.0 && durationMs > 0.0) {
+          fps = frameCount / (durationMs / 1000.0)
+        }
+      }
+    } finally {
+      runCatching { retriever.release() }
+    }
+
+    val extractor = MediaExtractor()
+    try {
+      extractor.setDataSource(file.absolutePath)
+      for (i in 0 until extractor.trackCount) {
+        val fmt = extractor.getTrackFormat(i)
+        val trackMime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+        if (!trackMime.startsWith("video/")) continue
+        if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+          val extractedFps = runCatching { fmt.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble() }.getOrNull()
+            ?: runCatching { fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble() }.getOrNull()
+          if (extractedFps != null && extractedFps > 0.0) {
+            fps = extractedFps
+          }
+        }
+        if (width <= 0 && fmt.containsKey(MediaFormat.KEY_WIDTH)) {
+          width = runCatching { fmt.getInteger(MediaFormat.KEY_WIDTH) }.getOrDefault(0)
+        }
+        if (height <= 0 && fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+          height = runCatching { fmt.getInteger(MediaFormat.KEY_HEIGHT) }.getOrDefault(0)
+        }
+        break
+      }
+    } catch (_: Exception) {
+      // Keep retriever metrics when MediaExtractor cannot parse container track rate.
+    } finally {
+      runCatching { extractor.release() }
+    }
+
+    if (width <= 0 || height <= 0) {
+      throw IllegalArgumentException("UNSUPPORTED_FORMAT: Unreadable video dimensions")
+    }
+    return Triple(width, height, fps)
+  }
+
+  @Command
+  fun pickBackgroundMediaSaf(invoke: Invoke) {
+    try {
+      val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "*/*"
+        putExtra(
+          Intent.EXTRA_MIME_TYPES,
+          arrayOf(
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "image/avif",
+            "image/heic",
+            "image/heif",
+            "video/mp4",
+            "video/webm",
+            "video/quicktime",
+            "video/x-matroska",
+            "video/x-m4v",
+            "video/3gpp",
+          )
+        )
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+        putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+      }
+      activity.runOnUiThread {
+        try {
+          if (activity.isFinishing || activity.isDestroyed) {
+            invoke.reject("Activity unavailable")
+            return@runOnUiThread
+          }
+          val main = mainActivity()
+          if (main != null) {
+            main.launchSafOpenDocument(intent) { result ->
+              onPickBackgroundMediaResult(invoke, result)
+            }
+          } else {
+            startActivityForResult(invoke, intent, "onPickBackgroundMediaResult")
+          }
+        } catch (uiEx: Exception) {
+          invoke.reject(uiEx.message ?: uiEx.toString())
+        }
+      }
+    } catch (ex: Exception) {
+      invoke.reject(ex.message ?: ex.toString())
+    }
+  }
+
+  @ActivityCallback
+  fun onPickBackgroundMediaResult(invoke: Invoke, result: ActivityResult) {
+    try {
+      val dataIntent = result.data
+      val uri = dataIntent?.data
+        ?: dataIntent?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+      if (result.resultCode != Activity.RESULT_OK || uri == null) {
+        val res = JSObject()
+        res.put("cancelled", true)
+        invoke.resolve(res)
+        return
+      }
+
+      ioExecutor.execute {
+        var rawFile: File? = null
+        var finalFile: File? = null
+        try {
+          val reportedSize = queryFileSize(uri)
+          if (reportedSize != null && reportedSize > MAX_BACKGROUND_BYTES) {
+            throw IllegalArgumentException("SIZE_EXCEEDED: File exceeds the 200 MB limit")
+          }
+          val displayName = queryDisplayName(uri) ?: ""
+          val reportedMime = activity.contentResolver.getType(uri) ?: ""
+
+          val stageDir = File(activity.cacheDir, "bg_pick_stage")
+          if (!stageDir.exists()) stageDir.mkdirs()
+
+          var detected: DetectedBackgroundMedia? = null
+          var copiedBytes = 0L
+
+          activity.contentResolver.openInputStream(uri)?.use { inStream ->
+            val header = ByteArray(64)
+            var headerRead = 0
+            while (headerRead < header.size) {
+              val n = inStream.read(header, headerRead, header.size - headerRead)
+              if (n < 0) break
+              if (n == 0) continue
+              headerRead += n
+            }
+            val parsed = detectBackgroundMediaMagic(header, headerRead, reportedMime, displayName)
+              ?: throw IllegalArgumentException(
+                "UNSUPPORTED_FORMAT: Only common image (JPG, PNG, WebP, AVIF, HEIC) and video (MP4, WebM, MOV, MKV) formats are supported"
+              )
+            detected = parsed
+
+            val rawExt = if (parsed.needsHeicTranscode) "heic" else parsed.ext
+            val target = File(stageDir, "pick_${UUID.randomUUID()}.$rawExt")
+            rawFile = target
+
+            val buf = ByteArray(64 * 1024)
+            FileOutputStream(target).use { outStream ->
+              outStream.write(header, 0, headerRead)
+              copiedBytes = headerRead.toLong()
+              while (true) {
+                val n = inStream.read(buf)
+                if (n < 0) break
+                if (n == 0) continue
+                copiedBytes += n
+                if (copiedBytes > MAX_BACKGROUND_BYTES) {
+                  throw IllegalArgumentException("SIZE_EXCEEDED: File exceeds the 200 MB limit")
+                }
+                outStream.write(buf, 0, n)
+              }
+              outStream.flush()
+            }
+          } ?: throw IllegalStateException("Android SAF returned null input stream")
+
+          val media = detected ?: throw IllegalStateException("Missing detected media info")
+          val stagedRaw = rawFile ?: throw IllegalStateException("Missing staged file")
+
+          var width = 0
+          var height = 0
+          var fps: Double? = null
+          var outputFile = stagedRaw
+          var outputBytes = copiedBytes
+
+          if (media.mediaKind == "image") {
+            if (media.needsHeicTranscode) {
+              val converted = File(stageDir, "pick_${UUID.randomUUID()}.jpg")
+              finalFile = converted
+              val dims = transcodeHeicToJpeg(stagedRaw, converted)
+              width = dims.first
+              height = dims.second
+              stagedRaw.delete()
+              rawFile = null
+              outputFile = converted
+              outputBytes = converted.length()
+            } else {
+              val dims = probeImageDimensions(stagedRaw)
+              width = dims.first
+              height = dims.second
+              if (width <= 0 || height <= 0) {
+                throw IllegalArgumentException("UNSUPPORTED_FORMAT: Unreadable image dimensions")
+              }
+            }
+          } else {
+            val videoMeta = probeVideoMetadata(stagedRaw)
+            width = videoMeta.first
+            height = videoMeta.second
+            fps = videoMeta.third
+          }
+
+          val res = JSObject()
+          res.put("cancelled", false)
+          res.put("tempPath", outputFile.absolutePath)
+          res.put("mediaKind", media.mediaKind)
+          res.put("mimeType", media.mimeType)
+          res.put("ext", media.ext)
+          res.put("width", width)
+          res.put("height", height)
+          if (fps != null) {
+            res.put("fps", fps)
+          }
+          res.put("sizeBytes", outputBytes)
+          invoke.resolve(res)
+        } catch (ex: Exception) {
+          runCatching { rawFile?.takeIf { it.exists() }?.delete() }
+          runCatching { finalFile?.takeIf { it.exists() }?.delete() }
+          invoke.reject(ex.message ?: ex.toString())
+        }
+      }
+    } catch (ex: Throwable) {
+      runCatching { invoke.reject(ex.message ?: ex.toString()) }
+    }
+  }
+
+  @Command
+  fun setDownloadKeepAlive(invoke: Invoke) {
+    try {
+      val active = invoke.getArgs().optBoolean("active", false)
+      if (active) {
+        DownloadKeepAliveService.start(activity)
+      } else {
+        DownloadKeepAliveService.stop(activity)
+      }
+      val res = JSObject()
+      res.put("ok", true)
+      invoke.resolve(res)
+    } catch (ex: Throwable) {
+      invoke.reject(ex.message ?: ex.toString())
+    }
+  }
+
+  @Command
+  fun getAvailableStorageBytes(invoke: Invoke) {
+    try {
+      val stat = android.os.StatFs(activity.filesDir.absolutePath)
+      val res = JSObject()
+      res.put("availableBytes", stat.availableBytes)
+      invoke.resolve(res)
+    } catch (ex: Throwable) {
       invoke.reject(ex.message ?: ex.toString())
     }
   }

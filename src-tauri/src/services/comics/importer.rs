@@ -31,7 +31,7 @@ use crate::services::comics::{
     ComicFormat, DetectedFileKind, PageDescriptor, ParsedComicChapter,
     deserialize_page_descriptors, detect_format_magic, inspect_single_archive_sync,
 };
-use crate::services::library::{FetchMode, MangaView, get_manga};
+use crate::services::library::{MangaView, get_manga};
 use crate::state::AppState;
 
 enum PreparedChapterPayload {
@@ -366,7 +366,7 @@ pub(crate) async fn import_comic_paths(
     let final_id = last_manga_id.ok_or_else(|| AppError::UnsupportedFormat {
         message: "no readable comic series could be imported".to_owned(),
     })?;
-    get_manga(state, final_id, FetchMode::LocalOnly).await
+    get_manga(state, final_id).await
 }
 
 #[expect(
@@ -638,7 +638,6 @@ async fn persist_series_group(
                 access_state: ChapterAccessState::from_storage_str(&r.access_state),
                 scanlation_group: r.scanlation_group,
                 wait_free_at: r.wait_free_at,
-                versions: Vec::new(),
             })
         })
         .collect();
@@ -743,7 +742,6 @@ async fn persist_series_group(
                 access_state: ChapterAccessState::Free,
                 scanlation_group: None,
                 wait_free_at: None,
-                versions: Vec::new(),
             });
         }
 
@@ -896,7 +894,6 @@ async fn persist_series_group(
             .await?;
     }
 
-    state.chapters.invalidate_all();
     Ok(manga_id)
 }
 

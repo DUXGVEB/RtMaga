@@ -1,57 +1,118 @@
 import type { ActionReturn } from "svelte/action";
 import type { TransitionConfig } from "svelte/transition";
 import {
+  buildSpringCssLinear,
+  buildSpringKeyframes,
+  clamp,
+  easeSpringClose,
+  easeSpringOpen,
+  easeSpringOpenH,
+  easeSpringOpenW,
+  getMorphSpringParams,
+  lerp,
+  mapRange,
+  registerSpringDriver,
+  Spring,
+  SPRING_CLOSE_DURATION_MS,
+  SPRING_OPEN_DURATION_MS,
+  SPRING_PHYSICS,
+  SPRING_PRESETS,
+} from "./springEngine.ts";
+import {
   exceedsTouchSlop,
   PRESS_CONFIRM_DELAY_MS,
   TOUCH_SLOP_PX,
 } from "./touchGuard.ts";
 
+export {
+  buildSpringCssLinear,
+  buildSpringKeyframes,
+  clamp,
+  easeSpringClose,
+  easeSpringOpen,
+  easeSpringOpenH,
+  easeSpringOpenW,
+  getMorphSpringParams,
+  lerp,
+  mapRange,
+  registerSpringDriver,
+  Spring,
+  SPRING_CLOSE_DURATION_MS,
+  SPRING_OPEN_DURATION_MS,
+  SPRING_PHYSICS,
+  SPRING_PRESETS,
+};
+
 export const MOTION_EASING = {
-  snappyCss: "cubic-bezier(0.2, 0, 0, 1)",
-  springCss: "cubic-bezier(0.22, 1.16, 0.36, 1)",
-  sheetCss: "cubic-bezier(0.22, 1.08, 0.36, 1)",
-  tactileCss: "cubic-bezier(0.22, 1.24, 0.36, 1)",
-  dismissCss: "cubic-bezier(0.32, 0, 0.67, 0)",
-  heroCss: "cubic-bezier(0.22, 1, 0.36, 1)",
+  snappyCss: buildSpringCssLinear(
+    SPRING_PRESETS.close.stiffness,
+    SPRING_PRESETS.close.dampingRatio,
+    SPRING_CLOSE_DURATION_MS,
+    28
+  ),
+  springCss: buildSpringCssLinear(
+    SPRING_PHYSICS.stiffness,
+    SPRING_PHYSICS.bounce,
+    SPRING_OPEN_DURATION_MS,
+    36
+  ),
+  sheetCss: buildSpringCssLinear(
+    SPRING_PHYSICS.stiffness,
+    SPRING_PHYSICS.bounce,
+    SPRING_OPEN_DURATION_MS,
+    36
+  ),
+  tactileCss: buildSpringCssLinear(
+    SPRING_PHYSICS.stiffness,
+    SPRING_PHYSICS.bounce,
+    SPRING_OPEN_DURATION_MS,
+    36
+  ),
+  dismissCss: buildSpringCssLinear(
+    SPRING_PRESETS.close.stiffness,
+    SPRING_PRESETS.close.dampingRatio,
+    SPRING_CLOSE_DURATION_MS,
+    24
+  ),
+  heroCss: buildSpringCssLinear(
+    SPRING_PHYSICS.stiffness,
+    SPRING_PHYSICS.bounce,
+    SPRING_OPEN_DURATION_MS,
+    36
+  ),
 } as const;
 
 export const MOTION_DURATION = {
-  press: 110,
-  rebound: 180,
-  fast: 150,
-  base: 220,
-  overlay: 230,
-  sheet: 290,
-  fab: 280,
-  dismiss: 165,
-  slow: 240,
-  heroFlight: 260,
-  flipMax: 200,
-  staggerStep: 26,
-  staggerMaxTotal: 180,
+  press: 100,
+  rebound: 380,
+  fast: 240,
+  base: 380,
+  overlay: 400,
+  sheet: SPRING_OPEN_DURATION_MS,
+  fab: SPRING_OPEN_DURATION_MS,
+  dismiss: SPRING_CLOSE_DURATION_MS,
+  slow: 420,
+  heroFlight: SPRING_OPEN_DURATION_MS,
+  flipMax: 320,
+  staggerStep: 24,
+  staggerMaxTotal: 160,
   staggerMaxItems: 12,
   longListSkipThreshold: 36,
   flipSkipThreshold: 48,
 } as const;
 
-let reduceMotion = false;
-
-function osPrefersReducedMotion(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return false;
-  }
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-}
-
-export function setReducedMotion(value: boolean): void {
-  reduceMotion = value;
+/**
+ * Animations are permanently enabled with locked 240Hz spring physics
+ * (Bounce 0.62, Stiffness 340, Elasticity 14%, Slow-Motion 1x).
+ */
+export function setReducedMotion(_value: boolean): void {
   if (typeof document !== "undefined") {
-    document.documentElement.dataset.reduceMotion = value ? "true" : "false";
+    document.documentElement.dataset.reduceMotion = "false";
   }
 }
 
 export function prefersReducedMotion(): boolean {
-  return reduceMotion || osPrefersReducedMotion();
+  return false;
 }
 
 export function easeSnappy(x: number): number {
@@ -69,10 +130,7 @@ export function easeSnappy(x: number): number {
 }
 
 export function easeSpringSoft(t: number): number {
-  const x = Math.max(0, Math.min(1, t));
-  if (x === 0 || x === 1) return x;
-  const decay = Math.exp(-6.2 * x);
-  return 1 - decay * (Math.cos(4.6 * x) + 0.52 * Math.sin(4.6 * x));
+  return easeSpringOpen(t);
 }
 
 export function easeOutQuart(t: number): number {
@@ -85,8 +143,7 @@ export function easeOutQuint(t: number): number {
   return 1 - Math.pow(1 - clamped, 5);
 }
 
-export function flipDuration(ms = 180, totalCount?: number): number {
-  if (prefersReducedMotion()) return 0;
+export function flipDuration(ms = 240, totalCount?: number): number {
   if (totalCount !== undefined && totalCount > MOTION_DURATION.flipSkipThreshold) {
     return 0;
   }
@@ -94,7 +151,6 @@ export function flipDuration(ms = 180, totalCount?: number): number {
 }
 
 export function shouldStaggerItem(index: number, totalCount: number): boolean {
-  if (prefersReducedMotion()) return false;
   if (totalCount > MOTION_DURATION.longListSkipThreshold) return false;
   return index >= 0 && index < MOTION_DURATION.staggerMaxItems;
 }
@@ -105,7 +161,7 @@ export function staggerDelay(
   maxTotalMs: number = MOTION_DURATION.staggerMaxTotal,
   totalCount?: number
 ): number {
-  if (prefersReducedMotion() || index <= 0) return 0;
+  if (index <= 0) return 0;
   if (totalCount !== undefined && !shouldStaggerItem(index, totalCount)) return 0;
   if (index >= MOTION_DURATION.staggerMaxItems) return 0;
   return Math.min(index * stepMs, Math.min(maxTotalMs, MOTION_DURATION.staggerMaxTotal));
@@ -115,11 +171,11 @@ export function backdropFade(
   _node: Element,
   params: { duration?: number } = {}
 ): TransitionConfig {
-  const duration = prefersReducedMotion() ? 0 : (params.duration ?? 180);
+  const duration = Math.min(300, Math.max(110, params.duration ?? 220));
   return {
     duration,
     easing: easeSnappy,
-    css: (t) => `opacity: ${t};`,
+    css: (t) => `opacity: ${clamp(t, 0, 1).toFixed(3)};`,
   };
 }
 
@@ -127,19 +183,36 @@ export function modalScale(
   _node: Element,
   params: { duration?: number; y?: number; start?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
-  const duration = Math.min(240, Math.max(120, params.duration ?? 210));
-  const y = params.y ?? 8;
-  const start = params.start ?? 0.955;
+  const duration = Math.min(480, Math.max(380, params.duration ?? SPRING_OPEN_DURATION_MS));
+  const y = params.y ?? 12;
+  const start = params.start ?? 0.91;
   return {
     duration,
-    easing: easeSpringSoft,
+    easing: easeSpringOpen,
     css: (t, u) => {
       const scale = start + (1 - start) * t;
       const ty = u * y;
-      return `opacity: ${Math.min(1, t * 1.4).toFixed(3)}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+      const opacity = clamp(t * 1.6, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale3d(${scale.toFixed(4)}, ${scale.toFixed(4)}, 1);`;
+    },
+  };
+}
+
+export function modalDismiss(
+  _node: Element,
+  params: { duration?: number; y?: number; start?: number } = {}
+): TransitionConfig {
+  const duration = Math.min(300, Math.max(200, params.duration ?? 240));
+  const y = params.y ?? 8;
+  const start = params.start ?? 0.94;
+  return {
+    duration,
+    easing: easeSpringClose,
+    css: (t, u) => {
+      const scale = start + (1 - start) * t;
+      const ty = u * y;
+      const opacity = clamp(t * 1.25, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale3d(${scale.toFixed(4)}, ${scale.toFixed(4)}, 1);`;
     },
   };
 }
@@ -148,20 +221,22 @@ export function glassMenu(
   _node: Element,
   params: { duration?: number; origin?: string; start?: number; y?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
-  const duration = Math.min(260, Math.max(120, params.duration ?? 220));
+  const duration = Math.min(480, Math.max(380, params.duration ?? SPRING_OPEN_DURATION_MS));
   const origin = params.origin ?? "top right";
-  const start = params.start ?? 0.88;
-  const y = params.y ?? -4;
+  const start = params.start ?? 0.86;
+  const y = params.y ?? -6;
   return {
     duration,
-    easing: easeSpringSoft,
-    css: (t, u) => {
-      const scale = start + (1 - start) * t;
-      const ty = u * y;
-      return `opacity: ${Math.min(1, t * 1.5).toFixed(3)}; transform-origin: ${origin}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+    easing: (rawT) => rawT,
+    css: (rawT) => {
+      const pW = easeSpringOpenW(rawT);
+      const pH = easeSpringOpenH(rawT);
+      const pAvg = (pW + pH) * 0.5;
+      const sx = start + (1 - start) * pW;
+      const sy = start + (1 - start) * pH;
+      const ty = (1 - pH) * y;
+      const opacity = clamp(pAvg * 1.75, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform-origin: ${origin}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale3d(${sx.toFixed(4)}, ${sy.toFixed(4)}, 1);`;
     },
   };
 }
@@ -170,18 +245,37 @@ export function glassSheet(
   _node: Element,
   params: { duration?: number; distance?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
-  const duration = Math.min(320, Math.max(150, params.duration ?? 280));
-  const distance = params.distance ?? 42;
+  const duration = Math.min(480, Math.max(400, params.duration ?? SPRING_OPEN_DURATION_MS));
+  const distance = params.distance ?? 56;
   return {
     duration,
-    easing: easeSpringSoft,
+    easing: (rawT) => rawT,
+    css: (rawT) => {
+      const pH = easeSpringOpenH(rawT);
+      const pW = easeSpringOpenW(rawT);
+      const sx = 0.97 + 0.03 * pW;
+      const sy = 0.96 + 0.04 * pH;
+      const ty = (1 - pH) * distance;
+      const opacity = clamp(pH * 1.75, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform-origin: center bottom; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale3d(${sx.toFixed(4)}, ${sy.toFixed(4)}, 1);`;
+    },
+  };
+}
+
+export function glassSheetOut(
+  _node: Element,
+  params: { duration?: number; distance?: number } = {}
+): TransitionConfig {
+  const duration = Math.min(320, Math.max(200, params.duration ?? SPRING_CLOSE_DURATION_MS));
+  const distance = params.distance ?? 64;
+  return {
+    duration,
+    easing: easeSpringClose,
     css: (t, u) => {
-      const scale = 0.985 + 0.015 * t;
+      const scale = 0.97 + 0.03 * t;
       const ty = u * distance;
-      return `opacity: ${Math.min(1, t * 1.5).toFixed(3)}; transform-origin: center bottom; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+      const opacity = clamp(t * 1.35, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform-origin: center bottom; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale3d(${scale.toFixed(4)}, ${scale.toFixed(4)}, 1);`;
     },
   };
 }
@@ -190,18 +284,18 @@ export function fabPillMorph(
   _node: Element,
   params: { duration?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
-  const duration = Math.min(300, Math.max(140, params.duration ?? 270));
+  const duration = Math.min(480, Math.max(380, params.duration ?? SPRING_OPEN_DURATION_MS));
   return {
     duration,
-    easing: easeSpringSoft,
-    css: (t, u) => {
-      const sx = 0.86 + 0.14 * t;
-      const sy = 0.3 + 0.7 * t;
-      const ty = u * 10;
-      return `opacity: ${Math.min(1, t * 1.8).toFixed(3)}; transform-origin: center bottom; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${sx.toFixed(4)}, ${sy.toFixed(4)});`;
+    easing: (rawT) => rawT,
+    css: (rawT) => {
+      const pW = easeSpringOpenW(rawT);
+      const pH = easeSpringOpenH(rawT);
+      const sx = 0.84 + 0.16 * pW;
+      const sy = 0.3 + 0.7 * pH;
+      const ty = (1 - pH) * 10;
+      const opacity = clamp(((pW + pH) * 0.5) * 1.85, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform-origin: center bottom; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale3d(${sx.toFixed(4)}, ${sy.toFixed(4)}, 1);`;
     },
   };
 }
@@ -210,28 +304,22 @@ export function adaptiveOverlay(
   _node: Element,
   params: { isMobile?: boolean; duration?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
   if (params.isMobile) {
-    return glassSheet(_node, { duration: params.duration ?? 270, distance: 38 });
+    return glassSheet(_node, { duration: params.duration ?? SPRING_OPEN_DURATION_MS, distance: 48 });
   }
-  return modalScale(_node, { duration: params.duration ?? 210, y: 8, start: 0.955 });
+  return modalScale(_node, { duration: params.duration ?? SPRING_OPEN_DURATION_MS, y: 12, start: 0.92 });
 }
 
 export function drawerSlide(
   _node: Element,
   params: { side?: "right" | "left" | "bottom" | "top"; duration?: number; distance?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
   const side = params.side ?? "bottom";
-  const duration = Math.min(280, Math.max(140, params.duration ?? 260));
-  const distance = params.distance ?? 38;
+  const duration = Math.min(480, Math.max(380, params.duration ?? SPRING_OPEN_DURATION_MS));
+  const distance = params.distance ?? 44;
   return {
     duration,
-    easing: easeSpringSoft,
+    easing: easeSpringOpen,
     css: (t, u) => {
       const offset = u * distance;
       let tx = 0;
@@ -240,7 +328,8 @@ export function drawerSlide(
       else if (side === "left") tx = -offset;
       else if (side === "bottom") ty = offset;
       else ty = -offset;
-      return `opacity: ${Math.min(1, t * 1.45).toFixed(3)}; transform: translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0);`;
+      const opacity = clamp(t * 1.6, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform: translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0);`;
     },
   };
 }
@@ -249,19 +338,17 @@ export function popoverPop(
   _node: Element,
   params: { duration?: number; y?: number; start?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
-  const duration = Math.min(200, Math.max(120, params.duration ?? 180));
-  const y = params.y ?? 6;
-  const start = params.start ?? 0.955;
+  const duration = Math.min(460, Math.max(340, params.duration ?? 380));
+  const y = params.y ?? 8;
+  const start = params.start ?? 0.92;
   return {
     duration,
-    easing: easeSpringSoft,
+    easing: easeSpringOpen,
     css: (t, u) => {
       const scale = start + (1 - start) * t;
       const ty = u * y;
-      return `opacity: ${Math.min(1, t * 1.4).toFixed(3)}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+      const opacity = clamp(t * 1.6, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
     },
   };
 }
@@ -270,15 +357,15 @@ export function viewReveal(
   _node: Element,
   params: { duration?: number; y?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
-  const duration = Math.min(200, Math.max(120, params.duration ?? 165));
-  const y = params.y ?? 6;
+  const duration = Math.min(440, Math.max(340, params.duration ?? 380));
+  const y = params.y ?? 12;
   return {
     duration,
-    easing: easeSnappy,
-    css: (t, u) => `opacity: ${t}; transform: translate3d(0, ${(u * y).toFixed(2)}px, 0);`,
+    easing: easeSpringOpen,
+    css: (t, u) => {
+      const opacity = clamp(t * 1.5, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform: translate3d(0, ${(u * y).toFixed(2)}px, 0);`;
+    },
   };
 }
 
@@ -286,20 +373,17 @@ export function adaptiveReaderPanel(
   _node: Element,
   params: { isMobile?: boolean; duration?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
   if (params.isMobile) {
     return drawerSlide(_node, {
       side: "bottom",
       distance: 48,
-      duration: params.duration ?? 240,
+      duration: params.duration ?? SPRING_OPEN_DURATION_MS,
     });
   }
   return popoverPop(_node, {
-    duration: params.duration ?? 180,
+    duration: params.duration ?? 380,
     y: -8,
-    start: 0.96,
+    start: 0.93,
   });
 }
 
@@ -307,21 +391,18 @@ export function tabSlide(
   _node: Element,
   params: { dir?: -1 | 0 | 1; axis?: "x" | "y"; duration?: number; distance?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
   const dir = params.dir ?? 0;
   if (dir === 0) {
-    return viewReveal(_node, { duration: params.duration ?? 155, y: 6 });
+    return viewReveal(_node, { duration: params.duration ?? 380, y: 10 });
   }
   const axis = params.axis ?? "x";
-  const duration = Math.min(220, Math.max(140, params.duration ?? 180));
+  const duration = Math.min(440, Math.max(340, params.duration ?? 380));
   const distance = params.distance ?? (axis === "y" ? 28 : 40);
   return {
     duration,
-    easing: easeOutQuart,
+    easing: easeSpringOpen,
     css: (t, u) => {
-      const opacity = Math.min(1, 0.35 + t * 0.65);
+      const opacity = clamp(0.35 + t * 0.75, 0, 1);
       const offset = (u * dir * distance).toFixed(2);
       const transform =
         axis === "y"
@@ -334,18 +415,17 @@ export function tabSlide(
 
 export function toastSlide(
   _node: Element,
-  params: { duration?: number } = {}
+  params: { duration?: number; from?: "top" | "bottom" } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
-  const duration = Math.min(240, Math.max(120, params.duration ?? 220));
+  const duration = Math.min(460, Math.max(380, params.duration ?? 400));
+  const dir = params.from === "top" ? -1 : 1;
   return {
     duration,
-    easing: easeSpringSoft,
+    easing: easeSpringOpen,
     css: (t, u) => {
-      const scale = 0.95 + 0.05 * t;
-      return `opacity: ${Math.min(1, t * 1.45).toFixed(3)}; transform: translate3d(0, ${(u * 16).toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+      const scale = 0.93 + 0.07 * t;
+      const opacity = clamp(t * 1.65, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform: translate3d(0, ${(u * dir * 16).toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
     },
   };
 }
@@ -354,17 +434,15 @@ export function badgePop(
   _node: Element,
   params: { duration?: number; start?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
-  const duration = Math.min(200, Math.max(100, params.duration ?? 150));
-  const start = Math.min(0.98, Math.max(0.5, params.start ?? 0.8));
+  const duration = Math.min(440, Math.max(320, params.duration ?? 360));
+  const start = Math.min(0.98, Math.max(0.5, params.start ?? 0.78));
   return {
     duration,
-    easing: easeSpringSoft,
+    easing: easeSpringOpen,
     css: (t) => {
       const scale = start + (1 - start) * t;
-      return `opacity: ${t.toFixed(3)}; transform: scale(${scale.toFixed(4)});`;
+      const opacity = clamp(t, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform: scale(${scale.toFixed(4)});`;
     },
   };
 }
@@ -373,19 +451,17 @@ export function collapseReveal(
   _node: Element,
   params: { duration?: number; y?: number; startScale?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
-  const duration = Math.min(200, Math.max(120, params.duration ?? 170));
-  const y = params.y ?? 6;
-  const startScale = Math.min(1, Math.max(0.92, params.startScale ?? 0.985));
+  const duration = Math.min(440, Math.max(320, params.duration ?? 360));
+  const y = params.y ?? 8;
+  const startScale = Math.min(1, Math.max(0.9, params.startScale ?? 0.965));
   return {
     duration,
-    easing: easeSnappy,
+    easing: easeSpringOpen,
     css: (t, u) => {
       const scale = startScale + (1 - startScale) * t;
       const ty = -u * y;
-      return `opacity: ${t}; transform-origin: top center; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+      const opacity = clamp(t * 1.5, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform-origin: top center; transform: translate3d(0, ${ty.toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
     },
   };
 }
@@ -394,33 +470,62 @@ export function itemExit(
   _node: Element,
   params: { duration?: number; scale?: number; y?: number } = {}
 ): TransitionConfig {
-  if (prefersReducedMotion()) {
-    return { duration: 0 };
-  }
-  const duration = Math.min(180, Math.max(100, params.duration ?? 140));
-  const scaleStart = Math.min(1, Math.max(0.88, params.scale ?? 0.95));
-  const y = params.y ?? 4;
+  const duration = Math.min(300, Math.max(200, params.duration ?? 240));
+  const scaleStart = Math.min(1, Math.max(0.88, params.scale ?? 0.94));
+  const y = params.y ?? 6;
   return {
     duration,
-    easing: easeSnappy,
+    easing: easeSpringClose,
     css: (t, u) => {
       const scale = scaleStart + (1 - scaleStart) * t;
-      return `opacity: ${t}; transform: translate3d(0, ${(u * y).toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
+      const opacity = clamp(t, 0, 1);
+      return `opacity: ${opacity.toFixed(3)}; transform: translate3d(0, ${(u * y).toFixed(2)}px, 0) scale(${scale.toFixed(4)});`;
     },
   };
 }
 
+/**
+ * 240Hz real-time uniform scale3d spring press action (Bounce 0.62, Stiffness 340).
+ * Keeps touch-scroll slop protection and sleeps at 0% CPU when settled.
+ */
 export function pressable(
   node: HTMLElement,
   enabled = true
 ): ActionReturn<boolean | undefined> {
   let active = enabled;
-  let clearTimer: number | null = null;
   let confirmTimer: number | null = null;
+  let tapFlashTimer: number | null = null;
   let pressed = false;
   let trackingPointerId: number | null = null;
   let startX = 0;
   let startY = 0;
+
+  const isCard = node.classList.contains("card-press");
+  const pressScale = isCard ? 0.955 : 0.91;
+  const spScale = new Spring(1);
+
+  node.dataset.springPress = "true";
+
+  const driver = registerSpringDriver({
+    step(fixedDt) {
+      // Snappy compression on pointerdown; full locked Bounce 0.62 / Stiffness 340 on rebound.
+      const stiffness = pressed ? SPRING_PRESETS.press.stiffness : SPRING_PHYSICS.stiffness;
+      const damping = pressed ? 0.68 : SPRING_PHYSICS.bounce;
+      spScale.step(fixedDt, stiffness, damping);
+    },
+    render() {
+      const s = clamp(spScale.x, 0.84, 1.08);
+      node.style.transform = `scale3d(${s.toFixed(4)}, ${s.toFixed(4)}, 1)`;
+    },
+    isSettled() {
+      return !pressed && spScale.isSettled(0.0005, 0.002);
+    },
+    onSettle() {
+      spScale.snap(1);
+      node.style.transform = "";
+      node.style.willChange = "";
+    },
+  });
 
   const clearConfirm = () => {
     if (confirmTimer !== null) {
@@ -430,40 +535,40 @@ export function pressable(
     delete node.dataset.pressPending;
   };
 
-  const clearWillChange = () => {
-    if (clearTimer !== null) {
-      window.clearTimeout(clearTimer);
-      clearTimer = null;
+  const clearTapFlash = () => {
+    if (tapFlashTimer !== null) {
+      window.clearTimeout(tapFlashTimer);
+      tapFlashTimer = null;
     }
-    node.style.willChange = "";
   };
 
   const release = () => {
     trackingPointerId = null;
     clearConfirm();
+    clearTapFlash();
     if (!pressed) return;
     pressed = false;
     delete node.dataset.pressed;
-    if (clearTimer !== null) window.clearTimeout(clearTimer);
-    clearTimer = window.setTimeout(clearWillChange, MOTION_DURATION.rebound + 40);
+    spScale.target = 1;
+    driver.wake();
   };
 
   const engagePress = () => {
-    if (clearTimer !== null) {
-      window.clearTimeout(clearTimer);
-      clearTimer = null;
-    }
+    clearTapFlash();
     pressed = true;
     delete node.dataset.pressPending;
     node.style.willChange = "transform";
     node.dataset.pressed = "true";
+    spScale.target = pressScale;
+    driver.wake();
   };
 
   const onPointerDown = (e: PointerEvent) => {
-    if (!active || prefersReducedMotion()) return;
+    if (!active) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if (node instanceof HTMLButtonElement && node.disabled) return;
     clearConfirm();
+    clearTapFlash();
     trackingPointerId = e.pointerId;
     startX = e.clientX;
     startY = e.clientY;
@@ -477,7 +582,7 @@ export function pressable(
       if (trackingPointerId === e.pointerId) {
         engagePress();
       }
-    }, PRESS_CONFIRM_DELAY_MS);
+    }, 32);
   };
 
   const onPointerMove = (e: PointerEvent) => {
@@ -487,62 +592,282 @@ export function pressable(
     }
   };
 
-  const onTransitionEnd = (e: TransitionEvent) => {
-    if (e.target === node && e.propertyName === "transform" && !pressed) {
-      clearWillChange();
+  const onPointerUp = (e: PointerEvent) => {
+    if (trackingPointerId !== e.pointerId) {
+      release();
+      return;
     }
+    const moved = exceedsTouchSlop(startX, startY, e.clientX, e.clientY, TOUCH_SLOP_PX);
+    trackingPointerId = null;
+    clearConfirm();
+    if (moved) {
+      release();
+      return;
+    }
+    if (!pressed) {
+      // Fast tap released before 32ms: trigger crisp tactile spring impulse + brief press tint.
+      spScale.x = Math.min(spScale.x, pressScale + 0.02);
+      spScale.v = -1.8;
+      spScale.target = 1;
+      node.style.willChange = "transform";
+      node.dataset.pressed = "true";
+      driver.wake();
+      clearTapFlash();
+      tapFlashTimer = window.setTimeout(() => {
+        tapFlashTimer = null;
+        delete node.dataset.pressed;
+      }, 110);
+      return;
+    }
+    pressed = false;
+    spScale.target = 1;
+    driver.wake();
+    clearTapFlash();
+    tapFlashTimer = window.setTimeout(() => {
+      tapFlashTimer = null;
+      delete node.dataset.pressed;
+    }, 70);
   };
 
   node.addEventListener("pointerdown", onPointerDown, { passive: true });
   node.addEventListener("pointermove", onPointerMove, { passive: true });
-  node.addEventListener("pointerup", release, { passive: true });
+  node.addEventListener("pointerup", onPointerUp, { passive: true });
   node.addEventListener("pointercancel", release, { passive: true });
   node.addEventListener("pointerleave", release, { passive: true });
-  node.addEventListener("transitionend", onTransitionEnd);
 
   return {
     update(nextEnabled?: boolean) {
       active = nextEnabled ?? true;
       if (!active) {
         release();
-        clearWillChange();
       }
     },
     destroy() {
-      release();
-      clearWillChange();
+      clearConfirm();
+      clearTapFlash();
+      driver.destroy();
+      delete node.dataset.pressed;
+      delete node.dataset.springPress;
+      node.style.transform = "";
+      node.style.willChange = "";
       node.removeEventListener("pointerdown", onPointerDown);
       node.removeEventListener("pointermove", onPointerMove);
-      node.removeEventListener("pointerup", release);
+      node.removeEventListener("pointerup", onPointerUp);
       node.removeEventListener("pointercancel", release);
       node.removeEventListener("pointerleave", release);
-      node.removeEventListener("transitionend", onTransitionEnd);
+    },
+  };
+}
+
+/**
+ * Attaches a GPU-composited gliding spring active pill (240Hz, Bounce 0.62, Stiffness 340,
+ * 14% X/Y velocity elasticity) to a segmented radiogroup container.
+ */
+export function springSegmentedPill(
+  container: HTMLElement,
+  activeKey: string | number | boolean
+): ActionReturn<string | number | boolean> {
+  const pill = document.createElement("div");
+  pill.className = "seg-spring-pill";
+  pill.setAttribute("aria-hidden", "true");
+  container.classList.add("seg-spring-host");
+  container.prepend(pill);
+
+  const spX = new Spring(0);
+  const spY = new Spring(0);
+  const spW = new Spring(0);
+  const spH = new Spring(0);
+  let initialized = false;
+  let lastKey = activeKey;
+
+  const phaseRatio = SPRING_PHYSICS.elasticity / 100;
+  const kX = SPRING_PHYSICS.stiffness;
+  const kW = SPRING_PHYSICS.stiffness * (1 - phaseRatio * 0.35);
+  const z = SPRING_PHYSICS.bounce;
+
+  const renderPill = () => {
+    const w = Math.max(0, spW.x);
+    const h = Math.max(0, spH.x);
+    if (w < 1 || h < 1) {
+      pill.style.opacity = "0";
+      return;
+    }
+    const speedX = Math.abs(spX.v);
+    const stretch = clamp((speedX / 900) * phaseRatio, 0, phaseRatio);
+    const sx = 1 + stretch * 0.72;
+    const sy = 1 - stretch * 0.42;
+
+    pill.style.opacity = "1";
+    pill.style.width = `${w.toFixed(2)}px`;
+    pill.style.height = `${h.toFixed(2)}px`;
+    pill.style.transform = `translate3d(${spX.x.toFixed(2)}px, ${spY.x.toFixed(2)}px, 0) scale3d(${sx.toFixed(4)}, ${sy.toFixed(4)}, 1)`;
+  };
+
+  const driver = registerSpringDriver({
+    step(fixedDt) {
+      spX.step(fixedDt, kX, z);
+      spY.step(fixedDt, kX, z);
+      spW.step(fixedDt, kW, z);
+      spH.step(fixedDt, kX, z);
+    },
+    render: renderPill,
+    isSettled() {
+      return (
+        spX.isSettled(0.08, 0.4) &&
+        spY.isSettled(0.08, 0.4) &&
+        spW.isSettled(0.08, 0.4) &&
+        spH.isSettled(0.08, 0.4)
+      );
+    },
+    onSettle() {
+      spX.snap();
+      spY.snap();
+      spW.snap();
+      spH.snap();
+      renderPill();
+      pill.style.willChange = "";
+    },
+  });
+
+  const measureActive = (animate: boolean) => {
+    const activeEl = container.querySelector<HTMLElement>(
+      '[aria-checked="true"], [data-seg-active="true"]'
+    );
+    if (!activeEl) {
+      pill.style.opacity = "0";
+      return;
+    }
+    const x = activeEl.offsetLeft;
+    const y = activeEl.offsetTop;
+    const w = activeEl.offsetWidth;
+    const h = activeEl.offsetHeight;
+    if (w <= 0 || h <= 0) return;
+
+    if (!initialized || !animate) {
+      initialized = true;
+      spX.snap(x);
+      spY.snap(y);
+      spW.snap(w);
+      spH.snap(h);
+      renderPill();
+      return;
+    }
+
+    spX.target = x;
+    spY.target = y;
+    spW.target = w;
+    spH.target = h;
+    pill.style.willChange = "transform";
+    driver.wake();
+  };
+
+  let initRaf: number | null =
+    typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame(() => {
+          initRaf = null;
+          measureActive(false);
+        })
+      : null;
+
+  let resizeObserver: ResizeObserver | null = null;
+  if (typeof ResizeObserver === "function") {
+    resizeObserver = new ResizeObserver(() => {
+      measureActive(false);
+    });
+    resizeObserver.observe(container);
+  }
+
+  return {
+    update(nextKey: string | number | boolean) {
+      if (nextKey === lastKey) return;
+      lastKey = nextKey;
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => measureActive(true));
+      } else {
+        measureActive(true);
+      }
+    },
+    destroy() {
+      if (initRaf !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(initRaf);
+        initRaf = null;
+      }
+      resizeObserver?.disconnect();
+      driver.destroy();
+      pill.remove();
+      container.classList.remove("seg-spring-host");
     },
   };
 }
 
 export function pulseHighlight(node: HTMLElement | null): () => void {
-  if (!node || prefersReducedMotion() || typeof node.animate !== "function") {
+  if (!node || typeof node.animate !== "function") {
     return () => {};
   }
-  const anim = node.animate(
-    [
-      { transform: "scale(1)", opacity: 1 },
-      { transform: "scale(1.028)", opacity: 1, offset: 0.36 },
-      { transform: "scale(1)", opacity: 1 },
-    ],
-    {
-      duration: 260,
-      easing: MOTION_EASING.springCss,
-      fill: "none",
-    }
+  const frames = buildSpringKeyframes(
+    24,
+    (p, rawT) => {
+      const bell = Math.sin(rawT * Math.PI);
+      const scale = 1 + 0.032 * bell * Math.min(1.15, Math.max(0, p));
+      return {
+        transform: `scale3d(${scale.toFixed(4)}, ${scale.toFixed(4)}, 1)`,
+        opacity: 1,
+      };
+    },
+    easeSpringOpen
   );
+  const anim = node.animate(frames, {
+    duration: SPRING_OPEN_DURATION_MS,
+    easing: "linear",
+    fill: "none",
+  });
   return () => {
     try {
       anim.cancel();
     } catch {
     }
   };
+}
+
+export const PAGE_FLIP_DURATION_MS = 320;
+export const PAGE_FLIP_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
+
+/**
+ * Reads the current horizontal translation (in px) from an element's computed transform
+ * so mid-flight page transitions can be interrupted and reversed without visual jumps.
+ */
+export function readElementTranslateX(el: HTMLElement | null): number {
+  if (!el || typeof window === "undefined") return 0;
+  const tf = window.getComputedStyle(el).transform;
+  if (!tf || tf === "none") return 0;
+  try {
+    const m = new DOMMatrixReadOnly(tf);
+    return Number.isFinite(m.m41) ? m.m41 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Runs a GPU-composited horizontal page-flip slide via WAAPI.
+ */
+export function animatePageSlide(
+  el: HTMLElement,
+  fromTransform: string,
+  toTransform: string,
+  durationMs: number = PAGE_FLIP_DURATION_MS
+): Animation | null {
+  if (typeof el.animate !== "function" || durationMs <= 0) {
+    return null;
+  }
+  return el.animate(
+    [{ transform: fromTransform }, { transform: toTransform }],
+    {
+      duration: durationMs,
+      easing: PAGE_FLIP_EASING,
+      fill: "forwards",
+    }
+  );
 }
 
 export function createOverlayGuard(cooldownMs = 170) {
@@ -552,7 +877,7 @@ export function createOverlayGuard(cooldownMs = 170) {
       return performance.now() >= lockedUntil;
     },
     lock(ms = cooldownMs): void {
-      lockedUntil = performance.now() + (prefersReducedMotion() ? 0 : ms);
+      lockedUntil = performance.now() + ms;
     },
     reset(): void {
       lockedUntil = 0;

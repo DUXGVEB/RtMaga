@@ -107,6 +107,21 @@ pub(crate) struct GallerySaveReply {
     pub uri: Option<String>,
 }
 
+/// Result returned by Android SAF custom background picker (`pickBackgroundMediaSaf`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct BackgroundPickReply {
+    pub cancelled: bool,
+    pub temp_path: Option<String>,
+    pub media_kind: Option<String>,
+    pub mime_type: Option<String>,
+    pub ext: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: Option<f32>,
+    pub size_bytes: u64,
+}
+
 /// Returns the best-effort real Android device name (without custom user override).
 pub(crate) fn detect_os_device_name() -> String {
     std::env::var("HOSTNAME")
@@ -141,8 +156,8 @@ mod imp {
     use tauri::{AppHandle, Manager, Runtime};
 
     use super::{
-        DeviceEnvInfo, GallerySaveReply, NotificationPermissionInfo, OrientationLockReply,
-        SafExportReply, SafPickReply,
+        BackgroundPickReply, DeviceEnvInfo, GallerySaveReply, NotificationPermissionInfo,
+        OrientationLockReply, SafExportReply, SafPickReply,
     };
     use crate::error::AppError;
 
@@ -346,11 +361,63 @@ mod imp {
             })?;
         Ok(())
     }
+
+    pub(crate) fn pick_background_media_saf(
+        app: &AppHandle,
+    ) -> Result<BackgroundPickReply, AppError> {
+        let state = app.state::<DeviceEnvState<tauri::Wry>>();
+        state
+            .0
+            .run_mobile_plugin("pickBackgroundMediaSaf", serde_json::json!({}))
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("UNSUPPORTED_FORMAT") || msg.contains("SIZE_EXCEEDED") {
+                    AppError::UnsupportedFormat { message: msg }
+                } else {
+                    AppError::Internal {
+                        message: format!("failed to pick background media via Android SAF: {msg}"),
+                    }
+                }
+            })
+    }
+
+    pub(crate) fn start_download_keep_alive(app: &AppHandle) {
+        if let Some(state) = app.try_state::<DeviceEnvState<tauri::Wry>>() {
+            let _: Result<serde_json::Value, _> = state.0.run_mobile_plugin(
+                "setDownloadKeepAlive",
+                serde_json::json!({ "active": true }),
+            );
+        }
+    }
+
+    pub(crate) fn stop_download_keep_alive(app: &AppHandle) {
+        if let Some(state) = app.try_state::<DeviceEnvState<tauri::Wry>>() {
+            let _: Result<serde_json::Value, _> = state.0.run_mobile_plugin(
+                "setDownloadKeepAlive",
+                serde_json::json!({ "active": false }),
+            );
+        }
+    }
+
+    pub(crate) fn get_available_storage_bytes(app: &AppHandle) -> Option<u64> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply {
+            available_bytes: u64,
+        }
+        let state = app.try_state::<DeviceEnvState<tauri::Wry>>()?;
+        let reply: Reply = state
+            .0
+            .run_mobile_plugin("getAvailableStorageBytes", serde_json::json!({}))
+            .ok()?;
+        Some(reply.available_bytes)
+    }
 }
 
 pub(crate) use imp::{
-    check_notification_permission, export_backup_saf, get_device_env, init_plugin,
-    open_external_url_android, pick_backup_saf, read_clipboard_text,
-    request_notification_permission, save_image_to_gallery, send_android_notification,
-    set_immersive, set_keep_screen_on, set_orientation_lock,
+    check_notification_permission, export_backup_saf, get_available_storage_bytes, get_device_env,
+    init_plugin, open_external_url_android, pick_background_media_saf, pick_backup_saf,
+    read_clipboard_text, request_notification_permission, save_image_to_gallery,
+    send_android_notification, set_immersive, set_keep_screen_on, set_orientation_lock,
+    start_download_keep_alive, stop_download_keep_alive,
 };

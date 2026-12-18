@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Download, RefreshCw, RotateCcw } from "lucide-svelte";
   import type { FullDictionary } from "../../i18n";
-  import { pressable, viewReveal } from "../../motion";
+  import { pressable } from "../../motion";
   import { appReleaseStore } from "../../stores/appRelease.svelte";
   import DiagnosticsPanel from "../DiagnosticsPanel.svelte";
   import FeedbackComposer from "../FeedbackComposer.svelte";
@@ -24,10 +24,10 @@
   }: Props = $props();
 </script>
 
-<div in:viewReveal|local={{ duration: 165, y: 6 }} class="flex flex-col gap-5">
+<div class="flex flex-col gap-5">
   <SettingGroup id="settings-about" title={t.appUpdatesSection}>
     <div class="px-4 py-3.5">
-      <div class="flex min-h-[28px] flex-nowrap items-center gap-2">
+      <div class="one-handed-inline-row flex min-h-[28px] flex-nowrap items-center gap-2">
         <span class="min-w-0 flex-1 truncate text-[14px] font-semibold" style="color: var(--text);">
           RtMaga v{appReleaseStore.currentVersion}
         </span>
@@ -69,7 +69,7 @@
   </SettingAccordion>
 
   <SettingGroup id="settings-reset-all">
-    <SettingRow label={t.resetAllSection} danger={true} layout="responsive">
+    <SettingRow label={t.resetAllSection} danger={true} layout="row">
       <button
         type="button"
         use:pressable
