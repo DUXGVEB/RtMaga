@@ -919,6 +919,73 @@ pub async fn lop_web(
     result
 }
 
+/// Rendered page seen through the `WebView`: DOM plus a chapter-page verdict.
+#[derive(Debug, Clone, Default)]
+pub struct WebXemTruoc {
+    pub dom: String,
+    /// Image URLs of the detected page group (empty for canvas pages).
+    pub trang: Vec<String>,
+    pub la_chuong: bool,
+}
+
+/// Light `WebView` probe used on import/update: scroll, read the rendered DOM and
+/// decide whether the page is a chapter. Never downloads or stores images.
+pub async fn web_xem_truoc(
+    url: &str,
+    web: &dyn WebViewBridge,
+    cancel: &CancellationToken,
+) -> Result<Option<WebXemTruoc>, UrlMangaError> {
+    if !web.available() {
+        return Ok(None);
+    }
+    let Ok(tab) = web.open(url, UA, cancel).await else {
+        return Ok(None);
+    };
+    let hien = tab
+        .html(cancel)
+        .await
+        .ok()
+        .and_then(|c| chap_noi_dung(&Html::parse_document(&c)));
+    let mut out = WebXemTruoc::default();
+    let mut cancelled = false;
+    for _ in 0..2 {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let _ = tab.eval_async(CUON, cancel).await;
+        let Ok(s) = tab.eval_str(THU, cancel).await else {
+            continue;
+        };
+        let muc: Vec<Vec<&str>> = s
+            .lines()
+            .map(|l| l.splitn(4, '\t').collect::<Vec<_>>())
+            .filter(|m| m.len() == 4)
+            .collect();
+        let canvases = muc.iter().filter(|m| m[0] == "d").count();
+        let ds: Vec<String> = muc
+            .iter()
+            .filter(|m| m[0] == "u")
+            .map(|m| m[3].to_string())
+            .collect();
+        if let Some(first) = chon(ds, hien, true).into_iter().next() {
+            out.trang = first;
+            out.la_chuong = true;
+        } else if canvases >= TOI_THIEU {
+            out.la_chuong = true;
+        }
+        if out.la_chuong {
+            break;
+        }
+    }
+    out.dom = tab.html(cancel).await.unwrap_or_default();
+    tab.close().await;
+    if cancelled {
+        return Err(UrlMangaError::Cancelled);
+    }
+    Ok(Some(out))
+}
+
 pub fn ten_thu_muc(u: &Url) -> String {
     let s: String = format!(
         "{}{}_{}",

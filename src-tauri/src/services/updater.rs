@@ -315,23 +315,16 @@ async fn check_host_bucket(
         let effective_url =
             crate::services::library::rewrite_raw_url_if_mirrored(state, &manga_row.url).await;
 
-        let offline_root = crate::services::url_manga::offline_root(&state.data_dir);
-        let tmp_dir = offline_root.join(format!(".upd_{}", manga_row.id));
         let cancel_tok = mangacore::CancellationToken::new();
         let resolved_opt = tokio::select! {
             biased;
             () = wait_for_update_cancel(&mut cancel_rx, run_gen) => break,
-            res = mangacore::url_manga::meta::lay_thong_tin_truyen(
-                &state.url_manga_client,
+            res = crate::services::url_manga::fetch_series_light(
+                state,
                 &effective_url,
-                &offline_root,
-                &tmp_dir,
-                &mangacore::url_manga::NoopWebViewBridge,
                 &cancel_tok,
-                false,
             ) => res,
         };
-        let _ = std::fs::remove_dir_all(&tmp_dir);
 
         if *cancel_rx.borrow() != run_gen {
             break;
@@ -358,7 +351,12 @@ async fn check_host_bucket(
                             })
                         })
                         .collect();
-                    if let Ok(discovered) = state.db.record_update_check(manga_row.id, &fresh).await
+                    let recorded = state.db.record_update_check(manga_row.id, &fresh).await;
+                    if recorded.is_ok() {
+                        // Chapter rows pruned by the refresh must not leave pages behind.
+                        crate::services::url_manga::purge_orphan_files(state, manga_row.id).await;
+                    }
+                    if let Ok(discovered) = recorded
                         && !discovered.is_empty()
                     {
                         let notif = state

@@ -987,8 +987,8 @@ impl Database {
                     name = excluded.name,
                     number = COALESCE(excluded.number, chapter.number),
                     idx = excluded.idx,
-                    local_dir = excluded.local_dir,
-                    download_status = CASE WHEN chapter.download_status = 'done' THEN 'done' ELSE excluded.download_status END,
+                    local_dir = COALESCE(chapter.local_dir, excluded.local_dir),
+                    download_status = CASE WHEN chapter.download_status IN ('done', 'downloading') THEN chapter.download_status ELSE excluded.download_status END,
                     page_count = CASE WHEN chapter.download_status = 'done' THEN chapter.page_count ELSE excluded.page_count END",
             )
             .bind(manga_id)
@@ -1039,6 +1039,91 @@ impl Database {
         .execute(self.pool())
         .await?;
         Ok(())
+    }
+
+    /// Stores the stable on-disk directory name of a chapter (idempotent).
+    pub(crate) async fn set_chapter_local_dir(
+        &self,
+        manga_id: i64,
+        chapter_url: &str,
+        local_dir: &str,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE chapter SET local_dir = ? WHERE manga_id = ? AND url = ? AND local_dir IS NULL",
+        )
+        .bind(local_dir)
+        .bind(manga_id)
+        .bind(chapter_url)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// `(done, failed, total)` chapter counts of a manga.
+    pub(crate) async fn chapter_download_counts(
+        &self,
+        manga_id: i64,
+    ) -> Result<(i64, i64, i64), AppError> {
+        let row: (Option<i64>, Option<i64>, i64) = sqlx::query_as(
+            "SELECT SUM(download_status = 'done'), SUM(download_status = 'failed'), COUNT(*) FROM chapter WHERE manga_id = ?",
+        )
+        .bind(manga_id)
+        .fetch_one(self.pool())
+        .await?;
+        Ok((row.0.unwrap_or(0), row.1.unwrap_or(0), row.2))
+    }
+
+    /// Recomputes `manga.download_status` from its chapters (`None` = every
+    /// offline manga): `downloading` while any chapter loads, `done` when all
+    /// chapters are stored, `partial` when some are, else `none`.
+    pub(crate) async fn refresh_manga_download_status(
+        &self,
+        manga_id: Option<i64>,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE manga SET download_status = CASE
+                WHEN EXISTS (SELECT 1 FROM chapter c WHERE c.manga_id = manga.id AND c.download_status = 'downloading') THEN 'downloading'
+                WHEN EXISTS (SELECT 1 FROM chapter c WHERE c.manga_id = manga.id)
+                     AND NOT EXISTS (SELECT 1 FROM chapter c WHERE c.manga_id = manga.id AND c.download_status <> 'done') THEN 'done'
+                WHEN EXISTS (SELECT 1 FROM chapter c WHERE c.manga_id = manga.id AND c.download_status = 'done') THEN 'partial'
+                ELSE 'none' END
+             WHERE local_dir IS NOT NULL AND (?1 IS NULL OR id = ?1)",
+        )
+        .bind(manga_id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// A chapter left `downloading` by a killed process holds no usable data.
+    pub(crate) async fn reset_stale_downloads(&self) -> Result<(), AppError> {
+        sqlx::query("UPDATE chapter SET download_status = 'pending' WHERE download_status = 'downloading'")
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// Chapter directory names referenced by a manga (`local_dir` not null).
+    pub(crate) async fn list_chapter_local_dirs(
+        &self,
+        manga_id: i64,
+    ) -> Result<Vec<String>, AppError> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT local_dir FROM chapter WHERE manga_id = ? AND local_dir IS NOT NULL",
+        )
+        .bind(manga_id)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows.into_iter().map(|(d,)| d).collect())
+    }
+
+    /// `(manga_id, manga_dir)` of every offline manga.
+    pub(crate) async fn list_offline_manga_dirs(&self) -> Result<Vec<(i64, String)>, AppError> {
+        Ok(
+            sqlx::query_as("SELECT id, local_dir FROM manga WHERE local_dir IS NOT NULL")
+                .fetch_all(self.pool())
+                .await?,
+        )
     }
 
     pub(crate) async fn get_chapter_by_url(
@@ -1210,7 +1295,9 @@ impl Database {
              WHERE updated_at < ?
                AND hidden = 0
                AND id NOT IN (SELECT manga_id FROM history)
-               AND id NOT IN (SELECT manga_id FROM bookmark)",
+               AND id NOT IN (SELECT manga_id FROM bookmark)
+               AND local_dir IS NULL
+               AND site NOT LIKE 'local:%'",
         )
         .bind(cutoff)
         .fetch_all(self.pool())
@@ -1225,7 +1312,9 @@ impl Database {
              WHERE updated_at < ?
                AND hidden = 0
                AND id NOT IN (SELECT manga_id FROM history)
-               AND id NOT IN (SELECT manga_id FROM bookmark)",
+               AND id NOT IN (SELECT manga_id FROM bookmark)
+               AND local_dir IS NULL
+               AND site NOT LIKE 'local:%'",
         )
         .bind(cutoff)
         .execute(self.pool())

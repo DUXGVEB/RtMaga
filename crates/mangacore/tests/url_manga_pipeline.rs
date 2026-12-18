@@ -1,4 +1,4 @@
-#![expect(
+﻿#![expect(
     clippy::too_many_lines,
     clippy::format_push_string,
     clippy::assert_is_empty,
@@ -133,7 +133,7 @@ fn html_raw_rac_chon_and_metadata_fixtures() {
 </body>
 </html>"#;
 
-    let g0 = chon(lop_html(html, &base));
+    let g0 = chon(lop_html(html, &base), None, false);
     assert!(!g0.is_empty());
     assert_eq!(g0[0].len(), 3);
     assert!(!rac("https://cdn.invalid/p/001.jpg", false));
@@ -155,7 +155,7 @@ fn html_raw_rac_chon_and_metadata_fixtures() {
     assert_eq!(chaps.len(), 3);
 
     let raw_html = r#"<script>window.__PAGES__ = ["https://cdn.invalid/r/1.webp","https://cdn.invalid/r/2.webp","https://cdn.invalid/r/3.webp"];</script>"#;
-    let g1 = chon(lop_raw(raw_html, &base));
+    let g1 = chon(lop_raw(raw_html, &base), None, false);
     assert_eq!(g1[0].len(), 3);
 }
 
@@ -255,7 +255,7 @@ async fn full_manga_offline_download_resume_cancel_and_retry() {
                 }
             }
             "/gbk" => {
-                let (bytes, _, _) = encoding_rs::GBK.encode("<html><title>测试漫画</title></html>");
+                let (bytes, _, _) = encoding_rs::GBK.encode("<html><title>æµ‹è¯•æ¼«ç”»</title></html>");
                 MockResponse {
                     status: 200,
                     headers: vec![("Content-Type".to_owned(), "text/html".to_owned())],
@@ -284,7 +284,7 @@ async fn full_manga_offline_download_resume_cancel_and_retry() {
     let gbk_html = tai_html(&client, &server.url("/gbk").to_string(), "", &cancel)
         .await
         .expect("gbk");
-    assert!(gbk_html.contains("测试漫画"));
+    assert!(gbk_html.contains("æµ‹è¯•æ¼«ç”»"));
 
     let iframe_base = server.url("/iframe");
     let iframe_html = tai_html(&client, iframe_base.as_str(), "", &cancel)
@@ -375,7 +375,7 @@ async fn sjis_lop_web_dropdown_chain_and_cancel_resume() {
         match req.path.as_str() {
             "/sjis" => {
                 let (bytes, _, _) =
-                    encoding_rs::SHIFT_JIS.encode("<html><title>テスト漫画</title></html>");
+                    encoding_rs::SHIFT_JIS.encode("<html><title>ãƒ†ã‚¹ãƒˆæ¼«ç”»</title></html>");
                 MockResponse {
                     status: 200,
                     headers: vec![("Content-Type".to_owned(), "text/html".to_owned())],
@@ -429,7 +429,7 @@ async fn sjis_lop_web_dropdown_chain_and_cancel_resume() {
     let sjis_html = tai_html(&client, server.url("/sjis").as_ref(), "", &cancel)
         .await
         .expect("sjis");
-    assert!(sjis_html.contains("テスト漫画"));
+    assert!(sjis_html.contains("ãƒ†ã‚¹ãƒˆæ¼«ç”»"));
 
     let b64_png = format!("data:image/png;base64,{}", B64.encode(&*png));
     let web = MockWebBridge {

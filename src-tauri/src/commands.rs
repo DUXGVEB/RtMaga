@@ -204,15 +204,6 @@ pub(crate) async fn cancel_manga_download(
 }
 
 #[tauri::command]
-pub(crate) async fn resume_manga_download(
-    app: tauri::AppHandle,
-    state: State<'_, Arc<AppState>>,
-    manga_id: i64,
-) -> Result<(), AppError> {
-    crate::services::url_manga::resume_manga_download(&app, &state, manga_id).await
-}
-
-#[tauri::command]
 pub(crate) async fn retry_chapter_download(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -232,11 +223,20 @@ pub(crate) async fn get_download_status(
 
 #[tauri::command]
 pub(crate) async fn get_offline_chapter(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     manga_id: i64,
     chapter_url: String,
+    cache_only: Option<bool>,
 ) -> Result<ChapterView, AppError> {
-    reader::get_offline_chapter(&state, manga_id, &chapter_url).await
+    reader::get_offline_chapter(
+        &app,
+        &state,
+        manga_id,
+        &chapter_url,
+        cache_only.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]

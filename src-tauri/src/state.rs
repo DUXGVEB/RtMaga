@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
-use mangacore::{CancellationToken, Registry};
+use mangacore::Registry;
 use tokio::sync::{Mutex, RwLock, watch};
 use tokio::task::JoinHandle;
 
@@ -14,6 +14,7 @@ use crate::repo::site_profiles::SqliteProfileStore;
 use crate::services::app_release::AppReleaseInfo;
 use crate::services::extension_runtime::ExtensionRuntimePool;
 use crate::services::sync::SyncManager;
+use crate::services::url_manga::ActiveChapterLoad;
 use crate::settings::Settings;
 
 /// Central state injected into Tauri commands, background tasks, and the `img://` proxy.
@@ -51,8 +52,8 @@ pub(crate) struct AppState {
     pub latest_release: RwLock<Option<AppReleaseInfo>>,
     /// Serverless peer-to-peer LAN synchronization session coordinator.
     pub sync: SyncManager,
-    /// Active background full-manga download jobs keyed by `manga_id`.
-    pub download_jobs: Mutex<std::collections::HashMap<i64, CancellationToken>>,
+    /// In-flight lazy chapter load per `manga_id` (at most one: the chapter the user is on).
+    pub chapter_loads: Mutex<std::collections::HashMap<i64, ActiveChapterLoad>>,
     /// Dedicated cookie-free rustls client for `url_manga`.
     pub url_manga_client: reqwest::Client,
     /// Lazy-loading multi-runtime pool for installed third-party extensions.
@@ -93,7 +94,7 @@ impl AppState {
             update_install_running: AtomicBool::new(false),
             latest_release: RwLock::new(None),
             sync: SyncManager::new(),
-            download_jobs: Mutex::new(std::collections::HashMap::new()),
+            chapter_loads: Mutex::new(std::collections::HashMap::new()),
             url_manga_client,
             ext_runtime,
         })
