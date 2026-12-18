@@ -68,6 +68,13 @@ pub struct ChuongTimDuoc {
 }
 
 #[derive(Debug, Clone)]
+pub struct ChuongTaiSan {
+    pub url: String,
+    pub dir: std::path::PathBuf,
+    pub so_anh: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct ThongTinTruyen {
     pub url: String,
     pub tieu_de: String,
@@ -82,6 +89,7 @@ pub struct ThongTinTruyen {
     pub bia_url: Option<String>,
     pub chuong: Vec<ChuongTimDuoc>,
     pub start_chapter_url: Option<String>,
+    pub prefetched_chapter: Option<ChuongTaiSan>,
 }
 
 fn re_chap() -> &'static (Regex, Regex) {
@@ -783,73 +791,53 @@ pub async fn duyet_chuoi_chuong(
     all
 }
 
-/// Light chapter-page check. A group of at least `TOI_THIEU` same-folder
-/// images counts only when two sampled images (first, middle) decode as real
-/// pages (>= 300x300). Nothing is stored: this runs on import and on update.
-async fn trang_chuong(
+async fn probe_images_for_page(
     c: &Client,
     html: &str,
     goc: &Url,
+    cache_root: &Path,
+    temp_dir: &Path,
     cancel: &CancellationToken,
-) -> Option<Vec<String>> {
+) -> Result<Option<(usize, Vec<String>, usize)>, UrlMangaError> {
+    let host = goc.host_str().unwrap_or("");
+    let mut thu_tu = vec![0_usize, 1, 2];
+    if let Some(k) = doc_cache(cache_root, host)
+        && k < 3
+    {
+        thu_tu.retain(|&x| x != k);
+        thu_tu.insert(0, k);
+    }
+    let rf = goc.as_str();
     let hien = {
         let d = Html::parse_document(html);
-        chap_noi_dung(&d)
-            .or_else(|| so_chap(&percent_decode_str(goc.path()).decode_utf8_lossy()))
+        chap_noi_dung(&d).or_else(|| so_chap(&percent_decode_str(goc.path()).decode_utf8_lossy()))
     };
-    for k in 0..3_usize {
-        let raw = match k {
+    for k in thu_tu {
+        let raw_list = match k {
             0 => lop_html(html, goc),
             1 => lop_raw(html, goc),
             _ => lop_lienket(c, html, goc, cancel).await,
         };
-        if let Some(g) = nhom_anh_hop_le(c, chon(raw, hien, false), goc.as_str(), cancel).await {
-            return Some(g);
-        }
-    }
-    None
-}
-
-async fn nhom_anh_hop_le(
-    c: &Client,
-    groups: Vec<Vec<String>>,
-    rf: &str,
-    cancel: &CancellationToken,
-) -> Option<Vec<String>> {
-    for g in groups {
-        if g.len() < TOI_THIEU {
-            continue;
-        }
-        let mut ok = true;
-        for u in [&g[0], &g[g.len() / 2]] {
-            if cancel.is_cancelled() {
-                return None;
-            }
-            let page = match lay_byte(c, u, rf, cancel).await {
-                Some(b) if dinh_dang(&b).is_some() => {
-                    imagesize::blob_size(&b).is_ok_and(|s| s.width >= 300 && s.height >= 300)
-                }
-                _ => false,
-            };
-            if !page {
-                ok = false;
-                break;
+        for g in chon(raw_list, hien, false) {
+            let n = tai_luu(c, &g, rf, temp_dir, cancel, None).await?;
+            if n >= TOI_THIEU {
+                ghi_cache(cache_root, host, k);
+                return Ok(Some((k, g, n)));
             }
         }
-        if ok {
-            return Some(g);
-        }
     }
-    None
+    Ok(None)
 }
 
-/// Lightweight series lookup: title, cover, tags, description and the chapter
-/// list. Never stores chapter pages; those are fetched lazily per chapter by
-/// the app layer (see `download::tai_mot_chuong`).
-#[expect(clippy::too_many_lines, reason = "mirrors main.rs flow; split would obscure it")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "mirrors main.rs flow; split would obscure it"
+)]
 pub async fn lay_thong_tin_truyen(
     c: &Client,
     raw_url: &str,
+    cache_root: &Path,
+    temp_dir: &Path,
     web: &dyn WebViewBridge,
     cancel: &CancellationToken,
     allow_local: bool,
@@ -859,26 +847,36 @@ pub async fn lay_thong_tin_truyen(
     goc.set_fragment(None);
     kiem_tra_url(&goc, allow_local)?;
 
-    let mut active_html = tai_html(c, goc.as_str(), goc.as_str(), cancel).await?;
-    let mut trang = trang_chuong(c, &active_html, &goc, cancel).await;
-    let mut la_chuong = trang.is_some();
-    if !la_chuong
-        && danh_sach_chuong(&Html::parse_document(&active_html), &goc).is_empty()
-        && let Some(xem) = web_xem_truoc(goc.as_str(), web, cancel).await?
-    {
-        if !xem.dom.is_empty() {
-            if let Some(gate) = kiem_tra_chan(&xem.dom, &goc) {
-                return Err(gate);
+    let html = tai_html(c, goc.as_str(), goc.as_str(), cancel).await?;
+    let mut active_html = html;
+    let mut probed =
+        probe_images_for_page(c, &active_html, &goc, cache_root, temp_dir, cancel).await?;
+    if probed.is_none() {
+        let chaps = danh_sach_chuong(&Html::parse_document(&active_html), &goc);
+        if chaps.is_empty()
+            && let Some((n, ds, dom)) =
+                lop_web(goc.as_str(), web, c, temp_dir, cancel, None, None).await?
+        {
+            let host = goc.host_str().unwrap_or("");
+            ghi_cache(cache_root, host, 3);
+            if !dom.is_empty() {
+                if let Some(gate) = kiem_tra_chan(&dom, &goc) {
+                    return Err(gate);
+                }
+                active_html = dom;
             }
-            active_html = xem.dom;
+            probed = Some((3, ds, n));
         }
-        la_chuong = xem.la_chuong;
-        trang = Some(xem.trang);
     }
-    let trang = trang.unwrap_or_default();
+
     let host = goc.host_str().unwrap_or("").to_owned();
 
-    if la_chuong {
+    if let Some((_, trang, so_anh)) = probed {
+        let prefetched = Some(ChuongTaiSan {
+            url: goc.to_string(),
+            dir: temp_dir.to_path_buf(),
+            so_anh,
+        });
         let (series_url_opt, mut title, mut tags, mut bia_cands, mut mo_ta, mut ten, mut ten_kh) = {
             let doc = Html::parse_document(&active_html);
             let t = ten_truyen(&doc, &goc);
@@ -944,6 +942,7 @@ pub async fn lay_thong_tin_truyen(
             bia_url: bia.map(|(u, _)| u),
             chuong,
             start_chapter_url: Some(goc.to_string()),
+            prefetched_chapter: prefetched,
         });
     }
 
@@ -981,6 +980,7 @@ pub async fn lay_thong_tin_truyen(
         bia_url: bia.map(|(u, _)| u),
         chuong,
         start_chapter_url: None,
+        prefetched_chapter: None,
     })
 }
 
@@ -1001,6 +1001,7 @@ async fn download_first_cover(
     }
     None
 }
+
 fn cat_ten(s: &str) -> String {
     s.trim_matches(|c: char| c.is_whitespace() || "-|–—:·•»«".contains(c))
         .to_string()

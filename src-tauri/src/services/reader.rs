@@ -55,16 +55,10 @@ pub(crate) struct PageImageView {
     pub headers: std::collections::HashMap<String, String>,
 }
 
-/// Returns a chapter's pages for the reader. This is the only path that triggers a
-/// chapter download: a cached chapter is served from disk, otherwise it is fetched now
-/// (cancelling the manga's previously loading chapter). `cache_only` (reader prefetch)
-/// never touches the network.
 pub(crate) async fn get_offline_chapter(
-    app: &AppHandle,
-    state: &std::sync::Arc<AppState>,
+    state: &AppState,
     manga_id: i64,
     chapter_url: &str,
-    cache_only: bool,
 ) -> Result<ChapterView, AppError> {
     if crate::services::comics::is_local_comic_url(chapter_url) {
         let local_url = url::Url::parse(chapter_url).map_err(|e| AppError::Internal {
@@ -99,9 +93,6 @@ pub(crate) async fn get_offline_chapter(
         });
     }
 
-    crate::services::url_manga::ensure_chapter(app, state, manga_id, chapter_url, cache_only)
-        .await?;
-
     let manga = state
         .db
         .get_manga_by_id(manga_id)
@@ -132,6 +123,7 @@ pub(crate) async fn get_offline_chapter(
 
     let pages = crate::services::url_manga::list_offline_chapter_pages(
         state,
+        manga_id,
         &manga_dir,
         &chapter_dir,
     )?;

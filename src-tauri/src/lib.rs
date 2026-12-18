@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2025-2026 RtMaga (DUXGVEB). Source-available, not Open Source.
+// Copyright (c) 2025-2026 RtMaga (DUXGVEB). Source-available, not Open Source.
 // See LICENSE and COPYRIGHT.md in the repository root for permitted uses and restrictions.
 
 //! `RtMaga` Android application library entry point.
@@ -93,6 +93,7 @@ pub fn run() {
             commands::save_flexcard_image,
             commands::import_manga_from_url,
             commands::cancel_manga_download,
+            commands::resume_manga_download,
             commands::retry_chapter_download,
             commands::get_download_status,
             commands::get_offline_chapter,
@@ -377,8 +378,6 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .images
             .clear_stale_chapter_pages_before(startup_ts)
             .await;
-
-        services::url_manga::startup_cleanup(&state_for_maintenance).await;
 
         match state_for_maintenance
             .db

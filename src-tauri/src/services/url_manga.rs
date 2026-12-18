@@ -1,42 +1,29 @@
-//! Central data service for URL-imported manga.
-//!
-//! Importing a series only reads light metadata (title, cover, tags,
-//! description, chapter list). Chapter pages are fetched lazily, one chapter
-//! at a time, when the reader asks for them:
-//!
-//! * a chapter already on disk is served from disk (no network);
-//! * at most one load per manga is in flight; asking for another chapter
-//!   cancels the previous one, so rapid chapter switching only downloads the
-//!   last chapter;
-//! * pages are downloaded into a staging directory and published with one
-//!   atomic rename, so a cancelled/failed chapter never leaves partial data.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use mangacore::CancellationToken;
-use mangacore::url_manga::download::{liet_ke_trang, tai_mot_chuong, ten_thu_muc_chuong};
+use mangacore::url_manga::download::{
+    TrangThaiChuong, doc_manifest, ghi_manifest, tai_full_truyen, tai_mot_chuong, tao_manifest,
+};
 use mangacore::url_manga::meta::lay_thong_tin_truyen;
 use mangacore::url_manga::nguon::bo_sung_nguon;
-use mangacore::url_manga::{TOI_THIEU, UrlMangaError, kiem_tra_url, ten_thu_muc};
+use mangacore::url_manga::{UrlMangaError, kiem_tra_url, ten_thu_muc};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::watch;
 use url::Url;
 
 use crate::android_env;
 use crate::android_webview::AndroidUrlMangaWebView;
 use crate::error::AppError;
 use crate::image_proxy::encode_page_token;
-use crate::repo::manga::{ChapterRow, MangaRow, OfflineMangaDetails};
+use crate::repo::manga::OfflineMangaDetails;
 use crate::services::library::{self, MangaView};
 use crate::services::reader::PageImageView;
 use crate::state::AppState;
 
 const MIN_FREE_SPACE_BYTES: u64 = 150 * 1024 * 1024;
-static LOAD_GENERATION: AtomicU64 = AtomicU64::new(1);
+static PROBE_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,28 +42,10 @@ pub(crate) struct MangaDownloadProgressEvent {
     pub total_chapters: usize,
     pub current_chapter_index: Option<usize>,
     pub current_chapter_so: Option<String>,
-    /// `pending` | `downloading` | `done` | `failed`.
-    pub current_chapter_status: Option<String>,
+    pub current_chapter_status: Option<TrangThaiChuong>,
     pub images_done: usize,
     pub images_total: usize,
     pub error: Option<String>,
-}
-
-/// Result published to everyone waiting on one chapter load.
-#[derive(Debug, Clone)]
-pub(crate) enum LoadOutcome {
-    Ready,
-    Cancelled,
-    Failed(String),
-}
-
-/// The single in-flight chapter load of a manga.
-#[derive(Debug)]
-pub(crate) struct ActiveChapterLoad {
-    generation: u64,
-    chapter_url: String,
-    token: CancellationToken,
-    done: watch::Receiver<Option<LoadOutcome>>,
 }
 
 pub(crate) fn offline_root(data_dir: &Path) -> PathBuf {
@@ -116,33 +85,44 @@ fn map_url_manga_err(err: UrlMangaError) -> AppError {
     }
 }
 
-fn db_err(e: &AppError) -> UrlMangaError {
-    UrlMangaError::Io(e.to_string())
-}
-
-/// Light import: series metadata, cover and chapter list. No page is fetched.
+#[expect(clippy::too_many_lines, reason = "offline manga import flow")]
 pub(crate) async fn import_manga_from_url(
     app: &AppHandle,
     state: &std::sync::Arc<AppState>,
     raw_url: &str,
 ) -> Result<ImportMangaResult, AppError> {
+    check_free_space(app)?;
     let root = offline_root(&state.data_dir);
     let _ = std::fs::create_dir_all(&root);
+    let nonce = PROBE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let probe_dir = root.join(format!(".probe_{nonce}"));
+    let _ = std::fs::create_dir_all(&probe_dir);
 
     let cancel = CancellationToken::new();
     let webview = AndroidUrlMangaWebView::new(app.clone());
-    let mut info =
-        lay_thong_tin_truyen(&state.url_manga_client, raw_url, &webview, &cancel, false)
-            .await
-            .map_err(map_url_manga_err)?;
+    let res = lay_thong_tin_truyen(
+        &state.url_manga_client,
+        raw_url,
+        &root,
+        &probe_dir,
+        &webview,
+        &cancel,
+        false,
+    )
+    .await;
+
+    let mut info = match res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&probe_dir);
+            return Err(map_url_manga_err(e));
+        }
+    };
 
     // External sources (MAL, AniList, Kitsu, MangaUpdates): ratings plus tag /
     // description fallback. Best effort: failures leave the scraped data as is.
     let ratings = bo_sung_nguon(&state.url_manga_client, &mut info, &cancel).await;
-    let ratings_json = if ratings
-        .iter()
-        .any(|r| r.score.is_some() || r.url.is_some())
-    {
+    let ratings_json = if ratings.iter().any(|r| r.score.is_some() || r.url.is_some()) {
         serde_json::to_string(&ratings).ok()
     } else {
         None
@@ -161,9 +141,7 @@ pub(crate) async fn import_manga_from_url(
     })?;
     let manga_dir_name = ten_thu_muc(&series_url);
     let manga_dir = root.join(&manga_dir_name);
-    std::fs::create_dir_all(&manga_dir).map_err(|e| AppError::Internal {
-        message: format!("cannot create manga dir: {e}"),
-    })?;
+    let _ = std::fs::create_dir_all(&manga_dir);
 
     let mut cover_uri: Option<String> = None;
     if let Some((bytes, ext)) = &info.bia {
@@ -177,21 +155,77 @@ pub(crate) async fn import_manga_from_url(
         }
     }
 
-    let db_chapters: Vec<(String, String, Option<f64>, String, String, i64)> = info
+    let mut manifest = tao_manifest(
+        info.tieu_de.clone(),
+        info.tags.clone(),
+        info.url.clone(),
+        cover_uri.clone(),
+        info.chuong,
+    );
+
+    if let Ok(Some(existing)) = doc_manifest(&manga_dir) {
+        let mut done_map: HashMap<String, (TrangThaiChuong, usize)> = HashMap::new();
+        for ch in existing.chuong {
+            if ch.trang_thai == TrangThaiChuong::Done {
+                done_map.insert(ch.url, (ch.trang_thai, ch.so_anh));
+            }
+        }
+        for ch in &mut manifest.chuong {
+            if let Some((st, pages)) = done_map.get(&ch.url) {
+                ch.trang_thai = *st;
+                ch.so_anh = *pages;
+            }
+        }
+    }
+
+    if let Some(ref pf) = info.prefetched_chapter {
+        for ch in &mut manifest.chuong {
+            if ch.url == pf.url && ch.trang_thai != TrangThaiChuong::Done {
+                let dst = manga_dir.join(&ch.thu_muc);
+                let _ = std::fs::create_dir_all(&dst);
+                if let Ok(entries) = std::fs::read_dir(&pf.dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let s = name.to_string_lossy();
+                        if !s.starts_with(".slot_") && !s.ends_with(".tmp") {
+                            let _ = std::fs::rename(entry.path(), dst.join(&name));
+                        }
+                    }
+                }
+                ch.trang_thai = TrangThaiChuong::Done;
+                ch.so_anh = pf.so_anh;
+                ch.loi = None;
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&probe_dir);
+
+    ghi_manifest(&manga_dir, &manifest).map_err(map_url_manga_err)?;
+
+    let db_chapters: Vec<(String, String, Option<f64>, String, String, i64)> = manifest
         .chuong
         .iter()
         .map(|c| {
+            let num = c.so_chap.parse::<f64>().ok();
+            let status = match c.trang_thai {
+                TrangThaiChuong::Done => "done",
+                TrangThaiChuong::Failed => "failed",
+                TrangThaiChuong::Downloading => "downloading",
+                TrangThaiChuong::Pending => "pending",
+            };
+            let name = c
+                .tieu_de
+                .clone()
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| format!("Chapter {}", c.so_chap));
             (
                 c.url.clone(),
-                if c.ten.is_empty() {
-                    c.so.map_or_else(|| "Chapter".to_owned(), |n| format!("Chapter {n}"))
-                } else {
-                    c.ten.clone()
-                },
-                c.so,
-                ten_thu_muc_chuong(&c.url),
-                "pending".to_owned(),
-                0,
+                name,
+                num,
+                c.thu_muc.clone(),
+                status.to_owned(),
+                i64::try_from(c.so_anh).unwrap_or(0),
             )
         })
         .collect();
@@ -202,22 +236,21 @@ pub(crate) async fn import_manga_from_url(
         .upsert_offline_manga(
             &info.url,
             &host,
-            &info.tieu_de,
+            &manifest.ten,
             cover_uri.as_deref(),
-            &info.tags,
+            &manifest.tag,
             &OfflineMangaDetails {
                 alt_titles: &alt_titles,
                 description: Some(info.mo_ta.as_str()),
                 ratings_json: ratings_json.as_deref(),
             },
             &manga_dir_name,
-            "none",
+            "downloading",
             &db_chapters,
         )
         .await?;
-    state.db.refresh_manga_download_status(Some(manga_id)).await?;
-    // Chapter rows dropped by a re-import must not leave their pages behind.
-    purge_orphan_files(state, manga_id).await;
+
+    spawn_full_download_job(app.clone(), std::sync::Arc::clone(state), manga_id).await;
 
     let manga = library::get_manga(state, manga_id).await?;
     Ok(ImportMangaResult {
@@ -226,49 +259,221 @@ pub(crate) async fn import_manga_from_url(
     })
 }
 
-/// Light series fetch used by the background updater (no pages, no WebView,
-/// no external rating lookups).
-pub(crate) async fn fetch_series_light(
-    state: &AppState,
-    url: &str,
-    cancel: &CancellationToken,
-) -> Result<mangacore::url_manga::meta::ThongTinTruyen, UrlMangaError> {
-    lay_thong_tin_truyen(
-        &state.url_manga_client,
-        url,
-        &mangacore::url_manga::NoopWebViewBridge,
-        cancel,
-        false,
-    )
-    .await
-}
-
-/// True when the chapter is `done` in the DB *and* its pages are on disk.
-fn chapter_cached(root: &Path, manga_dir: &str, chapter: &ChapterRow) -> bool {
-    if chapter.download_status != "done" {
-        return false;
+#[expect(clippy::too_many_lines, reason = "background download job")]
+pub(crate) async fn spawn_full_download_job(
+    app: AppHandle,
+    state: std::sync::Arc<AppState>,
+    manga_id: i64,
+) {
+    let token = CancellationToken::new();
+    {
+        let mut jobs = state.download_jobs.lock().await;
+        if let Some(old) = jobs.insert(manga_id, token.clone()) {
+            old.cancel();
+        }
     }
-    let Some(cdir) = chapter.local_dir.as_deref() else {
-        return false;
-    };
-    let pages = liet_ke_trang(&root.join(manga_dir).join(cdir)).len();
-    pages >= TOI_THIEU
-        && (chapter.page_count <= 0 || usize::try_from(chapter.page_count) == Ok(pages))
+    android_env::start_download_keep_alive(&app);
+    let _ = state
+        .db
+        .update_manga_download_status(manga_id, "downloading")
+        .await;
+
+    tokio::spawn(async move {
+        let root = offline_root(&state.data_dir);
+        let log_path = root.clone();
+        let cache_path = root.clone();
+
+        let Ok(Some(manga_row)) = state.db.get_manga_by_id(manga_id).await else {
+            finish_job(&app, &state, manga_id).await;
+            return;
+        };
+        let Some(local_dir) = manga_row.local_dir else {
+            finish_job(&app, &state, manga_id).await;
+            return;
+        };
+        let manga_dir = root.join(&local_dir);
+        let Ok(Some(mut manifest)) = doc_manifest(&manga_dir) else {
+            finish_job(&app, &state, manga_id).await;
+            return;
+        };
+
+        let webview = AndroidUrlMangaWebView::new(app.clone());
+        let db = state.db.clone();
+        let app_ev = app.clone();
+        let total = manifest.chuong.len();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(
+            mangacore::url_manga::download::DownloadProgress,
+            String,
+            usize,
+            usize,
+        )>();
+        let db_task = tokio::spawn(async move {
+            while let Some((p, ch_url, done_cnt, fail_cnt)) = rx.recv().await {
+                let st = match p.chapter_status {
+                    TrangThaiChuong::Pending => "pending",
+                    TrangThaiChuong::Downloading => "downloading",
+                    TrangThaiChuong::Done => "done",
+                    TrangThaiChuong::Failed => "failed",
+                };
+                let _ = db
+                    .update_chapter_download_state(
+                        manga_id,
+                        &ch_url,
+                        st,
+                        i64::try_from(p.images_done).unwrap_or(0),
+                        p.error.as_deref(),
+                    )
+                    .await;
+                let _ = app_ev.emit(
+                    "manga-download-progress",
+                    MangaDownloadProgressEvent {
+                        manga_id,
+                        status: "downloading".to_owned(),
+                        completed_chapters: done_cnt,
+                        failed_chapters: fail_cnt,
+                        total_chapters: total,
+                        current_chapter_index: Some(p.chapter_index),
+                        current_chapter_so: Some(p.chapter_so),
+                        current_chapter_status: Some(p.chapter_status),
+                        images_done: p.images_done,
+                        images_total: p.images_total,
+                        error: p.error,
+                    },
+                );
+            }
+        });
+
+        let urls: Vec<String> = manifest.chuong.iter().map(|c| c.url.clone()).collect();
+        let done_counter = std::sync::atomic::AtomicUsize::new(
+            manifest
+                .chuong
+                .iter()
+                .filter(|c| c.trang_thai == TrangThaiChuong::Done)
+                .count(),
+        );
+        let fail_counter = std::sync::atomic::AtomicUsize::new(0);
+
+        let res = tai_full_truyen(
+            &state.url_manga_client,
+            &manga_dir,
+            &mut manifest,
+            &cache_path,
+            &log_path,
+            &webview,
+            None,
+            &token,
+            |p| {
+                if p.chapter_status == TrangThaiChuong::Done {
+                    done_counter.fetch_add(1, Ordering::Relaxed);
+                } else if p.chapter_status == TrangThaiChuong::Failed {
+                    fail_counter.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(u) = urls.get(p.chapter_index) {
+                    let _ = tx.send((
+                        p,
+                        u.clone(),
+                        done_counter.load(Ordering::Relaxed),
+                        fail_counter.load(Ordering::Relaxed),
+                    ));
+                }
+            },
+        )
+        .await;
+
+        drop(tx);
+        let _ = db_task.await;
+
+        let done_final = manifest
+            .chuong
+            .iter()
+            .filter(|c| c.trang_thai == TrangThaiChuong::Done)
+            .count();
+        let failed_final = manifest
+            .chuong
+            .iter()
+            .filter(|c| c.trang_thai == TrangThaiChuong::Failed)
+            .count();
+
+        let final_status = match res {
+            Ok(()) if failed_final == 0 => "done",
+            Ok(()) if done_final > 0 => "partial",
+            Err(UrlMangaError::Cancelled) => "cancelled",
+            Ok(()) | Err(_) => "failed",
+        };
+        let err_msg = res.err().map(|e| e.to_string());
+
+        let _ = state
+            .db
+            .update_manga_download_status(manga_id, final_status)
+            .await;
+        let _ = app.emit(
+            "manga-download-progress",
+            MangaDownloadProgressEvent {
+                manga_id,
+                status: final_status.to_owned(),
+                completed_chapters: done_final,
+                failed_chapters: failed_final,
+                total_chapters: total,
+                current_chapter_index: None,
+                current_chapter_so: None,
+                current_chapter_status: None,
+                images_done: 0,
+                images_total: 0,
+                error: err_msg,
+            },
+        );
+        finish_job(&app, &state, manga_id).await;
+    });
 }
 
-/// Makes sure a chapter's pages are on disk, downloading them if needed.
-///
-/// * cached: returns immediately without touching the network;
-/// * `cache_only`: never downloads, returns `CHAPTER_NOT_CACHED` instead;
-/// * same chapter already loading: joins that load (idempotent);
-/// * different chapter of the same manga loading: that load is cancelled.
-pub(crate) async fn ensure_chapter(
+async fn finish_job(app: &AppHandle, state: &AppState, manga_id: i64) {
+    let empty = {
+        let mut jobs = state.download_jobs.lock().await;
+        jobs.remove(&manga_id);
+        jobs.is_empty()
+    };
+    if empty {
+        android_env::stop_download_keep_alive(app);
+    }
+}
+
+pub(crate) async fn cancel_manga_download(state: &AppState, manga_id: i64) -> Result<(), AppError> {
+    {
+        let jobs = state.download_jobs.lock().await;
+        if let Some(tok) = jobs.get(&manga_id) {
+            tok.cancel();
+        }
+    }
+    state
+        .db
+        .update_manga_download_status(manga_id, "cancelled")
+        .await
+}
+
+pub(crate) async fn resume_manga_download(
+    app: &AppHandle,
+    state: &std::sync::Arc<AppState>,
+    manga_id: i64,
+) -> Result<(), AppError> {
+    check_free_space(app)?;
+    spawn_full_download_job(app.clone(), std::sync::Arc::clone(state), manga_id).await;
+    Ok(())
+}
+
+#[expect(clippy::too_many_lines, reason = "single-chapter retry flow")]
+pub(crate) async fn retry_chapter_download(
     app: &AppHandle,
     state: &std::sync::Arc<AppState>,
     manga_id: i64,
     chapter_url: &str,
-    cache_only: bool,
-) -> Result<(), AppError> {
+) -> Result<MangaView, AppError> {
+    check_free_space(app)?;
+    let parsed = Url::parse(chapter_url).map_err(|e| AppError::Internal {
+        message: format!("invalid chapter url: {e}"),
+    })?;
+    kiem_tra_url(&parsed, false).map_err(map_url_manga_err)?;
+
     let manga = state
         .db
         .get_manga_by_id(manga_id)
@@ -276,385 +481,115 @@ pub(crate) async fn ensure_chapter(
         .ok_or_else(|| AppError::NotFound {
             message: format!("manga {manga_id} not found"),
         })?;
-    let chapter = state
-        .db
-        .get_chapter_by_url(manga_id, chapter_url)
-        .await?
-        .ok_or_else(|| AppError::NotFound {
-            message: "chapter not found".to_owned(),
-        })?;
-    let manga_dir = manga.local_dir.as_deref().ok_or_else(|| AppError::Internal {
+    let local_dir = manga.local_dir.ok_or_else(|| AppError::Internal {
         message: "manga has no local_dir".to_owned(),
     })?;
 
     let root = offline_root(&state.data_dir);
-    if chapter_cached(&root, manga_dir, &chapter) {
-        return Ok(());
-    }
-    if chapter.download_status == "done" {
-        // DB says done but pages vanished: heal the state, then fall through.
-        state
-            .db
-            .update_chapter_download_state(manga_id, chapter_url, "pending", 0, None)
-            .await?;
-        state.db.refresh_manga_download_status(Some(manga_id)).await?;
-    }
-    if cache_only {
-        return Err(AppError::Internal {
-            message: "CHAPTER_NOT_CACHED".to_owned(),
-        });
-    }
-    let parsed = Url::parse(chapter_url).map_err(|e| AppError::Internal {
-        message: format!("invalid chapter url: {e}"),
-    })?;
-    kiem_tra_url(&parsed, false).map_err(map_url_manga_err)?;
-    check_free_space(app)?;
+    let manga_dir = root.join(&local_dir);
+    let mut manifest = doc_manifest(&manga_dir)
+        .map_err(map_url_manga_err)?
+        .ok_or_else(|| AppError::Internal {
+            message: "manga.json not found".to_owned(),
+        })?;
 
-    let mut rx = {
-        let mut loads = state.chapter_loads.lock().await;
-        match loads.get(&manga_id) {
-            Some(active) if active.chapter_url == chapter_url && !active.token.is_cancelled() => {
-                active.done.clone()
-            }
-            previous => {
-                if let Some(old) = previous {
-                    old.token.cancel();
-                }
-                let generation = LOAD_GENERATION.fetch_add(1, Ordering::Relaxed);
-                let token = CancellationToken::new();
-                let (tx, rx) = watch::channel(None);
-                loads.insert(
-                    manga_id,
-                    ActiveChapterLoad {
-                        generation,
-                        chapter_url: chapter_url.to_owned(),
-                        token: token.clone(),
-                        done: rx.clone(),
-                    },
-                );
-                tokio::spawn(run_chapter_load(
-                    app.clone(),
-                    std::sync::Arc::clone(state),
-                    manga_id,
-                    chapter_url.to_owned(),
-                    generation,
-                    token,
-                    tx,
-                ));
-                rx
-            }
-        }
-    };
+    let idx = manifest
+        .chuong
+        .iter()
+        .position(|c| c.url == chapter_url)
+        .ok_or_else(|| AppError::Internal {
+            message: "chapter not found in manifest".to_owned(),
+        })?;
 
-    loop {
-        if let Some(outcome) = rx.borrow().clone() {
-            return match outcome {
-                LoadOutcome::Ready => Ok(()),
-                LoadOutcome::Cancelled => Err(AppError::Cancelled { code: "CANCELLED" }),
-                LoadOutcome::Failed(message) => Err(AppError::Internal { message }),
-            };
-        }
-        if rx.changed().await.is_err() {
-            return Err(AppError::Cancelled { code: "CANCELLED" });
-        }
-    }
-}
-
-async fn run_chapter_load(
-    app: AppHandle,
-    state: std::sync::Arc<AppState>,
-    manga_id: i64,
-    chapter_url: String,
-    generation: u64,
-    token: CancellationToken,
-    tx: watch::Sender<Option<LoadOutcome>>,
-) {
-    android_env::start_download_keep_alive(&app);
-    let result = download_chapter(&app, &state, manga_id, &chapter_url, generation, &token).await;
-    let outcome = finish_load(&app, &state, manga_id, &chapter_url, generation, result).await;
-    let _ = tx.send(Some(outcome));
-}
-
-fn progress_event(
-    manga_id: i64,
-    status: &str,
-    counts: (usize, usize, usize),
-    current: Option<(usize, String, &str)>,
-    images: (usize, usize),
-    error: Option<String>,
-) -> MangaDownloadProgressEvent {
-    let (current_chapter_index, current_chapter_so, current_chapter_status) = match current {
-        Some((i, so, st)) => (Some(i), Some(so), Some(st.to_owned())),
-        None => (None, None, None),
-    };
-    MangaDownloadProgressEvent {
-        manga_id,
-        status: status.to_owned(),
-        completed_chapters: counts.0,
-        failed_chapters: counts.1,
-        total_chapters: counts.2,
-        current_chapter_index,
-        current_chapter_so,
-        current_chapter_status,
-        images_done: images.0,
-        images_total: images.1,
-        error,
-    }
-}
-
-async fn counts(state: &AppState, manga_id: i64) -> (usize, usize, usize) {
-    let (d, f, t) = state
-        .db
-        .chapter_download_counts(manga_id)
-        .await
-        .unwrap_or((0, 0, 0));
-    (
-        usize::try_from(d).unwrap_or(0),
-        usize::try_from(f).unwrap_or(0),
-        usize::try_from(t).unwrap_or(0),
-    )
-}
-
-/// Downloads into a staging dir and publishes atomically. Never leaves
-/// partial pages in the chapter directory.
-async fn download_chapter(
-    app: &AppHandle,
-    state: &AppState,
-    manga_id: i64,
-    chapter_url: &str,
-    generation: u64,
-    token: &CancellationToken,
-) -> Result<usize, UrlMangaError> {
-    let manga: MangaRow = state
-        .db
-        .get_manga_by_id(manga_id)
-        .await
-        .map_err(|e| db_err(&e))?
-        .ok_or_else(|| UrlMangaError::Io("manga not found".to_owned()))?;
-    let chapter = state
-        .db
-        .get_chapter_by_url(manga_id, chapter_url)
-        .await
-        .map_err(|e| db_err(&e))?
-        .ok_or_else(|| UrlMangaError::Io("chapter not found".to_owned()))?;
-    let manga_dir_name = manga
-        .local_dir
-        .ok_or_else(|| UrlMangaError::Io("manga has no local_dir".to_owned()))?;
-    let chapter_dir_name = chapter
-        .local_dir
-        .clone()
-        .unwrap_or_else(|| ten_thu_muc_chuong(chapter_url));
-    if chapter.local_dir.is_none() {
-        state
-            .db
-            .set_chapter_local_dir(manga_id, chapter_url, &chapter_dir_name)
-            .await
-            .map_err(|e| db_err(&e))?;
-    }
-
-    let root = offline_root(&state.data_dir);
-    let manga_path = root.join(&manga_dir_name);
-    std::fs::create_dir_all(&manga_path).map_err(|e| UrlMangaError::Io(e.to_string()))?;
-    let final_dir = manga_path.join(&chapter_dir_name);
-    let staging = manga_path.join(format!("{chapter_dir_name}.part-{generation}"));
-    let _ = std::fs::remove_dir_all(&staging);
-
-    state
+    let chap_dir = manga_dir.join(&manifest.chuong[idx].thu_muc);
+    let cancel = CancellationToken::new();
+    let webview = AndroidUrlMangaWebView::new(app.clone());
+    let _ = state
         .db
         .update_chapter_download_state(manga_id, chapter_url, "downloading", 0, None)
-        .await
-        .map_err(|e| db_err(&e))?;
-    let _ = state.db.refresh_manga_download_status(Some(manga_id)).await;
-    let index = usize::try_from(chapter.idx).unwrap_or(0);
-    let label = chapter
-        .number
-        .map_or_else(|| chapter.name.clone(), |n| n.to_string());
-    let _ = app.emit(
-        "manga-download-progress",
-        progress_event(
-            manga_id,
-            "downloading",
-            counts(state, manga_id).await,
-            Some((index, label.clone(), "downloading")),
-            (0, 0),
-            None,
-        ),
-    );
+        .await;
 
-    let webview = AndroidUrlMangaWebView::new(app.clone());
-    let app_ev = app.clone();
-    let label_ev = label.clone();
     let res = tai_mot_chuong(
         &state.url_manga_client,
-        chapter_url,
-        &staging,
+        &manifest.chuong[idx],
+        &chap_dir,
         &root,
         &root,
         &webview,
         None,
-        token,
-        move |done, total| {
-            let _ = app_ev.emit(
-                "manga-download-progress",
-                progress_event(
-                    manga_id,
-                    "downloading",
-                    (0, 0, 0),
-                    Some((index, label_ev.clone(), "downloading")),
-                    (done, total),
-                    None,
-                ),
-            );
-        },
+        &cancel,
+        |_, _| {},
     )
     .await;
 
     match res {
-        Ok(_) => publish_staging(&staging, &final_dir),
+        Ok((pages, _)) => {
+            manifest.chuong[idx].trang_thai = TrangThaiChuong::Done;
+            manifest.chuong[idx].so_anh = pages;
+            manifest.chuong[idx].loi = None;
+            let _ = ghi_manifest(&manga_dir, &manifest);
+            state
+                .db
+                .update_chapter_download_state(
+                    manga_id,
+                    chapter_url,
+                    "done",
+                    i64::try_from(pages).unwrap_or(0),
+                    None,
+                )
+                .await?;
+        }
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            Err(e)
+            let msg = e.to_string();
+            manifest.chuong[idx].trang_thai = TrangThaiChuong::Failed;
+            manifest.chuong[idx].loi = Some(msg.clone());
+            let _ = ghi_manifest(&manga_dir, &manifest);
+            state
+                .db
+                .update_chapter_download_state(manga_id, chapter_url, "failed", 0, Some(&msg))
+                .await?;
+            return Err(map_url_manga_err(e));
         }
     }
-}
 
-/// Atomic publish: one directory rename. If another load already published a
-/// complete chapter, keep it and drop the staging copy.
-fn publish_staging(staging: &Path, final_dir: &Path) -> Result<usize, UrlMangaError> {
-    let existing = liet_ke_trang(final_dir).len();
-    if existing >= TOI_THIEU {
-        let _ = std::fs::remove_dir_all(staging);
-        return Ok(existing);
-    }
-    if final_dir.exists() {
-        std::fs::remove_dir_all(final_dir).map_err(|e| UrlMangaError::Io(e.to_string()))?;
-    }
-    if let Err(e) = std::fs::rename(staging, final_dir) {
-        let _ = std::fs::remove_dir_all(staging);
-        return Err(UrlMangaError::Io(e.to_string()));
-    }
-    Ok(liet_ke_trang(final_dir).len())
-}
-
-async fn finish_load(
-    app: &AppHandle,
-    state: &AppState,
-    manga_id: i64,
-    chapter_url: &str,
-    generation: u64,
-    result: Result<usize, UrlMangaError>,
-) -> LoadOutcome {
-    // A newer load of the same chapter owns the DB row now; do not clobber it.
-    let superseded_same = {
-        let loads = state.chapter_loads.lock().await;
-        loads
-            .get(&manga_id)
-            .is_some_and(|a| a.generation != generation && a.chapter_url == chapter_url)
+    let done_cnt = manifest
+        .chuong
+        .iter()
+        .filter(|c| c.trang_thai == TrangThaiChuong::Done)
+        .count();
+    let fail_cnt = manifest
+        .chuong
+        .iter()
+        .filter(|c| c.trang_thai == TrangThaiChuong::Failed)
+        .count();
+    let manga_st = if fail_cnt == 0 && done_cnt == manifest.chuong.len() {
+        "done"
+    } else if done_cnt > 0 {
+        "partial"
+    } else {
+        "failed"
     };
-
-    let (outcome, db_state, pages, error): (LoadOutcome, &str, usize, Option<String>) = match result
-    {
-        Ok(n) => (LoadOutcome::Ready, "done", n, None),
-        Err(UrlMangaError::Cancelled) => (LoadOutcome::Cancelled, "pending", 0, None),
-        Err(e) => {
-            let msg = match map_url_manga_err(e) {
-                AppError::Internal { message } => message,
-                other => other.to_string(),
-            };
-            (LoadOutcome::Failed(msg.clone()), "failed", 0, Some(msg))
-        }
-    };
-
-    if !superseded_same {
-        let _ = state
-            .db
-            .update_chapter_download_state(
-                manga_id,
-                chapter_url,
-                db_state,
-                i64::try_from(pages).unwrap_or(0),
-                error.as_deref(),
-            )
-            .await;
-        let _ = state.db.refresh_manga_download_status(Some(manga_id)).await;
-        let manga_status = state
-            .db
-            .get_manga_by_id(manga_id)
-            .await
-            .ok()
-            .flatten()
-            .map_or_else(|| "none".to_owned(), |m| m.download_status);
-        let index = state
-            .db
-            .get_chapter_by_url(manga_id, chapter_url)
-            .await
-            .ok()
-            .flatten()
-            .map_or(0, |c| usize::try_from(c.idx).unwrap_or(0));
-        let _ = app.emit(
-            "manga-download-progress",
-            progress_event(
-                manga_id,
-                &manga_status,
-                counts(state, manga_id).await,
-                Some((index, String::new(), db_state)),
-                (pages, pages),
-                error,
-            ),
-        );
-    }
-
-    let idle = {
-        let mut loads = state.chapter_loads.lock().await;
-        if loads.get(&manga_id).is_some_and(|a| a.generation == generation) {
-            loads.remove(&manga_id);
-        }
-        loads.is_empty()
-    };
-    if idle {
-        android_env::stop_download_keep_alive(app);
-    }
-    outcome
-}
-
-/// Cancels the manga's in-flight chapter load (if any) and waits until its
-/// staging data is gone, so callers can safely delete the manga directory.
-pub(crate) async fn cancel_chapter_loads(state: &AppState, manga_id: i64) {
-    let waiter = {
-        let loads = state.chapter_loads.lock().await;
-        loads.get(&manga_id).map(|a| {
-            a.token.cancel();
-            a.done.clone()
-        })
-    };
-    if let Some(mut rx) = waiter {
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            while rx.borrow().is_none() {
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
-        })
+    let _ = state
+        .db
+        .update_manga_download_status(manga_id, manga_st)
         .await;
-    }
-}
+    let _ = app.emit(
+        "manga-download-progress",
+        MangaDownloadProgressEvent {
+            manga_id,
+            status: manga_st.to_owned(),
+            completed_chapters: done_cnt,
+            failed_chapters: fail_cnt,
+            total_chapters: manifest.chuong.len(),
+            current_chapter_index: None,
+            current_chapter_so: None,
+            current_chapter_status: None,
+            images_done: 0,
+            images_total: 0,
+            error: None,
+        },
+    );
 
-pub(crate) async fn cancel_manga_download(
-    state: &AppState,
-    manga_id: i64,
-) -> Result<(), AppError> {
-    cancel_chapter_loads(state, manga_id).await;
-    Ok(())
-}
-
-/// Re-downloads one chapter (failed or never loaded) and returns the manga.
-pub(crate) async fn retry_chapter_download(
-    app: &AppHandle,
-    state: &std::sync::Arc<AppState>,
-    manga_id: i64,
-    chapter_url: &str,
-) -> Result<MangaView, AppError> {
-    ensure_chapter(app, state, manga_id, chapter_url, false).await?;
     library::get_manga(state, manga_id).await
 }
 
@@ -669,67 +604,28 @@ pub(crate) async fn get_download_status(
         .ok_or_else(|| AppError::NotFound {
             message: format!("manga {manga_id} not found"),
         })?;
-    Ok(progress_event(
+    let chapters = state.db.list_chapters(manga_id).await?;
+    let completed = chapters
+        .iter()
+        .filter(|c| c.download_status == "done")
+        .count();
+    let failed = chapters
+        .iter()
+        .filter(|c| c.download_status == "failed")
+        .count();
+    Ok(MangaDownloadProgressEvent {
         manga_id,
-        &manga.download_status,
-        counts(state, manga_id).await,
-        None,
-        (0, 0),
-        None,
-    ))
-}
-
-/// Removes every file under a manga directory that no chapter row references:
-/// leftovers of pruned chapters, dead staging dirs and the legacy `manga.json`.
-pub(crate) async fn purge_orphan_files(state: &AppState, manga_id: i64) {
-    let Ok(Some(manga)) = state.db.get_manga_by_id(manga_id).await else {
-        return;
-    };
-    let Some(dir) = manga.local_dir else { return };
-    let Ok(referenced) = state.db.list_chapter_local_dirs(manga_id).await else {
-        return;
-    };
-    let loading = state.chapter_loads.lock().await.contains_key(&manga_id);
-    let manga_path = offline_root(&state.data_dir).join(dir);
-    let Ok(entries) = std::fs::read_dir(&manga_path) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        if path.is_dir() {
-            let staging = name.contains(".part-");
-            if (staging && loading) || referenced.iter().any(|r| *r == name) {
-                continue;
-            }
-            let _ = std::fs::remove_dir_all(&path);
-        } else if name == "manga.json" || name == "manga.json.tmp" || name.ends_with(".tmp") {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
-/// Startup hygiene: loads killed mid-way hold no data, statuses are
-/// recomputed, and directories/files no DB row owns are deleted.
-pub(crate) async fn startup_cleanup(state: &AppState) {
-    let _ = state.db.reset_stale_downloads().await;
-    let _ = state.db.refresh_manga_download_status(None).await;
-    let Ok(manga_dirs) = state.db.list_offline_manga_dirs().await else {
-        return;
-    };
-    let root = offline_root(&state.data_dir);
-    if let Ok(entries) = std::fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let path = entry.path();
-            if path.is_dir() && !manga_dirs.iter().any(|(_, d)| *d == name) {
-                let _ = std::fs::remove_dir_all(&path);
-            }
-        }
-    }
-    for (id, _) in manga_dirs {
-        purge_orphan_files(state, id).await;
-    }
+        status: manga.download_status,
+        completed_chapters: completed,
+        failed_chapters: failed,
+        total_chapters: chapters.len(),
+        current_chapter_index: None,
+        current_chapter_so: None,
+        current_chapter_status: None,
+        images_done: 0,
+        images_total: 0,
+        error: None,
+    })
 }
 
 pub(crate) fn read_offline_image(data_dir: &Path, uri: &str) -> Option<(Vec<u8>, &'static str)> {
@@ -761,13 +657,39 @@ pub(crate) fn read_offline_image(data_dir: &Path, uri: &str) -> Option<(Vec<u8>,
 
 pub(crate) fn list_offline_chapter_pages(
     state: &AppState,
+    _manga_id: i64,
     manga_dir: &str,
     chapter_dir: &str,
 ) -> Result<Vec<PageImageView>, AppError> {
     let dir = offline_root(&state.data_dir)
         .join(manga_dir)
         .join(chapter_dir);
-    let pages = liet_ke_trang(&dir)
+    let entries = std::fs::read_dir(&dir).map_err(|e| AppError::Internal {
+        message: format!("failed to read offline chapter dir: {e}"),
+    })?;
+
+    let mut files: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".slot_")
+                || std::path::Path::new(&name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+            {
+                return None;
+            }
+            let stem = name.split('.').next()?;
+            if stem.len() >= 3 && stem.chars().all(|c| c.is_ascii_digit()) {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort();
+
+    let pages = files
         .into_iter()
         .enumerate()
         .map(|(index, filename)| {
