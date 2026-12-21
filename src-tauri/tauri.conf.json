@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RtMaga",
+  "version": "1.0.0-release-beta",
+  "identifier": "com.rtmaga.reader",
+  "build": {
+    "beforeDevCommand": "npm --prefix ui run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm --prefix ui run build",
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "RtMaga"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' img: http://img.localhost bgmedia: http://bgmedia.localhost data: blob:; media-src 'self' bgmedia: http://bgmedia.localhost blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost img: http://img.localhost bgmedia: http://bgmedia.localhost blob: data:; worker-src 'self' blob:",
+      "dangerousDisableAssetCspModification": ["style-src"]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [],
+    "android": {
+      "minSdkVersion": 24,
+      "versionCode": 4001004
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ]
+  }
+}

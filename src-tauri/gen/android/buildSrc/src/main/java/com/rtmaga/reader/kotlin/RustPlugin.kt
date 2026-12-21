@@ -1,0 +1,88 @@
+import com.android.build.api.dsl.ApplicationExtension
+import org.gradle.api.DefaultTask
+import org.gradle.api.Plugin
+import org.gradle.api.Project
+import org.gradle.api.provider.Property
+import org.gradle.kotlin.dsl.configure
+
+const val TASK_GROUP = "rust"
+
+abstract class Config {
+    abstract val rootDirRel: Property<String>
+}
+
+open class RustPlugin : Plugin<Project> {
+    private lateinit var config: Config
+
+    override fun apply(project: Project) = with(project) {
+        config = extensions.create("rust", Config::class.java)
+
+        val defaultAbiList = listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+        val abiList = providers.gradleProperty("abiList").orNull?.split(',') ?: defaultAbiList
+
+        val defaultArchList = listOf("arm64", "arm", "x86", "x86_64")
+        val archList = providers.gradleProperty("archList").orNull?.split(',') ?: defaultArchList
+
+        val targetsList = providers.gradleProperty("targetList").orNull?.split(',')
+            ?: listOf("aarch64", "armv7", "i686", "x86_64")
+
+        extensions.configure<ApplicationExtension> {
+            @Suppress("UnstableApiUsage")
+            flavorDimensions.add("abi")
+            productFlavors {
+                create("universal") {
+                    dimension = "abi"
+                    ndk {
+                        abiFilters += abiList
+                    }
+                }
+                defaultArchList.forEachIndexed { index, arch ->
+                    create(arch) {
+                        dimension = "abi"
+                        ndk {
+                            abiFilters.add(defaultAbiList[index])
+                        }
+                    }
+                }
+            }
+        }
+
+        val projectDirString = layout.projectDirectory.asFile.path
+
+        for (profile in listOf("debug", "release")) {
+            val profileCapitalized = profile.replaceFirstChar { it.uppercase() }
+            val universalTaskName = "rustBuildUniversal$profileCapitalized"
+            val buildTask = tasks.register(universalTaskName, DefaultTask::class.java) {
+                group = TASK_GROUP
+                description = "Build dynamic library in $profile mode for all targets"
+            }
+
+            tasks.matching { it.name == "mergeUniversal${profileCapitalized}JniLibFolders" }
+                .configureEach { dependsOn(buildTask) }
+
+            for (targetPair in targetsList.withIndex()) {
+                val targetName = targetPair.value
+                val targetArch = archList[targetPair.index]
+                val targetArchCapitalized = targetArch.replaceFirstChar { it.uppercase() }
+                val targetBuildTask = project.tasks.register(
+                    "rustBuild$targetArchCapitalized$profileCapitalized",
+                    BuildTask::class.java
+                ) {
+                    group = TASK_GROUP
+                    description = "Build dynamic library in $profile mode for $targetArch"
+                    rootDirRel.set(config.rootDirRel)
+                    projectDirPath.set(projectDirString)
+                    target.set(targetName)
+                    release.set(profile == "release")
+                }
+
+                buildTask.configure { dependsOn(targetBuildTask) }
+                tasks.matching {
+                    it.name == "merge$targetArchCapitalized${profileCapitalized}JniLibFolders"
+                }.configureEach {
+                    dependsOn(targetBuildTask)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,18 @@
+{
+  "name": "rtmaga-workspace",
+  "version": "1.0.0-release-beta",
+  "private": true,
+  "scripts": {
+    "tauri": "tauri",
+    "android:dev": "tauri android dev",
+    "android:build": "tauri android build --target aarch64 --apk",
+    "ui:dev": "npm --prefix ui run dev",
+    "ui:build": "npm --prefix ui run build",
+    "ui:check": "npm --prefix ui run check",
+    "guard:r1": "node scripts/r1-guard.mjs --mode diff --enforce --enforce-log-lint",
+    "guard:r1:full": "node scripts/r1-guard.mjs --mode full --enforce --enforce-log-lint"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

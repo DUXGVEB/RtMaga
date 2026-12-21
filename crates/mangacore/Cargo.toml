@@ -1,0 +1,37 @@
+[package]
+name = "mangacore"
+description = "Core manga URL resolver, site adapters, generic HTML heuristics, and Tier 3 browser fallback contracts for RtMaga Android."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chardetng.workspace = true
+dashmap.workspace = true
+encoding_rs.workspace = true
+image.workspace = true
+imagesize.workspace = true
+percent-encoding.workspace = true
+quick-xml.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+scraper.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unicode-normalization.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+flate2.workspace = true
+
+[lints]
+workspace = true

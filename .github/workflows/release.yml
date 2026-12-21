@@ -1,0 +1,170 @@
+name: Release RtMaga Android
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and attach Android APK assets to (e.g. v1.0.0-release-beta)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag format: '$TAG'"
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; preserving existing release notes."
+          else
+            EXTRA_ARGS=()
+            if [[ "${RELEASE_TAG}" == *-* ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "RtMaga ${RELEASE_TAG}" \
+              --generate-notes \
+              "${EXTRA_ARGS[@]}"
+          fi
+
+  build-android:
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.tag }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Rust (Android ARM64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK, NDK, and CMake
+        run: |
+          set -euo pipefail
+          ANDROID_SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=$(find "${ANDROID_SDK_ROOT}/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -r | head -n1 || true)
+          if [ -z "${SDKMANAGER}" ]; then
+            echo "::error::Android sdkmanager not found under ${ANDROID_SDK_ROOT}/cmdline-tools"
+            exit 1
+          fi
+          (yes || true) | "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" --licenses >/dev/null
+          PLATFORM_PKG=$("${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" --list 2>/dev/null | grep -oE 'platforms;android-37(\.[0-9]+)?' | head -n1 || true)
+          PLATFORM_PKG="${PLATFORM_PKG:-platforms;android-37.0}"
+          echo "Installing Android packages (platform: ${PLATFORM_PKG})..."
+          "${SDKMANAGER}" --sdk_root="${ANDROID_SDK_ROOT}" \
+            "platform-tools" \
+            "${PLATFORM_PKG}" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1"
+          NDK_DIR="${ANDROID_SDK_ROOT}/ndk/28.2.13676358"
+          echo "ANDROID_HOME=${ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          npm install
+          npm --prefix ui install
+
+      - name: Configure Android release signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in KEYSTORE_BASE64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              echo "::error::Missing required Android signing secret for ${var}"
+              exit 1
+            fi
+          done
+          printf '%s' "${KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 -d > src-tauri/gen/android/rtmaga-release.keystore
+          test -s src-tauri/gen/android/rtmaga-release.keystore
+          chmod 600 src-tauri/gen/android/rtmaga-release.keystore
+          cat <<EOF > src-tauri/gen/android/release-signing.properties
+          storeFile=rtmaga-release.keystore
+          storePassword=${STORE_PASSWORD}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASSWORD}
+          EOF
+          chmod 600 src-tauri/gen/android/release-signing.properties
+
+      - name: Build signed ARM64 APK
+        run: |
+          set -euo pipefail
+          chmod +x src-tauri/gen/android/gradlew
+          npx tauri android build --target aarch64 --apk --ci
+
+      - name: Upload signed APK to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          APKS=(src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "::error::No signed release APK found under src-tauri/gen/android/app/build/outputs/apk/*/release/"
+            exit 1
+          fi
+          UPLOAD_FILES=()
+          if [ "${#APKS[@]}" -eq 1 ]; then
+            STAGED="RtMaga-${RELEASE_TAG}-arm64.apk"
+            cp "${APKS[0]}" "${STAGED}"
+            UPLOAD_FILES+=("${STAGED}")
+          else
+            UPLOAD_FILES+=("${APKS[@]}")
+          fi
+          ls -lh "${UPLOAD_FILES[@]}"
+          gh release upload "${RELEASE_TAG}" "${UPLOAD_FILES[@]}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber

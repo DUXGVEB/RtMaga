@@ -1,0 +1,66 @@
+# Local AI tooling & skills (kept locally, excluded from GitHub)
+/.agents/
+/.claude/
+/.gemini/
+/.specify/
+
+# Rust & Cargo build output
+/target
+
+# Packaged releases & signing keys (keys stay LOCAL, never commit)
+/dist
+/release-v*/
+*.jks
+*.keystore
+/src-tauri/gen/android/release-signing.properties
+
+# Frontend dependencies & build output
+/ui/node_modules
+/ui/dist
+/ui/.svelte-kit
+/node_modules
+/ui/build
+coverage/
+.turbo/
+*.tsbuildinfo
+
+# Android Gradle & generated native binaries
+/src-tauri/gen/android/.gradle
+/src-tauri/gen/android/.kotlin
+/src-tauri/gen/android/build
+/src-tauri/gen/android/app/build
+/src-tauri/gen/android/app/src/main/jniLibs
+/src-tauri/gen/android/app/src/main/assets/ai-lite/
+/src-tauri/gen/android/local.properties
+/src-tauri/gen/android/.idea
+/src-tauri/gen/schemas
+
+# Pre-fetched local Tier 1 AI ONNX assets (fetched on demand via scripts/fetch-tier1-models.ps1)
+/src-tauri/resources/ai-lite/
+
+# Local secrets, DB & OS files
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+.agents/
+.claude/
+.gemini/
+.idea/
+.specify/
+graphify-out/
+docs/superpowers/
+AGENTS.md
+.cursorignore
+.ignore
+push-clean.ps1
+
+/apk/
+*.apk
+/test_output/

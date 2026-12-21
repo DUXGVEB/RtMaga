@@ -1,0 +1,64 @@
+[package]
+name = "rtmaga"
+description = "RtMaga Android manga reader built with Tauri 2 and Rust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rtmaga_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+aes.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+boa_engine.workspace = true
+bytes.workspace = true
+cbc.workspace = true
+crc32fast.workspace = true
+dashmap.workspace = true
+flate2.workspace = true
+hayro.workspace = true
+hmac.workspace = true
+http.workspace = true
+image.workspace = true
+imagesize.workspace = true
+infer.workspace = true
+lz4_flex.workspace = true
+mangacore = { path = "../crates/mangacore" }
+moka.workspace = true
+piccolo.workspace = true
+prost.workspace = true
+qrcode.workspace = true
+quick-xml.workspace = true
+rand.workspace = true
+rars.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sevenz-rust2.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tar.workspace = true
+tauri.workspace = true
+tauri-plugin-dialog.workspace = true
+tauri-plugin-notification.workspace = true
+tauri-plugin-opener.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+wasmi.workspace = true
+
+[lints]
+workspace = true
