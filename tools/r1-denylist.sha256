@@ -1,0 +1,4 @@
+# Salted SHA-256 denylist for R1 guard (normalized lowercase ASCII host/token hashes only).
+# Never store cleartext third-party comic site names or domains here.
+# Optional external file may also be provided via RTMAGA_R1_DENYLIST.
+salt:rtmaga-r1-guard-v1
