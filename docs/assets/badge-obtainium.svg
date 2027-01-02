@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="142" height="24" role="img" aria-label="Obtainium Ready">
+  <rect width="142" height="24" rx="6" fill="#18181b"/>
+  <rect x="74" width="68" height="24" rx="6" fill="#ef5343"/>
+  <rect x="74" width="8" height="24" fill="#ef5343"/>
+  <g fill="#f4f4f5" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="11" font-weight="600" text-anchor="middle">
+    <text x="37" y="16">Obtainium</text>
+    <text x="108" y="16" fill="#ffffff">Ready</text>
+  </g>
+</svg>

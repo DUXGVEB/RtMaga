@@ -1,0 +1,68 @@
+name: Bug Report
+description: Report a crash, extraction failure, translation issue, or UI defect on Android.
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: Do not paste passwords, session cookies, private keys, or copyrighted manga HTML dumps or images.
+  - type: input
+    id: app_version
+    attributes:
+      label: RtMaga Version
+      placeholder: v1.1.0
+    validations:
+      required: true
+  - type: input
+    id: device_info
+    attributes:
+      label: Android Version & Device Model
+      placeholder: Android 14, Pixel 7 / Redmi Turbo 3 (arm64-v8a)
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Reading & Viewer
+        - URL & Source Extraction
+        - In-App AI Translation
+        - Offline Comics (CBZ/CBR/PDF/EPUB)
+        - Backup & Wi-Fi Sync
+        - Networking (DoH / Proxy / WebView Login)
+        - UI / Localization / Theme
+        - Updates & Installation
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open RtMaga
+        2. Tap ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Sanitized Diagnostic Log
+      description: Export logs from Settings -> System (URLs, cookies, and tokens are redacted automatically).
+      render: text
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: This is not a geo-block, paywall, VIP chapter, or DRM bypass request.
+          required: true
+        - label: I removed all credentials, tokens, and copyrighted images or HTML dumps.
+          required: true

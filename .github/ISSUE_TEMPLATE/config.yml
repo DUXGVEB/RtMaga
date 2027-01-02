@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Community Discussions
+    url: https://github.com/DUXGVEB/RtMaga/discussions
+    about: Ask questions, share themes, or discuss ideas with other RtMaga users.
+  - name: Report a Security Vulnerability
+    url: https://github.com/DUXGVEB/RtMaga/security/advisories/new
+    about: Report SSRF, WebView, proxy leak, or privacy issues privately instead of opening a public issue.

@@ -1,26 +1,56 @@
-# RtMaga
+<div align="center">
 
-**Read manga on Android — lightweight, fast.** No servers, no accounts, no tracking.
+<img src="docs/assets/banner.svg" alt="RtMaga — Offline-First Android Manga Reader" width="100%" />
 
-[*Android* **7.0+**](#-quick-start) · [*CPU* **ARM64**](#-quick-start) · [*Offline* **first**](#-offline-comics) · [*Languages* **7**](#-personalization) · [*No* **account**](#-privacy--networking)
+<br />
+<br />
 
-[**⬇️ Download APK**](https://github.com/DUXGVEB/RtMaga/releases) · [🚀 Quick Start](#-quick-start) · [📖 User Guide](#-user-guide) · [📊 Benchmarks](#-benchmarks--system-requirements) · [❓ FAQ](#-faq) · [🔧 For Developers](#-for-developers)
+<a href="https://github.com/DUXGVEB/RtMaga/releases/latest"><img src="docs/assets/badge-android.svg" alt="Android 7.0+ ARM64" /></a>
+<a href="LICENSE"><img src="docs/assets/badge-license.svg" alt="License AGPL-3.0-only" /></a>
+<a href="#-benchmarks--system-requirements"><img src="docs/assets/badge-size.svg" alt="APK 36.5 MB" /></a>
+<a href="#-in-app-translation"><img src="docs/assets/badge-ai.svg" alt="Offline AI Translate" /></a>
+<a href="#-install-with-obtainium"><img src="docs/assets/badge-obtainium.svg" alt="Obtainium Ready" /></a>
 
-## ✨ What Makes It Different
+<p><strong>Read manga on Android — lightweight, fast, and offline-first.</strong><br />No servers, no accounts, no ads, no tracking, and no binary extension APKs.</p>
 
-|  |  |
+<p>
+  <a href="https://github.com/DUXGVEB/RtMaga/releases/latest"><strong>⬇️ Download Latest APK</strong></a> ·
+  <a href="#-quick-start">🚀 Quick Start</a> ·
+  <a href="#-install-with-obtainium">🔄 Obtainium</a> ·
+  <a href="#-user-guide">📖 User Guide</a> ·
+  <a href="#-benchmarks--system-requirements">📊 Benchmarks</a> ·
+  <a href="#-faq">❓ FAQ</a> ·
+  <a href="https://github.com/DUXGVEB/RtMaga/discussions">💬 Discussions</a>
+</p>
+
+</div>
+
+## ✨ Why RtMaga
+
+| Feature | What You Get |
 | --- | --- |
-| 🔗 **Paste a link and read** | Paste a series, chapter, or catalog URL, or share links from another app — RtMaga finds the page images automatically. |
-| 🌐 **Sources & extension URLs** | Save sources, extract external source URLs from extension indexes of popular manga reader apps, browse catalogs, and search across sources at once. |
-| 💾 **Backup & sync** | Export `.rtmaga` backups and sync over encrypted Wi-Fi. |
-| 🎨 **Make it yours** | Light/dark themes, custom image or video backgrounds, 7 languages, and one-handed mode. |
-| 🔒 **Private by default** | DNS-over-HTTPS, proxy support, no accounts, and zero telemetry. |
+| 🔗 **Paste a link and read** | Paste a series, chapter, or catalog URL — or share links from any browser — and RtMaga extracts page images automatically. |
+| 🈯 **Built-in offline AI page translation** | Translate manga pages directly inside the reader with on-device models (`NMT Fast`, `Qwen3-0.6B`, `Hy-MT3-1.8B`), online providers, local servers, or custom AI APIs. |
+| 🌐 **Sources without binary extension APKs** | Save website sources or parse public extension index URLs (`index.pb`, `index.min.json`, `index.json`, `repo.json`) to extract external URLs safely without downloading or running `.apk` or `.wasm` binaries. |
+| 📂 **Offline comics & encrypted Wi-Fi Sync** | Read local `.cbz`, `.cbr`, `.cb7`, `.cbt`, `.epub`, `.pdf`, and image folders; export `.rtmaga` backups and sync devices over encrypted local Wi-Fi via QR or PIN. |
+| 🔒 **Private and resilient by default** | Built-in DNS-over-HTTPS, global or per-domain fail-closed proxy (`HTTP` / `HTTPS` / `socks5h://`), SSRF protection, no accounts, and zero telemetry. |
+| 🎨 **Customizable monochrome glass UI** | Light/dark/system themes, custom image or video backgrounds, Flex Share Cards, one-handed mode, and 7 built-in languages. |
 
 ## 🚀 Quick Start
 
-1. **Download the latest `.apk`** from [Releases](https://github.com/DUXGVEB/RtMaga/releases).
+1. **Download the latest `.apk`** (`arm64-v8a`) from [GitHub Releases](https://github.com/DUXGVEB/RtMaga/releases/latest).
 2. **Install it** — if Android prompts you, allow installing unknown apps from your browser or file manager.
-3. **Open RtMaga**, paste a manga link, and start reading.
+3. **Open RtMaga**, paste a manga link or import local comics, and start reading.
+
+### 🔄 Install with Obtainium
+
+Track automatic updates straight from GitHub Releases using [Obtainium](https://github.com/ImranR98/Obtainium):
+
+1. Open **Obtainium** and tap **Add App**.
+2. Paste `https://github.com/DUXGVEB/RtMaga` into the **App Source URL** field.
+3. Tap **Add** — Obtainium detects the signed `arm64` APK from each GitHub Release automatically.
+
+You can also check for and install GitHub updates directly inside RtMaga under **Settings → System**.
 
 ## 📖 User Guide
 
@@ -66,7 +96,7 @@ For manga or source URLs that require signing in:
 
 ### 🈯 In-App Translation
 
-RtMaga includes built-in manga page translation directly inside the reader across multiple source and target languages, supporting standard online translation, optional on-device offline packages, local translation servers, and custom external AI APIs.
+RtMaga includes built-in manga page translation directly inside the reader across multiple source and target languages, supporting standard online translation, optional on-device offline packages, local translation servers, and custom external AI APIs. Optional on-demand Google ML Kit OCR/translation modules are downloaded only when selected by the user and are never bundled into the APK.
 
 ### 📚 Library & Updates
 
@@ -171,7 +201,7 @@ Tested on a **Redmi Turbo 3** (Snapdragon 8s Gen 3, 12 GB RAM) with a 20-page sa
 
 **I pasted a link and no images appeared?**
 
-RtMaga does not support bypassing geo-blocked/region-restricted manga. If a site is blocked in your region, try switching the built-in **DNS-over-HTTPS** provider or configuring a **Proxy** in **Settings → Network** (or a VPN on your device). If it still fails, check whether the site requires signing in (follow the in-app WebView login prompt), verification, or purchasing a paid chapter before submitting a bug report in the app or opening an [issue](https://github.com/DUXGVEB/RtMaga/issues) with the page link.
+RtMaga does not support bypassing geo-blocked/region-restricted manga. If a site is blocked in your region, try switching the built-in **DNS-over-HTTPS** provider or configuring a **Proxy** in **Settings → Network** (or a VPN on your device). If it still fails, check whether the site requires signing in (follow the in-app WebView login prompt), verification, or purchasing a paid chapter before submitting a bug report in the app or opening an [issue](https://github.com/DUXGVEB/RtMaga/issues) with sanitized diagnostic details.
 
 **Why can some chapters not be read offline?**
 
@@ -179,11 +209,11 @@ When standard extraction cannot retrieve images, the app opens the chapter direc
 
 **Does RtMaga support iPhone or desktop?**
 
-Not currently. RtMaga is focused exclusively on Android.
+Not currently. RtMaga is focused exclusively on Android (`arm64-v8a`).
 
 **Where is my data stored?**
 
-Entirely on your device. RtMaga has no servers or cloud storage. To move your library to another device, use `.rtmaga` backups or Wi-Fi Sync.
+Entirely on your device. RtMaga has no servers or cloud storage. To move your library to another device, use `.rtmaga` backups or encrypted Wi-Fi Sync.
 
 ## 🔧 For Developers
 
@@ -220,12 +250,19 @@ See [ANDROID-SIGNING.md](ANDROID-SIGNING.md) for release signing setup and [docs
 
 </details>
 
+## 🤝 Community & Support
+
+- **Questions & ideas:** Start a thread in [GitHub Discussions](https://github.com/DUXGVEB/RtMaga/discussions).
+- **Bug reports & feature requests:** Open a structured [GitHub Issue](https://github.com/DUXGVEB/RtMaga/issues/new/choose).
+- **Security disclosures:** Review [SECURITY.md](SECURITY.md) before reporting vulnerabilities.
+- **Star this repository** if RtMaga improves your Android reading workflow.
+
 ## 📄 License
 
 `Copyright (c) 2025-2026 RtMaga (DUXGVEB).`
 
 RtMaga is licensed under **AGPL-3.0-only** (GNU Affero General Public License v3.0 only) with Section 7 additional terms in [NOTICE](NOTICE).
 
-[LICENSE](LICENSE) · [NOTICE](NOTICE) · [CONTRIBUTING](CONTRIBUTING.md) · [CHANGELOG](CHANGELOG.md)
+[LICENSE](LICENSE) · [NOTICE](NOTICE) · [SECURITY](SECURITY.md) · [CONTRIBUTING](CONTRIBUTING.md) · [CHANGELOG](CHANGELOG.md)
 
 Made with ❤️ for manga readers.

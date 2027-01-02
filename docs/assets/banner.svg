@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="RtMaga — Offline-First Android Manga Reader">
+  <defs>
+    <radialGradient id="bg-glow" cx="72%" cy="50%" r="55%">
+      <stop offset="0%" stop-color="#22191a"/>
+      <stop offset="55%" stop-color="#141418"/>
+      <stop offset="100%" stop-color="#0d0d10"/>
+    </radialGradient>
+    <linearGradient id="accent-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff6252"/>
+      <stop offset="100%" stop-color="#df4334"/>
+    </linearGradient>
+    <linearGradient id="phone-shell" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#27272e"/>
+      <stop offset="100%" stop-color="#141419"/>
+    </linearGradient>
+    <pattern id="grid" width="64" height="64" patternUnits="userSpaceOnUse">
+      <path d="M 64 0 L 0 0 0 64" fill="none" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg-glow)"/>
+  <rect width="1280" height="640" fill="url(#grid)"/>
+
+  <g transform="translate(112, 132)">
+    <rect width="116" height="116" rx="28" fill="#18181d" stroke="#303038" stroke-width="1.5"/>
+    <path d="M27 36 C27 31 32 28 37 30 L58 40 L79 30 C84 28 89 31 89 36 L89 75 C89 78 87 80 84 81 L58 92 L32 81 C29 80 27 78 27 75 Z" fill="#f5f4f0"/>
+    <path d="M62 44 L83 34 L83 74 L62 84 Z" fill="#141418"/>
+    <path d="M65 47 L81 39 L81 72 L65 80 Z" fill="url(#accent-grad)"/>
+  </g>
+
+  <text x="112" y="340" fill="#fafafa" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="88" font-weight="800" letter-spacing="-2.5">RtMaga</text>
+  <text x="114" y="396" fill="#a1a1aa" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="28" font-weight="500">Offline-First Android Manga Reader</text>
+
+  <g transform="translate(112, 434)" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="16" font-weight="600">
+    <rect x="0" y="0" width="96" height="38" rx="19" fill="#18181d" stroke="#32323a"/>
+    <text x="48" y="24" fill="#e4e4e7" text-anchor="middle">36.5 MB</text>
+
+    <rect x="108" y="0" width="176" height="38" rx="19" fill="#18181d" stroke="#ef5343" stroke-opacity="0.7"/>
+    <text x="196" y="24" fill="#ffffff" text-anchor="middle">Offline AI Translate</text>
+
+    <rect x="296" y="0" width="142" height="38" rx="19" fill="#18181d" stroke="#32323a"/>
+    <text x="367" y="24" fill="#e4e4e7" text-anchor="middle">Zero Tracking</text>
+
+    <rect x="450" y="0" width="118" height="38" rx="19" fill="#18181d" stroke="#32323a"/>
+    <text x="509" y="24" fill="#e4e4e7" text-anchor="middle">AGPL-3.0</text>
+  </g>
+
+  <text x="114" y="514" fill="#71717a" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="17" font-weight="500">Rust · Tauri 2 · Svelte 5 · Kotlin · Android 7.0+ ARM64</text>
+
+  <g transform="translate(822, 62) rotate(3)">
+    <rect x="0" y="0" width="286" height="516" rx="38" fill="url(#phone-shell)" stroke="#3f3f48" stroke-width="2"/>
+    <rect x="12" y="12" width="262" height="492" rx="28" fill="#101014"/>
+    <circle cx="143" cy="28" r="5" fill="#27272e"/>
+
+    <rect x="26" y="48" width="234" height="30" rx="8" fill="#18181f"/>
+    <rect x="36" y="59" width="84" height="8" rx="4" fill="#3f3f46"/>
+    <circle cx="222" cy="63" r="6" fill="#ef5343"/>
+    <circle cx="242" cy="63" r="6" fill="#3f3f46"/>
+
+    <rect x="26" y="92" width="144" height="122" rx="10" fill="#1a1a22" stroke="#2c2c35"/>
+    <rect x="180" y="92" width="80" height="122" rx="10" fill="#1a1a22" stroke="#2c2c35"/>
+
+    <rect x="26" y="224" width="66" height="106" rx="10" fill="#1a1a22" stroke="#2c2c35"/>
+    <rect x="102" y="224" width="158" height="106" rx="10" fill="#1d1d26" stroke="#393946"/>
+
+    <rect x="26" y="340" width="112" height="102" rx="10" fill="#1a1a22" stroke="#2c2c35"/>
+    <rect x="148" y="340" width="112" height="102" rx="10" fill="#1a1a22" stroke="#2c2c35"/>
+
+    <rect x="26" y="454" width="234" height="36" rx="12" fill="#18181f" stroke="#27272f"/>
+    <rect x="44" y="468" width="108" height="8" rx="4" fill="#32323c"/>
+    <rect x="44" y="468" width="62" height="8" rx="4" fill="#ef5343"/>
+    <circle cx="238" cy="472" r="8" fill="#2b2b34"/>
+
+    <g transform="translate(116, 198)">
+      <rect x="0" y="0" width="154" height="38" rx="19" fill="url(#accent-grad)"/>
+      <path d="M16 34 L8 46 L26 36 Z" fill="#df4334"/>
+      <text x="77" y="24" fill="#ffffff" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="15" font-weight="700" text-anchor="middle">AI Translate · 0.8s</text>
+    </g>
+  </g>
+</svg>

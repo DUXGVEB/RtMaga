@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="24" role="img" aria-label="Android 7.0+ ARM64">
+  <rect width="144" height="24" rx="6" fill="#18181b"/>
+  <rect x="62" width="82" height="24" rx="6" fill="#ef5343"/>
+  <rect x="62" width="8" height="24" fill="#ef5343"/>
+  <g fill="#f4f4f5" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="11" font-weight="600" text-anchor="middle">
+    <text x="31" y="16">Android</text>
+    <text x="103" y="16" fill="#ffffff">7.0+ ARM64</text>
+  </g>
+</svg>

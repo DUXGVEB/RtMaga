@@ -1,0 +1,43 @@
+name: Feature Request
+description: Propose an Android-first improvement, translation capability, or UX enhancement.
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: RtMaga is strictly Android-only (arm64-v8a), offline-first, and zero-server.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe what is frustrating or missing in your current reading workflow.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Explain the behavior or UI change you would like to see.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Reader Controls & Gestures
+        - Offline AI Translation
+        - Library, Bookmarks & Notifications
+        - Offline Archives & Local Storage
+        - Backup & Wi-Fi Sync
+        - Privacy, DoH & Proxy
+        - UI, Themes & Languages
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope_check
+    attributes:
+      label: Scope Alignment
+      options:
+        - label: This request does not ask to bundle third-party manga sources, site-specific scrapers, or paywall/DRM bypasses.
+          required: true
