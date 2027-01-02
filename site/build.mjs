@@ -24,6 +24,7 @@ const indexHtml = `<!DOCTYPE html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="google-site-verification" content="Qyxr1hYVJYUgVcZSjcY7__vz2I5Beqb8dc3ec0D8F8M">
+  <meta name="msvalidate.01" content="0800EC2FC4A24BDD32E1C8C41C9D0100">
   <meta name="color-scheme" content="light dark">
   <script>try{document.querySelector('meta[name="color-scheme"]').content=localStorage.getItem("color-scheme")??"light dark";}catch{}</script>
   <title>RtMaga — Offline-First Android Manga Reader &amp; On-Device AI Translator</title>
